@@ -1,4 +1,4 @@
-# pkg_inventory — machine-scope package-manager inventory (read-only, no spawn).
+# pkg_inventory — package-manager inventory (read-only, no spawn).
 # Multi-TU shape follows agents/plugins/peripherals/meson.build: one portable
 # plugin TU plus three per-OS leg TUs, each #if-gated internally for its own
 # target so all four are listed unconditionally. No libxml2 (the Windows
@@ -23,3 +23,5 @@ pkg_inventory_plugin_lib = shared_library(
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )
+# deploy_dlls (root meson.build) waits for every library in this list (#8926).
+yuzu_plugin_libs += pkg_inventory_plugin_lib

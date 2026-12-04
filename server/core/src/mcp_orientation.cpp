@@ -56,7 +56,7 @@ std::string_view operating_model_text() {
 
 namespace {
 
-constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details"};
+constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details", "get_device_live"};
 constexpr std::string_view kTags[] = {"get_tags", "search_agents_by_tag", "set_tag", "delete_tag"};
 // #4029: export_definition joins the family — same domain, same securable.
 // #2146 batch C: the nine authoring twins (definition create/update/delete/import/YAML save and
@@ -85,7 +85,29 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "query_software_catalogue", "get_software_versions",
                                            "get_crypto_libraries", "list_crypto_library_devices",
                                            "export_crypto_cbom", "list_hardware_ci",
-                                           "get_hardware_ci"};
+                                           "get_hardware_ci", "list_hardware_ci_records",
+                                           "list_device_removals", "bump_device_removals_epoch",
+                                           // SAM-35: the installed-software v3 reads and the
+                                           // collection settings (read, set, per-device effective).
+                                           "list_software_hosts", "get_software_host",
+                                           "list_software_changes", "get_software_summary",
+                                           "get_software_plugin_health",
+                                           "list_software_collection_settings",
+                                           "get_software_collection_settings",
+                                           "set_software_collection_settings",
+                                           "get_software_host_collection_settings",
+                                           // SAM-29: the lifecycle-rule and normalisation
+                                           // curation twins (three reads, five writes).
+                                           "list_software_lifecycle_rules",
+                                           "import_software_lifecycle_rules",
+                                           "delete_software_lifecycle_rules",
+                                           "get_software_normalization_status",
+                                           "list_software_curation_queue",
+                                           "curate_software_alias",
+                                           "reject_software_curation",
+                                           "replace_software_normalization_pack",
+                                           // SAM-21: the components lookup twin.
+                                           "query_software_components"};
 constexpr std::string_view kCompliance[] = {
     "list_policies",    "get_compliance_summary",       "get_fleet_compliance",
     "get_guardian_schemas", "get_policy", "list_policy_fragments",
@@ -113,7 +135,8 @@ constexpr std::string_view kDexSignals[] = {
     "get_dex_catalogue",      // ADR-0031 WS-A4 PR-1
     "get_dex_catalogue_group", "get_dex_device_history",  "get_dex_observation",
     "get_dex_health",         "get_dex_trends",           "get_dex_overview",
-    "get_dex_score_policy",   "set_dex_score_policy",     "reset_dex_score_policy"};
+    "get_dex_score_policy",   "set_dex_score_policy",     "reset_dex_score_policy",
+    "get_dex_apps_usage"};
 constexpr std::string_view kDexPerf[] = {"get_dex_perf_fleet",   "get_dex_perf_cohorts",
                                          "get_dex_perf_cohort_diff", "list_dex_perf_devices",
                                          "list_dex_perf_apps",   "get_dex_app_perf",
@@ -125,7 +148,8 @@ constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devi
                                         "list_discovered_devices"};
 constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instruction_definition",
                                            "execute_bundle", "get_bundle_result",
-                                           "sync_hardware_software"};
+                                           "sync_hardware_software",
+                                           "get_software_sync_status"}; // SAM-21
 constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.
@@ -196,8 +220,8 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // #7217: get_guardian_device_compliance carries the per-guard flags and uncertain_guards too, and
 // both per-device reads (it and get_guardian_device_guards) report unrepresented_pending_guards.
 // UP-14: get_guardian_status reports unordered_agents / unordered_agent_ids and
-// get_guardian_device_guards reports its ordering block (the stored emit-order pair state; stored
-// and counted, not yet compared).
+// get_guardian_device_guards reports its ordering block (the agent's emit-order pair clock and
+// counters, which the census ordering decides by).
 // #2146 Batch B1 extends this family with the rule CRUD/push mutations
 // (create/get/update/delete_guardian_rule, push_guardian_rules) and the two
 // per-agent reads #4037 deliberately deferred (get_guardian_agent_status,
@@ -376,7 +400,8 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
     {"DEX signals",
      "digital-employee-experience reliability signals and their scope/detail, plus the customer "
      "score policy (get_dex_score_policy; set_dex_score_policy and reset_dex_score_policy are "
-     "supervised-tier writes, reset also approval-gated)",
+     "supervised-tier writes, reset also approval-gated), and fleet application usage "
+     "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
     {"DEX performance", "fleet, cohort, device, and per-app performance over time", kDexPerf},
     {"Network quality", "fleet and per-device network-quality posture, and hosts found by "
@@ -445,10 +470,11 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
                             "roles to a human user, and switch RBAC enforcement on/off "
                             "(Administrator-gated, not a plain permission check)",
      kRbacAdministration},
-    {"RBAC role assignments", "fleet-wide listing of every current RBAC role assignment -- "
+    {"RBAC role assignments", "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
+                              "through a management group; the access review export lists those) -- "
                               "who currently holds which role, across every principal type",
      kRbacAssignmentsList},
-    {"Account lockout", "clear a local account's failed-login lockout counter (SOC 2 CC6.3)",
+    {"Account lockout", "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",
      kAccountLockout},
     {"Offload targets", "configure event-forwarding webhook targets and inspect their delivery "
                         "history",

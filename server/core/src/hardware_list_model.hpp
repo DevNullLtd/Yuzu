@@ -111,12 +111,6 @@ struct HardwareListQuery {
 [[nodiscard]] std::pair<std::vector<InventoryDeviceRow>, std::size_t>
 scoped_roster(const InventoryDevicesResult& all, const authz::VisibleSet& scope);
 
-/// Audit-trail floor for a device id taken raw from a URL or an argument: a device id reaches
-/// `target_id` on every audit row these surfaces write and on the permission-denial audit, so
-/// an id over `auth::kMaxAgentIdLength` bytes or carrying a byte below 0x20 (CR/LF) is refused
-/// before any audit write. Mirrors viz_routes.cpp's agent_id floor.
-[[nodiscard]] bool id_is_audit_safe(const std::string& id);
-
 /// Lowercased, whitespace-split, deduplicated-by-position search tokens, capped at 8.
 [[nodiscard]] std::vector<std::string> hw_search_tokens(std::string_view q);
 
@@ -474,6 +468,12 @@ enum class HardwareCiRead {
 [[nodiscard]] inline bool hardware_ci_sections_unreadable(const HardwareCiDetail& detail) noexcept {
     return detail.ci_sections.has_value() && !detail.ci_sections->has_value();
 }
+
+/// The scalar fields of one stored CI record exactly as `hardware_ci_json` renders its `ci` object
+/// (a blank or "unknown" value is null; a v2 scalar the agent could not read is null), WITHOUT
+/// `sections`. `hardware_ci_json` builds `ci` from this plus `sections`, and the bulk CI page
+/// (`hardware_ci_page_model.hpp`) uses it alone, so the two cannot disagree on a field.
+[[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
 
 /// `ci_state`, `sections_state` and `identity_state` in the output are each one of "found" |
 /// "absent" | "degraded" — never inferred by the reader from a blank field. `sections_state` is

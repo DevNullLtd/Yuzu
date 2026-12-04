@@ -6,6 +6,7 @@
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
+#include "dispatch_zero_reach.hpp"   // #2673: the shared no-targets wording
 #include "event_bus.hpp"
 #include "json_value_budget.hpp" // json_exceeds_value_count: the JSON-form body breadth bound
 #include "forensics_read_audit.hpp" // #4990: response.forensics.read
@@ -63,6 +64,19 @@ namespace {
 constexpr std::size_t kYamlEnvelopeMaxJsonValues = 1'000;
 constexpr const char* kParamRejectRoute = "instruction_execute";
 constexpr const char* kParamRejectReasons[] = {"shape", "violation", "schema_invalid"};
+
+// A status the server decided itself when it gave up on a device (#2673), even if an answer
+// arrived later. Only `ExecutionTracker::overlay_server_outcomes` puts one in a list; the
+// drawer shows no exit code or duration for it.
+[[nodiscard]] bool drawer_server_outcome(std::string_view status) {
+    return status == "timed_out" || status == "unknown";
+}
+
+// What the executions drawer colours and counts as failed.
+[[nodiscard]] bool drawer_counts_as_failed(std::string_view status) {
+    return status == "failure" || status == "timeout" || status == "rejected" ||
+           drawer_server_outcome(status);
+}
 
 // The Workflows page fragments answer every refusal and degrade as a 200 note (htmx drops
 // 4xx/5xx bodies); nothing from the gate's own body reaches the fragment.
@@ -496,6 +510,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 degraded("tracker", "Execution tracker degraded, retry shortly.");
                 return;
             }
+            // #2673: visibility is decided on the agent rows; counts also include the
+            // outcomes the server decided itself.
+            auto counted = *statuses_opt;
+            if (!execution_tracker->overlay_server_outcomes(counted, ids,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                degraded("tracker", "Execution tracker degraded, retry shortly.");
+                return;
+            }
             static const std::vector<AgentExecStatus> kEmptyStatuses;
             std::vector<Execution> projected;
             projected.reserve(execs.size());
@@ -504,7 +526,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 const auto& statuses = it != statuses_opt->end() ? it->second : kEmptyStatuses;
                 if (!execution_visible(e, statuses, gate.scope, owner))
                     continue;
-                auto counts = confined_projection(statuses, gate.scope);
+                auto counts = confined_projection(counted[e.id], gate.scope);
                 Execution row = e;
                 row.agents_targeted = counts.agents_targeted;
                 row.agents_responded = counts.agents_responded;
@@ -601,7 +623,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             int failed = e.agents_failure;
             int responded = e.agents_responded;
             int targeted = e.agents_targeted;
-            int pending = targeted > responded ? (targeted - responded) : 0;
+            // #2673: final = succeeded + failed; a timed-out device has not responded.
+            int pending = targeted > succeeded + failed ? (targeted - succeeded - failed) : 0;
             int running = 0; // distinguishable only in the detail drawer
 
             // Definition name (or fallback to truncated id), memoized per request.
@@ -664,7 +687,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();toggleExecDetail(this);}\" "
+                    "{event.preventDefault();if(!event.repeat)this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -923,7 +946,16 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 row.agents_success = exec.agents_success;
                 row.agents_failure = exec.agents_failure;
                 if (gate.scope) {
-                    const auto c = confined_projection(agents, gate.scope);
+                    auto counted = agents; // #2673: plus the outcomes the server decided
+                    if (!execution_tracker->overlay_server_outcomes(exec.id, counted,
+                    std::vector<std::string>(gate.scope->begin(), gate.scope->end()))) {
+                        res.status = 503;
+                        res.set_content("<div class=\"empty-state\">Execution tracker degraded "
+                                        "— retry shortly.</div>",
+                                        "text/html; charset=utf-8");
+                        return;
+                    }
+                    const auto c = confined_projection(counted, gate.scope);
                     row.agents_targeted = c.agents_targeted;
                     row.agents_responded = c.agents_responded;
                     row.agents_success = c.agents_success;
@@ -966,16 +998,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
 
+            // #2673/#3844: the deadline sweep writes no agent row for a device it gave up on.
+            // Add those outcomes before counting, as the include=agents reads do, or the
+            // re-read that follows `execution-completed` drops them. `agents` keeps the stored
+            // rows for the responses section below.
+            auto shown = agents;
+            bool given_up_unread = false;
+            {
+                std::optional<std::vector<std::string>> visible;
+                if (gate.scope)
+                    visible.emplace(gate.scope->begin(), gate.scope->end());
+                // On failure `shown` keeps the stored rows and the drawer says so. A 503 here
+                // would not be swapped in, and the row's one-time load would stay "Loading…".
+                given_up_unread =
+                    !execution_tracker->overlay_server_outcomes(exec.id, shown, visible);
+            }
+
             // -- Per-agent metrics: bucket counts + duration vector ----------
             int succeeded = 0, failed = 0, running = 0, pending = 0;
             int64_t max_dur_ms = 0;
             std::vector<int64_t> durations_ms;
-            durations_ms.reserve(agents.size());
+            durations_ms.reserve(shown.size());
             bool any_running = false;
-            for (const auto& a : agents) {
+            for (const auto& a : shown) {
                 if (a.status == "success")
                     ++succeeded;
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     ++failed;
                 else if (a.status == "running") {
                     ++running;
@@ -983,9 +1031,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 } else
                     ++pending;
 
+                // A given-up device may have answered later; its row shows no duration, so
+                // it feeds no duration figure either. The REST and MCP KPI figures
+                // (`compute_execution_kpi`) DO include that late device's duration, so the
+                // drawer's p50/p95 can differ from theirs for the same run.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
-                if (dispatched > 0 && completed > dispatched) {
+                if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
                     int64_t dur = (completed - dispatched) * 1000; // → ms
                     durations_ms.push_back(dur);
                     if (dur > max_dur_ms)
@@ -1018,6 +1070,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             std::string html;
             html.reserve(8192);
+            if (given_up_unread)
+                html += "<div class=\"empty-state result-degrade-banner\" "
+                        "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
+                        "The outcomes for the devices the server gave up on could not be "
+                        "read, so only stored device results are counted. Reload the page and "
+                        "open the run again.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -1037,7 +1095,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // guards against by recomputing total_agent_count post-filter.
             html += std::format("<div class=\"exec-kpi\"><div class=\"exec-kpi-value\">{}</div>"
                                 "<div class=\"exec-kpi-label\">Total</div></div>",
-                                gate.scope ? agents.size() : static_cast<std::size_t>(exec.agents_targeted));
+                                gate.scope ? shown.size()
+                                           : static_cast<std::size_t>(exec.agents_targeted));
             html += std::format(
                 "<div class=\"exec-kpi\"><div class=\"exec-kpi-value exec-kpi-value--ok\">{}</div>"
                 "<div class=\"exec-kpi-label\">Succeeded</div></div>",
@@ -1060,7 +1119,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             html += "<div class=\"agent-grid\" id=\"agent-grid-" + html_escape(exec.id) + "\">";
 
             constexpr std::size_t kBucketThreshold = 1024;
-            if (agents.size() > kBucketThreshold) {
+            if (shown.size() > kBucketThreshold) {
                 // Decile bucketing — render 10 buckets per status.
                 // Keeps DOM bounded for huge fan-outs while preserving the
                 // proportional-area read.
@@ -1068,15 +1127,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     int succeeded{0}, failed{0}, running{0}, pending{0};
                 };
                 Bucket buckets[10] = {};
-                for (std::size_t i = 0; i < agents.size(); ++i) {
-                    std::size_t b = i * 10 / agents.size();
+                for (std::size_t i = 0; i < shown.size(); ++i) {
+                    std::size_t b = i * 10 / shown.size();
                     if (b >= 10)
                         b = 9;
-                    const auto& a = agents[i];
+                    const auto& a = shown[i];
                     if (a.status == "success")
                         ++buckets[b].succeeded;
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         ++buckets[b].failed;
                     else if (a.status == "running")
                         ++buckets[b].running;
@@ -1099,12 +1157,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                     dom_status, html_escape(label), html_escape(label), total);
                 }
             } else {
-                for (const auto& a : agents) {
+                for (const auto& a : shown) {
                     std::string dom_status;
                     if (a.status == "success")
                         dom_status = "succeeded";
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         dom_status = "failed";
                     else if (a.status == "running")
                         dom_status = "running";
@@ -1115,7 +1172,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (a.dispatched_at > 0 && a.completed_at > a.dispatched_at) {
                         dur_ms = (a.completed_at - a.dispatched_at) * 1000;
                     }
-                    auto title = std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
+                    const auto title =
+                        drawer_server_outcome(a.status)
+                            ? std::format("{} · {}", a.agent_id, a.status)
+                            : std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
                     // Bind agent_id and exec_id via data-* attributes rather
                     // than interpolating into a JS string literal in an
                     // onclick handler. html_escape converts ' to &#39; which
@@ -1142,11 +1202,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "<th>Agent</th><th>Status</th><th>Exit</th><th>Duration</th>"
                     "<th>Error</th></tr></thead><tbody>";
 
-            std::vector<AgentExecStatus> sorted_agents = agents;
+            std::vector<AgentExecStatus> sorted_agents = shown;
             std::sort(sorted_agents.begin(), sorted_agents.end(),
                       [](const AgentExecStatus& l, const AgentExecStatus& r) {
                           auto rank = [](const std::string& s) {
-                              if (s == "failure" || s == "timeout" || s == "rejected")
+                              if (drawer_counts_as_failed(s))
                                   return 0;
                               if (s == "running")
                                   return 1;
@@ -1157,18 +1217,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                           int rl = rank(l.status), rr = rank(r.status);
                           if (rl != rr)
                               return rl < rr;
-                          int64_t dl = (l.dispatched_at > 0 && l.completed_at > l.dispatched_at)
-                                           ? (l.completed_at - l.dispatched_at)
-                                           : -1;
-                          int64_t dr = (r.dispatched_at > 0 && r.completed_at > r.dispatched_at)
-                                           ? (r.completed_at - r.dispatched_at)
-                                           : -1;
-                          return dl > dr;
+                          auto shown_duration = [](const AgentExecStatus& a) -> int64_t {
+                              return !drawer_server_outcome(a.status) && a.dispatched_at > 0 &&
+                                             a.completed_at > a.dispatched_at
+                                         ? a.completed_at - a.dispatched_at
+                                         : -1;
+                          };
+                          return shown_duration(l) > shown_duration(r);
                       });
 
             for (const auto& a : sorted_agents) {
-                // Wire vocabulary for `a.status`: success / failure /
-                // timeout / rejected / running / pending. DOM/CSS
+                // Wire vocabulary for `a.status`: success / failure / timeout / rejected /
+                // running / pending, plus the server's own timed_out / unknown. DOM/CSS
                 // vocabulary is a separate set: succeeded / failed /
                 // running / pending. Previous code emitted
                 // `"status-" + a.status` — producing `.status-success` /
@@ -1186,7 +1246,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 std::string dom_status;
                 if (a.status == "success")
                     dom_status = "succeeded";
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     dom_status = "failed";
                 else if (a.status == "running")
                     dom_status = "running";
@@ -1216,11 +1276,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                html +=
-                    "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) + "</td>";
-                html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
-                        std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
-                        "</td>";
+                // No exit code or duration for a server-decided outcome, even if an answer
+                // arrived later. Where none did, a "0" would read as a clean exit.
+                if (drawer_server_outcome(a.status)) {
+                    html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
+                } else {
+                    html += "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) +
+                            "</td>";
+                    html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
+                            std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
+                            "</td>";
+                }
                 html += "<td title=\"" + html_escape(a.error_detail) + "\">" +
                         html_escape(err_short) + "</td></tr>";
             }
@@ -3609,6 +3675,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             if (j.contains("scope") && j["scope"].is_string())
                 scope_expr = j["scope"].get<std::string>();
+            if (j.contains("params")) {
+                // sg10 / UP-1: the shared ingress check (never a second copy of the rule).
+                if (const auto bad = check_params_key_shape(j["params"])) {
+                    count_param_key_invalid(metrics, "instruction_execute");
+                    if (audit_fn)
+                        audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
+                                 std::string("reason=") + std::string(kReasonParamKeyInvalid));
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, std::string(bad->reason) + ": " + bad->message),
+                                    "application/json");
+                    return;
+                }
+            }
             if (j.contains("params") && j["params"].is_object()) {
                 for (auto& [k, v] : j["params"].items())
                     params[k] = v.is_string() ? v.get<std::string>() : v.dump();
@@ -3916,6 +3995,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             exec.parameter_values =
                 nlohmann::json(redact_sensitive_instruction_params(params)).dump();
             exec.dispatched_by = session->username;
+            exec.response_window_s = def.gather_ttl_seconds;
+            exec.expects_targets = true; // #2673: dispatched through the confined seam
             if (auto created = execution_tracker->create_execution(exec); created.has_value()) {
                 execution_id = *created;
             }
@@ -3962,6 +4043,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // #5294: mirrors unknown_plugin_count for the per-OS kill-switch filter.
         std::size_t kill_switched_os_count = 0;
         bool os_gate_unreadable = false;
+        // #2673: see ConfinedDispatchOutcome's fields of the same names.
+        std::optional<std::size_t> intended_count;
+        bool resolution_failed = false;
         std::optional<std::string> scope_parse_error;
         try {
             // #2500: NAME the broadcast rather than expressing it as "both
@@ -4055,6 +4139,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             unknown_plugin_count = dispatch_outcome.unknown_plugin_count;
             kill_switched_os_count = dispatch_outcome.kill_switched_os_count;
             os_gate_unreadable = dispatch_outcome.os_gate_unreadable;
+            intended_count = dispatch_outcome.intended_count;
+            resolution_failed = dispatch_outcome.resolution_failed;
             scope_parse_error = dispatch_outcome.scope_parse_error;
         } catch (const std::exception& e) {
             spdlog::error("instruction dispatch failed: {}", e.what());
@@ -4121,7 +4207,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // scope_parse_error branch above — hand-built, not
             // `detail::a4_error`, to keep `reason` alongside the A4-required
             // `correlation_id`.
-            if (containment_unreadable) {
+            if (resolution_failed) {
+                res.set_content(
+                    nlohmann::json(
+                        {{"error", {{"code", 503},
+                                   {"message", std::string(kTargetResolutionFailedMessage)},
+                                   {"reason", "target_resolution_failed"},
+                                   {"retry_after_ms", 5000},
+                                   {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
+            } else if (containment_unreadable) {
                 res.set_content(
                     nlohmann::json(
                         {{"error", {{"code", 503},
@@ -4206,6 +4303,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          {"meta", {{"api_version", "v1"}}}})
                         .dump(),
                     "application/json");
+            } else if (intended_count && *intended_count == 0) {
+                res.status = 422;
+                res.set_content(
+                    nlohmann::json(
+                        {{"error", {{"code", 422},
+                                   {"message", std::string(kNoTargetsMessage)},
+                                   {"reason", "no_targets"},
+                                   {"retry_after_ms", nullptr},
+                                   {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
             } else {
                 res.set_content(
                     detail::a4_error(
@@ -4222,7 +4331,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // count and refresh agents_responded counters now that dispatch
         // has confirmed how many agents the command went to.
         if (execution_tracker && !execution_id.empty()) {
-            if (!execution_tracker->set_agents_targeted(execution_id, sent)) {
+            const bool targeted = execution_tracker->set_agents_targeted(execution_id, sent);
+            // #2673: every reply may already be in, and only a recount finishes the run.
+            if (targeted)
+                execution_tracker->refresh_counts(execution_id);
+            if (!targeted) {
                 spdlog::error("workflow_routes: set_agents_targeted failed for execution_id={}",
                               execution_id);
                 // #4982 fix round 2 (Fix 5)
@@ -4549,7 +4662,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "DELETE /api/product-packs/:id", pack.error());
                 audit_fn(req, "product_pack.uninstall", "denied", "ProductPack", id, client_msg);
                 res.status = product_pack_error_status(pack.error());
-                res.set_content(detail::a4_error(res, client_msg), "application/json");
+                // Nothing has been deleted yet, so a 503 here (a database or lease failure) is a
+                // transient a caller can retry as is.
+                detail::A4ErrorOpts opts;
+                if (res.status == 503)
+                    opts.retry_after_ms = 5000;
+                res.set_content(detail::a4_error(res, client_msg, opts), "application/json");
                 return;
             }
             if (*pack) {
@@ -4564,8 +4682,16 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         has_definition = true;
                 }
                 std::vector<DefinitionReferrer> blocking;
+                // `retry`: the failure is a read fault the caller can retry (nothing was
+                // deleted, so a retry is safe), so the answer carries `retry_after_ms`. An unwired
+                // check never gets it (that is `referrer_check_unwired`, decided before the
+                // lookup), but a null store INSIDE the batch closure reaches this site through
+                // the same error channel as a failed read and so carries it too; that case is
+                // unreachable in production (the closure is built over live stores), and a typed
+                // error that separates it is #7921 item 2.
                 const auto refuse = [&](int status, const char* audit_result,
-                                        const char* audit_detail, std::string_view message) {
+                                        const char* audit_detail, std::string_view message,
+                                        bool retry = false) {
                     audit_fn(req, "product_pack.uninstall", audit_result, "ProductPack", id,
                              audit_detail);
                     // An unwired lookup is a server wiring fault, not a transient: say so in the
@@ -4574,7 +4700,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         spdlog::error("DELETE /api/product-packs/:id refused: the definition "
                                       "reference check is not wired (a server wiring fault)");
                     res.status = status;
-                    res.set_content(detail::a4_error(res, message), "application/json");
+                    detail::A4ErrorOpts opts;
+                    if (retry)
+                        opts.retry_after_ms = 5000;
+                    res.set_content(detail::a4_error(res, message, opts), "application/json");
                 };
                 if (has_definition) {
                     if (!referrers_fn)
@@ -4588,59 +4717,59 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     // a policy still uses it (PolicyStore::delete_fragment refuses and the
                     // uninstall tolerates that), so it stays live and is counted like any other
                     // referrer; a policy read that fails is a 503, never "unreferenced".
+                    //
+                    // The reads are BOUNDED: one batched read of the policies that use any own
+                    // fragment, then (for the real lookup, which has a batch form) at most one read
+                    // per referrer source for ALL the pack's definitions together
+                    // (`lookup_many`), stopping once the list is longer than the refusal shows.
+                    // Neither grows with the pack's item count. A lookup without a batch form
+                    // (a test double) is asked once per definition, still stopping at that point.
                     DefinitionReferrerExclusions exclusions;
                     exclusions.workflow_ids = std::move(own_workflows);
                     // fragment id -> the policies that use it (id and name), for the 409 text
                     std::unordered_map<std::string, std::vector<HeldByPolicy>> policy_held;
-                    for (const auto& fragment_id : own_fragments) {
+                    if (!own_fragments.empty()) {
                         if (!policy_store)
                             return refuse(503, "error", "referrer_check_unwired",
                                           "definition reference check not configured; the pack was "
                                           "not uninstalled");
-                        auto used = policy_store->query_policies(PolicyQuery{
-                            .fragment_filter = fragment_id,
-                            .limit = static_cast<int>(kMaxHeldByPoliciesNamed) + 1});
+                        const std::vector<std::string> own_fragment_ids(own_fragments.begin(),
+                                                                        own_fragments.end());
+                        auto used = policy_store->policies_using_fragments(
+                            own_fragment_ids, static_cast<int>(kMaxHeldByPoliciesNamed) + 1);
                         if (!used)
                             return refuse(503, "error", "referrer_check_unavailable",
                                           "definition reference check unavailable; the pack was "
-                                          "not uninstalled");
-                        if (used->empty())
-                            exclusions.fragment_ids.insert(fragment_id);
-                        else {
-                            auto& holders = policy_held[fragment_id];
-                            for (const auto& policy : *used)
-                                holders.push_back({policy.id, policy.name});
-                        }
+                                          "not uninstalled",
+                                          /*retry=*/true);
+                        for (const auto& use : *used)
+                            policy_held[use.fragment_id].push_back({use.policy_id, use.policy_name});
+                        for (const auto& fragment_id : own_fragments)
+                            if (!policy_held.contains(fragment_id))
+                                exclusions.fragment_ids.insert(fragment_id);
                     }
-                    for (const auto& item : (*pack)->items) {
-                        if (item.kind != "InstructionDefinition")
-                            continue;
-                        // No definition has an empty id, and the referrer sources treat an empty
-                        // id as "no filter" (they would answer unrelated schedules and fragments),
-                        // so a corrupt empty-id item is left out of the lookup.
-                        if (item.item_id.empty())
-                            continue;
-                        auto referrers = referrers_fn(item.item_id, exclusions);
-                        if (!referrers)
-                            return refuse(503, "error", "referrer_check_unavailable",
-                                          "definition reference check unavailable; the pack was "
-                                          "not uninstalled");
-                        // A foreign referrer can name two of the pack's definitions: list it
-                        // (and count it) once.
-                        for (auto& r : *referrers) {
-                            const bool seen = std::any_of(
-                                blocking.begin(), blocking.end(), [&](const DefinitionReferrer& b) {
-                                    return b.kind == r.kind && b.id == r.id;
-                                });
-                            if (seen)
-                                continue;
-                            if (r.kind == "policy fragment") {
-                                if (const auto held = policy_held.find(r.id);
-                                    held != policy_held.end())
-                                    r.held_by = held->second;
-                            }
-                            blocking.push_back(std::move(r));
+                    std::vector<std::string> definition_ids;
+                    for (const auto& item : (*pack)->items)
+                        if (item.kind == "InstructionDefinition")
+                            definition_ids.push_back(item.item_id);
+                    // No definition has an empty id, and the referrer sources treat an empty id as
+                    // "no filter" (they would answer unrelated schedules and fragments); the
+                    // lookup leaves a corrupt empty-id item out. A foreign referrer that names
+                    // two of the pack's definitions is listed (and counted) once, and the list
+                    // stops at one more than the refusal names.
+                    auto referrers = referrers_fn.lookup_many(definition_ids, exclusions,
+                                                              kMaxReferrersListed + 1);
+                    if (!referrers)
+                        return refuse(503, "error", "referrer_check_unavailable",
+                                      "definition reference check unavailable; the pack was "
+                                      "not uninstalled",
+                                      /*retry=*/true);
+                    for (auto& r : *referrers) {
+                        if (r.kind == "policy fragment") {
+                            if (const auto held = policy_held.find(r.id); held != policy_held.end())
+                                r.held_by = held->second;
                         }
+                        blocking.push_back(std::move(r));
                     }
                 }
                 if (!blocking.empty())

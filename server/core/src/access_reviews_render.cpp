@@ -3,6 +3,7 @@
 #include "access_reviews_render.hpp"
 
 #include "access_audit_render.hpp"
+#include "access_review_model.hpp" // scope_kind, scope_cell, snapshot_scope_group_name
 #include "web_utils.hpp"
 
 #include <algorithm>
@@ -120,7 +121,7 @@ bool is_rerecord(const AttestationHistoryRow& prev, const AttestationHistoryRow&
            cur.justification == prev.justification && cur.previous_decision == cur.decision;
 }
 
-// "" is a decision backfilled from before the history table: not recorded, never pending.
+// An empty value reads "not recorded", never pending.
 std::string previous_label(const std::string& p) {
     return p.empty() ? std::string("not recorded") : esc(p);
 }
@@ -174,6 +175,17 @@ std::string history_block(const AccessReviewAttestationRow& a) {
     return out + "</details>";
 }
 
+// The Scope cell of a frozen grant (#6969): "Fleet-wide", or "Group: <name>" with the id as the
+// tooltip, or "Group: name unavailable (<id>)". Built from the attestation row alone: the group
+// name is read from the frozen snapshot and nothing here dereferences a live group.
+std::string scope_cell_html(const AccessReviewAttestationRow& a) {
+    const auto cell = scope_cell(a.scope_group_id, snapshot_scope_group_name(a.grant_snapshot));
+    std::string out = "<td";
+    if (!cell.title.empty())
+        out += " title=\"" + esc(cell.title) + "\"";
+    return out + ">" + esc(cell.text) + "</td>";
+}
+
 // `viewer` is the signed-in reviewer. The server refuses a reviewer who is the subject of the
 // grant, so a user row naming the viewer shows no Attest or Flag; that is a courtesy, not the
 // control.
@@ -184,9 +196,11 @@ std::string attestation_row(const AccessReviewAttestationRow& a, bool controls,
     const bool edit = controls && pending && !own;
     std::string out = "<tr data-principal-type=\"" + esc(a.principal_type) +
                       "\" data-principal-id=\"" + esc(a.principal_id) + "\" data-role-name=\"" +
-                      esc(a.role_name) + "\"><td class=\"long\"><span class=\"pill idle\">" +
-                      esc(a.principal_type) + "</span> " + esc(a.principal_id) +
-                      "</td><td><span class=\"pill tag\">" + esc(a.role_name) + "</span></td><td>" +
+                      esc(a.role_name) + "\" data-scope=\"" + esc(std::string(scope_kind(a.scope_group_id))) +
+                      "\" data-scope-group-id=\"" + esc(a.scope_group_id) +
+                      "\"><td class=\"long\"><span class=\"pill idle\">" + esc(a.principal_type) +
+                      "</span> " + esc(a.principal_id) + "</td><td><span class=\"pill tag\">" +
+                      esc(a.role_name) + "</span></td>" + scope_cell_html(a) + "<td>" +
                       decision_pill(a.decision) + "</td><td class=\"long\">";
     if (a.reviewer.empty())
         out += "<span class=\"hint\">None</span>";
@@ -240,7 +254,7 @@ std::string campaign_panel(const CampaignView& v, bool can_attest, std::string_v
         out += "<div class=\"empty\"><b>No frozen grants</b>This campaign froze zero grants.</div>";
     } else {
         out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Role</th>"
-               "<th>Decision</th><th>Decided by</th><th>Justification</th><th></th></tr></thead>"
+               "<th>Scope</th><th>Decision</th><th>Decided by</th><th>Justification</th><th></th></tr></thead>"
                "<tbody>";
         const std::size_t shown = std::min(ordered.size(), kGrantRenderCap);
         for (std::size_t i = 0; i < shown; ++i)
@@ -258,7 +272,13 @@ std::string grant_row(const AccessReviewRow& r) {
                       "</b>";
     if (!r.owner_or_email.empty())
         out += "<span class=\"sub\">" + esc(r.owner_or_email) + "</span>";
-    out += "</td><td>";
+    // The Scope cell (#6969): "Fleet-wide", or "Group: <name>" with the id as the tooltip, or
+    // "Group: name unavailable (<id>)"; never an empty cell and never "not found".
+    const auto cell = scope_cell(r.scope_group_id, r.scope_group_name);
+    out += "</td><td";
+    if (!cell.title.empty())
+        out += " title=\"" + esc(cell.title) + "\"";
+    out += ">" + esc(cell.text) + "</td><td>";
     for (const auto& role : r.roles)
         out += "<span class=\"pill tag\">" + esc(role) + "</span> ";
     out += "</td><td class=\"r\">" + std::to_string(r.effective_permission_count) + "</td><td>";
@@ -363,21 +383,21 @@ std::string render_grants(const std::variant<GrantsView, access::Unavailable>& s
     if (g->rows.size() > kGrantRenderCap)
         out += "<div class=\"pb\"><div class=\"note warn\">Showing the first " +
                std::to_string(kGrantRenderCap) + " of " + std::to_string(g->rows.size()) +
-               " principals. Download CSV for the complete population.</div></div>";
+               " grant rows. Download CSV for the complete population.</div></div>";
     if (g->rows.empty()) {
-        out += "<div class=\"empty\"><b>No grants</b>The grant table was read and holds none.</div>";
+        out += "<div class=\"empty\"><b>No grants</b>The grant tables were read and hold none.</div>";
     } else {
-        out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Roles</th>"
-               "<th class=\"r\">Perms</th><th>Last activity</th><th>Classification</th>"
-               "<th>Lifecycle</th><th>Source</th></tr></thead><tbody>";
+        out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Scope</th>"
+               "<th>Roles</th><th class=\"r\">Perms</th><th>Last activity</th>"
+               "<th>Classification</th><th>Lifecycle</th><th>Source</th></tr></thead><tbody>";
         const std::size_t shown = std::min(g->rows.size(), kGrantRenderCap);
         for (std::size_t i = 0; i < shown; ++i)
             out += grant_row(g->rows[i]);
         out += "</tbody></table></div>";
     }
     return out + "<div class=\"pb\"><p class=\"hint\">RBAC enforcement when read: " +
-           esc(g->rbac_enforcement) + ". Direct role grants only; reading this list is recorded in "
-           "the audit log.</p></div>";
+           esc(g->rbac_enforcement) + ". Direct role grants only, fleet-wide and on management groups, one row per principal per "
+           "scope; reading this list is recorded in the audit log.</p></div>";
 }
 
 } // namespace yuzu::server::access_reviews

@@ -933,23 +933,73 @@ flip, with a red-first test each:
   The operator-facing note is the
   hold paragraph in `docs/user-manual/guaranteed-state.md`.
 - **F14 precondition (#4045 governance, added 2026-10-07): a fleet-visible persist-failure
-  signal (gauge + alert + pin test), splitting permanent loss from retryable failures.**
-  `yuzu.guardian_baseline_persist_failures` is a per-agent heartbeat status tag only: there
-  is no server table row, gauge, alert rule or pin test for it, it covers the Spark path
-  only (a legacy-path write failure is logged, not counted, so an absent tag is not
-  evidence that baselines persisted), and its aggregate mixes retryable failures with
-  permanent losses and is cumulative since boot. Until a fleet signal ships, the agent's
-  error log (`failed to persist captured baseline`) is the primary operator signal. Before
-  the flip, ship that signal (a server table row with its pin test and an alert; ideally a
-  current "unpersisted captures" gauge kept apart from a "captures lost" counter) or record
-  an explicit risk acceptance in section 5. A server gauge is a deliberate non-goal of the
-  #4045 change itself. Tracking issue: #5605 (a stop ended by the shutdown watchdog cannot be
-  traced at stop time: the #5604 decision, section 5; #5605 owns only the begin-of-stop
-  sentinel). The
-  agent-side `baseline_persist_refusals` count (a refused write: a live rule possibly judged
-  against re-captured content until its next re-arm, AC-10 case 6) has no tag either and is
-  part of the same fleet-signal decision. A stop ended by the agent's own shutdown watchdog
-  (exit code 4, AC-10 case 2) is logged nowhere on the agent and belongs to that decision too.
+  signal (gauge + alert + pin test), splitting permanent loss from retryable failures.
+  DISPOSITION (#5605): the signal is SHIPPED; the begin-of-stop sentinel and the
+  journal-record loss at stop are covered by the recorded risk acceptance in section 5.**
+  What shipped: two agent heartbeat tags beside the existing cumulative
+  `yuzu.guardian_baseline_persist_failures` (kept apart from it: that tag stays the
+  monitor-only cumulative signal) - `yuzu.guardian_baseline_unpersisted` (a CURRENT backlog:
+  captures staged and not yet written, present only on a `prefer_spark` agent with a
+  published persister, a present 0 meaning "no capture waiting at this persister" and never
+  "Spark is healthy") and `yuzu.guardian_baseline_rebaselined_at_boot` (sparse; rules whose
+  boot re-arm seed lookup found no persisted baseline; live on every agent today, legacy path
+  included, and NOT proof that a capture was lost) - rolled up by the server into three
+  fleet gauges (`yuzu_fleet_guardian_baseline_unpersisted`, `_rebaselined_at_boot`,
+  `_persist_failures`) plus the coverage and rejection gauges
+  (`yuzu_fleet_guardian_baseline_reporting`, `_tag_rejected`), one warning alert
+  (`YuzuGuardianBaselineUnpersisted`, group `yuzu-fleet-spark-rung1`), a pin test
+  (`tests/unit/server/test_guardian_baseline_fleet_tags.cpp`) and promtool cases
+  (`tests/prometheus/yuzu-alerts.test.yml`). The operator runbook is "Fleet monitoring of
+  baseline persistence" in `docs/user-manual/guaranteed-state.md`. Not covered, by design:
+  a legacy-path persist failure is still logged and not counted (so an absent or zero reading
+  is not evidence that baselines persisted); the agent-side `baseline_persist_refusals` count
+  stays DIAGNOSTIC-ONLY (no tag, no gauge); a stop ended by the agent's own shutdown watchdog
+  (exit code 4) is still logged nowhere. The alert is dormant in production until
+  `prefer_spark` is enabled (the gauge is absent fleet-wide before that), so it is shown to
+  fire only by the promtool cases today.
+  **Flip-evidence checklist row (#5605; a canary, before the flip):** on a `prefer_spark`
+  canary, (1) `yuzu_fleet_guardian_baseline_reporting` is above 0, (2)
+  `yuzu_fleet_guardian_baseline_tag_rejected` is 0, and (3) a forced store fault on that
+  canary makes `YuzuGuardianBaselineUnpersisted` fire and then clear once the fault is lifted
+  (allow the 15-minute `for:` to elapse, and up to about 5 minutes for the `[5m]` window to
+  run out after the backlog drains). The alert keeps the `> 0` shape on purpose (a ruled
+  decision); a series of one-scrape backlogs from different agents can hold it above 0, and
+  a promtool case documents that limit.
+  **Flip-time refresh item (#5605; part of the same checklist row):** at the flip, (4)
+  refresh every statement that says Spark or `prefer_spark` is off, or that the gauge is
+  absent, in every released agent today. List them with
+  `git grep -n -i "released agent" -- docs/ server/core/src/ agents/core/ | grep -i -E
+  'baseline|spark|guardian'` and
+  `git grep -n "prefer_spark.*off" -- docs/ server/core/src/ agents/core/ | grep -i -E
+  'baseline|spark|guardian'`. The hits are a superset (they include other Spark families
+  that the flip also refreshes); the files this change owns are: the HELP
+  strings in `server/core/src/guardian_baseline_fleet_tags.hpp`,
+  `docs/user-manual/metrics.md`, `docs/user-manual/guaranteed-state.md`,
+  `docs/user-manual/upgrading.md`, `docs/user-manual/server-admin.md` (the exit-code-4
+  paragraph), `docs/yuzu-guardian-design-v1.1.md` (section 24),
+  `docs/spark-legacy-delta-registry.md` (its "#4045 prose" entry), the alert comment and
+  description in `docs/prometheus/yuzu-alerts.yml`, and the runbook "Fleet monitoring of
+  baseline persistence". The agent side has two comments that state the flag is off or
+  defaults to false: `agents/core/src/guardian_baseline_heartbeat.hpp` (the unpersisted tag
+  is "dormant (prefer_spark off ...)") and `agents/core/include/yuzu/agent/guardian_engine.hpp`
+  ("prefer_spark_ defaults false" and "live in every released agent today"); the switch
+  itself is the hardcoded `/*prefer_spark=*/false` in `agents/core/src/agent.cpp`. To tell
+  which agents are on the Spark path, use the
+  `yuzu.guardian_backend` tag (`guardian_backend` on `GET /api/v1/devices`) and the `path=`
+  field of the `Guardian: full_sync rebuilt` log line.
+  Alert-at-scale revisit (recorded risk, owner Dave): the rule is `sum by (job)
+  (max_over_time(...[5m])) > 0` for 15 minutes, a sum of current counts that stays above 0
+  while ANY agent has a slow or failing store, so on a large fleet one flapping endpoint can
+  keep it firing and an operator may silence the group. The 15-minute `for:` and the 5-minute
+  window were set from reasoning, not from fleet data: **revisit trigger: re-tune the
+  threshold and window against fleet data at the F14 flip.**
+  As found (2026-10-07): `yuzu.guardian_baseline_persist_failures` was a per-agent heartbeat
+  status tag only, with no server table row, gauge, alert rule or pin test; it covers the
+  Spark path only and its aggregate is cumulative since boot and mixes retryable failures with
+  permanent losses. A server gauge was a deliberate non-goal of the #4045 change itself.
+  Tracking issue: #5605 (a stop ended by the shutdown watchdog cannot be traced at stop time:
+  the #5604 decision, section 5; #5605 owned the begin-of-stop sentinel, now covered by the
+  section 5 risk acceptance).
 - **Real-File-mechanism run for #4045: DONE 2026-10-08 (in-process, not a `yuzu-agent.exe`
   restart); PASSED.** The operator required one manual `prefer_spark` run on the Windows test
   box of a baseline-on-arm `file-hash-equals` rule through the real File mechanism before this
@@ -1175,7 +1225,7 @@ flip, with a red-first test each:
     latched apply failure also holds the generation, so corroborate with
     `yuzu.guardian_arm_failed`/`arm_pending`, the compensation tags and the agent log) or the compensation age gauge above a chosen threshold
     (no alert rule ships). Existing server signals to watch:
-    `yuzu_server_guardian_reconciles_total{result="sent"}`,
+    `yuzu_server_guardian_reconciles_total{result="sent"}` (plus `result="sent_remote"` on a multi-replica deployment, where a replica pushes through the route directory),
     `yuzu_server_guardian_pushes_dispatched_total{reason="reconcile"}`, and repeated
     `guaranteed_state.reconcile` audit rows for one `agent_id`. Recovery without a restart is
     one of the exits above (the full-push and re-key exits subject to the same-type condition); an agent restart also ends the hold (with `--spark-disable`
@@ -1254,16 +1304,20 @@ flip, with a red-first test each:
     the remaining cases below (the known cases; the same eight are listed in the user
     manual and design s24): (1) a crash came before the capture landed (the crash
     window, which includes captures an `apply_rules` pass left for the worker); (2) a
-    stop lost waiting captures, in one of five ways: its single allowed write failed (a
+    shutdown lost waiting captures (it usually makes two or three stop calls, and the limits here
+    are per call: what one call fails to write, leaves over its wall, is cut short on or cannot
+    stage is lost only if no later call saves it, while a flush skipped as late stays skipped),
+    in one of five ways: its single allowed write failed (a
     failing local KV store; error-logged and added to
     `yuzu.guardian_baseline_persist_failures`, a count that dies with the exiting process,
-    and not tried again), or its one second of wall between writes ran out before every capture was
+    and can be tried again only by the later stop calls of the same shutdown), or its one second of wall
+    between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
-    start within 18 s of the start of that stop after that stop had shown a slow store: an
+    start within 18 s of the start of the first stop call, on a shutdown with slow-store evidence at that point: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
-    minus a 250 ms measurement slack), or a persist pass whose failed write took that
-    long and ended during that stop (a step that failed quickly is not such a sign, and a
+    minus a 250 ms measurement slack), or the latest persist pass that recorded a result (it attempted a write, or found nothing staged), if its failed write took that
+    long and ended during that shutdown (a step that failed quickly is not such a sign, and a
     slow failure with an earlier start does not skip; logged, not counted), or an allocation
     or lock failure cut the flush, or the staging of captures the agent could not note,
     short (logged; any count dies with the process), or the 20 s shutdown watchdog ended
@@ -1273,10 +1327,10 @@ flip, with a red-first test each:
     merely failing during normal operation is NOT lost to a re-arm, because the new arm
     inherits the waiting capture from memory; (3) an allocation failure while staging a
     capture: the baseline stays live (a later change is still drift against it) and
-    staging is retried at every later evaluation, at a re-push, at a withdrawal and once
-    more at shutdown before the final flush, so this is a window only until a retry
-    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown whose own
-    retry also fails loses it (logged), and a re-push in it (a delta push, which retries
+    staging is retried at every later evaluation, at a re-push, at a withdrawal and again
+    at each stop call of a shutdown before that call's flush, so this is a window only until a retry
+    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown in which no
+    stop call stages and saves it loses it (logged), and a re-push in it (a delta push, which retries
     twice, or a full_sync, which used to withdraw every rule first and retry once; since #4415
     it withdraws only the rules the push omits, and a rule it keeps and rebuilds goes through
     the same attach path as a delta push) recaptures
@@ -1393,7 +1447,7 @@ flip, with a red-first test each:
     per-agent metric: the agent log WARN (`N cached rule(s) failed to re-arm at boot`),
     repeated `guaranteed_state.reconcile` audit rows reading `generation 0 -> N` for one
     agent id, and the fleet-wide `yuzu_server_guardian_reconciles_total{result="sent"}`
-    rate. Fleet-wide detection of the tag and the alert decision are #5558. A persistently
+    rate (plus `result="sent_remote"` on a multi-replica deployment). Fleet-wide detection of the tag and the alert decision are #5558. A persistently
     failing rule is re-pushed with an agent-side back-off (after each failed catch-up the
     agent reports its real generation for the next 1, 2, 4, 8, then 10 heartbeats before
     reporting 0 again; about 60 s, 90 s, 150 s, 270 s, then 330 s apart at the default 30 s
@@ -1611,7 +1665,11 @@ flip, with a red-first test each:
     losses (operator decision, 2026-10-12): (1) an identical re-push no longer re-emits
     `guard.compliant` for a skipped rule, so it no longer repairs a lost recovery event by
     accident, and server-state loss (a Postgres restore, an outbox drop) no longer self-heals by
-    re-push; an explicit census resync mechanism is a flip precondition, tracked in #5718 (since
+    re-push; an explicit census resync mechanism is a flip precondition, and its mechanism is
+    the operator push flag `emit_verdicts` (#5718: `GuaranteedStatePush` field 4, set only by the
+    REST and MCP push twins; an Armed skip marks a healthy, unchanged, committed rule and its
+    next evaluation pass sends one fresh stamped `guard.compliant` or `drift.detected`; see
+    precondition (d) for what it does not cover) (since
     #5674 PR1 the census write is in the event transaction under a savepoint, and since #5690
     PR2a-1 a Redelivered event repairs a census write that failed (the event is stored with
     pending evidence), though it still does not repair a row the re-push loss left stale; and `guard.errored` is now a census state, #5667
@@ -1771,9 +1829,1034 @@ flip, with a red-first test each:
     to measure (the File, Registry and Service factories return nothing there). Not done: a
     run on a quiet box, and the real Linux Service mechanism above R=400 (D-Bus match-rule
     limit); (d) an explicit census resync mechanism for
-    server-state loss (loss (1); #5718); (e) a per-mechanism deaf-watch test (watched directory
+    server-state loss (loss (1)): implemented by #5718 as the operator push flag `emit_verdicts`
+    (REST `POST /api/v1/guaranteed-state/push`, MCP `push_guardian_rules`; inactive in production
+    while `prefer_spark` is off; runbook: "Resyncing the compliance census" in
+    `docs/user-manual/guaranteed-state.md`). Residuals, each stated plainly: there is no agent-side
+    counter or heartbeat tag for a forced verdict, and the only agent-side evidence is the log line
+    `Guardian: census resync requested (marked=N, ...)`; the server has no feedback channel, so a
+    flagged push to an agent that is unreachable at push time is never resynced, and one to an
+    agent on the legacy path looks the same as a success; nothing lists the agents that were
+    missed; on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
+    drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
+    (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
+    is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
+    convergence pass after one priority-lane attempt per request; the cost is about one event per
+    marked rule per in-scope agent per resync, an estimate and not a measurement. Status:
+    implemented, not rig-verified in committed evidence. A one-off local rig run of the flag was
+    performed on 2026-11-24 in a private network namespace with `prefer_spark` flipped locally and
+    never committed; its transcript is not committed evidence, this document does not rely on it,
+    and no CI leg exercises the flag end to end. Residuals added by the #5718 governance round:
+    (i) a verdict lost on the server is lost for good: agents send compliance verdicts through an
+    in-memory outbox with no acknowledgement from the server, the forced-verdict request clears
+    when the verdict is accepted into that local outbox, and an ingest that times out on the
+    server's 500 ms database-pool wait, or a census projection that fails, is never re-sent
+    (the verify step, a per-rule `updated_at` check, finds it; no alert reliably fires on it, and `YuzuGuardianIngestErrors`, which needs `increase(...[15m]) > 0` held for 15 minutes, is marginal for a short burst);
+    (ii) the push fan-out is unpaced: one request loop dispatches to every in-scope agent with no
+    delay, the agent answers a protective `__guard__` command at once so no stagger can be asked
+    of it, and each agent's events are stored one database transaction per event on its own
+    stream thread against a shared pool of 16 by default; the runbook gives batch advice
+    (about 1,000 agents per push, an estimate) in place of a mechanism; (iii) one push can be
+    delivered up to 3 times to a gateway-connected agent (the server's gateway forward retries
+    with the same command id and the agent does not duplicate-check Guardian commands), and each
+    delivery can re-send up to a burst, although deliveries that overlap an in-flight pass on the
+    agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
+    push can end waiting scheduled-run retries; (v) the priority sweep evaluates every key that
+    owes a first or a forced verdict one after another on the priority thread, with no per-sweep
+    cap, before it runs the subscription revalidation and the disarm and arm redrives, so the
+    sum of those reads delays those backstops; and the per-key firewall that sweep has (a key
+    whose pass throws is counted and skipped) does not exist in the per-type convergence sweep
+    (`ConvergenceScheduler::sweep_lane`), where a throw abandons the keys behind it until the
+    next sweep. Both are dormant while `prefer_spark` is false. Owner status of (i) to (v): the owner (Dave) accepted the seven findings the run ledger records against them (sec-4, sec-5, sre-1, UP-1, csf-1, UP-4, UP-104) on 2026-11-26 as documented limits of the Spark flag path, and chose this register, not an issue, as their tracker. Revisit trigger: each of (i) to (v) must be settled (fixed, or accepted again on fresh evidence) before `prefer_spark` is first switched on for any agent, that is, at the flip decision recorded in the Sign-off row; owner until then: Dave. No alert and no sweep-duration or sweep-backlog signal exists for (v): the nearest signal, `yuzu_fleet_guardian_sweep_exceptions`, counts throws (the priority sweep counts each throwing key), not time spent or keys waiting, so a long priority sweep delaying the revalidation and redrive backstops is visible nowhere. Follow-ups, not yet done: a pacing design for
+    the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
+    (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
+    count covers only a failed read of one rule's record in a walk that listed the rules).
+    Done in this change: on the two operator push routes (REST push and MCP
+    `push_guardian_rules`), a push that passes the scope and store checks writes an `attempted`
+    audit row immediately before its first send, and a push refused for a bad scope or a
+    degraded store writes only a `denied` row; Baseline deploy and delete still write only their
+    outcome rows, and an `attempted` row for them is a follow-up. Precondition (e) is a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
-    #5719); (e) is tracked in #5719; (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
+    #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
+    **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
+    **Pre-flip requirements at a glance (File fix, #5719 item 5).** This list only points at the detail below; none of
+    it is done. Before any `prefer_spark` flip:
+    - #7874: resource-exhaustion and network open errors (see #7874) no longer count toward the undecided-result
+      streak.
+    - #7875: a lost path whose cancelled read never drains gets a deadline-driven recovery, or the owner re-accepts
+      the residual (it is also in section 5).
+    - #7876: a runtime off switch exists for the Spark File AND Registry mechanisms (the issue now covers both; the
+      cost and audit statement of item (2) of the File list below applies to the Registry verification of #7836
+      by reference, but the Registry verification is OFF by default with a boot-time opt-in, see the REG-15-I2
+      paragraph below, and #7876 still owes the runtime switch for it and the File half). The Registry re-open cost is
+      unmeasured at 50, 200 and 500 watched keys.
+    - REG-15-I2: decide the Registry path verification interval per estate (`--spark-registry-path-verify-interval`,
+      0 where the watched keys carry auditing SACLs; the default is 0, off) before enabling it anywhere. With the
+      default, flipping leaves the Registry parent-rename deaf watch (#7836 loss 6) open; enabling it is an estate
+      decision.
+    - File default (#7877 item 48): decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
+      a runtime off switch (#7876) alone does not stop the check being on by default at the flip.
+    - The pre-flip measurement of Security-log behaviour (#7877 item 39) covers watched DIRECTORIES (File: default ON,
+      every 5 s, and a UNC path means a periodic NTLM sign-in) as well as Registry keys; neither is measured.
+    - #7877: the umbrella of the remaining verification residuals is triaged, File and Registry. The Registry items
+      are item 31 (R1: with the opt-in check enabled, a parent renamed away and its path re-created is now detected at
+      the next verification sample, by comparing the held handle's name with the one recorded at commit and the fresh
+      open's name with the held one; a rename away and back inside one interval stays an ACCEPTED residual, Dave, no
+      independent adjudicator; the name reported through HKCR, a per-user key appearing over a held machine key and a
+      link re-point were measured on the 2026-11-26 rig, the last two now pinned by committed cases) and two more accepted residuals found by the #7836 governance
+      review: item 32 (an undecided verification keeps the old handle and so misses a rename it saw until the next
+      verification that decides) and item 33 (an Ancestor-mode watch is never verified, so a later rename of its
+      shelter ancestor, including one re-committed in Ancestor mode after a verdict, is missed); item 34 (a Fired
+      from a write in the renamed tree during the Faulted window, adjudicated LOW) is a fourth, noted in the residual
+      list. Items 35 to 40 (a probe lane of its own for the Registry verification, the admission backoff reset after
+      a refused verification, a transient false fault on a delete-and-recreate, no signal for a check that cannot
+      decide, the alert and cost measurement, and the missing tests) need code or tests and are triaged here, not
+      accepted. Items 43 to 48 are also triaged here: 43 (the Registry `admission_attempts` ratchet: a refused
+      verification launch increments it and only a commit resets it), 44 (a File verification launch failure is
+      invisible to `verify_starved`), 45 (a File `stop()` with a hung verification is not counted as quarantined), 46
+      (the Registry armed-plus-Deferred state after a Lost verdict), 47 (the Registry flag's bad-value fatal exit
+      and its untested wiring) and 48 (the File default decision above). Items 41 and 42 are pre-existing test-helper lifetime items (the `FileProbeGate` and
+      `ServiceProbeGate` hooks capture `this`; a `[&]` `probe_hook` in the "allocation failure after a probe
+      launches" case).
+    - #7901: a CI leg installs `dbus-daemon` and sets `YUZU_REQUIRE_SPARK_DBUS_TESTS`, so the Linux Service case runs.
+    - Also below: export of the File debug counters (#7658; the Registry `verify_lost` and `verify_undecided` counters
+      and the R1 counters `verify_name_lost`, `verify_name_undecided`, `commit_name_recorded`, `commit_name_missing`,
+      `verify_dup_failed`, `commit_capture_retry` and the `warns_claimed_*` counters are test-only too and should be exported alongside them, a
+      recommendation: #7658 does not yet say so; `verify_name_undecided` and `commit_name_missing` are the ONLY
+      discriminators between a blind Registry watch and a healthy one besides the per-watch agent-log warns, so they must
+      be exported before the flip), the audit, EDR and SMB sign-in check of item (2), and the Gate 5 flip-time scenarios of
+      item (4).
+    **Flip-blocking under the owner threat model (Dave, 2026-11-16, also posted on #7877).** A local administrator who
+    defeats a Registry guard IS in the Guardian threat model, so a deaf watch that reads Healthy is a security-control
+    failure (I1) at the flip, not only a lost wakeup (I3). Before any `prefer_spark` flip each of these needs code, a
+    measurement, or a fresh explicit owner decision recorded against it:
+    - #7877 item 31: a Registry parent renamed and the original path recreated within one verification interval left
+      the watch Healthy and deaf. R1 detects it at the sampling bound with both compares (the held handle's name
+      against the name recorded at commit, through a `DuplicateHandle` of the held `HKEY`, and the fresh open's name
+      against the held one), only while the opt-in check is enabled (the default stays off until R3). The case where
+      the parent is renamed away and back inside one interval remains, and is R3's.
+    - #7877 items 32 and 33: an undecided Registry verification keeps the old handle, and an Ancestor-mode Registry
+      watch is never verified.
+    - The File residual "renamed away and back between two samples" (the same class as item 31): not noticed.
+    - #7877 item 48: decide File's default (opt-in like Registry) or obtain the audit owner's sign-off.
+    - #7877 item 39: the Security-log measurement, for watched directories as well as Registry keys.
+    - #7876: the runtime off switch for the File and Registry mechanisms.
+    - The other E6 (dormancy) rows of this PR's ledger: every dormancy-based E6 is withdrawn at the flip PR and
+      governance re-runs; the band at the flip is the one with E6 removed (UP-1, REG-01, REG-02, REG-04 and REG-15-I2
+      derive HIGH there). `prefer_spark_` is the literal `false` at `agents/core/src/agent.cpp:959-960`, pinned by
+      `tests/test_guardian_emit_stamp_lexical.py`; editing that literal is the forcing function.
+    The opt-in Registry flag's own residual (an estate that enables it keeps the audit-eviction hazard, I2/E4,
+    unmeasured) is an owner-accepted residual deferred to item 39 and #7876, which is why "decide the interval per
+    estate" stays on the list above.
+    *Provenance of the figures below.* Anything marked "author-reported" is the author's own report from the Windows
+    rig (weecolin, MSVC), made before the governance round: the logs were not retained and it was not re-measured.
+    Anything marked "governance-round" was produced on the same rig by the committed cases and the scripted loops and
+    mutations named, on the source tree whose git tree hash is given with the figures; those run logs are
+    author-reported too: held in the author's scratch area, not committed to the repository, and not reproducible from
+    it. No figure here is a macOS or CI result; the only sanitizer result is the MSVC AddressSanitizer one of fix
+    round 8, on the Windows rig.
+    The commits after `6f10e561f6` (the last wording fixes from the round-9 re-review and the governance ledger rows)
+    change comments, documentation and the ledger only, and were not run on the rig. The rig-run bytes are those of
+    `9ae268a80b` (`spark_file.cpp` md5 `809af7a9e2e01387e80db677fd5f883b`, `spark_mechanism.hpp`
+    `f74eeae461ece34dc0f3f99a0c95d035`, `test_spark_mechanism.cpp`
+    `9a68a170a1805af64909cb33c5e11723`); `spark_file.cpp` and `spark_mechanism.hpp` now differ from those md5s by
+    comment lines only (checked with a diff that ignores comment lines), and the test file is byte-identical.
+    The oracle is the literal one in (e): within a bound the mechanism calls `fault()`. A watch that only drops
+    its coverage, or only stops delivering, is a red case, not a pass; delivery after the object is repaired is a
+    secondary check. The File cases LATCH on the Collector's Faulted event (the delivery of that `fault()` call)
+    rather than polling `engine.stats().armed_faulted == 1`, because that level returns to 0 at recovery and was
+    briefly 1 only; the oracle's meaning is unchanged. All cases are in `tests/unit/test_spark_mechanism.cpp`; the
+    item-5 cases are the ones whose titles end "(#5719 item 5...)", tagged `[5719]` (the `[5719]` tag is shared with
+    the #5719 PR-A cases in other files, so a `[5719]` run's case count mixes the two).
+    *Covered.* Linux Service: one case, a private `dbus-daemon` the test spawns on a per-process salted socket and a
+    child process (hidden `[.][5719-service-child]`, selected by exact name) whose `DBUS_SYSTEM_BUS_ADDRESS` points
+    at it; the parent kills the daemon and the child reaches `armed_faulted == 1`. It SKIPs where `dbus-daemon` is
+    not installed or the socket path is too long, unless `YUZU_REQUIRE_SPARK_DBUS_TESTS` is set (then it FAILs);
+    no CI leg sets that variable yet (tracked in #7901), so in CI a missing daemon is a silent skip. Windows File, 25
+    cases: a parent directory held pending-delete by a second handle; a failed ancestor re-arm plus a failing
+    re-probe; the parent directory renamed away; replaced by a different directory at the same path; reached
+    through a junction whose target is renamed; renamed away and back between two verifications (not a fault); an
+    idle healthy watch verified repeatedly; no Fired event between Faulted and Recovered while a writer changes the
+    renamed directory (a low-power check); and the fault paths of the verification itself: one or two undecidable
+    results never fault and a decided one resets the run, undecidable forever faults after 3 in a row and recovers,
+    a network path that stops answering takes the same streak and is never counted as a decided loss (one case run for
+    three error values),
+    a DENY-ACL replacement the agent may not open (the real-world twin; the case switches the process's
+    SeBackupPrivilege and SeRestorePrivilege off for its duration, because the identity check opens with backup
+    semantics, which bypass a directory DACL while either privilege is enabled; both are present but typically
+    disabled in an elevated token, so the guard switches both off and checks the result),
+    a lost path whose cancelled read never drains (a hook-held completion) is counted once
+    and recovers when it does, `stop()` while that completion is held back is prompt (model-limited: the case swallows
+    the completion with a
+    test hook, so by `stop()` no read is outstanding and the 2 s drain wait and the quarantine path are never reached;
+    it does NOT model a read the OS never completes, which is a Gate 5 flip-time chaos scenario, a never-completing
+    cancelled read including `stop()`, not run), the test-control completion stash cannot outlive its watch (four cases:
+    a completion handed back and then unwatched is dropped and counted by `stash_dropped`; one handed back and then
+    followed by `stop()` with a second watch's read outstanding completes within the bound and quarantines nothing,
+    a contract pin that cannot go red on the old code by itself; a release after `stop()` replays nothing, delivers
+    no event and drops nothing; and the hook swallows at most eight completions, processes the ninth normally, and
+    after a release each replayed watch's Fired count equals that of the unswallowed ninth watch), an OK completion
+    queued on the stale read when the path is found
+    lost is drained and never fired, a throw while the lost path's read drains still ends in one Recovered, a throw
+    on the OK completion of a lost path whose old handle can no longer be read (the unwind's OK-completion arm, its
+    reissue-failure sub-branch) still ends in one Recovered with the slow-establishment count
+    unchanged, the retry window is not counted as a slow establishment, repeated losses with no decided verify between
+    them back off while a decided verify between two losses is not a flap (two cases), and a saturated verification
+    lane (10 watches, 4 pinned workers) serves the least recently verified first, counts the starved ones once and never
+    refuses.
+    *Registry: the parent-key rename case is now a normal case (#7836).* The case for the parent of the watched key
+    renamed (`RegRenameKey`) was a hidden known gap tagged `[.][known-gap-5719]`; it is now an ordinary
+    `[spark][mechanism][windows][5719]` case and `[known-gap-5719]` lists no case. It is the same class as the legacy
+    guard's disclosed residual (`guard_registry.cpp` lines 25-32 describe a rename of the watched KEY; this case renames
+    the key's PARENT), and the legacy guard was not run on this case, so no parity claim is made either way.
+    *The Registry fix.* When the verification is enabled (it is OFF by default, see the REG-15-I2 paragraph below), an idle,
+    healthy Registry watch in Target mode is verified every configured interval (floor 5 s, `kRegistryPathVerifyFloor`; a
+    sampled check, not continuous): the sweeper stages it as a Deferred probe (`RegWatch::verify_probe`)
+    that runs on the existing probe lane, F3-counted, with no new long-lived thread but one short-lived detached worker per
+    watched key per check; the probe re-opens the registered PATH with
+    `KEY_NOTIFY` and arms a throw-away notify on that fresh handle. If the path resolves to no key (the probe falls
+    back to Ancestor mode: the parent was renamed away, or the key deleted before its notification was consumed), the
+    live handle is following a renamed tree and is deaf to the path: the watch is faulted with the reason `registry watch
+    key renamed or replaced`, owes a synthetic fire (`needs_resync`, the observation gap), and re-opens the path on the
+    ordinary backend retry (30 s in production, doubling on repeated failure to a 300 s cap; the retry's commit clears the
+    fault, in Ancestor mode while the path is still absent, in Target mode once it exists again). If the path still
+    resolves to a key the result is discarded and the live handle stays. A verification that could not decide (open
+    refused, notify refused, the probe threw) is counted (`verify_undecided`, a debug counter; the File counterpart is
+    `verify_unverifiable`, and the Registry mechanism has no launch-refusal counter of its own, only the shared
+    `probe_admission_rejected` / `probe_launch_failed`, which also count arm and re-arm refusals) and leaves the watch
+    healthy and unfaulted, with no streak. Detection takes at most one interval plus a sweep wake plus the probe's own
+    latency, plus the admission backoff (50 ms doubling to 30 s) on each verification launch the probe lane refused, so
+    it is about one interval (5 s at the floor) only while the lane admits every verification: a refused launch increments the
+    watch's admission attempts and only a commit resets them, so with more than 16 watches verifying together the
+    bound is not the interval (the tests shorten the interval; the figure is a bound from the design, not a measurement). A fire that lands while a verification is outstanding consumes the live notification, so that probe is
+    committed as the watch's re-arm (`resolve_probe_locked` checks `armed`), with the ordinary re-arm grace restarted
+    from the fire; a refused or failed verification LAUNCH (lane cap, launch failure) does not mark the watch's coverage
+    None, because its notify is still live.
+    **The Registry verification is OFF by default (REG-15-I2, owner ruling 2026-11-16, Dave).** Each verification opens
+    the watched key by path, and on a key that carries an auditing SACL that open can write a Security-log event, so an
+    open per key per interval can push older events out of the Security log: irreversible and unmeasured. So
+    `make_registry_mechanism(f3_counter, path_verify)` seeds the interval at ZERO (off; the default lives in the factory,
+    so a test calling the factory with no second value observes the FACTORY default: that the flag reaches the factory is
+    pinned lexically by `tests/test_registry_verify_default_wiring_lexical.py`, not behaviourally), and the agent passes
+    `clamp_registry_path_verify(spark_registry_path_verify_interval_s)` (0 stays 0, 1 to 4 becomes 5 s, `n` >= 5 becomes
+    `n` s, ceiling 86400). The operator opts in at boot with `--spark-registry-path-verify-interval SECONDS` or
+    `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (a negative or above-ceiling value is refused at startup, from either
+    source). It is boot-time only: changing it needs an agent restart, and a runtime switch is still owed (#7876, which
+    also owes the File mechanism a setting; File is NOT changed by this). The flag exists on every OS and is ignored where
+    there is no Registry mechanism. A Windows service reaches the value only through `main.cpp`'s parse and
+    `--install-service` records no flag, so a machine-wide environment variable is the route; persistence of a value across
+    a service restart and an upgrade is NOT verified. **Consequence: with the default, #7836's rename detection does not
+    run**: a Registry watch whose parent key is renamed away is silently deaf again, as before the fix, until an operator
+    opts in. The #7836 acceptance criterion 4 (an operator knob exists) is now met, boot-time only; criterion 1 (the rename
+    is detected) holds only when the check is enabled. The tests count open attempts per key through a probe hook (zero
+    over a 6.5 s hold with the default, fenced by a sweeper pass counter so a stalled box cannot end the hold early, and
+    bounded by window over interval when enabled); Security-log behaviour (event 4656
+    counts, eviction) is NOT observed or asserted by any test, and no SACL is set in them. At boot the agent logs ONE line
+    on every OS with the effective state (`Registry path verification: off (default)`, or `every N ms (opt-in; floor
+    5000 ms)`, with `(Windows only; ignored)` on Linux and macOS when a non-zero value is configured).
+    **What the default does NOT cover (REG-15-I2 residuals, none closed):** the flag governs only the periodic
+    verification opens; the failure-driven retry opens (30 s doubling to a 300 s cap, after a failed establishment or a
+    verdict) are unchanged by it and can write failure-audit events on an audited key; an estate that opts in carries the
+    full hazard, which is unmeasured; the File twin is unmitigated (ON by default, see the File default item above);
+    the cost at 50, 200 and 500 keys is unmeasured; the runtime off switch is still owed (#7876); and the persistence of
+    the value across a Windows service restart is not verified. **A bad value is fatal at boot, on every OS** (tracked as
+    #7877 item 47): a malformed or out-of-range `--spark-registry-path-verify-interval` or
+    `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` refuses to start even where the flag is ignored, and `--spark-disable`
+    does not bypass the validation. On a Windows service that shows as Service Control Manager error 1053 with nothing in
+    the agent log. A trailing `#` comment on the environment line is fatal too, because a systemd `EnvironmentFile` does
+    not strip comments and the whole text becomes the value.
+    **Open residuals of the Registry fix** (none is claimed as covered; the item 32 and item 33 clauses below are ACCEPTED
+    residuals, owner Dave, no independent adjudicator, tracked in #7877). **Item 31 (R1, #7877):** a parent renamed away
+    and a key re-created at the original path is detected at the next verification sample, only while the opt-in check is
+    enabled (see the dated R1 paragraph in the Runs record below): the held handle's canonical name
+    (`NtQueryKey(KeyNameInformation)` on a duplicate taken under the pass lock) is compared with the name recorded at
+    commit, and the fresh open's name with the held one. The first compare runs only for a watch whose commit recorded
+    a name, and a deny-ACE re-creation that makes the fresh open fail is caught by it and stays a visible fault. A name past
+    the stack buffer (4096 bytes including the 4-byte header, so one call covers names up to about 4092 bytes, 2046
+    UTF-16 units; a deep path of 255-character components is longer) is read through a one-time heap retry up to 64
+    KiB, and one past that cap is a proven mismatch against a recorded name; a commit is accepted only when a second by-path read
+    of the name agrees with the first (both fixed in the governance fix round, below, and no longer residuals). What R1
+    does not close is stated in the clauses below (the rename away and back inside one interval; the HKCR and link
+    sub-cases were measured on the rig, see below). An undecided verification keeps the old handle, so a
+    rename the probe saw but could not conclude on (its ancestor walk failed) is missed until the next verification that
+    decides; an Ancestor-mode watch is never verified, so after a verdict re-commits the watch in Ancestor mode a later
+    rename of its shelter ancestor is missed (and an Ancestor-mode watch whose shelter ancestor is renamed is not
+    verified in general); a rename away and back inside one interval is not noticed;
+    a key deleted and re-created around a verification (an installer) can fault a healthy watch with the same reason
+    text and leave it without coverage until the retry, about 30 s, the synthetic fire covering the gap;
+    a persistent access-denied on the verification open leaves the watch unverified with no fault and no streak (unlike
+    File), except where the held handle's name shows the key moved (item 31 above); HKCR is a merged view, so a
+    user-hive key that appears later changes what the path resolves to, and a registry link re-pointed to another target
+    does the same (the verification open follows links; both are sub-cases of the item 31 class): the second compare
+    catches both (measured, below). `NtQueryKey(KeyNameInformation)` on a handle opened through HKCR was MEASURED on the
+    2026-11-26 rig to report the underlying key's canonical name (`\REGISTRY\USER\<SID>_Classes\...` for `.txt`,
+    `Directory`, `CLSID`, `*`, `AppID`, `Interface`, `TypeLib`, `Installer` and `MIME`; `\REGISTRY\MACHINE\SOFTWARE\Classes\Licenses`
+    for `Licenses`), not an HKCR spelling. Also measured on the rig on 2026-11-26 (build 26100, probe plus Catch2
+    cases, committed afterwards as the HKCR and link cases of the 2026-11-26 paragraph below): with a watch holding a machine class
+    key, a per-user class key appearing over it leaves the held name and the held notify unchanged (the notify does not
+    fire) while a fresh open names the per-user `_Classes` key; a registry link re-pointed from one target to another
+    does the same (held handle on the old target, fresh open on the new one, no notify). Through the real mechanism each
+    gave one fault, `registry watch path re-pointed to another key`, and the retry recovered onto the new key, so both
+    are detected by the second compare only (the first compare sees no move). A per-user key deleted while held answers
+    `0xC000017C` on the held name and fires the notify, so it settles without a fault. Not measured: a non-administrator
+    or CI-runner token (the `[7877]` cases passed under an elevated token and under two deny-only-Administrators
+    tokens, the HKCR and link probes under the elevated and one standard-style token); every
+    watch commits at about the same time at startup, so N watches launch their verifications together against the
+    16-slot probe lane (no fairness queue like File's; a refused launch is retried on the admission backoff and does not
+    demote coverage); a verification that hangs pins one probe-lane slot and that watch stays unverified, and because the
+    Registry verification shares that one 16-slot lane with every Registry arm and re-arm (File has a separate verification
+    lane), 16 hung verifications stall every arm and re-arm, including Guardian registry-rule re-arming after a fire,
+    until they return (a residual, not a measured event); and a write in the renamed (ghost) tree during the Faulted
+    window can still deliver one `Fired` for the registered key (an accepted residual, #7877 item 34, adjudicated LOW
+    by a governance review agent that did not write the change; see #7877 item 34; the emission is pre-existing, this change only bounds the window): it
+    costs one idempotent evaluation that re-reads live state, ends at the retry, and the File mechanism suppresses
+    it (the "no Fired event between Faulted and Recovered" case above is a File case). Cost and audit: one
+    detached worker launch, one `RegOpenKeyExW`, one `RegNotifyChangeKeyValue`, one event and two or three handle
+    closes per watched key per interval, plus (R1) one `DuplicateHandle` and one `NtQueryKey` per held and per fresh key,
+    and an object-access audit event on a key that carries an auditing SACL. Measured by a peer on ONE key whose SACL
+    audits all access for Everyone (author-reported, one box, see the 2026-11-25 R1 note below): 1 audit event per check
+    with Registry auditing alone; with Handle Manipulation also on, 6 per check (4 for the by-path open, 2 for the
+    duplicate); 1,440 versus 8,640 events a day per key at 60 s and 17,280 versus 103,680 at 5 s. There is no positive
+    control for the Handle Manipulation zeros, and real fleet SACLs, N keys, and fleet-synchronised bursts are not
+    measured. With the check ON, every establishment, re-arm and retry of a non-root Target watch (not a
+    verification) whose first name read succeeds also opens the key by path a second time (the commit-capture
+    confirmation added in the governance fix rounds): one more event with Registry auditing alone and four more with Handle Manipulation also on, per commit.
+    That figure is DERIVED from the by-path-open measurement above, not measured for the confirming open itself. With
+    the check OFF (the default; the interval is fixed at launch of each probe) the confirming read does not run: the
+    name work is one `NtQueryKey` per establishment or re-arm on the handle the probe already holds (a peer measured no
+    audit event for a name query), with no second open, no duplicate and no warning. A verification that the probe lane
+    refused (admission) and that is retried takes a new duplicate for the retry, two more events with Handle
+    Manipulation on; a verification that a fire converted into the re-arm is not retried as a verification but as an
+    ordinary re-arm (a commit with the confirming read, no duplicate). Fire-rate worst case (DERIVED from the code, not
+    measured): with the check on, the confirming open runs on every fire-driven re-arm, so the audit cost on a key that
+    fires scales with how often the key fires, not with the interval; the re-arm rate is bounded only by the 50 ms
+    sweep cadence, about 20 commits a second per watch, up to 40 opens a second on an audited key (one by-path open per
+    commit and one for the confirming read; each is one event with Registry auditing alone, four with Handle
+    Manipulation on). Episodes can repeat (DERIVED from the code, not measured): the per-watch warns are once per
+    episode, not once per watch for ever, so an environment that alternates read outcomes can start a new episode and
+    log again, up to about 10 lines a second per watch by code reading; a per-watch hold-off is a follow-up, not done.
+    The "one name read per establishment" statement of the check-off case holds for names that fit one call (up to
+    about 4092 bytes, 2046 UTF-16 units; a longer name takes the heap retry: two calls). The cost statement of item (2)
+    below and #7876 (now titled for the File and Registry mechanisms) apply to the Registry verification by reference, which the owner accepted; the operator levers until the
+    runtime switch exists are the boot-time Registry interval (0 = off, the default) and `--spark-disable`, a boot-time
+    flag that restarts the agent and switches off all three spark mechanisms. (Before R1) A Registry delete-and-recreate case was not added: the existing RF-6 case (#4340) already covers
+    that transition, with a coverage oracle rather than a `fault()` oracle; R1 adds the delete-and-recreate name-verdict cases, see the Runs record. *Windows Service: NOT covered*, by owner
+    ruling: deleting a Windows service needs administrator rights. macOS has no File, Registry or Service
+    mechanism, so there is nothing to test there.
+    **R1 residual register (added by the 2026-11-26 governance Gate 7 fix round).** Every decision below is Dave, no
+    independent adjudicator, 2026-11-26 (governance Gate 7 decision); none is a covered claim. Each entry says whether R1
+    introduces or inherits the residual, whether an administrator can force it, and what closes it. All of them apply
+    only while the opt-in check is enabled, and Spark Registry is not the live detector (`prefer_spark_` is false).
+    - **UP-1, a persistent forced "undecided" (INHERITED from #7836, #7877 item 32; made visible, not closed, by R1).** An
+      undecided verification keeps the old handle. An administrator can FORCE it to persist: a registry link re-pointed,
+      or an HKCR key shadowed, onto a target that denies only `KEY_NOTIFY` to the agent leaves the fresh open refused
+      while the held name does not move (the primary compare then has nothing to fault on), and Guardian's own
+      `KEY_QUERY_VALUE` read still succeeds on the decoy. The same blindness follows from an unreadable name, a failed
+      `DuplicateHandle` and handle-table exhaustion (measured in the Gate 7 probe: `DuplicateHandle` fails fast with
+      `ERROR_NO_SYSTEM_RESOURCES` and succeeds again once a handle is freed). R1 only makes it observable: a per-watch
+      warn in the agent log once per blind episode, and the test-only counters `verify_name_undecided` and
+      `commit_name_missing`. A name whose length an administrator changes between the helper's two reads (the
+      overflow retry) also answers undecided (`0xE0000002`): the same forcing class, the same residual. Closed by R2
+      item 32 (an undecided result becomes a visible fault after 3 results). Pinned by the case titled "an unreadable
+      held name hides a rename until a verification can read it".
+    - **UP-3, a deterministic verification phase (INHERITED from the #7836 sampling design; newly relevant under R1's
+      name compare; NOT closed).** A verification is due at `commit time + interval`, with no jitter. An administrator
+      who can observe one sample (a SACL audit event, or the interval as a boot setting) can swap in a decoy just after it
+      and revert just before the next, a window of about one interval. Not closed; a +-25% jitter is deferred to a
+      follow-up (R3 or its own issue).
+    - **Rename away and back inside one interval (EXISTING, #7836; the File mechanism has the same class).** The held
+      name is back at its commit-time value, so nothing differs. Not closed; R3. Pinned by the case "a parent renamed
+      away and back inside one interval is not noticed, a documented residual".
+    - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
+      a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
+      different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
+      `RegRenameKey` accepts a case-only rename was not measured).
+    - **FIXED in R1, no longer residuals:** (1) a held name past the single-call stack buffer (about 4092 bytes of
+      name; a deep path of 255-character components) used to overflow into "undecided", so an administrator could hide a
+      rename for as long as he liked; the query now retries into a heap buffer up to 64 KiB, and a name past that cap is
+      a proven mismatch against a recorded one (sec-F1). (2) A rename landing between a probe's open and its first name read used to record the MOVED name as
+      the committed name; a commit is now accepted only when a second by-path read agrees with the first, otherwise it is
+      retried on the admission backoff, never faulted (sec-F2). What remains of (2) is a flip between those two
+      back-to-back reads, which the next verification catches. (3) A verification that a concurrent fire converted into
+      the re-arm used to be committed as it stood (it ran no confirming read, so the commit-capture race applied to it,
+      and the fire is attacker-causable by a value write); the second fix round retries it at once as an ordinary re-arm,
+      which gets the confirming read (Gate 8, sec G8-1). Each of (2) and (3) applies while the check is on: with it off
+      no second read is made.
+    - **Not measured (kept open):** Windows builds before 26100 (X1: `NtQueryKey` on a `KEY_NOTIFY`-only duplicate was
+      measured only on build 26100); a real non-administrator account; the CI runner's own token; a profile unload against
+      the mechanism (a standalone probe saw every held handle answer `0xC0000425`, `probes/unload-run5.local.out`,
+      2026-11-24, author-reported). The full `[7877]` set under LocalSystem was run in the FINAL RIG RUN below (37 pass,
+      the two HKCR cases skipped by design, one box, author-reported).
+    - **Measured in the Gate 7 round (`r1-rig-gate7`, standalone probe, elevated, author-reported, one box, below-normal
+      priority, scratch hives only; the mechanism's own lock is not modelled):** `DuplicateHandle` is NOT blocked by a
+      long hive operation (a 276 MB hive under repeated `RegSaveKeyExW`: median 0.5 us, max 37 us, none over 1 ms, while
+      `NtQueryKey` and `RegOpenKeyExW` in the same window stalled up to 1.3 s; the claim that the duplicate under the pass
+      lock cannot block on a hung hive was an inference and is now measured for a hive-level save, not for the held key's
+      own hive being loaded or unloaded, nor with Handle Manipulation auditing on). A held DUPLICATE pins the hive against
+      an unload exactly like the original (`RegUnLoadKey` refused while only the duplicate is open); a forced unload makes
+      the duplicate answer `0xC0000425` and signals its notify. A forced `RegRestoreKey` over a held key signals the notify
+      and the held handle answers `0xC0000425`, so it is a fire plus a lost-hive verdict; a non-forced restore changes
+      nothing. `RegReplaceKey` leaves kernel-locked files on the box (8 KB, harmless) until a reboot.
+    *The File fix.* An idle File watch re-opens its directory path every `path_verify_interval` (5 s in production;
+    a sampled check, not continuous) on a detached worker and compares the directory identity (volume serial plus
+    `FileIdInfo` file id) with the identity its own handle was opened on. A different identity, or a path that names
+    nothing, faults the watch with the reason `file watch parent directory renamed or replaced`, cancels the stale
+    read, and hands the watch to the ordinary retry once the cancelled read's completion has been consumed (on the
+    ordinary drain route the first backend retry, 30 s in production, doubling on repeated failure to a 300 s cap; if a
+    pass throws while the lost path drains, recovery uses the 50 ms admission backoff instead, still bounded by the 30 s
+    admission cap). A check that could not decide (open refused, no id, worker threw) is counted; 3 such
+    results in a row also fault the watch (`file watch parent directory unverifiable`). That streak counts every
+    open error other than not-found (handle or memory exhaustion, `BAD_NETPATH`, `NETNAME_DELETED`, a DACL tightened
+    in place, a verification worker that threw), and it is not time-bounded: results separated by refused launches or
+    a long quiet stretch still add up. The 3rd undecided result lands about 10 s after the first one (two further 5 s
+    samples), and a watch whose handle may still have been working is then cancelled and dropped, and is retried on the
+    same route as above (30 s first retry, backing off to the 300 s cap on repeated failure). Excluding
+    resource-exhaustion errors from the streak is tracked in #7874. The shapes this
+    cost statement covers are a herd of N watches that go blind together for up to 300 s under handle or memory pressure
+    (review id UP-G8-3), and an SMB blip longer than the streak whose cancelled read then does not drain (the
+    never-draining case below). A directory that stays unverifiable but openable will re-fault about every (3 intervals
+    plus the retry). The retry is damped: it doubles 30 s, 60, 120, 240, then the 300 s cap across repeated
+    losses with no decided (Same) check between them and no failed re-establishment or shelter commit in between
+    (counted in `path_lost_flaps`; the counter is 0 at the first loss and 1 at the second, so it counts repeats); a
+    genuine rename after any Same, or a first loss, restarts at 30 s. It adds no fault edge and changes no verdict.
+    The damping covers the loop loss, drain, re-establishment commit, loss with no decided Same between. Three routes
+    restart the run (the next loss is treated as a first loss, 30 s), and all three only under-damp: (i) the
+    re-establishment itself fails first (the failure overwrites the fault reason before the eventual commit); (ii) the
+    retry finds the target absent and commits Ancestor shelter mode (health is cleared there, so the later
+    reappearance commit finds it clear); and (iii) an unwind recovery of the drain (a completion hook throw or an
+    allocation failure, on either the failed-completion arm or the OK-completion arm's failed reissue) recovers on the
+    50 ms admission backoff instead and skips the seeded retry (above). A replace loop faster than the verify interval
+    is blind for up to 300 s per cycle by design: the Faulted state stays reported and one resync `Fired` per key on
+    re-establishment covers the net state, but a change made and reverted inside the blind window is missed. A lost
+    path whose cancelled read has not drained after 30 s is counted (`path_lost_stuck`) and warned once; there is no
+    escalation.
+    **Open residuals of the File fix** (none is claimed as covered): detection is sampled, so a watch can be deaf
+    for up to one interval and then stays Faulted until the retry; a rename away and back between two samples is not
+    noticed (flip-blocking under the owner threat model, see the at-a-glance list); an ancestor shelter whose own parent is renamed away is not verified, and whether a rename of an
+    ancestor of the watched directory moves the handle at all is unmeasured (the 2026-09-21 probe recorded that a
+    parent rename is refused while the handle is open); a watch whose directory gives no usable file id is never
+    verified (author-reported: on a FAT32 volume no verification ran and the rename went undetected; ReFS, SMB,
+    OneDrive and other filesystems were not tested); a verification that hangs pins one of 4 verification slots, that
+    watch stays unverified, and 4 hung verifications disable verification for every other watch; a due watch waits
+    for a free slot and is admitted least-recently-verified first (a queue, not a refusal); a wait of at least 3
+    intervals is counted (`verify_starved`) and warned once per episode, per watch (the warn is unthrottled and logged
+    under the pass lock, so a pinned lane or a post-resume queue can emit one warn per queued watch in a pass; the
+    episode flag clears only at a decided Same or a commit, so an episode that ends Unverifiable does not re-arm the
+    warn or the count until the next Same or commit; `verify_starved` is a debug counter that is not exported, tracked
+    with #7658 below, and there is no standing "starved now" gauge); `verify_refused` is expected to stay 0 (it is
+    a tripwire that admission and the lane agree); least-recently-first turns starvation into lag, it does not remove
+    it, and the hung verification of a watch is not itself flagged; a launch failure
+    is retried after 50 ms (counted in `verify_launch_failed`, which counts only launches that were attempted); the
+    stuck-drain wait has no deadline-driven recovery, only the observation, so a lost path whose cancelled read never
+    drains stays Faulted with the sweep re-cancelling at 20 Hz (observe-only, accepted by owner ruling as a documented
+    residual, #5719 PR-B review id UP-1; tracked in #7875); one not-found sample faults the
+    watch with no hysteresis, and an atomic directory swap that spans a sample can leave a healthy watch Faulted for
+    about 35 s (review id UP-4); a hung verification costs a standing 20 Hz sweep for as long as it is outstanding, and
+    a `CreateFileW` parked in a verification at agent stop races the F3 hard exit (review id UP-7); a network path that
+    stops answering (`BAD_NETPATH`, `NETNAME_DELETED`, `BAD_NET_NAME`) is treated like any undecided result: the 3rd
+    consecutive undecided result faults the watch, about 10 to 15 s when the open returns promptly and longer if the
+    open hangs (unmeasured), and a hung open pins a slot, is not a result, and shows only as `verify_starved` on the
+    watches queued behind it; after a resume or network drop every watch falls due together, admission is capped at 4
+    concurrent workers and served least-recently-verified first, a queue and not a thread burst (review id UP-8); a
+    cancelled read on a dead SMB handle that never drains is the never-draining-read residual above (review id UP-1);
+    a false "same" on a filesystem that reuses directory ids (exFAT or FAT class) is possible and unmeasured
+    (review id UP-9); renaming the parent of N watched directories gives N Faulted edges, N warns (one per Lost) and N
+    infos (one per drain), and N probes that all retry at the same instant against the probe lane (review id UP-10); a watched path reached through a
+    junction or symlink whose target is renamed away and later restored outside the link's parent is not seen to return,
+    because the shelter sits under the link's parent (the watch reads Recovered with coverage None); the mapping of a
+    not-found error at the file-identity stage of a verification, which must stay undecidable rather than lost, has no
+    test, and neither has a forced not-found error at the open mapping to lost; and every re-fault cycle
+    delivers one resync `Fired` event per key when the watch is re-established. The File deaf-watch verification
+    residuals above (review ids UP-4, UP-7, UP-9 and UP-10) and the further ones carried in the governance ledger are
+    tracked together in #7877. In words, the further ones are: the fixed 50 ms retry of a refused verification launch;
+    no tripwire that the unwatch discard list always has reserved capacity; one mutation that only a debug assert
+    catches, which release builds compile out; the OK-completion case's fixed 150 ms notification allowance (it has
+    since run 50 of 50 under a busy-loop load, but it is still a fixed allowance); no case that pins the three routes on
+    which the damping restarts; the per-watch, unthrottled starvation warn logged under the pass lock; and the damping
+    that under-applies on those three routes. The OK-completion arm's reissue-failure guard was once on this list; a
+    case now covers it.
+    **Before any flip (File), not done here:** (1) the verification-failure signals (`verify_unverifiable`,
+    `verify_refused`, `verify_launch_failed`, `path_lost_stuck`, `verify_starved`, `path_lost_flaps`, and the
+    debug-only `sweep_passes`) are debug counters visible only to tests; of these only `verify_unverifiable` (one warn
+    per run of undecided results), `path_lost_stuck` (one warn per episode) and `verify_starved` (one warn per
+    episode) have a log line, and `verify_refused`, `verify_launch_failed` and `path_lost_flaps` have none (a flap shows
+    in the drain's info line). They must be exported before any flip,
+    tracked with #7658 (the Spark counter-export follow-up; #7658 now also tracks these File debug counters, a
+    comment saying so was posted). (2) The check opens every watched directory every 5 s and runs on a short-lived
+    thread per directory: it can raise object-access audit events (4656 class, a handle request; 4663 only if an audited
+    access operation follows; unmeasured) on a directory that carries an auditing SACL, adds EDR noise and thread churn,
+    has no cap on the number of directories, and its cost was
+    measured only up to 200 directories (author-reported, below). A rule path on a network share (a UNC path) makes it
+    a periodic SMB session that authenticates as the machine account (an NTLM sign-in, by review; not measured), once
+    per directory every 5 s, so audit and EDR owners must expect that sign-in and share traffic as well as local handle
+    requests. The pre-flip measurement of Security-log behaviour (#7877 item 39) must therefore cover these watched
+    directories (File: ON by default, every 5 s) as well as the Registry keys. What is and is not known
+    about the cost: the only measurement is a non-committed probe at a 1 s interval over 30 s at 200 watched directories
+    (3864 verifications, about 129 per second, which is a throughput ceiling and not a budget); no committed document
+    carries a "share of a core" figure and none should be quoted from a review; above roughly 600 directories at the
+    5 s interval the lag between samples stops being 5 s and becomes the directory count divided by that throughput
+    (4 verification slots, the sweep polling at 20 Hz); and the idle wake rate, about 2N/5 per second for N directories, is
+    unmeasured. There is no knob to turn it off: the sole rollback
+    lever is `--spark-disable` (section 6), which is boot-time and restart-required and persists across restarts only
+    on Linux (#3973). A runtime off switch is required before a flip and this verification does not add one: it is an
+    agent flag with 0 meaning off, for the Spark File mechanism as a whole and not only this verification, and
+    `--spark-disable` stays the sole current lever (tracked in #7876). (3) The cost model in
+    precondition (c) predates this verification: the File
+    measurements there were taken before it existed and do not include its cost.
+    (4) Gate 5 flip-time chaos scenarios, none run here: a cancelled read that never completes (a blackholed SMB share
+    or a filter driver), including `stop()` with it outstanding; a `CreateFileW` hung inside a verification at `stop()`
+    or `unwatch()` while all 4 verification slots are pinned; a handle or memory-pressure herd of watches going blind
+    together; an in-place DENY ACL applied to a live watch's directory; a pinned verification lane with N healthy
+    watches (expected: the starvation signal and no refusal churn); and, added in fix round 5 from the round 4 review
+    (words only, no label ids): a replace loop faster than the verify interval (the blind fraction approaches 300 s per
+    cycle, Faulted is reported, one resync `Fired` per recovery); a rename-away-then-recreate loop that is absent at the
+    30 s retry (not damped: the shelter route); a pinned lane with 1,000 and with 10,000 healthy watches (the warn
+    count, the time the pass lock is held, and `verify_refused` staying 0); a resume or clock-jump burst with all
+    watches due (no spin, a bounded `sweep_passes`); a completion hook throw during the drain combined with flapping
+    (the 50 ms route); a saturated lane plus a late genuine rename (it is classified as a flap); a recommit during a
+    hung verification; and the dead-share latency to the 3rd undecided result under queue lag (longer than 10 to
+    15 s). Added after the full governance pass (all not run; whether to run each is an owner decision, and #7877
+    lists them): the least-recently-verified queue monopolised by watches on dead shares (a watch that never decides
+    keeps the oldest verification stamp and so sorts first, and four of them can pin all four slots); an unpinned scale
+    ramp from 200 to 10,000 watched directories to find the verification throughput ceiling and the time the pass lock
+    is held; a dead read whose directory identity still compares equal after an SMB server restart (verification
+    cannot see it); the 256-entry list of cancelled watches filling with never-draining reads and refusing every File
+    arm, local ones included; closing a handle on a dead SMB handle while the pass lock is held (the drain branch does
+    this, against the off-lock rule followed elsewhere); a watched path reached through a junction whose target is
+    renamed away and later restored, with its shelter; and the compound of a hung verification, `stop()`, a
+    never-draining read and the hard exit of the process (the stop should finish in under 7 s with exit code 3 and no
+    crash dump). (5) Two test gaps: the DENY-ACL case has not been measured
+    under LOCAL SYSTEM, the identity of the Windows CI runner (`deploy/windows/README.md`), so a red first CI run there
+    would mean the case itself does not hold under that identity (a broken leg), not that the mechanism regressed; and
+    `verify_launch_failed` has no test (`verify_refused` is only asserted to stay 0 under a saturated lane). (6) Shard B
+    timing: the five round 4 File cases add roughly 10 to 15 s to the Windows agent shard that holds them (an estimate
+    from the single-case run times, not a shard measurement); no post-change shard B timing exists, so measure it on
+    the first Windows CI run.
+    **Runs.** Author-reported (pre-governance, logs not retained): the cancelled read's completion was consumed in
+    the same millisecond as detection in the one run whose log was read; the identity read was stable across
+    repeated opens on the NTFS temp volume (about 5300 verifications, none unverifiable) and the four File identity
+    cases passed on a subst drive over that volume (one run each); the idle cost of a throw-away probe (not committed)
+    at a 1 s interval over 30 s was about 0.9 s more process CPU at 50 watched directories (1450 verifications) and
+    about 0.95 s more at 200 (3864 verifications), with run-to-run noise about 0.3 s, so an order-of-magnitude
+    figure, not a budget; five mutations of the first version, four caught and "restrict the drain branch to aborts"
+    not caught.
+    Fix round 4, rig bytes: `spark_file.cpp` and `spark_mechanism.hpp` as committed in `aef43b21ac` (the round 4
+    production commit, whole-repo tree `6c43d2fbd956f9864542a2e58841cc1de6ca4a80`) and `test_spark_mechanism.cpp` as
+    committed in `133cd5c27f` (the round 4 test commit, whole-repo tree `99ca6f47bb3308af325d023b338a5a1c2b63dbcf`). The
+    rig tree was a tar of the tracked files of the working tree at `aa16689bef` with those three files copied over, and
+    only those three files were md5-compared with the committed files (equal); the tree hashes name the whole repository
+    at those commits and were not themselves checked on the rig. The docs commit that follows changes no source, so the
+    rig bytes are the round 4 production and test commits and nothing else; figures from earlier rounds are superseded.
+    Linux debug: `[mechanism]` 62 cases (3526 assertions), `[5719]` 43 cases (1262 assertions) and `[4415prA]` 105
+    cases (3544 assertions) all green (the File mechanism is Windows-only, so the new cases do not run there; only the
+    `spark_mechanism.hpp` counter fields compile there). Windows (MSVC, weecolin, debug-type build without debug info):
+    `[mechanism]` 187 cases (5629 assertions), `[5719]` 62 cases (2052 assertions) and `[4415prA]` 105 cases (3544
+    assertions) all green, the parked Registry case excluded from all three and red (1 case, 2 assertions) when run
+    explicitly by tag (its absence from `--list-tests` for the three agent shard specs and the reference spec of
+    `tests/meson.build` was checked in round 2 and not re-run); each of the 20 File cases 20 of 20 green in a loop; and
+    each of the throw-while-draining, renamed-away, replaced-directory, junction, OK-completion-drain (the case with a
+    fixed 150 ms notification allowance), retry-window, network-error, the two damping and the saturated-lane cases also
+    50 of 50 green while one busy-loop process per logical core kept the box saturated. The saturated-lane case's
+    not-spinning bound (100 sweep passes in 500 ms) was set from one measurement of 16 passes on the rig.
+    Twenty-two mutations of that tree (up to 3 runs of each of the 20 File cases per mutation, stopping at a case's
+    first red run, so "red" below means red on its first run and an unlisted case was green 3 of 3): M1 to M12 are
+    those of the earlier rounds, re-run on the new bytes, and M1 to M11 were each caught by at least one case (the
+    idle-watch wake clause removed: 17 cases red; every verification treated as lost: 13; existence compared instead of
+    identity: only the replaced-directory case; the drain branch restricted to aborts: only the OK-completion case;
+    detection routed through the generic backend failure: 12; streak 1: 4; streak never: 3; stuck-drain observation
+    never firing: 2; stale grace fix reverted: the retry-window case and the consecutive-loss damping case; streak not
+    reset on a decided result: the one-or-two case; unwind failed-arm grace guard removed: only the throw-while-draining
+    case). M12, removing the guard on the unwind OK-completion arm's reissue-failure sub-branch, was again NOT caught
+    (untested guard, no seam). The ten new mutations were each caught by the intended case: no seed from `lost_flaps`
+    into `backend_attempts` (consecutive-loss case only), the flap rule without the decided-verify gate and a decided
+    verify that never sets the flag (each: the decided-verify case only), `lost_flaps` reset at commit again
+    (consecutive-loss case only), admission in map order, admission ignoring free slots, the starvation check deleted,
+    and the lane wake clause dropped (each: the saturated-lane case only), network errors that leave the streak
+    untouched (network case only) and streak 4 (the stays-undecidable case and the network case). The mutated sources
+    were restored and the rig tree rebuilt from the unmutated source after each. The set of cases is not a proof that
+    no other deaf path exists in any mechanism.
+    Fix round 5 (round 4 Gate 8 low items), rig bytes: commit `23b1d42fbb` (comments and one log format string in
+    `spark_file.cpp`, whole-repo tree `2627bceb120084a6f5e0bdcde919c8df8e78770d`) and commit `6b0365a74d` (two test
+    flake fixes and comments in `test_spark_mechanism.cpp`, whole-repo tree `c1087c75393cccfc6748167fb5e8fa09879e3749`;
+    `spark_mechanism.hpp` is unchanged since `aef43b21ac`). The rig tree was `git archive` of `6b0365a74d` (the docs
+    commit that follows changes no source), and the md5 of the three source files on the rig equalled the md5 of the
+    committed files (`spark_file.cpp` `258ebab4b6707ba0748203c80e9dab8e`, `spark_mechanism.hpp`
+    `81d44cb03545293a6e7f76db72a32099`, `test_spark_mechanism.cpp` `4652ff04bdae21ab559ae710d8b1a04e`); the tree hashes
+    name the whole repository and were not themselves checked on the rig. The production commit of this round changes
+    comments and one log format string ("repeat losses" for "consecutive losses" in the drain info line) and nothing
+    else (checked by listing every non-comment changed line of the diff), so the earlier full table of 22 mutations
+    was run on the round 4 production bytes and is not re-run in full; only the subset below was re-run on the new
+    bytes. Linux debug: `[mechanism]` 62 cases (3526 assertions), `[5719]` 43 (1262) and `[4415prA]` 105 (3544) green.
+    Windows (weecolin): `[mechanism]` 187 cases (5631 assertions), `[5719]` 62 (2053) and `[4415prA]` 105 (3544)
+    green (the assertion totals moved by one or two against round 4 because some cases count assertions per
+    iteration), the parked Registry case red when run by tag (1 case, 16 assertions, 2 failed) and still counted once
+    among the hidden cases. The four changed or flake-prone cases (network error, the two damping cases, the
+    saturated lane) each ran 20 of 20 green normally and 50 of 50 green with one busy-loop process per logical core;
+    in addition the saturated-lane case and the first damping case each ran 200 of 200 green normally, the window of
+    the two flakes fixed this round (the flakes are race windows, so a clean run is evidence of absence only up to
+    that count). Eleven mutations were re-run on the new test bytes (up to 3 runs of each of the 20 File cases,
+    stopping at a case's first red run): admission in map order, admission ignoring free slots, the starvation check
+    deleted and the lane wake clause dropped (each: the saturated-lane case only); no seed from `lost_flaps` into
+    `backend_attempts` and `lost_flaps` reset at commit (each: the first damping case only, which now uses an exact
+    count of three failing verifications); the flap rule without the decided-verify gate and a decided verify that
+    never sets the flag (each: the decided-verify case only); network errors that leave the streak untouched (network
+    case only); streak 4 (the stays-undecidable case and the network case); all ten caught as in round 4. M12 (the
+    guard on the unwind OK-completion arm's reissue-failure sub-branch) was again NOT caught (untested guard, no
+    seam). The mutated source was restored and the rig tree rebuilt after each (the restored md5 equalled the
+    committed one).
+    Fix round 6 (the follow-up issues named in the comments, and the scratch-tree constructor), rig bytes: commit
+    `21d351f448` (whole-repo tree `0ef77039ca14cadf3c2cb096f561e8da80da1ac5`), which changes `test_spark_mechanism.cpp`
+    only (the `DeafWatchTree` constructor now removes a partially created scratch tree and rethrows; the throw path
+    itself has no seam and was not exercised) on top of `1ac4735c2f`, which changes one comment line in
+    `spark_file.cpp` (a placeholder token replaced by #7874) and nothing else. The rig tree was a tar of the tracked
+    files of the working tree at that commit, and the md5 of the three source files on the rig equalled the md5 of the
+    committed files (`spark_file.cpp` `d31bdf4a50103f2e6afea0bd38309264`, `spark_mechanism.hpp`
+    `81d44cb03545293a6e7f76db72a32099` unchanged, `test_spark_mechanism.cpp` `d4be52b15d86c188e027e3f6fb557ca3`); the
+    tree hash names the whole repository and was not itself checked on the rig. The two commits that follow (this
+    documentation change and the ledger rows) change no source. Linux debug: `[mechanism]` 62 cases (3526
+    assertions), `[5719]` 43 (1262) and `[4415prA]` 105 (3544) green. Windows (weecolin): `[mechanism]` 187 cases (5630
+    assertions), `[5719]` 62 (2052) and `[4415prA]` 105 (3544) green (the assertion totals of rounds 4 to 6 differ by one or two
+    because some cases count assertions per iteration), the parked Registry case red when run by tag (1
+    case, 16 assertions, 2 failed) and still counted once among the hidden cases; the `File spark (real mechanism): *`
+    pattern (49 cases, a superset of the 20 File cases of the earlier rounds) ran 20 of 20 green in a loop. The
+    mutation table was not re-run (no production code line changed). No agent re-review covered this round; the
+    confirmation is the rig run and the diff check alone.
+    Fix round 7 (the OK-completion arm's reissue-failure guard, mutation M12), rig bytes: no production change; the one
+    new case is in commit `d7b59efcc1` (whole-repo tree `b5dce0b1de00bb7be5ac6a6129fc4e2e10b23ea9`), which adds a case
+    and three fields to `OkDrainState` in `test_spark_mechanism.cpp` and nothing else. The rig tree was a tar of the
+    tracked files at `b46d17d999` with the working copy of that one test file copied over (the same bytes as
+    `d7b59efcc1`), and the md5 of the three source files on the rig equalled the md5 of the committed files at that
+    commit (`spark_file.cpp` `d31bdf4a50103f2e6afea0bd38309264` and `spark_mechanism.hpp`
+    `81d44cb03545293a6e7f76db72a32099`, both unchanged; `test_spark_mechanism.cpp` `7c3497518f46f74e6042c6141ab62f7a`);
+    the tree hash names the whole repository and was not itself checked on the rig. The commit `040cbe21aa` that follows
+    changes three comment lines of the same test file (its md5 is `e017b27ae03c611cc96acb109e06b525`; it was compiled on
+    Linux, not run on the rig) and this documentation change changes no source. **M12 is now caught.** The new case,
+    "a throw on the OK completion of a lost path whose old handle can no longer be read still ends in one Recovered and
+    a verified watch", needs no new seam: the OK-drain case's construction leaves an `ok` completion on the stale read
+    while the owner is held in a pass whose sweep then finds the path lost; `completion_hook` removes the renamed
+    directory and throws; the unwind's OK arm reissues `ReadDirectoryChangesW` on the old handle, which the OS refuses
+    (measured on the rig: FALSE with ERROR_ACCESS_DENIED for a handle whose directory was removed), so the reissue-failure
+    sub-branch and its grace guard run. It asserts `probe_launch_failed` rose and `path_lost_drained_ok` stayed 0 (the
+    sub-branch ran, not the drain), the first Faulted detail is the loss reason, `slow_op_total` is unchanged across the
+    episode (the discriminating check: the detail line reads only the first Faulted event and cannot see an overwrite),
+    and that the watch recovers, fires after repair and stays verified. It uses a 300 ms admission seed so a sweep
+    falls inside the retry wait. Model limits, stated in the case: the `ok` completion completed before the cancel (that
+    CancelIoEx ever completes a read `ok` is not shown), removing the directory is the only reissue-failure cause
+    exercised, and the 150 ms is a notification allowance that fails loudly on a counter rather than passing
+    vacuously. The reissue-SUCCESS sub-branch of the same arm (which converges through the sweep's re-cancel) is still
+    exercised by no case. Windows (weecolin, MSVC, debug-type build without debug info): the new case 20 of 20 green
+    normally and 50 of 50 green with one busy-loop process per logical core; `[mechanism]` 188 cases (5675 assertions),
+    `[5719]` 63 (2098) and `[4415prA]` 105 (3544) green, the parked Registry case red when run by tag (1 case, 16
+    assertions, 2 failed). Linux debug: `[mechanism]` 62 cases (3526 assertions), `[5719]` 43 (1262) and `[4415prA]` 105
+    (3544) green. Mutations on the rig bytes, each built from the restored source and restored afterwards (the restored
+    md5 equalled the committed one): M12 (the guard line deleted at the OK arm) was built twice, and in both builds the
+    new case was red on its first run while the other three lost-path cases run (the throw-while-draining, the
+    OK-completion-drain and the retry-window cases) were green 3 of 3; a third build ran the new case three times, red
+    3 of 3, every time on the single check `slow_op_total` (1 against 0). M11 (the same guard on the failed-completion arm) was
+    built twice and in both the throw-while-draining case was red on its first run and the new case and the other two
+    were green 3 of 3. Not re-run this round: the other 20 File cases' loops, the full 22-mutation table, and the
+    `File spark (real mechanism): *` pattern loop (it now matches 50 cases). No agent re-review covered this round.
+    Fix round 8 (the full governance pass: the test-control stash lifetime cure and the docs batch), rig bytes:
+    production commit `09c038ac7b` (`spark_file.cpp` and `spark_mechanism.hpp`, whole-repo tree
+    `8da8920b551afc5b955fc300281c044031f79411`) and test commit `be187fea47` (`test_spark_mechanism.cpp`, whole-repo tree
+    `ba729196cc244e10262ee13991cf2b50405006c1`); the documentation commit that follows changes no source. The rig tree
+    was a `git archive` of `e850a0f387` with the three working-copy files copied over (the same bytes as the commits), and
+    the md5 of the three source files on the rig equalled the md5 of the committed files (`spark_file.cpp`
+    `c3a5f2c8db2a1bc741225e5350a522ca`, `spark_mechanism.hpp` `13856b76c0c7655aa8d2160e3e75fb00`,
+    `test_spark_mechanism.cpp` `3ff6db952e1f181cc6818ad21dab48c0`); the tree hashes name the whole repository and were not
+    themselves checked on the rig. **What changed.** The File mechanism's test seam (`completion_suppress_hook` and
+    `release_suppressed_completions`) kept a swallowed completion as a raw `DirWatch` pointer and a release posted it back
+    through the IOCP carrying that pointer, so a release followed by an unwatch freed the watch while the packet was
+    queued; a release followed by `stop()` could let the reap charge the queued packet to another watch's cancelled read.
+    The stash now names a watch by a never-reused id and posts nothing; `run()` builds the handed-back completion from
+    that state when the watch is still armed and drops it when not; `stop()` clears the stash. The seam is test-only
+    (nothing under `agents/` calls `set_file_test_controls_for_test`), so no shipped path could reach the defect. The
+    header comments now state the real rules (including that the hook is consulted only while fewer than 8 completions
+    are stashed, so a ninth is not swallowed) and the banner states the File mechanism's own 5 s verification sampling.
+    **The defect was reproduced.** Three new cases (24 item-5 File cases now, 21 before; the "20 File cases" of fix rounds
+    4 to 6 above were the count at those rounds). MSVC AddressSanitizer build (debugoptimized, `/fsanitize=address /MD`,
+    string and vector annotations disabled, `halt_on_error=1`) of the production bytes before the stash cure
+    (`e850a0f387`) plus the new test file: the unwatch case reports a heap-use-after-free, WRITE of size 1, at
+    `spark_file.cpp:3871` in `run()`, freed from `unwatch()` via `SparkEngine::disarm`; the stop case and the
+    ninth-swallow case are green there. The stop
+    case cannot go red on the old code by itself, because the kernel's write into freed memory is invisible to ASan; it
+    pins the contract. On the cured bytes all three are green under ASan, and the whole ASan run reported nothing:
+    `[mechanism]` 191 cases (5744 assertions), `[5719]` 66 (2165) and `[4415prA]` 105 (3544) green, the parked Registry case
+    red when run by tag (1 case, 16 assertions, 2 failed) and the `File spark (real mechanism): *` pattern (53 cases) green
+    3 of 3. Normal build (the weecolin debug-type build without debug info): `[mechanism]` 191 cases (5746 assertions),
+    `[5719]` 66 (2166) and `[4415prA]` 105 (3544) green, the parked Registry case red by tag (1 case, 16 assertions, 2
+    failed), the `File spark (real mechanism): *` pattern 3 of 3 green (53 cases), each new case 20 of 20 green, and 50 of
+    50 green with one busy-loop process per logical core (16). Mutations of the cured source, each built from the
+    restored source and restored afterwards (the restored md5 equalled the committed one): `run()` never builds a
+    handed-back completion: caught by the ninth-swallow case and by the held-completion-recovers case (the replay oracle
+    in each), while the unwatch and stop cases stayed green, since they pin the absence of a fault and not a replay; the
+    lookup ignoring the id (it returns the first armed watch): caught only by the ninth-swallow case; the unwatch case
+    stayed green because an aborted completion misdelivered to a healthy watch is harmless to it, so the id check itself is
+    pinned by the ninth-swallow case alone. Reverting the whole cure (the ASan run above) is caught by the unwatch case.
+    Linux debug: `[mechanism]` 62 cases (3526 assertions), `[5719]` 43 (1262) and `[4415prA]` 105 (3544) green, unchanged
+    (the file change is Windows-only; the header change is comments). Not run: the flip-time chaos scenarios named in item
+    (4), any Linux sanitizer on the File mechanism (it is Windows-only), and a TSan run. No agent re-review covered this
+    round; the confirmation is the rig runs, the ASan reproduction and the diff check.
+    Fix round 9 (a default-leg observer for the stash cure, a stricter replay lookup, tighter stash tests), rig bytes:
+    production commit `b2344dc3c8` (`spark_file.cpp` and `spark_mechanism.hpp`, whole-repo tree
+    `f0684df16195fec657e58f8ee077f5ba9fc6d66e`) and test commit `9ae268a80b` (`test_spark_mechanism.cpp`, whole-repo tree
+    `f11ddf4ffcd3c3e158d16551894f7f0d953bcf6a`); the documentation commit that follows changes no source. The rig tree
+    was a `git archive` of `b2344dc3c8` with the test file copied over (the same bytes as the commits), and the md5 of
+    the three source files on the rig equalled the md5 of the committed files (`spark_file.cpp`
+    `809af7a9e2e01387e80db677fd5f883b`, `spark_mechanism.hpp` `f74eeae461ece34dc0f3f99a0c95d035`,
+    `test_spark_mechanism.cpp` `9a68a170a1805af64909cb33c5e11723`); the tree hashes name the whole repository and were not
+    themselves checked on the rig. **What changed.** A new debug counter, `stash_dropped`, counts a handed-back stash
+    entry that `run()` drops instead of replaying. The replay lookup now returns a watch only when its id matches, it is
+    not being removed and it has no read outstanding (the state a swallowed completion leaves); anything else is dropped
+    and counted. **Which leg observes what.** The unwatch case asserts `stash_dropped == 1`, so every Windows leg sees the
+    drop arm run; a heap-use-after-free report for a dereference of the freed watch exists only on the windows-asan
+    nightly leg (main only). The stop case is a contract pin, not an observer: the premature-reap half of the old defect
+    (a reap that ended while another watch's read was pending) has no test observer, because a kernel write into freed
+    memory is invisible to ASan and no counter or stat shows that no watch is `io_pending` when the reap ends; its
+    closure rests on the cure (a release posts nothing) and on code reading. A fourth case (25 item-5 File cases now, 24
+    before) pins that a release after `stop()` is harmless (no crash, no event, nothing dropped, nothing quarantined;
+    that the stash was cleared is not directly observable). The ninth-swallow case now states "replayed once" against a
+    control, the unswallowed ninth watch, because one change yields two Fired events per completion on the rig, not one;
+    its post-release check on the
+    hook's call count was trivially true and was removed. Test-only wording and ordering fixes: the park guard is declared
+    after the engine, the new waits are scaled for the slow legs, the unwatch case takes its liveness baseline after a
+    settle, and the comment on the backup-privilege guard no longer claims the privileges are enabled in an elevated
+    token. **Runs.** Normal build (the weecolin debug-type build without debug info): `[mechanism]` 192 cases (5760
+    assertions), `[5719]` 67 (2184) and `[4415prA]` 105 (3544) green, the parked Registry case red by tag (1 case, 16
+    assertions, 2 failed), the `File spark (real mechanism): *` pattern 3 of 3 green (54 cases), each of the four stash
+    cases 20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer
+    build of the same bytes (`/fsanitize=address /MD`, annotations disabled, `halt_on_error=1`): the four stash cases,
+    `[mechanism]` 192 cases (5762 assertions), `[5719]` 67 (2184), `[4415prA]` 105 (3544) green, the parked case red by
+    tag, the File pattern (54 cases) green 3 of 3, no AddressSanitizer report in any run. Linux debug: `[mechanism]` 62
+    cases (3526 assertions), `[5719]` 43 (1262) and `[4415prA]` 105 (3544) green, unchanged. **Mutations** (each built
+    from the restored source and restored afterwards; the restored md5 equalled the committed one): removing the
+    `stash_dropped` increment turns the unwatch case red in the NORMAL build, on its first run, at the
+    `stash_dropped == 1` requirement, while the other stash cases and the two lost-path stash cases stayed green 3 of 3
+    (the default-leg observer is real). Reverting the lookup to id-only (dropping the removing and `io_pending`
+    predicates) turned NO case red (3 of 3 green on every stash and lost-path case): the two extra predicates have no
+    test observer, and the existing seams do not reach a stash entry whose watch is removing or re-armed, so they are
+    hardening by construction, not a tested guard. **The old bytes in a non-ASan build.** The production bytes before
+    the stash cure (`e850a0f387`) with the first stash test file (`be187fea47`, whose unwatch case reproduced the
+    heap-use-after-free under ASan in fix round 8) in the NORMAL build: the unwatch, stop and ninth-swallow cases each
+    passed 5 of 5. So without the sanitizer the old defect is silent in these cases, which is why the counter assertion
+    (on the old bytes there is
+    no drop to count: the entry's watch is dereferenced) and the windows-asan leg are the observers. That the counter
+    assertion would turn red on the old design is by construction (the old design has no drop arm), not a measured
+    mutation: the old bytes cannot compile against a test that reads `stash_dropped`. Not run: the retired-watch and
+    re-armed-watch arms of the lookup (no existing seam reaches them), any TSan run, and the flip-time chaos
+    scenarios. **Corrections to the commit bodies (which are immutable).** The note in the `b2344dc3c8` commit
+    body (only that one; the `9ae268a80b` body does not carry it) that a stash push "cannot throw within the reserved
+    capacity" holds only while `replay_` is empty: a second release could push `replay_` past its reserve of 8, and
+    that allocation would happen on the test thread, under the lock, never on the worker. The statement in the
+    `9ae268a80b` commit message that nothing re-arms a swallowed watch in place (a resync builds a new watch with a new
+    id) is unverified for
+    its resync part: the cpp-safety code reading of round 9 found that every site that sets `io_pending = true`
+    needs a consumed completion or a probe commit. The stricter lookup's removing and `io_pending` predicates are
+    by-construction hardening with no test observer (a mutation to id-only keeps every case green). A second entry
+    for the same watch id (swallow, re-arm, swallow again) is legitimately dropped after the first replay re-arms
+    the watch, so a test that asserts an exact `stash_dropped` count must allow for it. Deferred to #7877: the
+    ninth-swallow oracle reads once after a fixed 500 ms sleep (it should poll with `eventually` and the slow-leg
+    scale factor), the release-after-stop case is a labelled contract pin, and an optional true mutation run of the
+    counter assertion. No agent re-review covered the rig-run round; the round-9 re-review by cpp-safety,
+    security-guardian and quality-engineer found no blocking finding, and the wording and ledger commits after
+    `6f10e561f6` were not re-reviewed.
+    **Registry rename fix (#7836), rig bytes and runs.** Rig bytes: `spark_registry.cpp` and `spark_mechanism.hpp` as committed
+    in `d6e800fa53` (the production commit, whole-repo tree `c1895aa3948c56eb0e1cbdc43424d5632a6ae247`; md5
+    `914e7ec8c79d9b59edb61d2b3d77b6d9` and `ededdb067f5044c63e1621d3a9c9bf7b`) and `test_spark_mechanism.cpp` as committed in
+    `0a8a02a1a6` (the test commit, whole-repo tree `d3b08942f9195f9011f8d46e2c67691440f0d696`; md5
+    `c7307d76df93371c0b9649f942e1ed06`). The commits after `0a8a02a1a6` and before the governance fixes below changed documentation and one changelog
+    fragment only (no ledger file) and were not run on the rig. All of this is author-reported on the weecolin Windows rig (logs not committed, the scripts are not in
+    the tree) and was not part of a CI run. **Phase 0 measurements** (ctypes against an HKCU scratch tree): `NtQueryKey`
+    with `KeyNameInformation` succeeds on a `KEY_NOTIFY`-only handle; after `RegRenameKey` of the PARENT of a held handle
+    the held handle's name is the NEW name and a fresh open of the original path returns `ERROR_FILE_NOT_FOUND`; with the
+    original path re-created, a fresh open's name is the ORIGINAL path while the held handle's is still the renamed one;
+    a held handle whose key was deleted returns `STATUS_KEY_DELETED` (0xC000017C) and no name; `DuplicateHandle` of an
+    `HKEY` works, the duplicate's name tracks the rename, and closing the duplicate does not cancel the original's
+    notify. Consequence: a name compare between the stored name of the fresh handle and a later fresh handle is blind to
+    rename-plus-recreate (both are the path's own name), so it was not implemented; only the HELD handle's name differs,
+    and reading it needs a duplicate made under the pass lock (the never-launched job would close it there too), a design
+    change that is not made: the residual is accepted and tracked in #7877 item 31. **Runs.** Normal build (the weecolin debug-type build without debug info):
+    `[mechanism]` 198 cases (5850 assertions), `[5719]` 73 (2271) and `[4415prA]` 105 (3544) green (before the change 192, 67,
+    105, with the parked case excluded: the parked case moved into the normal count and five cases were added);
+    `[known-gap-5719]` matches no case; the `Registry spark (real mechanism): *` pattern 30 cases (749 assertions) green
+    and the `File spark (real mechanism): *` pattern 54 cases green once; each of the six Registry cases of this change
+    20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer build of
+    the same bytes (`/fsanitize=address /MD`, annotations disabled, `halt_on_error=1`): the Registry pattern 3 times
+    (30 cases each), `[mechanism]` 198, `[5719]` 73, `[4415prA]` 105 and the File pattern (54) green, no AddressSanitizer
+    report in any run. Linux debug: `[mechanism]` 62 cases (3526 assertions), `[5719]` 43 (1262) and `[4415prA]` 105 (3544) green,
+    unchanged. **Mutations** (each built from the restored source and run 3 times per Registry case; the restored md5
+    equalled the committed one): dropping the `next_wake_locked` clause turned all six cases red (the sweeper sleeps to
+    its 1 h ceiling and no verification runs); treating an Ancestor result as healthy turned the rename case and the
+    undecidable case red; treating a not-ok result as lost turned the undecidable case red; dropping `&& w.armed` in
+    `resolve_probe_locked` turned the fire case red; dropping the `defer_admission_locked` guard turned the lane-cap case
+    red; dropping `needs_resync` on loss turned the rename case red at the synthetic-fire check taken before the repair;
+    and dropping the grace restart in `on_fire` turned the fire case red at the check that a parked re-arm is reported
+    faulted. All seven mutations were caught. Not run: any TSan run, the 50, 200 and 500 key cost measurements (no
+    figure is quoted anywhere), the flip-time chaos scenarios, and the object-access audit behaviour on a key with a
+    SACL.
+    **2026-11-25, R1 (#7877 item 31): dated note; the record above is unchanged.** The held-handle name compare described
+    above as not made is implemented by R1 (the held handle's name, read from a duplicate, against the name recorded at
+    commit, and the fresh open's name against the held one; the fault reasons are `registry watch key moved from its
+    path`, `registry watch path re-pointed to another key` and `registry watch hive unloaded`). The bytes, md5s, counts
+    and runs recorded in this record are the #7836 bytes and stand; they were not re-run for R1. R1 does not close the
+    family: a rename away and back inside one interval remains, and the HKCR merged view and a link re-point were
+    later measured and are detected (see the open residuals above and the R1 rig run paragraphs below), and the
+    check stays off by default until R3. Measurements taken for R1 on 2026-11-25 on the
+    weecolin rig (build 26100, elevated, peer-run and spot-checked, author-reported like the rest of this record, not
+    a CI run, scripts not in the tree): three runs of 33 checks each, 33 passed, 0 failed, re-measured the three
+    `DuplicateHandle` facts above (works on a `KEY_NOTIFY`-only `HKEY`; the duplicate's name tracks a rename of the
+    PARENT; closing the duplicate does not cancel the original's notify) and found that closing the original while a
+    duplicate is alive defers the notify's rundown until the duplicate, the last handle, closes. `DuplicateHandle`
+    p99 was 0.4 to 0.9 us over 500 keys and `NtQueryKey(KeyNameInformation)` p50 1.6 to 1.9 us (cost on a healthy hive,
+    P/Invoke overhead included; the claim that taking the duplicate under the pass lock cannot block on a hung hive was
+    an inference from the object model when this paragraph was written, and was measured later, see the Gate 7 round).
+    Audit, on a key whose SACL audits all access for Everyone (success and failure), two runs of 34 checks each, 34
+    passed: the duplicate adds no audit events under the Registry subcategory alone; if an operator also enables the
+    Handle Manipulation subcategory, each verification adds one 4690 and one 4658 for the duplicate (2 events), the
+    audited by-path open itself gains 3 events (4 in total instead of 1; the Registry-only single-event figure is from
+    an earlier peer run), and the new `NtQueryKey` calls add none. That is 1,440 events a day per key at a 60 s interval
+    (17,280 at 5 s) with Registry auditing alone, and 8,640 (103,680 at 5 s) with Handle Manipulation also on; a
+    narrower SACL yields fewer. There is no independent positive control for the Handle Manipulation subcategory, so its
+    zeros mean zero observed. Not measured in these runs: establishment and re-arm latency through the real probe job,
+    the name `NtQueryKey` reports through HKCR (measured on 2026-11-26, recorded in the paragraph "2026-11-26, R1: ASan,
+    a 50-repeat run, the HKCR and link cases and a token check" below) or a registry link, a profile unload against the
+    mechanism, and the real (narrower) SACLs of a fleet.
+    **2026-11-25 (later), R1 (#7877 item 31): first Windows rig run of the item 31 code and tests, which was RED, and the
+    green runs after the test-side fixes; every rig figure here is author-reported, one box (weecolin, build 26100), not a
+    CI run, raw logs local only (evidence directory `~/.claude/plans/spark-7877-evidence/`: `r1-rig`,
+    `r1-rig-asan`, `r1-rig-probes`, `r1-rig-race`, `r1-rig-committed`, `r1-rig-gate7`).** The item 31 code compiles on MSVC.
+    The FIRST run, at `c36e78a6b3`, was red: `[7877]` 12 of 15 cases passed and 3 failed in all 20 repeat runs (430 of 433
+    assertions; `[spark][mechanism][windows]` 156 of 159), because of three test-side defects, fixed in `141aee7bd6` (no
+    production change). After that fix: `[7877]` 15 of 15 cases pass (445 assertions) at `141aee7bd6`, 20 of 20 repeat runs;
+    at `fa246079f9` and `d2c1dea0ba` (the same C++ bytes) the 22 `[7877]` cases pass (650 assertions), 20 of 20 repeat
+    runs, and `[spark][mechanism][windows]` passes (166 cases, 3096 assertions). An earlier statement here that
+    `[spark][mechanism][windows]` passed 159 of 159 twice is NOT RETAINED: no log of it is in the evidence set (the 166 case,
+    3096 assertion run is). The deny-ACE case ran (it did not skip) and passed. Red proof: with only the primary compare
+    neutralised, 5 of the 15 cases go red (the deny-ACE case sees no fault at all); with the whole name verdict
+    neutralised, 9 of 15 go red.
+    HKCR: `NtQueryKey` on a key opened through HKCR reports the underlying canonical name (`\REGISTRY\USER\<SID>_Classes\...`
+    for `.txt`, `Directory`, `CLSID`, `*`, `AppID`, `Interface`, `TypeLib`, `Installer` and `MIME`;
+    `\REGISTRY\MACHINE\SOFTWARE\Classes\Licenses` for `Licenses`), so the HKCR name reporting is now measured (the
+    evidence for it is dated 2026-11-26). The per-user-over-machine and link re-point cases, not driven in the first run,
+    were driven in the paragraphs that follow the root-key finding.
+    **Root-key watch (a finding, PRE-EXISTING, not caused or changed by R1):** `RegOpenKeyExW` on `HKCU`, `HKLM`, `HKCR` or
+    `HKU` with an empty or NULL subkey returns the predefined pseudo-handle itself, and `NtQueryKey` on it answers
+    `0xC0000008` (`STATUS_INVALID_HANDLE`). A root-key (empty subkey) watch driven through the raw mechanism with
+    verification on never reaches the verdict: the first verification's own notify registration signals the live
+    notify (a second `RegNotifyChangeKeyValue` on the shared predefined handle signals the first event, and
+    `RegCloseKey` signals the new one), so the watch re-arms about every 31 ms with a synthetic fire each time, and
+    `verify_launched` stays at 1. It is not reachable through the engine (`spark_engine.cpp` refuses an empty key), and
+    R1 only guarantees that no duplicate handle is staged for it. Options, not decided: (a) leave it, as the engine
+    refuses the key; (b) have the mechanism refuse an empty subkey at `watch()`, so the engine and the mechanism agree;
+    (c) support a root-key watch properly (for example by not verifying it, or by opening a real handle for it).
+    Environment note: the shared `vcpkg_installed` on the rig was stale (sqlite3 3.52.0 against the pinned 3.54.1), so the
+    run used a private manifest install.
+    **2026-11-26, R1: ASan, a 50-repeat run, the HKCR and link cases and a token check; author-reported, one box (weecolin
+    rig, build 26100), not a CI run, raw logs local only (`r1-rig-asan`, `r1-rig-probes`).** The MSVC AddressSanitizer build of the agent test
+    binary (`-fsanitize=address`, `debugoptimized`) ran the 15 `[7877]` cases 50 times, one run at a time: 50 of 50
+    passed (445 assertions each), 13 to 14 s a run, no AddressSanitizer report. The tree built had the two C++ sources
+    of the R1 tip; the documentation-only commits that followed did not change it. Three more plain-build runs were
+    green and two 20-run plain loops were 20 of 20 each. HKCR and link cases: held handle and fresh open were
+    measured to report different names when a per-user class key appears over a held machine key (held machine, fresh
+    per-user `_Classes`, the held notify not signalled) and when a registry link is re-pointed (held old target,
+    fresh new target, not signalled); through the real mechanism each gave one `registry watch path re-pointed to
+    another key` fault, recovery onto the new key and no flap, using scratch Catch2 cases (committed afterwards, see the
+    2026-11-26 paragraph below). A
+    per-user key deleted while held answered `0xC000017C` and fired the notify, so the watch settled with no fault.
+    The delete race was then driven through the real mechanism with parked-worker scratch cases (20 of 20
+    runs, no flake; committed afterwards as the four delete-race cases of the 2026-11-26 paragraph below). When the delete's own fire is consumed before the verification result is judged, which is the
+    natural order, the real `0xC000017C` is returned but the result is committed as the re-arm and the name verdict is
+    never reached, so `verify_name_undecided` stays 0 and the watch converges; the undecided-by-name row is reached only
+    when the sweeper judges the result first (forced with a sweep hook: counter 0 to 1, no fault, converges). An
+    unforced run of 1500 delete and re-create rounds at a 1 ms interval never reached it. Two side findings, both
+    outside the R1 verdicts: with the sweeper first and the key deleted before the probe's open, a plain delete with no
+    re-create faults the watch with `registry watch key renamed or replaced` (the existing path-level row, the item 37
+    class in #8188), recovers at the retry once the key exists, and gives no fault in the natural order; and a delete
+    that lands between the held and fresh name queries commits with no recorded name, which logs the one-time
+    `no canonical name could be recorded` warning with status `0xc000017c` and heals at the next re-arm.
+    Token check: all 15 cases passed, none skipped, under an elevated token and under `runas /trustlevel:0x20000`
+    tokens (Administrators deny-only, one also at Medium integrity); the `[7877]` cases touch only HKCU and the test
+    code has no privilege guard. A scheduled task with `RunLevel Limited` did not give a filtered token on this rig, a
+    genuine UAC-filtered token could not be started, the rig has no CI runner so the runner's own token was not
+    observed, and no non-administrator account was created. Not measured: a real non-administrator account, the
+    runner token, and the profile unload cycle.
+    **2026-11-26, R1: the HKCR, link and delete-race cases are committed; author-reported, one box (weecolin rig, build 26100),
+    not a CI run, raw logs local only (`r1-rig-race`, `r1-rig-committed`).** The scratch cases of the two paragraphs above are now committed, as seven Windows
+    cases (22 `[7877]` cases in all, 650 assertions): a per-user HKCR class key appearing over a held machine key (with a
+    negative control first) and one deleted while held, a registry link re-pointed (titles end `(#7877 item 31, HKCR)` and
+    `(#7877 item 31, link)`), and the delete race, driven with the verification worker parked before its held-name query,
+    in the natural and in the sweeper-first order, each with a plain delete and with a delete and re-create (titles end
+    `(#7877 item 31, delete race)`). The measured results above stand and are asserted: one `registry watch path
+    re-pointed to another key` fault, recovery onto the new key (per-user `_Classes` name, or the link's second target),
+    a write there fires, no flap; a deleted per-user key settles with no fault and the committed name goes back to the
+    machine key; the real `0xC000017C` is read on the worker (a test-held handle on the same key object), the natural order
+    leaves `verify_name_undecided` at 0 and the sweeper-first order takes it from 0 to 1, neither faults, both converge.
+    The sweeper-first window is 4 ms inside the sweeper's 5 ms pass, so the driver repeats the whole scenario up to five
+    times if a slow box loses it; in the 21 runs below it was reached at the first attempt every time. NOT committed, on
+    purpose: the plain delete with the worker parked before its open (it faults `registry watch key renamed or replaced`,
+    the item 37 class in #8188) and the unforced delete-and-recreate loop. The HKCR cases need a machine class key, so they
+    probe `HKLM\SOFTWARE\Classes` once and SKIP with the reason when the token cannot write it; the link and delete-race
+    cases use HKCU only and every case removes its salted `yuzu_test_name_*` keys on a failure too (the link by handle first).
+    Rig runs (tests commit `fa246079f9`; plain build, `-j4`, below-normal priority, one process at a time, cross-session
+    lock held): elevated token, all 22 pass, none skipped, 650 assertions, and 20 further sequential runs 20 of 20 (25 to 26
+    s a run, 551 s wall with 2 s between runs); `[spark][mechanism][windows]` 166 of 166 (3096 assertions); under `runas
+    /trustlevel:0x20000` (Administrators deny-only, High integrity, `SeChangeNotifyPrivilege` only) 20 pass, 598
+    assertions, and the two HKCR cases SKIP with the stated reason while the link and the four delete-race cases pass. Red
+    proof (a temporary edit on the rig, reverted, tree clean, rebuilt): with the fresh-versus-held compare neutralised
+    (row 4 never returns) 4 of the 22 go red, the HKCR-appears case, the link case and the two older cases that pin that
+    compare (the injected name, and the watch that recorded no name); the other 18 stay green. No `yuzu_test_*` key
+    remained under `HKCU\Software`, `HKCU\Software\Classes` or `HKLM\SOFTWARE\Classes` afterwards. Still not measured: a
+    real non-administrator account and the CI runner's own token (the second run above is a deny-only-Administrators
+    token), and ASan on the new cases.
+    **2026-11-26, R1 governance fix round (Gate 7); the code and tests changed AFTER every rig figure above, so read the
+    rig figures above as figures for the bytes at `d2c1dea0ba` only. The bytes of this round and of the later rounds
+    were built and run at the final tip `187a56bc75`, recorded in the FINAL RIG RUN paragraph below.** Findings
+    addressed: the held name past the single-call stack buffer of about 4092 bytes (sec-F1: a heap retry
+    up to 64 KiB, a held name past the cap against a recorded commit-time name is a proven move, a fresh name past the cap
+    against a readable held name is a re-point; the helper's own malformed-length answer is now a distinct local sentinel
+    so the kernel's `0xC0000023` stays real); the commit-capture race (sec-F2: a commit-capable result is accepted only
+    when a second by-path read of the name agrees with the first, otherwise it is retried on the 50 ms-doubling admission
+    backoff, never faulted; new test-only counter `commit_capture_retry`); blind-watch visibility (sre-F1: the two
+    mechanism-wide one-shot warns became per-watch warns, one per blind episode, re-armed by a commit that records a name,
+    by a verification that decides, and by a working duplicate; the missing-name warn is staged only while the check is
+    on; the flag is claimed at log time and handed back if the log call throws). Decisions of the same round (Dave, no
+    independent adjudicator, 2026-11-26): UP-1 is NOT fixed in R1 and is recorded as an inherited residual closed by R2 item
+    32; UP-3 is recorded and jitter is deferred; the commit-capture race IS fixed in R1. Tests: 10 further Windows `[7877]`
+    cases (32 in all: the deep real name, the cap branch, the commit race in an accessible and a deny-ACE variant, the
+    process handle count, two warn cases, and three residual pins), every precondition skip now fails instead of skipping
+    when `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS` is set (a CI Windows leg with that flag set will FAIL the HKCR pair if its
+    token cannot write `HKLM\SOFTWARE\Classes`, and the link and deny-ACE cases if it cannot create a link or set a DACL).
+    **2026-11-26, R1 governance SECOND fix round (Gate 8); the code and tests changed AFTER the Gate 7 round above. These
+    bytes were built and run at the final tip `187a56bc75`, recorded in the FINAL RIG RUN paragraph below.** Findings
+    addressed: the confirming read
+    and its deferral now run only while the check is on (the interval is read when each probe is launched, a
+    verification never runs it, and a verification whose duplicate failed is still a verification); the name capture
+    on the already-open handle stays unconditional, so the default agent pays one `NtQueryKey` per establishment or
+    re-arm and nothing else; a verification converted into the re-arm by a fire is no longer committed (sec G8-1, retried
+    at once as an ordinary re-arm that confirms, the grace of its obligation restarting at the retry decision); a watch
+    that recorded no name is announced at its first verification (sec G8-2); a deferred commit has its own
+    once-per-episode warn (sre F3, from the second attempt on, the first being made inside `watch()` which logs nothing);
+    the warn claim compares a per-watch serial as well as the address (sec G8-5); `process_handle_count` fails loudly.
+    Residual, unchanged and still Dave's: UP-1 and UP-3 (Gate 7 decision, no independent adjudicator). The oscillating
+    name length is added to the UP-1 vector list as the same forcing class, not a new decision. The test-only counters
+    `warns_logged_*` were renamed `warns_claimed_*` (counted when the flag is claimed and the log call returned; the
+    sink is not observed except in the two cases that capture the log) and `warns_claimed_commit_unconfirmed` was
+    added. Tests: the establishment-site commit race (one-shot and permanent), the fire-converted verification (accessible
+    and deny-ACE), the interval-0 case with a check-on positive control, the first-verification no-name warn, the warn
+    text, two watches warning independently, and the handle-count case with a warm-up and a positive control.
+    **2026-11-26, R1 governance THIRD fix round (Gate 8, delta); comment, log-text, test and documentation changes only,
+    no behaviour change. These bytes were built and run at the final tip `187a56bc75`, recorded in the FINAL RIG RUN
+    paragraph below.** The CommitUnconfirmed warn now says what is true during a deferral (no notification coverage, no
+    rename-and-recreate check, the commit not accepted); `commit_capture_retry` is documented as counting both unconfirmed
+    deferrals and fire-converted verification retries; the operator strings say the confirming second open applies to
+    a non-root Target watch whose first name read succeeds; the fire-converted verification case now proves the retry
+    made its confirming read (an odd fresh-side name-call delta of at least 3). Recorded as UNMEASURED at that time: (1) the
+    sweeper-first delete-race window of 4 ms was measured only on an idle box, so a loaded runner can lose it more
+    often than the rig did (the driver repeats the scenario up to five times and asserts nothing on a lost one); this
+    stays unmeasured on a loaded runner (the final run's contention test below used 8 spinners on one box and did not
+    measure the window); (2) the shard B budget, which the final rig run below measured once, standalone (resolved
+    there by moving the cases to shard A).
+    **2026-11-26, R1 FINAL RIG RUN at tip `187a56bc75`, the bytes of every governance fix round above; author-reported,
+    one box (the weecolin rig, Windows build 26100, MSVC 19.44), raw logs local only (evidence directory
+    `r1-rig-final`), not a CI run.** Build: clean on MSVC 19.44 (rc 0, no errors). Warnings, attributed to the files:
+    `spark_mechanism.hpp` C4100 (pre-existing); `test_spark_mechanism.cpp` C4996 for `getenv` at four sites (three
+    pre-existing and one new, from the `skip_or_fail_registry` helper); `main.cpp` C4996 and C4505 (not in this branch's
+    diff); none from `spark_registry.cpp` or `agent.cpp`.
+    Results. `[7877]` elevated: 39 of 39 pass, 1197 assertions, 40 s; 40 of 40 sequential repeats pass (each 39 cases
+    and 1197 assertions). The previous tip `a0982195db` had 1 failure in 40 repeats, at the HKCR 'deleted settles onto
+    the machine key' case; the root cause was never reproduced, so the test-side fix of this tip (waiting for the
+    committed name instead of the engine's last coverage report) is a HYPOTHESIS, and no failure in 40 runs on this tip
+    is consistent with it and does not prove it. `[spark][mechanism][windows]`: 183 cases, 3638 assertions, all pass,
+    133 s. Elevated with `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS=1`: 39 of 39. Under `runas /trustlevel:0x20000`
+    (Administrators deny-only): 37 pass and 2 skip (the HKCR pair); with the env var the same token gives 37 pass and 2
+    fail (the HKCR pair, with the stated reason), so the require guard is shown to bite. Under LocalSystem (a one-shot
+    scheduled task): 37 pass and 2 skip (the HKCR pair, reason 'HKCU is the .DEFAULT hive under LocalSystem'), and the
+    link case RAN and passed (1.77 s), so the changed link target has now run on Windows under that token.
+    ASan (the MSVC AddressSanitizer build), `[7877]`: 20 of 20 pass, 0 AddressSanitizer reports, all 39 cases, this tip.
+    Contention: 8 below-normal spinner processes, `[7877]` three times, 3 of 3 pass, no measurable slowdown (41 s each)
+    on an 8-core, 16-thread box; a weak stress, not a loaded CI runner. Red proofs on the box (a temporary edit,
+    reverted, rebuilt, and green again at 39 of 39, 1197 assertions): disabling the fire-converted verification retry
+    reddens 3 cases (5 assertions: two delete-race cases, where `commit_capture_retry >= 1` read 0, and the
+    fire-converted case in its accessible and deny-ACE variants); making `confirm_commit` ignore the interval reddens 1
+    case (the interval-0 case, 2 assertions). Hygiene: the box worktree was clean at `187a56bc75` and no `yuzu_test_`
+    key remained (one leaked by the session's own mid-run kill of an aborted earlier chain was deleted by hand).
+    Shard B, measured once and standalone: the Windows shard B filter, taken from the meson introspection, was run alone
+    (not through the meson test runner): 894 cases, 893 pass and 1 skip (the U7b log-file case, not a `[7877]` case),
+    89222 assertions, 159 s wall against its 240 s timeout (66%). `[7877]` is 39 cases and 40.5 s of that, so shard B
+    without it is about 118 s. `[7877]` therefore pushes shard B past the 50% (120 s) budget stated in
+    `tests/meson.build` and `docs/testing/unit-test-conventions.md`. This is a standalone figure; CI runs the shards
+    3-wide, so a CI wall time may differ and is not measured. Shard B budget, RESOLVED 2026-11-26 (Dave, governance Gate 7): the `[7877]` cases move to shard A (commit
+    `689215c1bd`, tag `7877` added to `agent_shard_a_tags` in `tests/meson.build`). Post-move rig run at that commit
+    (author-reported, one box: the weecolin rig, Windows build 26100, elevated, raw logs local only, not a CI run).
+    The partition checker passes: 3 agent shards, 7429 cases, an exact partition (A 1015, B 855, C 5559), all 39
+    `[7877]` cases in A and none in B or C. Each shard run alone: A 140 s (1015 cases; 58% of its 240 s timeout; over
+    the 50% half-budget of 120 s; `[7877]` is 40.5 s of A's 139.7 s case sum, so A was about 99 s before), B 122 s
+    (855 cases; 51% of 240 s, on the 120 s line; 118.5 s case sum, against 159 s with `[7877]`), C 353 s (5559
+    cases; 74% of its 480 s timeout; over its 240 s half-budget as the known deliberate #7135 / #7177 exception, and
+    longer than the roughly 222 s recorded in the `tests/meson.build` comments, which was not investigated). Run
+    3-wide with `meson test --suite agent-shard`, twice: B 118.5 s, A 140.0 s, C 351.0 s (total wall 352 s) and B
+    118.5 s, A 139.5 s, C 346.7 s (total wall 347 s), all passing, with no measurable slowdown from running 3-wide
+    on this 16-thread box. So shard A is now over the half-budget and shard B is on the line; both are under
+    `flake-retry.py`'s 80% mark (192 s). A dedicated shard for the `[7877]` cases is the follow-up (an issue is filed
+    when the item 31 PR opens). The 3-wide figures are one box, not a CI runner pool.
+    NOT run, or unmeasured at this tip (the meson-level concurrent 3-shard run was done later, at `689215c1bd`, above): the full agent suite on this tip; Windows builds
+    before 26100 (X1); a real non-administrator account; the CI runner's own token; a profile unload against the
+    mechanism. Two further records from the final delta reviews. (1) A CI runner that ran as LocalSystem would skip the
+    two HKCR cases even with `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS=1` (a premise mismatch, deliberately not routed
+    through the require guard); today only #7637 prevents that runner configuration, and the two HKCR cases, and
+    therefore the flake fix they carry, are not exercised under SYSTEM. (2) INFO: in the delete-race loop
+    `rearm_committed` can still pass on a stray late commit of an earlier change; the window is narrow.
+    **Governance review and the fixes after it (#7836).** A scoped `/governance` run (range `da67bf0371..5731eb0632`, ten
+    governance agents; happy-path, compliance-officer and enterprise-readiness were omitted by the caller, and the chaos
+    plan was written, not executed) was NOT a pass: it raised 43 findings (REG-01 to REG-43), four of them blocking-provisional
+    (REG-01, REG-02, REG-03 and the test-side REG-07) and one owner-accepted row (REG-04). REG-01, REG-02 and REG-04 are
+    ACCEPTED residuals (owner Dave, no independent adjudicator; deferred to #7877, see the residuals above; as of
+    2026-11-25 REG-04, item 31, is detected at the sampling bound by R1 when the opt-in check is enabled, and its
+    rename-away-and-back case remains, see the dated R1 note above); REG-03 is
+    adjudicated separately. Four commits follow `5731eb0632`: a test commit (`96882cae88`, whole-repo tree `6086bb292f87b1e7633c3fdbd25590180704c618`; REG-07: the
+    `ProbeGate` hook of the Registry cases now owns its state by value) and three documentation and comment commits (`9c04408b6a`, `1beb84467e`, `b330b7c60a`; no behaviour
+    change: `git diff -U0` over `spark_registry.cpp` and `spark_mechanism.hpp` shows comment lines only). **Rig run of the final
+    bytes** (author-reported, weecolin Windows rig, not a CI run; md5 `499383dc23c13432a92e2137bc6506a8` for
+    `test_spark_mechanism.cpp`, `8b9507c896a2dbc9b5b48548a8b6a106` for `spark_registry.cpp`, `d5edb42d65297f641c0912fab06c2c72`
+    for `spark_mechanism.hpp`; the figures of the Runs paragraph above are for the earlier bytes): `[mechanism]` 198 cases
+    (5851 assertions), `[5719]` 73 (2271) and `[4415prA]` 105 (3544) green; `[known-gap-5719]` matches no case; the
+    `Registry spark (real mechanism): *` pattern 30 cases (749 assertions) green; each of the six Registry cases of this change
+    20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16); MSVC AddressSanitizer build of the
+    same bytes (same flags as above): the Registry pattern 3 times and `[5719]` green, no AddressSanitizer report. The
+    `ProbeGate` change is verified by code reading plus that AddressSanitizer run, not by a mutation (restoring a by-reference
+    capture does not give a red test, because the destructor's bounded wait keeps the gate alive in every normal run). Not
+    re-run for the final bytes: the File pattern, the seven mutations, the Linux build and suites. Commit `1beb84467e`
+    then changed seven lines of comment in `spark_registry.cpp` (the Faulted-window residual; md5
+    `08542dfb794b1b0072a3d157e8a11de6` at `1beb84467e`, recomputed with `git show 1beb84467e:agents/core/src/spark_registry.cpp | md5sum`)
+    and no code line, so it was not re-run; the rig-run md5 `8b9507c8...` above is the `9c04408b6a` blob.
+    `b330b7c60a` changed three more comment lines in `spark_registry.cpp` (md5 `c9a84156f7b9c2c517b37bed9f067f55` at
+    `b330b7c60a`, recomputed with `git show b330b7c60a:agents/core/src/spark_registry.cpp | md5sum`): every change to
+    `spark_registry.cpp` after `5731eb0632` is comment-only and was not re-run, and the rig-run bytes remain those of
+    `9c04408b6a`. The commit after `b330b7c60a` changes documentation and comments only.
+    **Registry verification default-off (REG-15-I2), rig bytes and runs.** Rig bytes (author-reported, weecolin Windows rig, not a
+    CI run, logs not committed): the commits `f4df321a9e` (production; whole-repo tree `2c55212c7e10506ebb81f30150d1c808e02ba4ac`) and
+    `1bdae636ab` (tests; tree `ca52b7b64fcd326dfd2111d3e22c5469f9515780`); md5 `5c6f1729417bc54093519b29c2f4a277` for
+    `test_spark_mechanism.cpp`, `a3e352b2830c5ab3912dcf13eafd51e4` for `spark_registry.cpp`, `f9d4e44e897d1b749a13c2528f764141`
+    for `spark_mechanism.hpp`, `ad55e31477b10f1a576c0ed1f134b862` for `agent.cpp`, `37136dc381f338541931c867f601fdd2` for `main.cpp`
+    and `c9c95d473e9e5fdeb8db143195721176` for `agent.hpp`. Normal build: `[mechanism]` 201 cases (5910 assertions), `[5719]` 76 (2332) and `[4415prA]`
+    105 (3544) green (before 198, 73, 105); `[known-gap-5719]` matches no case; the `Registry spark (real mechanism): *` pattern 32
+    cases (795 assertions) and the `File spark (real mechanism): *` pattern 54 cases (1687) green once; each of the eight Registry
+    cases 20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer build of the same bytes
+    (same flags as above): the Registry pattern 3 times (32 cases each), `[5719]` 76, `[mechanism]` 201 and the File pattern (54) green,
+    no AddressSanitizer report in any run. Linux debug: `[mechanism]` 63 cases (3541 assertions), `[5719]` 44 (1276) and `[4415prA]`
+    105 (3544) green; the full agent suite on Linux showed 1 to 3 failures that differed between two runs under load
+    (the `[4415prA]` CH-7 case, a content-distribution fixture lookup) and pass when run alone (`[4415prA]` 105 cases, the content
+    distribution cases 15), so they are load-dependent and not caused by this change, which touches neither. **Mutations** (each
+    built from the restored source, 3 runs per case, restored md5 equal to the committed one): putting the compiled default back to
+    5 s in the constructor turned the default-off case red 3 of 3 (the other cases stayed green, as they pass their own
+    interval); removing the `count() > 0` guard at the sweeper's stage step turned the default-off case red 3 of 3 (it was not
+    asserted that the wake guard in `next_wake_locked` alone prevents a spin: that guard was not mutated); not counting
+    `verify_launched` turned the default-off case (its positive control) and the opt-in case red; ignoring the constructor's seed
+    turned the opt-in case red 3 of 3; removing the clamp's floor turned the Linux clamp case red. The default-off case holds for 6.5 s on
+    purpose: with a 1 s window the 5 s default mutation could not go red. Not observed or asserted by any of this: Security-log behaviour
+    (event 4656 counts, eviction on a key with an auditing SACL); the tests count open attempts through the probe hook only. Not run: a Windows
+    service restart with the value set (persistence on a service is NOT verified), any TSan run, any macOS build.
+    **Registry verification, final batch (boot log, `path_verify_ms`, default-chain tripwire, stall fence), rig bytes and runs.** Rig bytes (author-reported, weecolin Windows rig, not a CI run, logs not committed): the commits `0f98b85990` (production and header; whole-repo tree `c5f1fc3b42864715975f4c0f9c039448b9376c61`), `81b458717e` (tests; tree `2a77fd740a0f1af11d5d13a9261c15f29bc4dff6`) and `c2e1751015` (test fix; tree `606f3fbb3f8a079b7309394ddf8ff277baadf504`); md5 `0a07e58cae3693a033d5e0fa0c918a3d` for `test_spark_mechanism.cpp`, `6d46ad00f87c955406619bfeb3458f5a` for `spark_registry.cpp`, `cf2a85f1cc0f998de47740aed90c8f0f` for `spark_mechanism.hpp`, `6970b75feaf01df01a8dc3f3a61274f7` for `agent.cpp`, `37136dc381f338541931c867f601fdd2` for `main.cpp` and `c9c95d473e9e5fdeb8db143195721176` for `agent.hpp`, identical in the normal and the AddressSanitizer trees. The first run of the default-off case with a sweeper-pass fence that waited for two passes after one nudge FAILED on the rig (with the verification off the sweeper has no deadline to wake for, so one nudge is one pass); `c2e1751015` nudges twice instead. Normal build: `[mechanism]` 202 cases (5919 assertions), `[5719]` 77 (2339) and `[4415prA]` 105 (3544) green (before 201, 76, 105); `[known-gap-5719]` matches no case; the `Registry spark (real mechanism): *` pattern 32 cases (800 assertions) and the `File spark (real mechanism): *` pattern 54 cases (1689) green once; each of the eight Registry cases 20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer build of the same bytes (same flags as above): the Registry pattern 3 times (32 cases each), `[5719]` 77, `[mechanism]` 202 and the File pattern (54) green, no AddressSanitizer report in any run. Linux debug: `[mechanism]` 64 cases (3543 assertions), `[5719]` 45 (1278) and `[4415prA]` 105 (3544) green. **Mutations** (each built from the restored source, 3 runs per case, restored md5 equal to the committed one): putting the compiled default back to 5 s in the constructor turned the default-off case red 3 of 3 (the other cases stayed green); removing the `count() > 0` guard at the sweeper's stage step turned it red 3 of 3; changing the `Config` field default to 5 turned the new cross-platform `Config` case red (Linux build); changing `main.cpp`'s `->default_val(0)` to 5 turned the lexical tripwire red. Not observed or asserted: Security-log behaviour; not run: a Windows service restart with the value set, any TSan run, any macOS build. The Registry cases add about 15 s of serial time to agent shard B on Windows (unmeasured in CI).
 - **Follow-ups (filed after #5497 merged: FU-1 is #5504; FU-2 to FU-5 are #5505; FU-6 and FU-7 are #5506; FU-8 and FU-9 are #5507).** (1) FU-1: measure the held-hold
   push rate and the endpoint journal eviction during a held period (a flip
   precondition, see AC-1). (2) FU-2: hang a full class quota of compensations, then
@@ -2545,7 +3628,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   exists to catch. (2) `revalidate_subscriptions()`'s own tick has no liveness/repair
   telemetry - no counter/log distinguishes "ticked, found nothing" from "ticked, repaired
   N" from "didn't tick" (the nearest signal, `ConvergenceScheduler`'s shared
-  `sweep_exceptions_`, is shared across five call sites and can't attribute a throw to
+  `sweep_exceptions_`, is shared across six call sites (the priority sweep counts each throwing key separately, #5718) and can't attribute a throw to
   this sweep specifically). (3) an errored rule has no age/duration gauge, breaking house
   convention (`GuardianJournalAgeStats`'s AGE-gauge pattern, flip item 6/#2364, is the
   established shape for "a single stuck instance is the fleet signal" and has no
@@ -2555,7 +3638,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   rule. A further gap, pre-flip and tracked in #5674 (sre-1): a census upsert failure was
   only a warn-level log line with no counter. Closed by #5674 PR1: it is now logged at error
   and counted on `yuzu_server_guardian_census_proj_failures_total`; no alert rule ships for the
-  counter yet (tracked in #5718).
+  counter yet (tracked in #8951).
 - **Dormant-claim verifiability (compliance-officer Gate 6), PRE-PR-5 GATING, cross-PR scope** -
   every "dormant while `prefer_spark_=false`" disposition in this row (and elsewhere in
   this doc) rests on a code-reading assertion, not an auditor-checkable per-deployment
@@ -2569,13 +3652,18 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `legacy` is the correct reading until `prefer_spark` is enabled. Not specific to #2818 (it was a general
   PR-5-readiness gap), so not filed as its own #2818-scoped issue; recorded here since several of
   this PR's own non-blocking dispositions depend on it.
-- **Baseline-persist signal emitted but unread (#4045, F14 precondition).** Same shape as the
-  `yuzu.guardian_backend` gap above: `yuzu.guardian_baseline_persist_failures` is emitted on
-  the heartbeat (Spark path only, cumulative, mixing retryable failures with permanent
-  losses) but no server code reads it, and the refusal counter has no tag at all. Until a
-  fleet signal ships (table row, gauge, alert, pin test; a current "unpersisted captures"
-  gauge kept apart from a "captures lost" counter) the agent error log is the only signal.
-  Tracked in #5605.
+- **Baseline-persist signal emitted but unread (#4045, F14 precondition): CLOSED by #5605.**
+  This was the same shape as the `yuzu.guardian_backend` gap above:
+  `yuzu.guardian_baseline_persist_failures` was emitted on the heartbeat (Spark path only,
+  cumulative, mixing retryable failures with permanent losses) but no server code read it.
+  The server now rolls up that tag and two new ones (`yuzu.guardian_baseline_unpersisted`, the
+  current backlog, and `yuzu.guardian_baseline_rebaselined_at_boot`) into fleet gauges, with one
+  warning alert, a pin test and promtool cases; the runbook is "Fleet monitoring of baseline
+  persistence" in `docs/user-manual/guaranteed-state.md`, and the disposition is in section 3a
+  (the F14 precondition on a fleet-visible persist-failure signal). Residuals that stay open:
+  the refusal counter has no tag (diagnostic-only), a legacy-path persist failure is still not
+  counted, and the alert's threshold and window are untuned (the revisit trigger is in section
+  3a).
 - **Real-File-mechanism run for #4045 (Q4): DONE 2026-10-08, PASSED (in-process harness).**
   The operator required one manual `prefer_spark` run on the Windows test box of a
   baseline-on-arm `file-hash-equals` rule through the real File mechanism before the change
@@ -2607,16 +3695,18 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `kBaselineStopLatestStart` is now 18 s (grace less the Stop pass's 1 s wall and one 1 s
   busy budget; it has no slack, and the retry-sleep overshoot lands on top), and
   `kBaselineStopTroubleThreshold` is 750 ms (the stop budget less a 250 ms measurement slack).
-  The Stop pass is skipped only when it would start at or after 18 s AND this stop has shown
-  a slow store: an earlier stage (the two journal flushes, the loss-ledger write; not the
-  worker join, which is a thread join) that took at least the threshold, or a persist
-  pass whose failed write took at least the threshold and ended at or after the stop mark.
+  The Stop pass is skipped only when it would start at or after 18 s from the start of the first
+  stop call AND this shutdown has shown
+  a slow store: an earlier stage of any stop call so far (the two journal flushes, the loss-ledger write; not the
+  worker join, which is a thread join) that took at least the threshold, or the
+  latest persist pass that recorded a result, if its failed write took at least the threshold and ended
+  at or after the first call's stop mark.
   A slow failed worker write alone does not skip an early Stop pass (it used to: that
   discarded the capture of a store that had healed after the worker's write was cut; the
   regression test is `#5604 A1`, which fails against the code without the lateness gate).
   A `static_assert` requires seven stop budgets to fit in half the grace (a margin rule, not
   a derived bound; it does not count callers queued on `KvStore::mu_` behind the lowering).
-  **Target (AC1)**: at most seven stop budgets (7 s): six enumerated waits plus one budget
+  **Target (AC1)**, per stop call: at most seven stop budgets (7 s): six enumerated waits plus one budget
   of allowance for sleep overshoot and a queued caller. The six are journal flush 1, the
   loss-ledger write, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two writes, a slow success followed by a failing one,
@@ -2650,12 +3740,14 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   predates #5604 and is not fixed here (a pre-existing residual of the store's single
   mutex); tracked as #5642.
   **Trace decision (AC2)**: a watchdog-cut flush stays untraceable at stop time (decided by
-  the implementer, not accepted by a stakeholder; `hard_exit` forbids a log line, and a
-  KV marker would fail on the same store); the
+  the implementer; `hard_exit` forbids a log line, and a KV marker would fail on the same
+  store. AC2 itself was an implementer decision, not a stakeholder one; it is now covered by
+  the section 5 risk acceptance below); the
   evidence is exit code 4 plus the next boot's recapture lines. A recapture logs exactly
   like a first arm, so an operator should treat `file-hash-equals` rules without an authored
   `expected_hash` as possibly re-baselined after an exit-4 event. A begin-of-stop file
-  sentinel is #5605's design.
+  sentinel was #5605's candidate design and is NOT built: #5605 shipped the fleet
+  signal instead and the section 5 risk acceptance below covers the sentinel's absence.
   Measured under real SQLITE_BUSY (a second connection holding `BEGIN IMMEDIATE` through
   the whole stop), production values (5 s lowered to 1 s), Linux debug build, `stop()` entry
   to exit, with the busy handler of this change (count continuity, reset on entry to every
@@ -2681,10 +3773,10 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   still locked (rows C and E). Linux only; the emulated rows are not the real sent-marker
   write. Raw: the harness output for the code before the gate and for the final handler,
   to be attached to the #5604 decision comment.
-  **Trade-off (journal-record loss is an F14 precondition, not yet accepted)**: an external
+  **Trade-off (journal-record loss is an F14 precondition, accepted below)**: an external
   process that holds the kv store locked for 1 to 5 s at the shutdown instant now fails the
   stop-time writes that a 5 s budget would have survived.
-  The cost is one recapture of the affected baselines at the next boot (a file that drifted
+  The cost is one recapture at the next boot of each affected baseline that no stop call saves (a file that drifted
   between a lost capture and that boot is accepted as the baseline), a stale (never
   corrupt) loss ledger, and, with `prefer_spark_` true, **lifecycle-journal audit records
   still pending after the last stop-time flush**: they are held only in memory and are
@@ -2692,11 +3784,57 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   journal one naming the pending count and the flush stage. Every user of the shared store
   runs at the 1 s budget once `stop()` has lowered it, not only plugins' `shutdown()`
   writes: plugin actions, the sync scheduler and the license scan too.
-  **F14 precondition (journal loss)**: the pending-journal ERROR line is agent-local only
-  (the heartbeat has already stopped; no metric, no server row; absent if the watchdog cuts
-  the stop; count and stage only, no rule ids). Before the Spark flip either extend the
-  #5605 fleet signal to journal records lost at stop, or record explicit risk acceptance by
-  the F14 sign-off owner. Owner: to be assigned by the F14 sign-off.
+  **F14 precondition (journal loss): RISK ACCEPTED by Dave Rae, F14 sign-off owner (owner
+  ruling 2026-10-23, Ruling 28 of the #5605 kickoff; sign-off ownership confirmed 2026-11-15),
+  recorded in the acceptance comment on #5605 dated 2026-11-16 (https://github.com/DevNullLtd/Yuzu/issues/5605#issuecomment-6925253547). Scope: F14 only; this is not
+  a SOC 2 exception. The owner is also the author of the change, so no independent approval
+  is implied by this record.** The pending-journal ERROR line is agent-local only (the heartbeat has already
+  stopped; no metric, no server row; absent if the watchdog cuts the stop; count and stage
+  only, no rule ids). The fleet signal shipped by #5605 was NOT extended to journal records
+  lost at stop. ACCEPTED for F14: (1) the begin-of-stop sentinel (the trace decision above:
+  a watchdog-cut stop, exit code 4, stays untraceable at stop time) and (2) the loss of
+  lifecycle-journal records still pending at stop. Compensating control, PARTIAL: the
+  boot-scan tag `yuzu.guardian_baseline_rebaselined_at_boot` (gauge
+  `yuzu_fleet_guardian_baseline_rebaselined_at_boot`) counts only a boot re-arm, of an enabled
+  `file-hash-equals` rule with no authored hash, whose seed read found NO persisted record (an
+  Absent read). It does NOT see:
+
+  - (a) a fingerprint mismatch (a retarget), which also re-baselines. A Malformed record and a
+    boot read error are no longer in this list: each is counted, once per rule per boot and
+    disjointly from the Absent count and from each other, a Malformed record by the tag
+    `yuzu.guardian_baseline_malformed_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error on a rule's
+    baseline record, for a rule whose row the same walk had read, by the tag
+    `yuzu.guardian_baseline_unreadable_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_unreadable_at_boot`, #5718). Both are boot walk only,
+    per-boot counts that are not retained, and monitor-only. The unreadable tag does NOT count a
+    store-wide fault (the walk lists the cached rules through a call that returns an empty list
+    on an error, so it sees no rules and runs no lookup; follow-up, to be filed) or a read
+    error on a later push re-arm. The read-error case is exercised
+    by dropping the `kv_store` table through a second connection inside the re-arm fault hook
+    (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
+    The persist-side "write anyway" on a read error of the pre-write re-check is still
+    unsignalled; its decision is recorded in `docs/user-manual/guaranteed-state.md`
+    ("The write-side re-check read error is not signalled");
+  - (b) a retarget whose new capture was never written before a crash (the old record still
+    reads Ok);
+  - (c) a capture that was never staged while an older record under that rule id exists (for
+    an earlier target, or malformed; with no record at all the next boot reads it as Absent and
+    the boot-scan counts it);
+  - (d) a malformed record that is overwritten at boot N, which reads Ok at boot N+1;
+  - (e) a rule that was disabled at boot and enabled later, which is not counted at that boot
+    (a later boot with an absent record would count it).
+
+  The tag also says nothing about journal records. It cannot prove that a capture was lost or
+  that the previous stop was an exit-4 (a never-captured target, a failed arm and a lost
+  capture all read the same). On Linux and macOS no file mechanism arms, so such a rule reads
+  Absent at every boot and the tag is non-zero on every boot there, so it is not a
+  baseline-loss signal there and meaningful readings come from Windows agents only. The only
+  stop-time trace is the agent-local ERROR lines added by PR #5645 (the #5604 stop busy
+  budget), which a watchdog-cut stop does not write. **Revisit trigger: before the first
+  production fleet or the first post-flip exit-4.** (The earlier wording, "Owner: to be
+  assigned by the F14 sign-off", is superseded; the Sign-off row in section 1 is NOT edited
+  here, it remains with its owner.)
   **Exposure split**: the baseline and lifecycle-journal benefits are Spark-gated and dormant
   while `prefer_spark_` is false. The KvStore handler, the 1 s stop budget, the stop-time
   loss-ledger write and the sync scheduler's, license scan's and plugin `shutdown()` writes at
@@ -2717,10 +3855,17 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   unbounded by this change. A stop
   queued behind an `apply_rules` is not cut by the lowering for a Forced drain (up to two
   failures of 1 s: its 2 s wall ends it) or a hung `watch()` (pre-existing). The stage
-  evidence is still sampled. The Stop pass runs once per engine: a second `stop()` call
-  (`run()`'s exit teardown, the destructor) returns before it, so a store that heals between
-  the two calls does not get back a capture the first call skipped or failed (pre-existing
-  from #4045; pinned by a test, not changed here; tracked as #5641).
+  evidence is still sampled. Every `stop()` call runs the staging sweep and a Stop pass
+  (changed by #5641; before it only the first call did). A later call is another chance, not a
+  guarantee, for what an earlier one failed to write, did not reach before its wall ran out, or
+  could not stage. A pass skipped as late is skipped again by every later call. Lateness is
+  judged only when a pass starts: a later pass that would start 18 s or more after the first
+  call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that starts
+  earlier runs to its own budget (the same between-tuple budget and SQLite busy budget as the
+  first). The sweep, lock waits, logging, slow successful writes and a stalled disk are not
+  bounded, and the destructor's call arms no shutdown deadline of its own (under a Windows
+  service, the 20 s wait for `service_main`, `kServiceMainDrainGrace`, counted from the SCM
+  dispatcher's return, can still hard-exit the process).
   Supervisor stop timeouts are implicit and may be shorter than the 20 s grace (Docker
   agent services stop at 10 s, so exit code 4 never appears there; tracked as #5643). A remaining-deadline
   wall threaded through every stage was considered and not done.
@@ -2736,15 +3881,16 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
 - Milestone: pre-PR-5 hardening package (#4051/#4052/#4053) + two remaining pre-PR-5 GATING items
   from the PR-2d follow-ups (the three sre observability gaps; the
   yuzu.guardian_backend server-side-reader gap, now visible via #2240), plus two items from #4045 (the fleet-visible
-  baseline-persist signal (F14 precondition, section 3a) and the missing
-  remaining-deadline wall in `stop()`); the third PR-2d follow-up, guard.errored census
+  baseline-persist signal (F14 precondition, section 3a; shipped by #5605, so no longer
+  pending) and the missing remaining-deadline wall in `stop()`); the third PR-2d follow-up, guard.errored census
   recognition (C-1), is resolved by #5667 with residuals (a)-(d) carried in the C-1 bullet
   of section 5 (#5674/#5675/#5676; the two still-open PR-2d follow-ups have no issue numbers of their
   own, tracked here; residuals (a)-(d) also gate); those two #4045 items
-  are tracked in #5605 (fleet signal) and #5604 (the `stop()` deadline; the decision closes
-  with the stop busy budget, while the slow-I/O residual stays F14-gating, section 5, and
-  the lifecycle-journal records lost at stop are a further F14 precondition there: a fleet
-  signal or explicit risk acceptance by the F14 sign-off owner). The pre-merge
+  are tracked in #5605 (fleet signal: SHIPPED; section 3a) and #5604 (the `stop()`
+  deadline; the decision closes with the stop busy budget, while the slow-I/O residual stays
+  F14-gating, section 5, and the lifecycle-journal records lost at stop were a further F14
+  precondition there, now recorded as an accepted risk, owner Dave, with its revisit trigger
+  in section 5). The pre-merge
   real-File-mechanism run is DONE (2026-10-08, passed; section 3a).
 - Revisit trigger: before PR-5's sign-off, everything above re-checked; #4051 specifically
   re-checked before any production fleet (dedup races become far more frequent under
@@ -2961,19 +4107,21 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   conditions in the Guardian guide's section 'When a verdict is flagged or does not move'
   holds), and the hold cannot touch it (server side). The agent now also
   stamps a `(boot_epoch, emit_seq)` pair at the point queue order is decided (legacy executor
-  admission; the Spark outbox stamp). A server that compares the pair orders a retained
-  verdict against a newer one by it, and that order depends on neither the wall clock nor
-  arrival order; a server that does not compare it ignores the pair and keeps ordering by its
-  census ordering key (the merge gate below says which stage the server is at). Entries that
+  admission; the Spark outbox stamp). The server orders a retained verdict against a newer
+  one by it between two events that both carry a pair, and that order depends on neither the
+  wall clock nor arrival order outside the flagged recoveries (the merge gate below says which
+  stage the server is at; a server on an earlier stage ignores the pair and keeps ordering by
+  its census ordering key). Entries that
   carry no pair (journal-paged replays, DEX observations, and an agent whose boot epoch could
   not be claimed) are sent with the pair unset (0/0): two such events order by the census
-  ordering key, and against a paired verdict the server change will hold them (item 1). Note on
+  ordering key, and against a paired verdict the server holds them (item 1). Note on
   #5690's acceptance options (factual, not a ruling): a tie policy closes UP-13 but not UP-14
   (the server now flags a tied or mis-ordered pair rather than keeping it silently); a policy
   that ordered by receipt sequence alone would close UP-14 but worsen UP-13; only terminal
-  precedence closes both. The server change below is none of these three: once PR B ships it
-  will order by the pair, fall back to the census ordering key between two unpaired events,
-  and use arrival order only in the flagged recoveries it will define. The test
+  precedence closes both. The server change below is none of these three: from PR B it
+  orders by the pair, falls back to the census ordering key between two unpaired events, and
+  uses arrival order only in the flagged recoveries (a re-base of a stale pair clock, and the
+  transition of an unpaired event over a paired verdict once the hold has expired). The test
   `#3972 chaos: a third sender holding the stream write mutex ...`
   (hidden `[.chaos]`) characterises UP-13 and deliberately asserts no order.
 - UP-14: the five conditions the SERVER change must meet. Actual order of delivery: the census
@@ -2982,9 +4130,13 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   ignored the pair between #7303 and PR A. PR A stores the pair, counts unpaired and rejected
   pairs and exposes the counts, but does not compare the pair: between PR A and PR B the
   verdict decision is the census ordering key alone. PR B adds the comparison, the hold and
-  the recovery. Tracking unit: #5690. The one checkbox per item goes in the server pull
-  requests' descriptions: item 5 on PR A, items 1 to 4 on PR B. Until PR B merges, items 1
-  to 4 are not met and the UP-14 residual stands as described above. The conditions:
+  the recovery: from PR B the verdict of a census row is decided by the pair rules in the
+  Guardian guide's section 'Boot epoch and event ordering' (operator reading: 'Running the
+  pair regime'). Tracking unit: #5690. The one checkbox per item goes in the server pull
+  requests' descriptions: item 5 on PR A, items 1 to 4 on PR B. PR B is the change that meets
+  items 1 to 4: until it merges they are not met and the UP-14 residual stands as described
+  above, and whether each is met is decided by the evidence in its description, not by this
+  paragraph. The conditions:
   1. The comparator orders per (agent_id, rule_id) and compares the pair when both sides
      carry one. An unpaired event against a paired verdict is held (refused, flagged, counted)
      while the agent's pair clock is fresh, and applied by arrival, flagged, once the clock is
@@ -3007,25 +4159,31 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
      shows a duplicate replay does not reapply an obsolete census transition.
   4. The rule for gap repairs (they draw a fresh pair at admission today) and for accepted
      unordered (0/0) events is stated with correctness outcomes and tests: a failed-claim 0/0
-     event against an existing ordered verdict; rollback to a non-stamping binary; the
-     transition from unordered back to ordered; whether an accepted 0/0 clears or retains the
-     stored ordering metadata, and how that metadata stays associated with the verdict it
+     event against an existing ordered verdict, and one from an agent whose instance lock was
+     lost; the transition from unordered back to ordered; whether an accepted 0/0 clears or
+     retains the stored ordering metadata, and how that metadata stays associated with the verdict it
      actually describes; and the timeline of a previously undelivered older replay (an error at
      timestamp 100 replayed as 0/0 after a backward clock step, after a newer live compliant
      verdict at timestamp 90), in both arrival orders and with subsequent live events; and two
      live senders sharing one agent_id, a lock holder stamping a pair while a process that
-     was refused the data-directory lock (`instance_lock_not_held`) or an older build sends
-     0/0: the mixture must not make the comparator non-transitive (a verdict ranked above one
-     that is in turn ranked above it; met as: no apply reversal within a regime, and every
-     transition between regimes is one-way, flagged and time-fenced), the outcome is stated,
+     was refused the data-directory lock (`instance_lock_not_held`) or whose epoch claim failed
+     sends 0/0: the mixture must not make the comparator non-transitive (a verdict ranked above one
+     that is in turn ranked above it; met as: no apply reversal within a regime, and the two
+     transitions between regimes, which run in opposite directions, are each flagged: pair to key
+     is fenced by the hold (a fresh pair clock) and applies by arrival once the clock is stale,
+     while key to pair is not fenced by the clock or by arrival), the outcome is stated,
      and a test covers it. Two
      stamping senders on separate data directories under one fixed agent id (independent
      epochs) still order totally, but their events rank against each other by epochs that
      are unrelated across instances, and the count below cannot see them because both send a
      pair: for that case too the outcome is stated and a test covers it. The server also
      counts accepted events that carry no pair, per agent, and exposes the count (a metric or
-     an API field), so an agent that runs unordered is visible fleet-wide; the agent's own
-     signal is one error-level log line.
+     an API field), so an agent that runs unordered is visible fleet-wide (an agent whose first
+     deliveries all fail the per-agent order step has no order row, so it is not counted
+     until its next successful first delivery; the compensating signals are
+     `yuzu_server_guardian_census_proj_failures_total` and
+     `yuzu_server_guardian_census_pending_events`); the agent's own signal is one error-level
+     log line.
      For every case above, tests show that stale state is not silently presented as the current
      verdict. When the available ordering information cannot establish freshness, the server
      exposes that uncertainty or obtains fresh state; census-ordering-key fallback, metadata retention,
@@ -3176,7 +4334,7 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
 
 **#4685** (Guardian: Unsupported rules not re-reconciled after a File/Registry episode, #4658)
 - Detection signal: none dedicated. The fleet query and the agent log below are hints, not proof,
-  and no alert ships (last bullet).
+  and no alert ships on this condition (last bullet).
   - Fleet (aggregate: the gauges are server-side sums and cannot name a host). The query below
     returns a series while `yuzu_fleet_spark_unsupported` for the mechanism is above zero and
     that mechanism's `yuzu_fleet_spark_mechanisms` series equals `yuzu_fleet_spark_reporting`
@@ -3208,15 +4366,30 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     `spark_registry: sweeper failing persistently` and
     `spark_registry: sweeper pass recovered after N failure(s)`), shows a rule was classified
     during the episode; it does not show the rule is still unsupported afterwards. Two limits:
-    an empty search proves nothing because the agent log is not flushed per line (#4608), and
+    an empty search proves nothing because the agent does not flush its log file after every line
+    (#4608; made precise 2026-11-29, #2084: it sets `flush_on(warn)`, so a line at warn or above
+    is flushed once the log writer thread has written it, while an info line is not flushed to a
+    log file on its own, and the asynchronous hand-off discards the oldest queued line when its
+    queue is full, `agents/core/src/log_handoff.cpp`), and
     the Guardian line and the `recovered` lines are logged at info level, so `--log-level warn`
     hides them (the `failing persistently` lines are error level).
-  - Alerts. None ships: `docs/prometheus/yuzu-alerts.yml` deliberately has no
-    `YuzuSparkUnsupported` rule and none on `yuzu_fleet_spark_mechanisms`. The per-mechanism
-    alert is tracked in #2084 and must ship before the flip. An alert on the query above also
-    wants the `for:` hold `docs/user-manual/metrics.md` gives for the mechanism series (at least
-    two heartbeats, 60 s at the default 30 s heartbeat; a paging alert at least 10 minutes,
-    tuned on fleet data).
+  - Alerts. None ships on the query above: `docs/prometheus/yuzu-alerts.yml` deliberately has no
+    `YuzuSparkUnsupported` rule. The per-mechanism alert that #2084 tracked as a flip
+    precondition has shipped for Windows File and Registry (`YuzuSparkFileMechanismInert` and
+    `YuzuSparkRegistryMechanismInert`, severity warning). Those two read the mechanism
+    shortfall, not this stuck `unsupported` state. Owner ruling (Dave, 2026-11-28, conditional
+    on a live firing, run the same day: it succeeded for the File alert, and the Registry alert
+    reached pending only; what it covered is in `docs/user-manual/guaranteed-state.md`): their
+    warning severity, and leaving out #2084's
+    "while `yuzu_fleet_spark_unsupported` is above zero" condition, are accepted as satisfying
+    that precondition. The ruling covers that alert precondition only. The alerts are not tuned
+    on fleet data and cover neither Service nor another operating system. Owner ruling (Dave,
+    2026-11-29): the liveness remainder of #2084, a dead or wedged Spark worker that is not
+    reported (#8985), still blocks the flip; it must be resolved or
+    explicitly accepted before the flip.
+    An alert on the query above also wants the `for:` hold `docs/user-manual/metrics.md` gives
+    for the mechanism series (at least two heartbeats, 60 s at the default 30 s heartbeat; a
+    paging alert at least 10 minutes, tuned on fleet data).
 - Operator action: none today (see the compensating control). Once Spark is live the gap does
   not announce itself: an Unsupported placement returns `ReconcileOutcome::Inert`, which by
   design does not hold `policy_generation` (`guardian_engine.cpp`, `apply_rules()`), so the
@@ -3270,13 +4443,15 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
   accurate description). `boot_inert` stays agent-local only - it is never serialised onto the
   wire or into the heartbeat, so the fleet-level query and the promtool fixtures in this entry's
   Detection signal bullet remain accurate as a description of the REMAINING (boot-inert-only)
-  case, and the per-mechanism alert this entry's Detection signal bullet says is missing (tracked
-  in #2084) is still missing - this fix adds no new telemetry. Registry parity for every test.
+  case, and the per-mechanism alert this entry's Detection signal bullet once recorded as
+  missing has since shipped for Windows File and Registry (#2084, see that bullet) - the #4685 fix itself adds
+  no new telemetry. Registry parity for every test.
 - Owner: fixed ahead of PR-5 by the author of the #4685 fix series, not deferred to the PR-5 (F14
   flip) author as this entry originally assumed.
 - Milestone: #4685 itself - fixed and merged via PR #5021.
 - Revisit trigger: fired, and resolved. Criterion-10 sign-off and the F14 flip are no longer
-  blocked by this entry, now that PR #5021 has merged. What changed: the pre-fix "capability set
+  blocked by this entry, now that PR #5021 has merged (note added 2026-11-29, #2084: the separate
+  #2084 liveness blocker recorded above, under this entry's "Alerts" item, still applies). What changed: the pre-fix "capability set
   keys off the UNION `inert`" defect (Detection signal/Operator action/Compensating control above)
   is fixed by the additive `boot_inert` split described in the paragraph above - a runtime-degraded
   episode no longer strands a rule `Unsupported` with nothing to re-reconcile it on recovery. The
@@ -3290,13 +4465,21 @@ Registry while holding `mu_`; found by #4658's governance run)
 - Detection signal: none dedicated, before or after the fix. Before: a stalled sink on the
   Registry sweeper showed only as `arm()`/`disarm()` latency on the registry type (the
   `SparkEngine` per-type lock queued behind the mechanism's `mu_`), with `stats()` still live, so
-  `yuzu.spark_mechs` and every counter read healthy. After: the stall is confined to the sweeper's
-  own loop; a re-arm or establishment report it owes waits for the sink, `stop()`'s join waits for
-  it, and nothing else does. No alert ships and the fleet series cannot see a sink stall on either
-  mechanism; the agent log itself is what is stalled.
+  `yuzu.spark_mechs` and every counter read healthy. After (corrected 2026-11-29, #2084; this
+  sentence said the sweeper's own loop and `stop()`'s join waited for the sink): since #4666
+  PR-2 the agent logs through an asynchronous hand-off (`agents/core/src/log_handoff.cpp`,
+  `overrun_oldest`), so a blocked sink does not by itself hold up the File worker's or Registry
+  sweeper's loop, or `stop()`'s join of that thread. It holds up the log writer thread: lines
+  arrive late and, once the queue is full, the oldest are discarded. No alert ships and the fleet
+  series cannot see a sink stall on either mechanism; the agent log itself is what is stalled.
+  Read from the code, not measured on these two mechanisms. The same correction applies to the
+  "shared worker-loop stall" wording in the Revisit trigger bullet below.
 - Operator action: none specific to Yuzu. Find and clear the sink stall (a reader-less stderr
-  pipe under journald/Docker, a full or hung log volume, a stuck rotation); a restart is bounded
-  by the 20 s `ShutdownDeadlineGuard` ending in `hard_exit(4)` if the sink is still blocked.
+  pipe under journald/Docker, a full or hung log volume, a stuck rotation). Corrected
+  2026-11-29 (#2084; this bullet said a restart was bounded by the 20 s `ShutdownDeadlineGuard`
+  ending in `hard_exit(4)`): if a sink is still blocked at shutdown, the log teardown gives up
+  after 2 s (`kLogTeardownGrace`) and the process exits with code 5 (`kLogTeardownExitCode`,
+  `agents/core/src/log_handoff.hpp`). The 20 s guard is not what bounds this path.
 - Compensating control: `prefer_spark_` is false in production, so no rule is armed through
   Spark and the Registry sweeper serves no watches; its failure branch needs a pass to throw
   (allocation failure) with something due, which an observe-only engine with no watches never
@@ -3335,6 +4518,67 @@ Registry while holding `mu_`; found by #4658's governance run)
 defect in currently-shipping legacy `IGuard` code, unrelated to whether the flip happens.
 Needs its own fix + timeline, tracked separately. Only #2797's spark-branch half (fixed by PR
 #3821) was ever flip-relevant.
+
+**#7875** (a File watch stays Faulted forever when a cancelled directory read never completes - review id UP-1)
+- Detection signal: the `path_lost_stuck` debug counter and one warn after 30 s. The counter is not exported (#7658),
+  so on a live agent the warn is the only signal.
+- Operator action: none exists beyond restarting the agent or `--spark-disable`; the watch is observe-only and
+  does not recover by itself. Not confirmed as a documented runbook step.
+- Compensating control: Spark File is not live (`prefer_spark_` is false in production), so only rig-flipped agents can
+  meet it. No escalation code is built.
+- Owner: Dave (repository owner), who ruled it an accepted observe-only residual. The same person authored the commits, and
+  no independent adjudicator reviewed the ruling.
+- Milestone: not assigned.
+- Revisit trigger: before any `prefer_spark` flip.
+
+**#7877 items 31, 32 and 33 and the File away-and-back residual** (a Registry or File watch can read Healthy and
+stay deaf after a rename; review ids REG-04, REG-01, REG-02)
+- Detection signal: none for items 32 and 33 and the File residual. A watch that missed a rename reports Healthy; the
+  Registry `verify_lost` and `verify_undecided` counters are test-only (#7658). Item 31 (R1, 2026-11-25) is detected
+  at the sampling bound when the opt-in Registry check is enabled: the watch faults with `registry watch key moved from
+  its path` (the held handle's name differs from the one recorded at commit), `registry watch path re-pointed to
+  another key` (the fresh open names another key than the held one) or `registry watch hive unloaded`; the new name
+  counters are test-only too (#7658). Since the governance fix round a watch whose check cannot decide also logs one
+  per-watch warn per blind episode (agent log, key token and status only; it says the watch is not protected until a
+  check decides). The residuals for item 31 are a parent renamed away and back inside one interval (not noticed), UP-1 (an
+  administrator-forceable persistent undecided, inherited, closed by R2 item 32) and UP-3 (a deterministic verification
+  phase, jitter deferred); see the R1 residual register above. The sub-cases of a per-user key appearing over a held
+  machine key and a link re-point were driven on a rig (2026-11-26) and are detected by the fresh-versus-held compare; committed cases pin both (titles ending
+  `(#7877 item 31, HKCR)` and `(#7877 item 31, link)`).
+- Operator action: none exists beyond restarting the agent or `--spark-disable`. Not confirmed as a documented
+  runbook step.
+- Compensating control: Spark File and Registry are not live (`prefer_spark_` is false in production), so only
+  rig-flipped agents can meet them. The legacy `IGuard` path stays the live detector.
+- Owner: Dave (repository owner), who accepted these as documented residuals deferred to #7877 (item 31 for REG-04,
+  item 32 for REG-01, item 33 for REG-02; R1 has since changed what item 31 leaves open, see the detection signal
+  above; the UP-1 and UP-3 decisions are Dave, no independent adjudicator, 2026-11-26). The same person authored the commits and no independent adjudicator reviewed the acceptance. On 2026-11-16
+  the owner ruled that a local administrator defeating a Registry guard is in the threat model, so each of these, and the File "renamed away and back between samples" residual, is an I1
+  (security-control failure) at the flip and flip-blocking, not only I3.
+- Milestone: not assigned.
+- Revisit trigger: before any `prefer_spark` flip.
+
+**The File verification default and the Security-log hazard** (the File twin of REG-15-I2; #7877 items 39 and 48,
+#7876; review ids XP-P4, UP-MIT-4)
+- Detection signal: none. The audit events are written to the host Security log; Yuzu does not count them.
+- Operator action: none exists beyond `--spark-disable`; the runtime off switch is owed (#7876).
+- Compensating control: not live (`prefer_spark_` is false). Disclosed in the flip-gate text above, not mitigated:
+  File verifies every watched directory every 5 s by default.
+- Owner: Dave. Owner ruling 2026-11-16: a pre-flip decision only, either File's default (opt-in like Registry) or the
+  audit owner's sign-off. No independent adjudicator.
+- Milestone: not assigned.
+- Revisit trigger: before any `prefer_spark` flip.
+
+**The opt-in Registry path verification flag** (the residual of the REG-15-I2 mitigation; #7877 item 39, #7876)
+- Detection signal: none for the Security-log eviction itself (unmeasured); the boot log line states whether the
+  verification is off or on and at what interval.
+- Operator action: leave `--spark-registry-path-verify-interval` at its default of 0 where the watched keys carry
+  auditing SACLs, and decide the interval per estate before enabling it anywhere.
+- Compensating control: the verification is OFF by default, so the default configuration does not open watched keys
+  periodically. An estate that opts in keeps the audit-eviction hazard (I2, E4; E4 is not a downgrade).
+- Owner: Dave. Owner-accepted residual (2026-11-16), deferred to item 39 and #7876; no independent adjudicator; Gate
+  7/8 did not pass on this row.
+- Milestone: not assigned.
+- Revisit trigger: before any `prefer_spark` flip.
 
 ## 6. `--spark-disable` rollback drill procedure
 
@@ -3460,6 +4704,15 @@ switch other than `--log-level`. The trigger is #4606 closing (the benchmark cam
 at that point, or no later than the PR-5 merge if that comes first, they must be retired or their
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
+
+**Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
+present-tense statements that these lines are written synchronously, and that a blocked log sink
+stalls the thread writing one, are superseded.** The agent's lines now go through the
+asynchronous log hand-off (#4666 PR-2, `agents/core/src/log_handoff.cpp`, `overrun_oldest`) and
+`T_server` through its own asynchronous logger (#4666 PR-4,
+`server/core/src/guardian_ingest.cpp`). A blocked agent log sink now stalls log delivery and the
+log teardown (2 s, exit code 5), not the writing thread. The status updates of 2026-09-25,
+2026-09-28 and 2026-10-03 that follow the paragraph record the change.
 
 **NEW precondition for the F14 flip (added 2026-09-20, #4606 Gate 8 adjudication): synchronous
 benchmark log writes on the detection and delivery threads must be gone or non-blocking before
@@ -3614,19 +4867,27 @@ driver.
 not re-reconciled on recovery) is now SATISFIED - fixed and merged via PR #5021
 (the additive `boot_inert` field, `guardian_engine.cpp`'s capability filter narrowed to
 `!boot_inert`); see its section 5 entry, now closed. The
-per-mechanism fleet alert tracked in #2084 must ship before the flip as well; it is an episode
-detector, not a stuck-state detector (its `for:` hold means it does not see an episode shorter than
-the hold, and short episodes are the ones that leave rules stuck), and this entry tracks no alert
+per-mechanism fleet alert tracked in #2084 was a precondition as well: it has shipped for Windows
+File and Registry and, by owner ruling (Dave, 2026-11-28), satisfies that alert precondition only
+(terms in the section 5 #4685 entry). Owner ruling (Dave, 2026-11-29): the liveness remainder of
+#2084, a dead or wedged Spark worker that is not reported (#8985), remains a
+precondition for the flip: resolved or explicitly accepted before it. The shipped alert
+is an episode detector, not a stuck-state detector
+(its `for:` hold means it normally does not see an episode shorter than the hold, and short
+episodes are the ones that leave rules stuck), and this entry tracks no alert
 on the section 5 query. #4704 (a blocked log sink stalled the Registry sweeper WHILE IT HELD
 `mu_`, so `arm()`/`disarm()` on that mechanism stalled with it; File's equivalent lines were
 already off-lock) is FIXED (PR #5004, merged `063885c9e`): both mechanisms now write their pass-outcome
-lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit that a
-stalled sink stalls the worker's own loop, bounded only on shutdown (R5.7 (g)(4)) - plus the
+lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit of R5.7
+(g)(4), corrected 2026-11-29 (#2084; this sentence said a stalled sink stalls the worker's own
+loop, bounded only on shutdown, and that #4666's async log hand-off was still to be wired in):
+#4666 PR-2 has wired that hand-off in as the process's default logger, so a blocked sink stalls
+log delivery and the log teardown (2 s, exit code 5), not the worker's loop - plus the
 residual per-key warn sites named in #4999 (Registry) and #5002 (File, untracked mirror,
 filed post-#4704), both currently gated by the same `prefer_spark_=false` compensating
-control and likely superseded once #4666's async log hand-off is wired in as the process's
-default logger (its own PR-2 is already a blocking F14 precondition here for unrelated
-reasons).**
+control. With the hand-off in place those lines cost formatting and a queue push under the
+lock, not sink I/O; both issues were still open on 2026-11-29, and whether their per-site
+change is still wanted is to be re-checked on them.**
 
 Two fault-injection scenarios designed at that governance run are not yet run. Their tracking,
 stated precisely: the slow or blocked log sink with Spark live (the drain worker once
@@ -3641,6 +4902,15 @@ parked inside the sink on one of its own pass-outcome lines, is pinned by #4704'
 (`[spark][mechanism][windows][logofflock]`, `tests/unit/test_spark_mechanism.cpp`), which prove a
 `mu_` taker completes while the sweeper is parked. The related findings stay ledgered under
 `4606-up1` through `4606-up6`, `4606-sre-no-removal-plan` and the Gate 8 findings `4606-g8-*`.
+
+**Note (2026-11-29, #2084) on the paragraph above.** The sink stall it refers to was that of a
+synchronous write; since #4666 PR-2 a blocked sink does not by itself stall the writing thread
+(read from the code; not measured here for the legacy path or for the File and Registry
+mechanism workers). On the first scenario: a #4666 comment dated 2026-09-28 reports that the
+rig scenario was run and passed (Linux, Service rules only, with a local `prefer_spark` patch).
+The results document that comment names is not on `dev`, so this note records the report and
+does not verify it. #4666 was closed on 2026-10-27. No gate item is marked met by
+this note.
 
 1. **P3 - enforce cutover** (now includes #2233 item 8 as a prerequisite, ruled 2026-09-02 per
    §3 row 8). Runs

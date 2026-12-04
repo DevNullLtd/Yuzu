@@ -18,7 +18,9 @@
 #include <yuzu/agent/trigger_engine.hpp>
 
 #include <algorithm>
+#include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -155,16 +157,15 @@ struct NftWorld {
     std::string delete_failure = "sudo: a password is required";
     std::optional<std::string> list_failure; // set: `nft list table` fails with this text
     bool load_times_out = false; // `nft -f` COMMITS the table, then overruns its budget
-    bool legacy = false;
     Crash crash;
-    std::vector<Argv> log;
+    std::vector<Argv> log;  // the `nft ...` command each call stands for
+    std::vector<Argv> sent; // what the runner was actually handed (the helper's argv, or nft's)
+    std::string stem, suffix; // what the leg asked the Stage for
     std::function<void(const Argv&)> on_call; // runs before each call's effect (a test hook)
 
     ToolResult effect(const Argv& a) {
         if (on_call)
             on_call(a);
-        if (a[0] == "/usr/sbin/iptables")
-            return done(0, legacy ? "-P INPUT ACCEPT\n-N yuzu-quarantine\n" : "-P INPUT ACCEPT\n");
         if (a[1] == "-f") {
             if (fail_load)
                 return done(1, "Error: syntax error, unexpected word");
@@ -204,23 +205,36 @@ struct NftWorld {
         return done(1);
     }
 
+    /// A ruleset load reaches the runner as the root-owned helper's argv
+    /// (`<helper> nft load <file>`, a non-root agent) or as `nft -f <file>` (a root agent). The
+    /// runner takes both, checks the helper form is exactly nft_helper_load_argv, and hands the
+    /// world the `nft -f <file>` it stands for, so `log` and every assertion on the order of the
+    /// calls read the same in either mode. `sent` keeps what the leg really sent.
     Runner runner() {
         return [this](const Argv& a, std::chrono::milliseconds) {
             ++crash.calls;
-            log.push_back(a);
+            sent.push_back(a);
+            Argv plan = a;
+            if (a[0] == kFwHelperPath) {
+                REQUIRE(a == nft_helper_load_argv(a.back()));
+                plan = nft_apply_argv(a.back());
+            }
+            log.push_back(plan);
             if (clock)
                 clock->advance(per_call);
             if (crash.calls == crash.crash_at && !crash.after_effect)
                 throw CrashSim{};
-            auto r = effect(a);
+            auto r = effect(plan);
             if (crash.calls == crash.crash_at && crash.after_effect)
                 throw CrashSim{};
             return r;
         };
     }
     Stage stage() {
-        return [this](std::string_view, std::string_view suffix,
+        return [this](std::string_view st, std::string_view suffix,
                       std::string_view contents) -> std::optional<StagedFile> {
+            stem = std::string{st};
+            this->suffix = std::string{suffix};
             const auto path = std::format("/tmp/yuzu-fwq-{}{}", ++next_file, suffix);
             files[path] = std::string{contents};
             return StagedFile{path, nullptr, "/tmp"};
@@ -240,9 +254,10 @@ struct IptWorld {
     std::chrono::milliseconds per_call{0};
     std::map<std::string, IptFamily> fam; // by tool path
     std::function<bool(const std::string&)> fail_on;
-    bool legacy = false;
     Crash crash;
-    std::vector<Argv> log;
+    std::vector<Argv> log;  // the plan argv each call stands for
+    std::vector<Argv> sent; // what the runner was actually handed
+    bool direct = false;    // a root agent: the runner is handed the tool's own argv
     int pre_existing_calls = 0;
 
     ToolResult effect(const Argv& a) {
@@ -253,8 +268,6 @@ struct IptWorld {
         const auto& op = a[1];
         if (op == "-S") {
             std::string out = "-P INPUT ACCEPT\n";
-            if (legacy)
-                out += "-N yuzu-quarantine\n";
             for (const auto& c : f.chains)
                 out += "-N " + c + "\n";
             // Like the real `iptables -S`, the listing carries each user chain's own rules
@@ -312,15 +325,34 @@ struct IptWorld {
         return done(1);
     }
 
+    /// A non-root agent's iptables leg runs the tools ONLY through the root-owned helper (#7634), as
+    /// `<helper> iptables|ip6tables <the plan's tokens>`; a root agent's (`direct`) runs the tool's
+    /// own argv, which must still be inside the helper's grammar. The runner checks the form for
+    /// every call, then hands the world the plan argv, so `log` and the assertions on the order of
+    /// the calls read as the plan.
     Runner runner() {
         return [this](const Argv& a, std::chrono::milliseconds) {
             ++crash.calls;
-            log.push_back(a);
+            sent.push_back(a);
+            Argv plan;
+            if (direct) {
+                REQUIRE(a.size() >= 2);
+                plan = a;
+                REQUIRE(iptables_helper_argv(plan).has_value());
+            } else {
+                REQUIRE(a.size() >= 3);
+                REQUIRE(a[0] == kFwHelperPath);
+                REQUIRE((a[1] == "iptables" || a[1] == "ip6tables"));
+                plan = Argv{std::string{a[1] == "iptables" ? kIptablesPath : kIp6tablesPath}};
+                plan.insert(plan.end(), a.begin() + 2, a.end());
+                REQUIRE(iptables_helper_argv(plan) == a);
+            }
+            log.push_back(plan);
             if (clock)
                 clock->advance(per_call);
             if (crash.calls == crash.crash_at && !crash.after_effect)
                 throw CrashSim{};
-            auto r = effect(a);
+            auto r = effect(plan);
             if (crash.calls == crash.crash_at && crash.after_effect)
                 throw CrashSim{};
             return r;
@@ -517,6 +549,44 @@ TEST_CASE("exception csv: dedupe, caps and bad entries", "[agent][firewall_quara
     CHECK(parse_exceptions_csv(std::string(9000, '1')).error() == "exceptions_too_long");
 }
 
+// The server (quarantine_reapply.cpp: map_whitelist_to_exceptions) sends each whitelisted address
+// as an outbound and an inbound exception. Pinned from the agent side: this is the shape the
+// agent must keep accepting, for both families, with no port and both protocols.
+TEST_CASE("exception csv: accepts exactly the shape the server emits for a whitelist",
+          "[agent][firewall_quarantine]") {
+    const auto r = parse_exceptions_csv("10.0.0.5/out,10.0.0.5/in,2001:db8::1/out,2001:db8::1/in");
+    REQUIRE(r);
+    REQUIRE(r->size() == 4);
+    const auto v4 = parse_exception("10.0.0.5/out");
+    const auto v4in = parse_exception("10.0.0.5/in");
+    const auto v6 = parse_exception("2001:db8::1/out");
+    const auto v6in = parse_exception("2001:db8::1/in");
+    REQUIRE(v4);
+    REQUIRE(v4in);
+    REQUIRE(v6);
+    REQUIRE(v6in);
+    CHECK((*r)[0] == *v4);
+    CHECK((*r)[1] == *v4in);
+    CHECK((*r)[2] == *v6);
+    CHECK((*r)[3] == *v6in);
+    for (const auto& e : *r) {
+        CHECK(e.port == 0);          // any port
+        CHECK(e.proto == Proto::both); // TCP and UDP
+        CHECK(e.prefix == -1);       // a single host
+    }
+    CHECK((*r)[0].dir == Dir::out);
+    CHECK((*r)[1].dir == Dir::in);
+    CHECK((*r)[2].dir == Dir::out);
+    CHECK((*r)[3].dir == Dir::in);
+    // 32 addresses (the server's cap) fit in the agent's 64 exceptions
+    std::string max;
+    for (int i = 1; i <= 32; ++i)
+        max += std::format("{}10.0.{}.1/out,10.0.{}.1/in", i > 1 ? "," : "", i, i);
+    const auto full = parse_exceptions_csv(max);
+    REQUIRE(full);
+    CHECK(full->size() == 64);
+}
+
 // ── allow set ───────────────────────────────────────────────────────────────
 
 TEST_CASE("allow set: mandatory entries, caps and refusals", "[agent][firewall_quarantine]") {
@@ -608,6 +678,147 @@ TEST_CASE("allow set: remove never removes a mandatory allowance", "[agent][fire
 }
 
 // ── ports are service ports, per direction, on every leg ────────────────────
+
+// ── self-host refusal ───────────────────────────────────────────────────────
+
+namespace {
+
+// The control endpoints of an allow set built from one or more literals; the port is fixed.
+std::vector<Endpoint> control_of(std::initializer_list<std::string_view> ips) {
+    std::vector<Endpoint> out;
+    for (const auto ip : ips) {
+        const auto parsed = parse_ip(ip);
+        INFO("control literal: " << ip);
+        REQUIRE(parsed.has_value());
+        Endpoint e;
+        e.ip = *parsed;
+        e.port = 50051;
+        e.proto = Proto::tcp;
+        e.dir = Dir::out;
+        out.push_back(e);
+    }
+    return out;
+}
+
+using Own = std::optional<std::vector<std::string>>;
+
+const Own kOwn = std::vector<std::string>{"127.0.0.1", "::1", "192.0.2.10", "2001:db8::10",
+                                          "fe80::1", "169.254.7.7"};
+
+} // namespace
+
+TEST_CASE("self_host: a loopback control address is refused with no enumeration",
+          "[agent][firewall_quarantine]") {
+    for (const auto lit : {"127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"}) {
+        INFO("control literal: " << lit);
+        const auto why = self_host_refusal(control_of({lit}), std::nullopt);
+        REQUIRE(why.has_value());
+        CHECK(*why == "self_host");
+    }
+}
+
+TEST_CASE("self_host: an unspecified control address is refused", "[agent][firewall_quarantine]") {
+    for (const auto lit : {"0.0.0.0", "::", "::ffff:0.0.0.0"}) {
+        INFO("control literal: " << lit);
+        const auto why = self_host_refusal(control_of({lit}), kOwn);
+        REQUIRE(why.has_value());
+        CHECK(*why == "self_host");
+    }
+}
+
+TEST_CASE("self_host: a control address equal to an own address is refused, wherever it sits",
+          "[agent][firewall_quarantine]") {
+    // first, middle, and as the live peer that leads the set
+    for (const auto& control :
+         {control_of({"192.0.2.10", "198.51.100.7"}),
+          control_of({"198.51.100.7", "192.0.2.10", "198.51.100.8"}),
+          control_of({"198.51.100.7", "2001:db8::10"})}) {
+        const auto why = self_host_refusal(control, kOwn);
+        REQUIRE(why.has_value());
+        CHECK(*why == "self_host");
+    }
+    // the live peer leads a set built by the allow-set builder
+    const auto built = build_allow_set("198.51.100.7", "198.51.100.7:50051", {}, {}, "192.0.2.10:50051");
+    REQUIRE(built);
+    REQUIRE(built->control.front().ip == *parse_ip("192.0.2.10"));
+    const auto why = self_host_refusal(built->control, kOwn);
+    REQUIRE(why.has_value());
+    CHECK(*why == "self_host");
+}
+
+TEST_CASE("self_host: v4-mapped and plain v4 compare equal in both directions",
+          "[agent][firewall_quarantine]") {
+    // a mapped control address against a plain own address
+    const auto a = self_host_refusal(control_of({"::ffff:192.0.2.10"}), kOwn);
+    REQUIRE(a.has_value());
+    CHECK(*a == "self_host");
+    // a plain control address against a mapped own address
+    const Own mapped = std::vector<std::string>{"::ffff:192.0.2.10"};
+    const auto b = self_host_refusal(control_of({"192.0.2.10"}), mapped);
+    REQUIRE(b.has_value());
+    CHECK(*b == "self_host");
+    // and a mapped address that is not an own address stays admitted
+    CHECK_FALSE(self_host_refusal(control_of({"::ffff:198.51.100.7"}), kOwn).has_value());
+}
+
+TEST_CASE("self_host: a link-local own address matches", "[agent][firewall_quarantine]") {
+    for (const auto lit : {"169.254.7.7", "fe80::1"}) {
+        INFO("control literal: " << lit);
+        const auto why = self_host_refusal(control_of({lit}), kOwn);
+        REQUIRE(why.has_value());
+        CHECK(*why == "self_host");
+    }
+}
+
+TEST_CASE("self_host: the port, protocol and direction play no part", "[agent][firewall_quarantine]") {
+    auto control = control_of({"192.0.2.10"});
+    control[0].port = 1;
+    control[0].proto = Proto::udp;
+    control[0].dir = Dir::in;
+    const auto why = self_host_refusal(control, kOwn);
+    REQUIRE(why.has_value());
+    CHECK(*why == "self_host");
+}
+
+TEST_CASE("self_host: one own address among several control endpoints refuses",
+          "[agent][firewall_quarantine]") {
+    const auto why = self_host_refusal(
+        control_of({"198.51.100.7", "198.51.100.8", "2001:db8::10", "203.0.113.9"}), kOwn);
+    REQUIRE(why.has_value());
+    CHECK(*why == "self_host");
+}
+
+TEST_CASE("self_host: no match answers nullopt", "[agent][firewall_quarantine]") {
+    CHECK_FALSE(self_host_refusal(control_of({"198.51.100.7", "2001:db8::7"}), kOwn).has_value());
+    // an empty control set has nothing to match (the allow-set builder refuses it earlier)
+    CHECK_FALSE(self_host_refusal({}, kOwn).has_value());
+}
+
+TEST_CASE("own_addresses_unreadable: nullopt, empty and all-unparseable enumerations fail closed",
+          "[agent][firewall_quarantine]") {
+    const auto control = control_of({"198.51.100.7"});
+    for (const Own& own : {Own{std::nullopt}, Own{std::vector<std::string>{}},
+                           Own{std::vector<std::string>{"", "not-an-ip", "300.1.1.1", "fe80::1%en0"}}}) {
+        const auto why = self_host_refusal(control, own);
+        REQUIRE(why.has_value());
+        CHECK(*why == "own_addresses_unreadable");
+    }
+    // an unparseable entry beside a parseable one is skipped, not fatal
+    const Own mixed = std::vector<std::string>{"not-an-ip", "192.0.2.10"};
+    CHECK_FALSE(self_host_refusal(control, mixed).has_value());
+    const auto hit = self_host_refusal(control_of({"192.0.2.10"}), mixed);
+    REQUIRE(hit.has_value());
+    CHECK(*hit == "self_host");
+}
+
+TEST_CASE("self_host: precedence, a loopback control with an unreadable enumeration is self_host",
+          "[agent][firewall_quarantine]") {
+    for (const Own& own : {Own{std::nullopt}, Own{std::vector<std::string>{}}}) {
+        const auto why = self_host_refusal(control_of({"198.51.100.7", "127.0.0.1"}), own);
+        REQUIRE(why.has_value());
+        CHECK(*why == "self_host");
+    }
+}
 
 TEST_CASE("direction-aware ports: out is the remote port, in is the local port",
           "[agent][firewall_quarantine]") {
@@ -858,7 +1069,7 @@ TEST_CASE("status of an unreadable record is degraded|state_unreadable, never dr
     FakeStore store;
     store.raw = "not a record";
     Probe probe;
-    NftLeg leg(w.runner(), w.stage());
+    NftLeg leg(w.runner(), w.stage(), ToolAccess::helper);
     Env env{leg, store, probe.fn(), [] { return 1'000; }};
     Deadline dl;
     const auto o = report_status(env, dl);
@@ -879,8 +1090,6 @@ TEST_CASE("windows rule specs: names, group, directions", "[agent][firewall_quar
     std::set<std::string> names;
     for (const auto& s : specs) {
         CHECK(s.name.starts_with("YuzuFirewall_Quarantine_3_"));
-        CHECK_FALSE(is_legacy_marker(s.name));
-        CHECK_FALSE(s.name.starts_with(kLegacyWinRulePrefix));
         CHECK(names.insert(s.name).second); // unique
     }
     CHECK(kWinGroup == "Yuzu Firewall Quarantine");
@@ -909,8 +1118,6 @@ TEST_CASE("windows rule specs: names, group, directions", "[agent][firewall_quar
     // a different generation shares no names
     for (const auto& s : win_rule_specs(set, 4))
         CHECK(names.count(s.name) == 0);
-    CHECK(is_legacy_marker("YuzuQuarantine_allow_1"));
-    CHECK_FALSE(is_legacy_marker("YuzuFirewall_Quarantine_1_1"));
 }
 
 TEST_CASE("windows: every enabled rule outside our group is disabled", "[agent][firewall_quarantine]") {
@@ -936,7 +1143,6 @@ TEST_CASE("windows: every enabled rule outside our group is disabled", "[agent][
     // the one "is ours" test: our group, or our name prefix without the group
     CHECK(is_our_win_rule("anything", kWinGroup));
     CHECK(is_our_win_rule("YuzuFirewall_Quarantine_1_2", ""));
-    CHECK_FALSE(is_our_win_rule("YuzuQuarantine_allow_1", "")); // the legacy plugin's
     CHECK_FALSE(is_our_win_rule("No group at all", ""));
 }
 
@@ -1371,8 +1577,6 @@ TEST_CASE("iptables listing and removal plan", "[agent][firewall_quarantine]") {
     CHECK(l.chains.size() == 4);
     CHECK(l.jumps.size() == 4);
     CHECK(l.max_gen == 3);
-    CHECK_FALSE(l.legacy_chain);
-    CHECK(parse_iptables_listing("-N yuzu-quarantine\n").legacy_chain);
 
     // keep generation 3: only generation 2 goes, jumps before chains
     const auto plan = iptables_remove_plan(kIptablesPath, l, 3);
@@ -1386,6 +1590,448 @@ TEST_CASE("iptables listing and removal plan", "[agent][firewall_quarantine]") {
     CHECK(lines.back() == "/usr/sbin/iptables -X yuzu-fwq-2-f");
     // keep nothing: every jump, flush and delete
     CHECK(iptables_remove_plan(kIptablesPath, l, 0).size() == 4 + 8);
+}
+
+// ── The root-owned helper's argument grammar (#7634) ───────────────────────
+
+namespace {
+
+/// The argv the helper runs for a plan argv: `<helper> iptables|ip6tables <tokens after the tool>`.
+Argv via_helper(std::string_view family, const Argv& plan) {
+    Argv out{std::string{kFwHelperPath}, std::string{family}};
+    out.insert(out.end(), plan.begin() + 1, plan.end());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("every iptables argv the plugin can build maps to the root-owned helper's argv",
+          "[agent][firewall_quarantine][sudoers]") {
+    // The plans the leg runs, for both tools and both families: TCP reply rules, neighbour
+    // discovery, loopback, DHCP, a rule set with host, prefix and port-less exceptions.
+    const auto set = make_set({"203.0.113.53", "2001:4860:4860::8888"},
+                              {ex("10.0.0.5:22/tcp/in"), ex("[2001:db8::]/32:443/out"),
+                               ex("10.0.0.6:443/tcp/out"), ex("10.0.0.7"), ex("10.1.0.0/16:53/udp/out")});
+    std::vector<Argv> argvs;
+    for (const auto& [tool, v6] : {std::pair{kIptablesPath, false}, std::pair{kIp6tablesPath, true}}) {
+        for (const auto& a : iptables_build_plan(set, tool, 7, v6))
+            argvs.push_back(a);
+        for (const auto& a : iptables_activate_plan(tool, 7))
+            argvs.push_back(a);
+        argvs.push_back(Argv{std::string{tool}, "-S"});
+    }
+    // Removal over a listing that includes a jump from a chain that is not a built-in (the plan
+    // takes the chain from the listing), generation 2 kept out, and the leg's own rollback argv.
+    const auto listing = parse_iptables_listing(
+        "-P INPUT ACCEPT\n-N yuzu-fwq-2\n-N yuzu-fwq-2-f\n-N yuzu-fwq-3\n-N yuzu-fwq-3-f\n-N DOCKER\n"
+        "-A INPUT -j yuzu-fwq-3\n-A INPUT -j yuzu-fwq-2\n-A OUTPUT -j yuzu-fwq-3\n"
+        "-A FORWARD -j yuzu-fwq-3-f\n-A DOCKER -j yuzu-fwq-2-f\n-A yuzu-fwq-3 -j DROP\n");
+    for (const auto tool : {kIptablesPath, kIp6tablesPath}) {
+        for (const auto& a : iptables_remove_plan(tool, listing, 3))
+            argvs.push_back(a);
+        for (const auto& a : iptables_remove_plan(tool, listing, 0))
+            argvs.push_back(a);
+        for (const char* b : {"INPUT", "OUTPUT"})
+            argvs.push_back(Argv{std::string{tool}, "-D", b, "-j", "yuzu-fwq-9"});
+        argvs.push_back(Argv{std::string{tool}, "-D", "FORWARD", "-j", "yuzu-fwq-9-f"});
+    }
+    REQUIRE(argvs.size() > 60);
+    for (const auto& a : argvs) {
+        CAPTURE(join(a));
+        const auto h = iptables_helper_argv(a);
+        REQUIRE(h.has_value());
+        CHECK(*h == via_helper(a[0] == kIptablesPath ? "iptables" : "ip6tables", a));
+        CHECK(all_tokens_safe(*h));
+    }
+    // ...and the exact helper argv of one of each shape
+    const std::string h = std::string{kFwHelperPath};
+    CHECK(*iptables_helper_argv({"/usr/sbin/iptables", "-S"}) == Argv{h, "iptables", "-S"});
+    CHECK(*iptables_helper_argv({"/usr/sbin/ip6tables", "-N", "yuzu-fwq-12"}) ==
+          Argv{h, "ip6tables", "-N", "yuzu-fwq-12"});
+    CHECK(*iptables_helper_argv({"/usr/sbin/iptables", "-A", "yuzu-fwq-4", "-d", "10.0.0.5", "-p", "tcp",
+                                 "--sport", "22", "--tcp-flags", "ACK", "ACK", "-j", "ACCEPT"}) ==
+          Argv{h, "iptables", "-A", "yuzu-fwq-4", "-d", "10.0.0.5", "-p", "tcp", "--sport", "22",
+               "--tcp-flags", "ACK", "ACK", "-j", "ACCEPT"});
+    CHECK(*iptables_helper_argv({"/usr/sbin/iptables", "-I", "FORWARD", "1", "-j", "yuzu-fwq-4-f"}) ==
+          Argv{h, "iptables", "-I", "FORWARD", "1", "-j", "yuzu-fwq-4-f"});
+}
+
+TEST_CASE("iptables_helper_argv: the grammar's edges that are inside",
+          "[agent][firewall_quarantine][sudoers]") {
+    const std::string t4{kIptablesPath};
+    const std::string t6{kIp6tablesPath};
+    const auto in = [](Argv a) { return iptables_helper_argv(a).has_value(); };
+    CHECK(in({t4, "-N", "yuzu-fwq-2147483647"}));        // the largest generation
+    CHECK(in({t4, "-N", "yuzu-fwq-0000000001-f"}));      // leading zeros: ipt_chain_gen takes them too
+    CHECK(in({t4, "-D", "DOCKER-USER", "-j", "yuzu-fwq-3"}));
+    CHECK(in({t4, "-D", std::string(28, 'a'), "-j", "yuzu-fwq-3"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--dport", "65535", "-j", "ACCEPT"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-s", "10.0.0.0/32", "-p", "udp", "-j", "ACCEPT"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-s", "255.255.255.255/32", "-p", "udp", "-j", "ACCEPT"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-d", "0.0.0.0/0", "-p", "tcp", "-j", "ACCEPT"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-d", "10.0.200.9", "-p", "tcp", "-j", "ACCEPT"}));
+    CHECK(in({t6, "-A", "yuzu-fwq-1", "-d", "2001:db8::/128", "-p", "tcp", "--sport", "1", "--dport", "2",
+              "--tcp-flags", "RST", "RST", "-j", "ACCEPT"}));
+    CHECK(in({t6, "-A", "yuzu-fwq-1", "-s", "::", "-p", "udp", "-j", "ACCEPT"}));
+    CHECK(in({t6, "-A", "yuzu-fwq-1", "-p", "icmpv6", "--icmpv6-type", "133", "-j", "ACCEPT"}));
+    CHECK(in({t6, "-A", "yuzu-fwq-1", "-p", "icmpv6", "--icmpv6-type", "136", "-j", "ACCEPT"}));
+    CHECK(in({t4, "-A", "yuzu-fwq-1", "-o", "lo", "-j", "ACCEPT"}));
+}
+
+TEST_CASE("iptables_helper_argv: anything outside the granted shapes is refused",
+          "[agent][firewall_quarantine][sudoers]") {
+    const std::string t4{kIptablesPath};
+    const std::string t6{kIp6tablesPath};
+    const auto in = [](Argv a) { return iptables_helper_argv(a).has_value(); };
+    const Argv a_drop{t4, "-A", "yuzu-fwq-1", "-j", "DROP"};
+    REQUIRE(in(a_drop)); // the base the tails below extend
+
+    // A tail after a complete rule, split into tokens and glued onto one: an option of the tool
+    // that loads a program, selects another table, or adds a match the plugin never builds.
+    for (const char* tail : {"-t", "raw", "--modprobe=/x", "--modprobe", "-m", "comment", "--comment",
+                             "-g", "-c", "-w", "--wait", "-4", "-6", "--table=raw", "-v"}) {
+        CAPTURE(tail);
+        auto a = a_drop;
+        a.emplace_back(tail);
+        CHECK_FALSE(in(a));
+    }
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "DROP", "-t", "raw"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "DROP", "--modprobe=/x"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "DROP", "-m", "comment", "--comment", "x"}));
+    // ...and the same in front of the shape, or between its tokens
+    CHECK_FALSE(in({t4, "-t", "raw", "-A", "yuzu-fwq-1", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "--modprobe=/x", "-A", "yuzu-fwq-1", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "--modprobe", "/x", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-m", "comment", "--comment", "x", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--dport", "22", "--modprobe=/x", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--dport", "22", "-j", "ACCEPT", "-t", "raw"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "-j", "ACCEPT", "--dport", "22"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--dport", "22", "--sport", "22", "-j", "ACCEPT"}));
+    // a rule that is not one of the plan's: a target other than DROP / ACCEPT, an accept-all, no match
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "REJECT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j", "DROP", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-j"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-i", "eth0", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-i", "lo", "-o", "lo", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "icmp", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "all", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "6", "-j", "ACCEPT"}));
+    // a chain that is not ours, on every shape that names one
+    CHECK_FALSE(in({t4, "-A", "INPUT", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1x", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-A", "xyuzu-fwq-1", "-j", "DROP"}));
+    CHECK_FALSE(in({t4, "-N", "DOCKER"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq--f"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-1-f-f"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-1x"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-2147483648"}));   // past the largest generation
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-12345678901"}));  // eleven digits
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq- 1"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-+1"}));
+    CHECK_FALSE(in({t4, "-N", "yuzu-fwq-1", "extra"}));
+    CHECK_FALSE(in({t4, "-F"}));
+    CHECK_FALSE(in({t4, "-F", "INPUT"}));
+    CHECK_FALSE(in({t4, "-X", "DOCKER"}));
+    CHECK_FALSE(in({t4, "-X"}));
+    // ports: zero, past the top, signed, leading zero, empty, glued with a space
+    for (const char* port : {"0", "65536", "-1", "+22", "022", "", "22 ", " 22", "2e1", "0x16", "99999", "123456"}) {
+        CAPTURE(port);
+        CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--dport", port, "-j", "ACCEPT"}));
+        CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "udp", "--sport", port, "-j", "ACCEPT"}));
+    }
+    // addresses: a name, an option, a prefix out of range, a malformed literal
+    for (const char* addr : {"evil.example.com", "localhost", "-1.2.3.4", "--modprobe=/x", "10.0.0", "10.0.0.0.0",
+                             "10..0.1", ".10.0.1", "10.0.0.", "10.0.0.1/33", "10.0.0.1/", "/24", "10.0.0.1/-1",
+                             "10.0.0.1/24/1", "10.0.0.1/0024", "10.0.0.1/08", "10.0.0.1/024", "10.0.0.1/000",
+                             "10.0.0.1/032", "2001:db8::/032", "2001:db8::1/129", "2001:db8:::1", "2001:DB8::1",
+                             "fe80:1", "g::1", "10.0.0.1 ", "0x0a.0.0.1", "10.0.0.1,10.0.0.2",
+                             "::ffff:1.2.3.4", "!10.0.0.1", "10.0.0.1/ 8", "",
+                             // out-of-range or zero-padded quads: a name to the tool, not an address
+                             "999.1.1.1", "256.0.0.1", "1.2.3.256", "01.2.3.4"}) {
+        CAPTURE(addr);
+        CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-s", addr, "-p", "tcp", "-j", "ACCEPT"}));
+        CHECK_FALSE(in({t6, "-A", "yuzu-fwq-1", "-d", addr, "-p", "udp", "--dport", "53", "-j", "ACCEPT"}));
+    }
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-s", std::string(44, '1'), "-p", "tcp", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-s", "10.0.0.1", "-d", "10.0.0.2", "-p", "tcp", "-j", "ACCEPT"}));
+    // neighbour discovery: 133..136 only, no address, nothing after
+    for (const char* type : {"132", "137", "0", "13", "1333", "13x", "", "-133", "+133"}) {
+        CAPTURE(type);
+        CHECK_FALSE(in({t6, "-A", "yuzu-fwq-1", "-p", "icmpv6", "--icmpv6-type", type, "-j", "ACCEPT"}));
+    }
+    CHECK_FALSE(in({t6, "-A", "yuzu-fwq-1", "-s", "fe80::1", "-p", "icmpv6", "--icmpv6-type", "135", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t6, "-A", "yuzu-fwq-1", "-p", "icmpv6", "--icmpv6-type", "135", "--dport", "1", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t6, "-A", "yuzu-fwq-1", "-p", "icmpv6", "-j", "ACCEPT"}));
+    // tcp flags: the two the plan builds, tcp only
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--tcp-flags", "SYN", "SYN", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--tcp-flags", "ACK", "RST", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--tcp-flags", "ACK,RST", "ACK", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "tcp", "--tcp-flags", "ACK", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-A", "yuzu-fwq-1", "-p", "udp", "--tcp-flags", "ACK", "ACK", "-j", "ACCEPT"}));
+    // the jump insert: only the three built-in chains, only position 1, only a jump to ours
+    CHECK_FALSE(in({t4, "-I", "INPUT", "2", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-I", "INPUT", "0", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-I", "INPUT", "1", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-I", "INPUT", "1", "-j", "DOCKER"}));
+    CHECK_FALSE(in({t4, "-I", "yuzu-fwq-1", "1", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-I", "PREROUTING", "1", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-I", "input", "1", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-I", "INPUT", "1", "-j", "yuzu-fwq-1", "-m", "comment"}));
+    CHECK_FALSE(in({t4, "-I", "INPUT", "-j", "yuzu-fwq-1"}));
+    // the jump delete: a plain chain name, never an option; only a jump to ours
+    CHECK_FALSE(in({t4, "-D", "--modprobe=/x", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", "-t", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", std::string(29, 'a'), "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", "IN PUT", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", "INPUT;", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", "", "-j", "yuzu-fwq-1"}));
+    CHECK_FALSE(in({t4, "-D", "INPUT", "-j", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-D", "INPUT", "1"}));
+    CHECK_FALSE(in({t4, "-D", "INPUT", "-j", "yuzu-fwq-1", "extra"}));
+    // other operations, extra tokens on a one-token shape
+    for (const char* op : {"-P", "-L", "-R", "-C", "-E", "-Z", "-V", "-h", "--help", "--list", "-S1", "-s"})
+        CHECK_FALSE(in({t4, op}));
+    CHECK_FALSE(in({t4, "-P", "INPUT", "ACCEPT"}));
+    CHECK_FALSE(in({t4, "-S", "INPUT"}));
+    CHECK_FALSE(in({t4, "-S", "-t", "raw"}));
+    // another tool, an empty argv, and a bare tool
+    for (const char* tool : {"/sbin/iptables", "/usr/sbin/iptables-save", "/usr/sbin/iptables-restore",
+                             "/usr/sbin/ip6tables-save", "iptables", "/usr/sbin/nft", "/usr/sbin/iptables ",
+                             "/usr/sbin/iptables-nft", "/usr/local/sbin/yuzu-fw-helper"})
+        CHECK_FALSE(in({tool, "-S"}));
+    CHECK_FALSE(in({}));
+    CHECK_FALSE(in({t4}));
+}
+
+TEST_CASE("the iptables leg refuses a plan argv outside the helper's grammar, with nothing spawned",
+          "[agent][firewall_quarantine][sudoers]") {
+    int ran = 0;
+    const Runner run = [&](const Argv&, std::chrono::milliseconds) {
+        ++ran;
+        return done(0);
+    };
+    Deadline dl;
+    detail::Exec ex(run, dl);
+    // the same refusal in both modes: a root agent's tool call is held to the grammar too
+    for (const auto access : {ToolAccess::helper, ToolAccess::direct}) {
+        CHECK_FALSE(ex.call_iptables(
+            {"/usr/sbin/iptables", "-A", "yuzu-fwq-1", "-j", "DROP", "-t", "raw"}, access));
+        CHECK(ex.reason() == "unsafe_argv");
+        CHECK_FALSE(ex.call_iptables({"/usr/sbin/iptables", "-F", "INPUT"}, access));
+        CHECK_FALSE(ex.call_iptables({"/usr/sbin/nft", "list", "table", "inet", "yuzu_quarantine"}, access));
+    }
+    CHECK(ran == 0);
+    // an argv inside the grammar runs, as the helper's argv and nothing else
+    Argv seen;
+    const Runner record = [&](const Argv& a, std::chrono::milliseconds) {
+        seen = a;
+        return done(0);
+    };
+    detail::Exec ok(record, dl);
+    REQUIRE(ok.call_iptables({"/usr/sbin/ip6tables", "-X", "yuzu-fwq-3-f"}, ToolAccess::helper));
+    CHECK(seen == Argv{std::string{kFwHelperPath}, "ip6tables", "-X", "yuzu-fwq-3-f"});
+    // a root agent runs the tool's own argv, unchanged
+    REQUIRE(ok.call_iptables({"/usr/sbin/ip6tables", "-X", "yuzu-fwq-3-f"}, ToolAccess::direct));
+    CHECK(seen == Argv{"/usr/sbin/ip6tables", "-X", "yuzu-fwq-3-f"});
+}
+
+// ── The helper's nft load (the C++ twin of scripts/install-agent-user.sh's `nft load`) ─────────────
+
+namespace {
+
+// The ruleset nft_ruleset_text emits for a set that uses every rule form. tests/
+// test_legacy_quarantine_plugin_removed_lexical.py reads this literal out of this file and runs it
+// through the helper's `nft load` with a stub for nft: the helper must hand the stub exactly this
+// text, byte for byte, so the two grammars cannot drift apart.
+constexpr std::string_view kGoldenNftRuleset = R"NFTGOLDEN(table inet yuzu_quarantine {}
+flush table inet yuzu_quarantine
+table inet yuzu_quarantine {
+  chain input {
+    type filter hook input priority -100; policy drop;
+    iif lo accept
+    ip saddr 198.51.100.7 tcp sport 50051 tcp flags & (syn|ack) != syn accept
+    udp sport 67 udp dport 68 accept
+    ip saddr 203.0.113.53 udp sport 53 accept
+    ip saddr 203.0.113.53 tcp sport 53 tcp flags & (syn|ack) != syn accept
+    ip6 saddr 2001:4860:4860::8888 udp sport 53 accept
+    ip6 saddr 2001:4860:4860::8888 tcp sport 53 tcp flags & (syn|ack) != syn accept
+    icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    ip saddr 10.0.0.5 tcp dport 22 accept
+    ip saddr 10.0.0.6 tcp sport 443 tcp flags & (syn|ack) != syn accept
+    ip saddr 10.0.0.7 meta l4proto udp accept
+    ip saddr 10.0.0.8 meta l4proto tcp accept
+    ip saddr 10.1.0.0/16 udp sport 53 accept
+    ip6 saddr 2001:db8::/32 tcp dport 443 accept
+    ip6 saddr 2001:db8::7 udp sport 8443 accept
+    ip6 saddr 2001:db8::9 meta l4proto tcp tcp flags & (syn|ack) != syn accept
+  }
+  chain output {
+    type filter hook output priority -100; policy drop;
+    oif lo accept
+    ip daddr 198.51.100.7 tcp dport 50051 accept
+    udp sport 68 udp dport 67 accept
+    ip daddr 203.0.113.53 udp dport 53 accept
+    ip daddr 203.0.113.53 tcp dport 53 accept
+    ip6 daddr 2001:4860:4860::8888 udp dport 53 accept
+    ip6 daddr 2001:4860:4860::8888 tcp dport 53 accept
+    icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    ip daddr 10.0.0.5 tcp sport 22 tcp flags & (syn|ack) != syn accept
+    ip daddr 10.0.0.6 tcp dport 443 accept
+    ip daddr 10.0.0.7 meta l4proto udp accept
+    ip daddr 10.0.0.8 meta l4proto tcp tcp flags & (syn|ack) != syn accept
+    ip daddr 10.1.0.0/16 udp dport 53 accept
+    ip6 daddr 2001:db8::/32 tcp sport 443 tcp flags & (syn|ack) != syn accept
+    ip6 daddr 2001:db8::7 udp dport 8443 accept
+    ip6 daddr 2001:db8::9 meta l4proto tcp accept
+  }
+  chain forward {
+    type filter hook forward priority -100; policy drop;
+  }
+}
+)NFTGOLDEN";
+
+AllowSet golden_set() {
+    return make_set({"203.0.113.53", "2001:4860:4860::8888"},
+                    {ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out"), ex("10.0.0.7/udp"),
+                     ex("10.0.0.8/tcp/in"), ex("10.1.0.0/16:53/udp/out"), ex("[2001:db8::]/32:443/tcp/in"),
+                     ex("[2001:db8::7]:8443/udp/out"), ex("[2001:db8::9]/tcp")});
+}
+
+} // namespace
+
+TEST_CASE("nft_ruleset_text: the golden text covers every rule form the helper must accept",
+          "[agent][firewall_quarantine][sudoers]") {
+    const auto text = nft_ruleset_text(golden_set());
+    CHECK(text == kGoldenNftRuleset);
+    // the forms, so a change to the set cannot quietly drop one from the golden
+    for (const char* form : {"iif lo accept", "oif lo accept", "icmpv6 type { nd-router-solicit, ",
+                             "ip saddr 10.0.0.5 tcp dport 22 accept", "ip daddr 10.0.0.5 tcp sport 22 tcp flags",
+                             "udp sport 67 udp dport 68 accept", "udp sport 68 udp dport 67 accept",
+                             "ip saddr 10.0.0.7 meta l4proto udp accept",
+                             "ip saddr 10.0.0.8 meta l4proto tcp accept",
+                             "ip daddr 10.0.0.8 meta l4proto tcp tcp flags & (syn|ack) != syn accept",
+                             "ip saddr 10.1.0.0/16 udp sport 53 accept", "ip6 saddr 2001:db8::/32 tcp dport 443 accept",
+                             "ip6 daddr 2001:db8::9 meta l4proto tcp accept"})
+        CHECK(text.find(form) != text.npos);
+}
+
+TEST_CASE("the helper's nft load: the argv, and the largest allow set inside its line caps",
+          "[agent][firewall_quarantine][sudoers]") {
+    const std::string path = "/var/lib/yuzu-agent/firewall-staging/yuzu-fwq-AbC123.nft";
+    const auto argv = nft_helper_load_argv(path);
+    CHECK(argv == Argv{"/usr/local/sbin/yuzu-fw-helper", "nft", "load", path});
+    CHECK(argv.front() == kFwHelperPath);
+    // a staged path is the one token outside the strict charset, and it must be the last
+    {
+        int ran = 0;
+        const Runner run = [&](const Argv&, std::chrono::milliseconds) {
+            ++ran;
+            return done(0);
+        };
+        Deadline dl;
+        detail::Exec ex(run, dl);
+        const StagedFile staged{path, nullptr, "/var/lib/yuzu-agent/firewall-staging"};
+        CHECK(ex.call_staged(argv, staged));
+        CHECK(ran == 1);
+        const StagedFile elsewhere{path, nullptr, "/tmp"};
+        CHECK_FALSE(ex.call_staged(argv, elsewhere));
+        CHECK(ran == 1);
+    }
+
+    // The helper reads at most 512 lines of at most 512 characters, 262145 bytes in all. The
+    // largest set build_allow_set admits (32 control endpoints, 8 resolvers, 64 two-protocol
+    // exceptions, all IPv6) stays well inside.
+    std::string csv;
+    for (int i = 1; i <= 32; ++i)
+        csv += std::format("{}2001:db8:{:x}:1:2:3:4:5", i > 1 ? "," : "", i);
+    std::vector<std::string> resolvers;
+    for (int i = 1; i <= 8; ++i)
+        resolvers.push_back(std::format("2001:4860:{:x}:1:2:3:4:5", i));
+    std::vector<Endpoint> many;
+    for (int i = 0; i < 64; ++i)
+        many.push_back(ex(std::format("[2001:db8:ffff:{:x}:2:3:4:5]/128:{}/{}", i + 1, 40000 + i,
+                                      i % 2 ? "in" : "out")));
+    const auto big = build_allow_set(csv, "server.example.com:50051", resolvers, many);
+    REQUIRE(big);
+    CHECK(big->control.size() == kMaxControlIps);
+    CHECK(big->resolvers.size() == kMaxResolvers);
+    CHECK(big->exceptions.size() == kMaxExceptions);
+    const auto text = nft_ruleset_text(*big);
+    CHECK(text.size() <= 512u * 512u);
+    const auto parts = detail::split(text, '\n'); // the last part is the empty tail after the final newline
+    REQUIRE(parts.size() >= 2);
+    CHECK(parts.back().empty());
+    CHECK(parts.size() - 1 <= 512);
+    for (const auto line : parts)
+        CHECK(line.size() <= 512);
+    CHECK(text.ends_with("}\n"));
+}
+
+TEST_CASE("the nft leg: a non-root agent loads through the helper, a root agent runs nft itself",
+          "[agent][firewall_quarantine][sudoers]") {
+    for (const auto access : {ToolAccess::helper, ToolAccess::direct}) {
+        NftWorld w;
+        NftLeg leg(w.runner(), w.stage(), access);
+        Deadline dl;
+        OsPayload os;
+        const auto r = leg.apply(make_set(), 1, 0, os, dl, PersistOs{});
+        REQUIRE(r.ok);
+        REQUIRE(w.sent.size() == 1);
+        // the staged file is the pattern the helper accepts: stem and suffix
+        CHECK(w.stem == "yuzu-fwq-");
+        CHECK(w.suffix == ".nft");
+        CHECK(w.table);
+        CHECK(w.text == nft_ruleset_text(make_set()));
+        if (access == ToolAccess::helper)
+            CHECK(w.sent[0] == Argv{"/usr/local/sbin/yuzu-fw-helper", "nft", "load", "/tmp/yuzu-fwq-1.nft"});
+        else
+            CHECK(w.sent[0] == Argv{"/usr/sbin/nft", "-f", "/tmp/yuzu-fwq-1.nft"});
+        // release and status read are the same fixed nft commands in both modes
+        const auto rm = leg.remove(os, dl);
+        CHECK(rm.ok);
+        REQUIRE(w.sent.size() == 2);
+        CHECK(w.sent[1] == nft_delete_argv());
+        (void)leg.read_status(os, dl);
+        CHECK(w.sent.back() == nft_list_argv());
+    }
+}
+
+TEST_CASE("the iptables leg: a non-root agent goes through the helper, a root agent runs the tools itself",
+          "[agent][firewall_quarantine][sudoers]") {
+    for (const auto access : {ToolAccess::helper, ToolAccess::direct}) {
+        IptWorld w;
+        w.direct = access == ToolAccess::direct;
+        IptablesLeg leg(w.runner(), V6Mode::cover, access);
+        Deadline dl;
+        OsPayload os;
+        const auto r = leg.apply(make_set(), 1, 0, os, dl, PersistOs{});
+        REQUIRE(r.ok);
+        REQUIRE(w.sent.size() > 10);
+        REQUIRE(w.sent.size() == w.log.size());
+        for (std::size_t i = 0; i < w.sent.size(); ++i) {
+            CAPTURE(join(w.sent[i]));
+            if (access == ToolAccess::helper) {
+                CHECK(w.sent[i].front() == kFwHelperPath);
+                CHECK(w.sent[i] == *iptables_helper_argv(w.log[i]));
+            } else {
+                CHECK(w.sent[i] == w.log[i]);
+                CHECK((w.sent[i].front() == kIptablesPath || w.sent[i].front() == kIp6tablesPath));
+            }
+        }
+        // the build ran on both families
+        CHECK_FALSE(w.live_chains(std::string{kIptablesPath}).empty());
+        CHECK_FALSE(w.live_chains(std::string{kIp6tablesPath}).empty());
+        // removal and the status read take the same path
+        const auto rm = leg.remove(os, dl);
+        CHECK(rm.ok);
+        CHECK(w.live_chains(std::string{kIptablesPath}).empty());
+        for (const auto& a : w.sent)
+            CHECK((access == ToolAccess::helper) == (a.front() == kFwHelperPath));
+    }
 }
 
 TEST_CASE("iptables worst case stays inside the operation budget as counted calls",
@@ -1465,6 +2111,134 @@ TEST_CASE("pf anchor ruleset: no nat/rdr, lo0, stateless control channel, block 
           v6text.npos);
 }
 
+namespace {
+
+// The anchor ruleset pf_anchor_ruleset emits for a set that uses every rule form. tests/
+// test_legacy_quarantine_plugin_removed_lexical.py reads this literal out of this file and runs it
+// through the helper's `pf load` with a stub for pfctl: the helper must hand the stub exactly this
+// text, byte for byte, so the two grammars cannot drift apart.
+constexpr std::string_view kGoldenPfRuleset = R"PFGOLDEN(no nat all
+no rdr all
+pass quick on lo0 all no state
+pass out quick inet proto tcp from any to 198.51.100.7 port 50051 no state
+pass in quick inet proto tcp from 198.51.100.7 port 50051 to any no state
+pass out quick inet6 proto tcp from any to 2001:db8::7 port 50051 no state
+pass in quick inet6 proto tcp from 2001:db8::7 port 50051 to any no state
+pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 keep state
+pass in quick inet proto udp from any port 67 to any port 68 keep state
+pass out quick inet proto udp from any to 203.0.113.53 port 53 keep state
+pass out quick inet proto tcp from any to 203.0.113.53 port 53 keep state
+pass out quick inet6 proto udp from any to 2001:4860:4860::8888 port 53 keep state
+pass out quick inet6 proto tcp from any to 2001:4860:4860::8888 port 53 keep state
+pass quick inet6 proto icmp6 icmp6-type { 133, 134, 135, 136 } no state
+pass in quick inet proto tcp from 10.0.0.5 to any port 22 keep state
+pass out quick inet proto tcp from any to 10.0.0.6 port 443 keep state
+pass out quick inet proto udp from any to 10.0.0.7 keep state
+pass in quick inet proto tcp from 10.0.0.8 to any keep state
+pass out quick inet proto udp from any to 10.1.0.0/16 port 53 keep state
+pass in quick inet6 proto tcp from 2001:db8::/32 to any port 443 keep state
+pass out quick inet6 proto udp from any to 2001:db8::7 port 8443 keep state
+pass out quick inet6 proto tcp from any to 2001:db8::9 keep state
+pass in quick inet proto udp from 10.0.0.11 to any port 5353 keep state
+pass in quick inet6 proto udp from 2001:db8::b to any keep state
+pass in quick inet proto tcp from 0.0.0.0/0 to any port 65535 keep state
+block drop quick all
+)PFGOLDEN";
+
+AllowSet pf_golden_set() {
+    auto b = build_allow_set("198.51.100.7,2001:db8::7", "198.51.100.7:50051",
+                             {"203.0.113.53", "2001:4860:4860::8888"},
+                             {ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out"), ex("10.0.0.7/udp"),
+                              ex("10.0.0.8/tcp/in"), ex("10.1.0.0/16:53/udp/out"),
+                              ex("[2001:db8::]/32:443/tcp/in"), ex("[2001:db8::7]:8443/udp/out"),
+                              ex("[2001:db8::9]/tcp"), ex("10.0.0.11:5353/udp/in"),
+                              ex("[2001:db8::b]/udp/in"), ex("0.0.0.0/0:65535/tcp/in")});
+    REQUIRE(b.has_value());
+    return *b;
+}
+
+} // namespace
+
+TEST_CASE("pf_anchor_ruleset: the golden text covers every rule form the helper must accept",
+          "[agent][firewall_quarantine][sudoers]") {
+    const auto text = pf_anchor_ruleset(pf_golden_set());
+    CHECK(text == kGoldenPfRuleset);
+    // the forms, so a change to the set cannot quietly drop one from the golden
+    for (const char* form : {
+             "no nat all\nno rdr all\npass quick on lo0 all no state\n",
+             "pass out quick inet proto tcp from any to 198.51.100.7 port 50051 no state\n",
+             "pass in quick inet proto tcp from 198.51.100.7 port 50051 to any no state\n",
+             "pass out quick inet6 proto tcp from any to 2001:db8::7 port 50051 no state\n",
+             "pass in quick inet6 proto tcp from 2001:db8::7 port 50051 to any no state\n",
+             "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 keep state\n",
+             "pass in quick inet proto udp from any port 67 to any port 68 keep state\n",
+             "pass quick inet6 proto icmp6 icmp6-type { 133, 134, 135, 136 } no state\n",
+             "pass out quick inet proto udp from any to 203.0.113.53 port 53 keep state\n",
+             "pass out quick inet6 proto tcp from any to 2001:4860:4860::8888 port 53 keep state\n",
+             "pass out quick inet proto udp from any to 10.0.0.7 keep state\n",
+             "pass in quick inet proto tcp from 10.0.0.8 to any keep state\n",
+             "pass in quick inet proto tcp from 10.0.0.5 to any port 22 keep state\n",
+             "pass out quick inet proto udp from any to 10.1.0.0/16 port 53 keep state\n",
+             "pass in quick inet6 proto tcp from 2001:db8::/32 to any port 443 keep state\n",
+             "pass in quick inet6 proto udp from 2001:db8::b to any keep state\n",
+             "pass in quick inet proto tcp from 0.0.0.0/0 to any port 65535 keep state\n"})
+        CHECK(text.find(form) != text.npos);
+    CHECK(text.ends_with("block drop quick all\n"));
+}
+
+TEST_CASE("the helper's pf load: the argv, and the largest allow set inside its line caps",
+          "[agent][firewall_quarantine][sudoers]") {
+    const std::string path = "/Library/Application Support/Yuzu/firewall-staging/yuzu-fwq-AbC123.pf";
+    const auto argv = pf_helper_load_argv(path);
+    CHECK(argv == Argv{"/Library/PrivilegedHelperTools/yuzu-fw-helper", "pf", "load", path});
+    CHECK(argv.front() == kFwHelperPathMacos);
+    CHECK(kFwHelperPathMacos != kFwHelperPath);
+    // a staged path is the one token outside the strict charset, and it must be the last
+    {
+        int ran = 0;
+        const Runner run = [&](const Argv&, std::chrono::milliseconds) {
+            ++ran;
+            return done(0);
+        };
+        Deadline dl;
+        detail::Exec ex(run, dl);
+        const StagedFile staged{path, nullptr, "/Library/Application Support/Yuzu/firewall-staging"};
+        CHECK(ex.call_staged(argv, staged));
+        CHECK(ran == 1);
+        const StagedFile elsewhere{path, nullptr, "/tmp"};
+        CHECK_FALSE(ex.call_staged(argv, elsewhere));
+        CHECK(ran == 1);
+    }
+
+    // The helper reads at most 512 lines of at most 512 characters, 262145 bytes in all. The
+    // largest set build_allow_set admits (32 control endpoints, 8 resolvers, 64 two-protocol
+    // exceptions, all IPv6) stays well inside.
+    std::string csv;
+    for (int i = 1; i <= 32; ++i)
+        csv += std::format("{}2001:db8:{:x}:1:2:3:4:5", i > 1 ? "," : "", i);
+    std::vector<std::string> resolvers;
+    for (int i = 1; i <= 8; ++i)
+        resolvers.push_back(std::format("2001:4860:{:x}:1:2:3:4:5", i));
+    std::vector<Endpoint> many;
+    for (int i = 0; i < 64; ++i)
+        many.push_back(ex(std::format("[2001:db8:ffff:{:x}:2:3:4:5]/128:{}/{}", i + 1, 40000 + i,
+                                      i % 2 ? "in" : "out")));
+    const auto big = build_allow_set(csv, "server.example.com:50051", resolvers, many);
+    REQUIRE(big);
+    CHECK(big->control.size() == kMaxControlIps);
+    CHECK(big->resolvers.size() == kMaxResolvers);
+    CHECK(big->exceptions.size() == kMaxExceptions);
+    const auto text = pf_anchor_ruleset(*big);
+    CHECK(text.size() <= 512u * 512u);
+    const auto parts = detail::split(text, '\n'); // the last part is the empty tail after the final newline
+    REQUIRE(parts.size() >= 2);
+    CHECK(parts.back().empty());
+    CHECK(parts.size() - 1 <= 512);
+    for (const auto line : parts)
+        CHECK(line.size() <= 512);
+    CHECK(text.ends_with("block drop quick all\n"));
+}
+
 TEST_CASE("pfctl argv: the anchor sorts first, flush is scoped to our anchor, nothing global",
           "[agent][firewall_quarantine]") {
     // pf evaluates com.apple/* sub-anchors in name order; 200.AirDrop and
@@ -1475,6 +2249,8 @@ TEST_CASE("pfctl argv: the anchor sorts first, flush is scoped to our anchor, no
     CHECK(is_safe_token(kPfAnchor));
 
     CHECK(join(pfctl_load_argv("/tmp/x.pf")) == "/sbin/pfctl -a com.apple/000.yuzu_quarantine -f /tmp/x.pf");
+    CHECK(join(pf_helper_load_argv("/tmp/x.pf")) ==
+          "/Library/PrivilegedHelperTools/yuzu-fw-helper pf load /tmp/x.pf");
     CHECK(join(pfctl_flush_states_argv()) == "/sbin/pfctl -F states");
     CHECK(join(pfctl_references_argv()) == "/sbin/pfctl -s References");
     CHECK(join(pfctl_release_argv("123456")) == "/sbin/pfctl -X 123456");
@@ -1484,12 +2260,16 @@ TEST_CASE("pfctl argv: the anchor sorts first, flush is scoped to our anchor, no
     CHECK(join(pfctl_flush_anchor_nat_argv()) == "/sbin/pfctl -a com.apple/000.yuzu_quarantine -F nat");
     CHECK(join(pfctl_info_argv()) == "/sbin/pfctl -s info");
     CHECK(join(pfctl_rules_argv()) == "/sbin/pfctl -s rules");
+    // the state and rules reads: the top-level anchor list, NOT the com.apple children below
+    CHECK(join(pfctl_anchors_argv()) == "/sbin/pfctl -s Anchors");
     CHECK(join(pfctl_anchor_rules_argv()) == "/sbin/pfctl -a com.apple/000.yuzu_quarantine -s rules");
     CHECK(join(pfctl_siblings_argv()) == "/sbin/pfctl -a com.apple -s Anchors");
-    for (const auto& a : {pfctl_load_argv("/tmp/x.pf"), pfctl_flush_states_argv(), pfctl_references_argv(),
+    for (const auto& a : {pfctl_load_argv("/tmp/x.pf"), pf_helper_load_argv("/tmp/x.pf"),
+                          pfctl_flush_states_argv(), pfctl_references_argv(),
                           pfctl_release_argv("123456"), pfctl_enable_argv(),
                           pfctl_flush_anchor_rules_argv(), pfctl_flush_anchor_nat_argv(), pfctl_info_argv(),
-                          pfctl_rules_argv(), pfctl_anchor_rules_argv(), pfctl_siblings_argv()})
+                          pfctl_rules_argv(), pfctl_anchors_argv(), pfctl_anchor_rules_argv(),
+                          pfctl_siblings_argv()})
         CHECK(all_tokens_safe(a));
 }
 
@@ -1603,7 +2383,7 @@ struct NftRig {
     Env env;
 
     NftRig()
-        : leg(world.runner(), world.stage()),
+        : leg(world.runner(), world.stage(), ToolAccess::helper),
           env{leg, store, probe.fn(), [this] { return now; }} {
         world.clock = &clock;
         probe.blocked = [this] { return world.table; };
@@ -1660,9 +2440,12 @@ TEST_CASE("quarantine: apply, verify, record -- and release restores the host",
     CHECK(rel.status == "inactive");
     CHECK_FALSE(rig.world.table);
     CHECK(rig.store.raw.empty());
-    // release is idempotent
+    // release is idempotent, and with no record (a device that was never contained, as one that refused
+    // every apply with `self_host` is) it answers `inactive` and says it found no record: the answer the
+    // REST manual gives for ending such a record with a plain DELETE
     const auto rel2 = release(rig.env, ReleaseRequest{}, dl);
     CHECK(rel2.status == "inactive");
+    CHECK(contains(rel2.notes, "no_state_record=1"));
 }
 
 TEST_CASE("quarantine: no probe target means the block is reported unproven",
@@ -1703,17 +2486,6 @@ TEST_CASE("quarantine: refusals happen before any mutation", "[agent][firewall_q
         CHECK(rig.world.crash.calls == 0);
     }
     {
-        // a legacy quarantine is in force: refuse, touch nothing
-        NftRig rig;
-        rig.world.legacy = true;
-        auto dl = rig.dl();
-        const auto o = apply_and_verify(rig.env, rig.request(), dl);
-        CHECK(o.status == "refused");
-        CHECK(o.reason == "legacy_quarantine_active");
-        CHECK_FALSE(rig.world.table);
-        CHECK(rig.store.raw.empty());
-    }
-    {
         // the probe target does not answer BEFORE the mutation: nothing to prove against
         NftRig rig;
         rig.probe.blocked = [] { return true; };
@@ -1721,11 +2493,11 @@ TEST_CASE("quarantine: refusals happen before any mutation", "[agent][firewall_q
         const auto o = apply_and_verify(rig.env, rig.request(), dl);
         CHECK(o.status == "refused");
         CHECK(o.reason == "probe_unreachable_before_apply");
-        CHECK(rig.world.crash.calls == 1); // only the legacy preflight read
+        CHECK(rig.world.crash.calls == 0); // no tool call before the refusal
         CHECK(rig.store.raw.empty());
     }
     {
-        // no recovery record, no mutation (the opposite posture to the legacy plugin)
+        // no recovery record, no mutation
         NftRig rig;
         rig.store.fail_save = true;
         auto dl = rig.dl();
@@ -1733,7 +2505,7 @@ TEST_CASE("quarantine: refusals happen before any mutation", "[agent][firewall_q
         CHECK(o.status == "refused");
         CHECK(o.reason == "state_not_persisted");
         CHECK_FALSE(rig.world.table);
-        CHECK(rig.world.crash.calls == 1); // the preflight read, never the nft load
+        CHECK(rig.world.crash.calls == 0); // never the nft load
     }
 }
 
@@ -1992,6 +2764,49 @@ TEST_CASE("release is never blocked by the record", "[agent][firewall_quarantine
     CHECK(bad.store.raw.empty());
 }
 
+// The rows the server's reconciler keys on (quarantine_reapply.cpp: parse_containment_reply),
+// pinned from the agent side so a change here cannot silently change what the server confirms.
+TEST_CASE("the status rows the server keys on: probe_target, ttl_expires, no verify row, inactive after expiry",
+          "[agent][firewall_quarantine]") {
+    NftRig rig;
+    auto dl = rig.dl();
+    const auto applied = apply_and_verify(rig.env, rig.request(kProbeTarget, 120), dl);
+    REQUIRE(applied.status == "active");
+
+    // a record with a probe target and a limit renders both notes on a status read
+    const auto st = report_status(rig.env, dl);
+    REQUIRE(st.status == "active");
+    const auto rows = render_rows(st);
+    CHECK(rows.front() == "status|active"); // the FIRST row decides for the server
+    CHECK(contains(rows, std::format("note|probe_target={}", kProbeTarget)));
+    CHECK(contains(rows, std::format("note|ttl_expires={}", rig.now + 120)));
+    // a status read carries no verify row (the server cannot tell a failed proof by it)
+    CHECK_FALSE(st.verify.has_value());
+    for (const auto& row : rows)
+        CHECK_FALSE(row.starts_with("verify|"));
+
+    // without a probe target there is no probe_target row, and without a limit no ttl row
+    NftRig bare;
+    auto d2 = bare.dl();
+    REQUIRE(apply_and_verify(bare.env, bare.request(""), d2).status == "active_unproven");
+    const auto bare_rows = render_rows(report_status(bare.env, d2));
+    CHECK(bare_rows.front() == "status|active_unproven");
+    for (const auto& row : bare_rows) {
+        CHECK_FALSE(row.starts_with("note|probe_target="));
+        CHECK_FALSE(row.starts_with("note|ttl_expires="));
+    }
+
+    // after a time-limit release the status reads inactive, with no record rows
+    ReleaseRequest due;
+    due.if_ttl_expired = true;
+    rig.now += 121;
+    REQUIRE(release(rig.env, due, dl).status == "inactive");
+    const auto after = render_rows(report_status(rig.env, dl));
+    CHECK(after.front() == "status|inactive");
+    for (const auto& row : after)
+        CHECK_FALSE(row.starts_with("note|ttl_expires="));
+}
+
 TEST_CASE("status shapes: inactive, active, active_unproven, partial, degraded",
           "[agent][firewall_quarantine]") {
     NftRig rig;
@@ -2051,7 +2866,7 @@ TEST_CASE("status reads our table over netlink first, then falls back to nft lis
     good.chains = {{"input", "input", "drop"}, {"output", "output", "drop"}, {"forward", "forward", "drop"}};
     int netlink_reads = 0;
     std::optional<NftTableListing> answer = good;
-    NftLeg leg(w.runner(), w.stage(), [&]() -> std::optional<NftTableListing> {
+    NftLeg leg(w.runner(), w.stage(), ToolAccess::helper, [&]() -> std::optional<NftTableListing> {
         ++netlink_reads;
         return answer;
     });
@@ -2813,7 +3628,7 @@ TEST_CASE("crash at every runner call during apply: never unrestricted with an a
         REQUIRE(apply_and_verify(rig.env, rig.request(), dl).status == "active");
         clean_calls = rig.world.crash.calls;
     }
-    REQUIRE(clean_calls >= 2);
+    REQUIRE(clean_calls >= 1);
 
     for (int n = 1; n <= clean_calls; ++n) {
         for (const bool after : {false, true}) {
@@ -2943,7 +3758,7 @@ struct IptRig {
     Env env;
 
     explicit IptRig(V6Mode v6 = V6Mode::cover)
-        : leg(world.runner(), v6), env{leg, store, probe.fn(), [this] { return now; }} {
+        : leg(world.runner(), v6, ToolAccess::helper), env{leg, store, probe.fn(), [this] { return now; }} {
         world.clock = &clock;
         probe.blocked = [this] { return !world.fam[std::string{kIptablesPath}].builtin["OUTPUT"].empty(); };
     }
@@ -3003,7 +3818,7 @@ TEST_CASE("iptables: a host with the ip6tables binary but no IPv6 stack still re
     CHECK_FALSE(rig.store.state()->os.ipt_v6);
 
     // The status/release leg is built with v6 = "the binary exists", as the plugin does.
-    IptablesLeg later(rig.world.runner(), V6Mode::cover);
+    IptablesLeg later(rig.world.runner(), V6Mode::cover, ToolAccess::helper);
     Env later_env{later, rig.store, rig.probe.fn(), [] { return std::int64_t{1'700'000'100}; }};
     rig.world.fail_on = [](const std::string& cmd) { return cmd.starts_with("/usr/sbin/ip6tables"); };
     CHECK(report_status(later_env, dl).status == "active");
@@ -3136,16 +3951,6 @@ TEST_CASE("iptables: an interrupted attempt never reuses a chain name", "[agent]
     CHECK(rig.chains(kIptablesPath) == std::set<std::string>{"yuzu-fwq-4", "yuzu-fwq-4-f"});
 }
 
-TEST_CASE("iptables: a legacy chain is refused; release removes strays", "[agent][firewall_quarantine]") {
-    IptRig rig;
-    rig.world.legacy = true;
-    auto dl = rig.dl();
-    const auto o = apply_and_verify(rig.env, rig.request(), dl);
-    CHECK(o.status == "refused");
-    CHECK(o.reason == "legacy_quarantine_active");
-    CHECK(rig.chains(kIptablesPath).empty());
-}
-
 TEST_CASE("iptables v6 plan: the tool and the stack are separate facts", "[agent][firewall_quarantine]") {
     constexpr std::optional<bool> unknown = std::nullopt;
     // tool x stack
@@ -3190,7 +3995,7 @@ TEST_CASE("iptables: a host that may route IPv6 with no ip6tables is refused, no
             REQUIRE(apply_and_verify(rig.env, rig.request(), dl).status == "active");
             const auto before = *rig.store.state();
 
-            IptablesLeg refusing(rig.world.runner(), mode);
+            IptablesLeg refusing(rig.world.runner(), mode, ToolAccess::helper);
             Env renv{refusing, rig.store, rig.probe.fn(), [] { return std::int64_t{1'700'000'100}; }};
 
             const auto u = update(renv, true, {ex("10.0.0.9:443/tcp/in")}, dl);
@@ -3310,7 +4115,8 @@ struct PfWorld {
     std::string stage_dir = "/tmp";      // the private staging directory the Stage reports
     std::string record_at_enable, record_at_load, record_at_flush;
     Crash crash;
-    std::vector<Argv> log;
+    std::vector<Argv> log;  // the pfctl command each call stands for
+    std::vector<Argv> sent; // what the leg really sent
 
     void external_disable() { // someone ran `pfctl -d`
         pf_on = false;
@@ -3418,15 +4224,26 @@ struct PfWorld {
         return done(1, "unexpected argv: " + cmd);
     }
 
+    /// An anchor load reaches the runner as the root-owned helper's argv (`<helper> pf load
+    /// <file>`, a non-root agent) or as `pfctl -a <anchor> -f <file>` (a root agent). The runner
+    /// takes both, checks the helper form is exactly pf_helper_load_argv, and hands the world the
+    /// pfctl command it stands for, so `log` and every assertion on the order of the calls read
+    /// the same in either mode. `sent` keeps what the leg really sent.
     Runner runner() {
         return [this](const Argv& a, std::chrono::milliseconds) {
             ++crash.calls;
-            log.push_back(a);
+            sent.push_back(a);
+            Argv plan = a;
+            if (a[0] == kFwHelperPathMacos) {
+                REQUIRE(a == pf_helper_load_argv(a.back()));
+                plan = pfctl_load_argv(a.back());
+            }
+            log.push_back(plan);
             if (clock)
                 clock->advance(per_call);
             if (crash.calls == crash.crash_at && !crash.after_effect)
                 throw CrashSim{};
-            auto r = effect(a);
+            auto r = effect(plan);
             if (crash.calls == crash.crash_at && crash.after_effect)
                 throw CrashSim{};
             return r;
@@ -3462,13 +4279,14 @@ struct PfRig {
     std::int64_t now = 1'700'000'000;
     Env env;
 
-    PfRig()
+    explicit PfRig(ToolAccess access = ToolAccess::direct)
         : leg(world.runner(), world.stage(),
               [this]() -> std::optional<std::string> {
                   if (!boot_readable)
                       return std::nullopt;
                   return world.boot;
-              }),
+              },
+              access),
           env{leg, store, probe.fn(), [this] { return now; }} {
         world.clock = &clock;
         world.record = [this] { return store.raw; };
@@ -3486,6 +4304,52 @@ struct PfRig {
 };
 
 } // namespace
+
+TEST_CASE("the pf leg: a non-root agent loads through the helper, a root agent runs pfctl itself",
+          "[agent][firewall_quarantine][sudoers]") {
+    for (const auto access : {ToolAccess::helper, ToolAccess::direct}) {
+        PfRig rig(access);
+        auto dl = rig.dl();
+        const auto o = apply_and_verify(rig.env, rig.request(kProbeTarget, 120), dl);
+        REQUIRE(o.status == "active");
+        // the staged file is the pattern the helper accepts: stem and suffix
+        const std::string path = "/tmp/yuzu-fwq-pf-1.pf";
+        std::size_t loads = 0;
+        for (const auto& a : rig.world.sent) {
+            const bool is_load = a.size() == 4 ? a[0] == kFwHelperPathMacos : (a.size() == 5 && a[3] == "-f");
+            if (!is_load)
+                continue;
+            ++loads;
+            if (access == ToolAccess::helper)
+                CHECK(a == Argv{"/Library/PrivilegedHelperTools/yuzu-fw-helper", "pf", "load", path});
+            else
+                CHECK(a == Argv{"/sbin/pfctl", "-a", "com.apple/000.yuzu_quarantine", "-f", path});
+        }
+        CHECK(loads == 1);
+        CHECK(rig.world.anchor_text == pf_anchor_ruleset(make_set()));
+        // nothing else changes with the mode: the load is the only call that goes through the helper
+        REQUIRE(rig.world.sent.size() == rig.world.log.size());
+        std::size_t via_helper = 0;
+        for (const auto& a : rig.world.sent)
+            if (a.front() == kFwHelperPathMacos)
+                ++via_helper;
+        CHECK(via_helper == (access == ToolAccess::helper ? 1u : 0u));
+        // the enable reference is given back with the same `pfctl -X <token>` in both modes
+        const auto token = rig.token();
+        REQUIRE_FALSE(token.empty());
+        const auto rm = release(rig.env, ReleaseRequest{}, dl);
+        CHECK(rm.status == "inactive");
+        std::size_t releases = 0;
+        for (const auto& a : rig.world.sent)
+            if (a.size() == 3 && a[1] == "-X") {
+                ++releases;
+                CHECK(a == pfctl_release_argv(token));
+                CHECK(a == Argv{"/sbin/pfctl", "-X", token});
+            }
+        CHECK(releases == 1);
+        CHECK(rig.world.tokens.empty());
+    }
+}
 
 TEST_CASE("pf: apply order -- reference, siblings, load, then the state flush; token recorded first",
           "[agent][firewall_quarantine]") {
@@ -4185,6 +5049,115 @@ TEST_CASE("nft: an active record the table no longer backs is re-applied from th
     CHECK(rig.store.state()->generation == 2);
 }
 
+TEST_CASE("quarantine on an active record names the allow-set note only when the operator exceptions "
+          "differ as a set",
+          "[agent][firewall_quarantine]") {
+    NftRig rig;
+    auto dl = rig.dl();
+    auto first = rig.request();
+    first.allow = make_set({"203.0.113.53"}, {ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out")});
+    REQUIRE(apply_and_verify(rig.env, first, dl).status == "active");
+
+    SECTION("only the control peer and the resolvers differ: no note") {
+        auto retry = rig.request();
+        auto moved = build_allow_set("198.51.100.8", "198.51.100.8:50051", {"203.0.113.99"},
+                                     {ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out")});
+        REQUIRE(moved.has_value());
+        retry.allow = *moved;
+        const auto o = apply_and_verify(rig.env, retry, dl);
+        CHECK(o.status == "active");
+        CHECK(contains(o.notes, "already_active=1"));
+        CHECK_FALSE(contains(o.notes, "allow_set_unchanged_use_quarantine_allow=1"));
+    }
+    SECTION("the same exceptions in another order: no note") {
+        auto retry = rig.request();
+        retry.allow = make_set({"203.0.113.53"}, {ex("10.0.0.6:443/tcp/out"), ex("10.0.0.5:22/tcp/in")});
+        const auto o = apply_and_verify(rig.env, retry, dl);
+        CHECK(o.status == "active");
+        CHECK_FALSE(contains(o.notes, "allow_set_unchanged_use_quarantine_allow=1"));
+    }
+    SECTION("a different exception, fewer, or none: the note") {
+        const std::vector<std::vector<Endpoint>> requests{
+            {ex("10.0.0.5:22/tcp/in"), ex("10.9.9.9:22/tcp/in")}, {ex("10.0.0.5:22/tcp/in")}, {}};
+        for (const auto& requested : requests) {
+            INFO("exceptions requested: " << requested.size());
+            auto retry = rig.request();
+            retry.allow = make_set({"203.0.113.53"}, requested);
+            const auto o = apply_and_verify(rig.env, retry, dl);
+            CHECK(o.status == "active");
+            CHECK(contains(o.notes, "already_active=1"));
+            CHECK(contains(o.notes, "allow_set_unchanged_use_quarantine_allow=1"));
+            CHECK(rig.store.state()->allow.exceptions.size() == 2); // the stored set was kept
+        }
+    }
+}
+
+TEST_CASE("allow_set_unchanged_note: the shared condition and text, from the stored record alone",
+          "[agent][firewall_quarantine]") {
+    constexpr std::string_view note = "allow_set_unchanged_use_quarantine_allow=1";
+    const std::vector<Endpoint> in_force{ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out")};
+    const auto stored = [&](StateLoad::Kind kind, Phase phase) {
+        StateLoad l;
+        l.kind = kind;
+        l.state.phase = phase;
+        l.state.allow = make_set({"203.0.113.53"}, in_force);
+        return l;
+    };
+    const std::vector<std::vector<Endpoint>> differing{
+        {ex("10.0.0.5:22/tcp/in"), ex("10.9.9.9:22/tcp/in")}, // one different
+        {ex("10.0.0.5:22/tcp/in")},                           // fewer
+        {ex("10.0.0.5:22/tcp/in"), ex("10.0.0.6:443/tcp/out"), ex("10.9.9.9:22/tcp/in")}, // more
+        {},                                                                               // none
+    };
+
+    SECTION("an ok and active record: the note exactly when the exceptions differ as a set") {
+        const auto active = stored(StateLoad::Kind::ok, Phase::active);
+        CHECK_FALSE(allow_set_unchanged_note(active, in_force).has_value());
+        const std::vector<Endpoint> reordered{in_force[1], in_force[0]};
+        CHECK_FALSE(allow_set_unchanged_note(active, reordered).has_value());
+        for (const auto& requested : differing) {
+            INFO("exceptions requested: " << requested.size());
+            const auto n = allow_set_unchanged_note(active, requested);
+            REQUIRE(n.has_value());
+            CHECK(*n == note);
+        }
+        // and the other way: a record holding none, a request naming some
+        auto none_held = active;
+        none_held.state.allow = make_set({"203.0.113.53"}, {});
+        const auto n = allow_set_unchanged_note(none_held, in_force);
+        REQUIRE(n.has_value());
+        CHECK(*n == note);
+        CHECK_FALSE(allow_set_unchanged_note(none_held, {}).has_value());
+    }
+    SECTION("an applying or releasing record has no stored set to keep: no note") {
+        for (const auto phase : {Phase::applying, Phase::releasing}) {
+            INFO(to_string(phase));
+            for (const auto& requested : differing)
+                CHECK_FALSE(
+                    allow_set_unchanged_note(stored(StateLoad::Kind::ok, phase), requested)
+                        .has_value());
+        }
+    }
+    SECTION("an unreadable or absent record is never read as active, whatever its state holds") {
+        // The default phase is `applying`, so the state is set to active by hand: only the
+        // kind check keeps these two from answering the note.
+        for (const auto kind : {StateLoad::Kind::unreadable, StateLoad::Kind::absent}) {
+            for (const auto& requested : differing)
+                CHECK_FALSE(allow_set_unchanged_note(stored(kind, Phase::active), requested)
+                                .has_value());
+        }
+    }
+    SECTION("on the wire a self_host refusal carries the note as its last row") {
+        auto o = refused("self_host");
+        const auto n = allow_set_unchanged_note(stored(StateLoad::Kind::ok, Phase::active), {});
+        REQUIRE(n.has_value());
+        o.notes.emplace_back(*n);
+        const std::vector<std::string> expected{"status|refused|self_host", "refused|self_host",
+                                                "note|allow_set_unchanged_use_quarantine_allow=1"};
+        CHECK(render_rows(o) == expected);
+    }
+}
+
 TEST_CASE("quarantine on an active record says when a new ttl_seconds was ignored",
           "[agent][firewall_quarantine]") {
     NftRig rig;
@@ -4371,6 +5344,23 @@ TEST_CASE("pf: a staging directory with a space applies; an unusable staged path
             }
         CHECK(loaded); // the spaced path travelled as ONE argv element
     }
+    SECTION("the same directory through the helper: the spaced path is still ONE argv element") {
+        PfRig rig(ToolAccess::helper);
+        rig.world.stage_dir = "/Library/Application Support/Yuzu/firewall-staging";
+        auto dl = rig.dl();
+        const auto o = apply_and_verify(rig.env, rig.request(), dl);
+        CHECK(o.status == "active");
+        CHECK(rig.world.anchor_exists);
+        bool loaded = false;
+        for (const auto& a : rig.world.sent)
+            if (a.size() == 4 && a[0] == kFwHelperPathMacos) {
+                loaded = true;
+                CHECK(a[1] == "pf");
+                CHECK(a[2] == "load");
+                CHECK(a[3].starts_with("/Library/Application Support/Yuzu/firewall-staging/"));
+            }
+        CHECK(loaded);
+    }
     SECTION("a staged path outside its directory is refused before pfctl -E takes a reference") {
         PfWorld w;
         FakeStore store;
@@ -4379,7 +5369,8 @@ TEST_CASE("pf: a staging directory with a space applies; an unusable staged path
                              std::string_view) -> std::optional<StagedFile> {
             return StagedFile{"/etc/passwd", nullptr, "/tmp"};
         };
-        PfLeg leg(w.runner(), bad, [&]() -> std::optional<std::string> { return w.boot; });
+        PfLeg leg(w.runner(), bad, [&]() -> std::optional<std::string> { return w.boot; },
+                  ToolAccess::direct);
         Deadline dl;
         OsPayload os;
         const auto r = leg.apply(make_set(), 1, 0, os, dl, [](const OsPayload&) { return true; });
@@ -5249,6 +6240,169 @@ TEST_CASE("rollback over the driver: what the removal learned rides the rolled_b
     }
 }
 
+namespace {
+
+/// The scripted leg over a host that is contained but has lost its record, as the Windows leg
+/// finds it: a removal there falls back to the default policy and lifts the containment.
+struct LostRecordRig : ScriptRig {
+    bool contained = true;
+    LostRecordRig() {
+        leg.on_remove = [this](OsPayload&) {
+            contained = false;
+            return StepResult::success();
+        };
+    }
+};
+
+/// A leg failure marked as before the leg's first write.
+StepResult untouched_failure(std::string reason, std::string detail = {}) {
+    auto r = StepResult::fail(std::move(reason), std::move(detail));
+    r.untouched = true;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("quarantine: a first apply that failed before any write is refused without a rollback",
+          "[agent][firewall_quarantine]") {
+    for (const std::string token :
+         {"com_init", "policy2_create:0x800706d9", "firewall_state_unreadable:Domain",
+          "rule_enumeration_failed", "deadline_exceeded", "storage_unreadable",
+          "prior_policy_unreadable", "prior_policy_unrestorable"}) {
+        CAPTURE(token);
+        LostRecordRig rig; // an empty store
+        Deadline dl;
+        rig.leg.on_apply = [&](OsPayload&) { return untouched_failure(token); };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(o.reason == token);
+        CHECK(rig.contained);
+        CHECK(rig.leg.removes == 0);
+        CHECK(rig.store.raw.empty());
+        CHECK_FALSE(o.state);
+        CHECK(contains(render_rows(o), "refused|" + token));
+        // the device says what it is: our rules, no record
+        const auto st = report_status(rig.env, dl);
+        CHECK(st.status == "degraded");
+        CHECK(st.reason == "state_missing_rules_present");
+    }
+}
+
+TEST_CASE("quarantine: what the driver does with a leg's mark that nothing was written",
+          "[agent][firewall_quarantine]") {
+    LostRecordRig rig;
+    Deadline dl;
+    rig.leg.on_apply = [](OsPayload&) { return untouched_failure("prior_policy_unrestorable"); };
+
+    SECTION("a capture with one unreadable default, through the real decide_prior_store") {
+        WinPriorPolicy captured{};
+        for (auto& profile : captured)
+            profile = {WinAction::block, WinAction::block};
+        captured[2].out = WinAction::unknown;
+        rig.leg.on_apply = [&](OsPayload&) {
+            return decide_prior_store(false, rig.contained, captured) ==
+                           PriorStore::refuse_incomplete
+                       ? untouched_failure("prior_policy_unreadable")
+                       : StepResult::success();
+        };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(o.reason == "prior_policy_unreadable");
+        CHECK(rig.contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("a removal that would fail once and then work is never owed to the next start") {
+        rig.leg.on_apply = [](OsPayload&) { return untouched_failure("deadline_exceeded"); };
+        int remove_faults = 1;
+        rig.leg.on_remove = [&](OsPayload&) {
+            if (remove_faults-- > 0)
+                return StepResult::fail("rule_enumeration_failed");
+            rig.contained = false;
+            return StepResult::success();
+        };
+        CHECK(apply_and_verify(rig.env, rig.request(""), dl).status == "refused");
+        CHECK(rig.store.raw.empty()); // no `releasing` record
+        CHECK(recover_at_init(rig.env, dl).status == "inactive");
+        CHECK(rig.leg.removes == 0);
+        CHECK(rig.contained);
+    }
+    SECTION("the refused request's time limit is not held: nothing releases the host later") {
+        auto req = rig.request("");
+        req.ttl_seconds = 600;
+        auto o = apply_and_verify(rig.env, req, dl);
+        CHECK(o.status == "refused");
+        FakeTriggers trig;
+        settle_triggers(o, trig, rig.store);
+        CHECK(trig.registered.empty());
+        CHECK(trig.unregistered.empty());
+        rig.now += 601;
+        ReleaseRequest due;
+        due.if_ttl_expired = true;
+        CHECK(release(rig.env, due, dl).status == "inactive");
+        CHECK(rig.contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("the leg's detail rides the refusal") {
+        rig.leg.on_apply = [](OsPayload&) {
+            return untouched_failure("prior_policy_unrestorable", "profile Public");
+        };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(contains(o.notes, "detail=profile Public"));
+    }
+    SECTION("a record that cannot be erased is said: a retry, the next start and the self-check "
+            "remove nothing") {
+        rig.store.fail_erase = true;
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(contains(o.notes, "state_not_erased=1"));
+        CHECK_FALSE(o.state);
+        REQUIRE(rig.store.state());
+        CHECK(rig.store.state()->phase == Phase::applying);
+        // the leftover `applying` record: a retry, the next start and the self-check
+        CHECK(apply_and_verify(rig.env, rig.request(""), dl).reason ==
+              "prior_policy_unrestorable");
+        CHECK(recover_at_init(rig.env, dl).reason == "reapply_failed:prior_policy_unrestorable");
+        CHECK(repair(rig.env, dl).status == "partial");
+        CHECK(rig.contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("the driver reads no reason string: unmarked, prior_policy_unrestorable rolls back") {
+        rig.leg.on_apply = [](OsPayload&) {
+            return StepResult::fail("prior_policy_unrestorable");
+        };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "rolled_back");
+        CHECK(o.reason == "apply_failed:prior_policy_unrestorable");
+        CHECK(rig.leg.removes == 1);
+    }
+    SECTION("a failure the leg does not mark still rolls back") {
+        for (const std::string token : {"rule_add_failed:0x80070005", "too_many_rules"}) {
+            CAPTURE(token);
+            LostRecordRig fresh;
+            fresh.leg.on_apply = [&](OsPayload&) { return StepResult::fail(token); };
+            const auto o = apply_and_verify(fresh.env, fresh.request(""), dl);
+            CHECK(o.status == "rolled_back");
+            CHECK(o.reason == "apply_failed:" + token);
+            CHECK(fresh.leg.removes == 1);
+        }
+    }
+    SECTION("an update and a boot re-apply ignore the mark: the record is put back") {
+        rig.leg.on_apply = [](OsPayload&) { return StepResult::success(); };
+        REQUIRE(apply_and_verify(rig.env, rig.request(), dl).status == "active");
+        const auto record = rig.store.raw;
+        rig.leg.on_apply = [](OsPayload&) { return untouched_failure("deadline_exceeded"); };
+        const auto u = update(rig.env, true, {ex("10.0.0.5:22/tcp/in")}, dl);
+        CHECK(u.status == "update_failed");
+        CHECK(u.reason == "deadline_exceeded");
+        CHECK(rig.store.raw == record);
+        rig.leg.status.state = OsState::not_enforcing;
+        CHECK(recover_at_init(rig.env, dl).reason == "reapply_failed:deadline_exceeded");
+        CHECK(rig.store.raw == record);
+        CHECK(rig.leg.removes == 0);
+    }
+}
+
 TEST_CASE("triggers: teardown follows the record, not the reason of a stateless partial",
           "[agent][firewall_quarantine]") {
     ScriptRig rig;
@@ -5564,7 +6718,7 @@ TEST_CASE("the ttl tick answers from the record: residue, an operation in progre
     CHECK(rig.leg.removes == 0);
 }
 
-TEST_CASE("a TTL release defers to a legacy containment that appeared underneath",
+TEST_CASE("a lapsed time limit releases with no deferral, whatever the preflight would say",
           "[agent][firewall_quarantine]") {
     ScriptRig rig;
     auto rec = make_record();
@@ -5574,24 +6728,17 @@ TEST_CASE("a TTL release defers to a legacy containment that appeared underneath
     due.if_ttl_expired = true;
     Deadline dl;
 
-    rig.leg.refuse = "legacy_quarantine_active"; // quarantine.quarantine ran since
-    const auto o = release(rig.env, due, dl);
-    CHECK(o.status == "partial");
-    CHECK(o.reason == "legacy_quarantine_active");
-    CHECK(contains(o.notes, "ttl_deferred_legacy=1"));
-    CHECK(rig.leg.removes == 0); // nothing restored underneath the legacy containment
-    CHECK(rig.store.state()->phase == Phase::active); // the next tick retries
-
-    // any OTHER preflight answer must not stop a lapsed limit from ending
-    rig.leg.refuse = "firewall_disabled:Public";
+    rig.leg.refuse = "firewall_disabled:Public"; // a preflight answer must not stop an expiry
     const auto lifted = release(rig.env, due, dl);
     CHECK(lifted.status == "inactive");
+    CHECK(contains(lifted.notes, "ttl_expired=1"));
     CHECK(rig.leg.removes == 1);
+    CHECK_FALSE(rig.store.state());
 
-    // and a manual release is the dispatch gate's business, not this tick's
+    // and a manual release is the same: nothing defers it
     REQUIRE(rig.store.save(rec));
-    rig.leg.refuse = "legacy_quarantine_active";
     CHECK(release(rig.env, ReleaseRequest{}, dl).status == "inactive");
+    CHECK(rig.leg.removes == 2);
 }
 
 TEST_CASE("recover_at_init releases a record whose time limit already lapsed instead of re-applying it",
@@ -5784,7 +6931,7 @@ TEST_CASE("CH-3: a throw out of an action is degraded|exception, never refused, 
     NftRig rig;
     auto dl = rig.dl();
     // the process dies (a throw) right after `nft -f` committed: the `applying` record exists
-    rig.world.crash.crash_at = 2;
+    rig.world.crash.crash_at = 1;
     rig.world.crash.after_effect = true;
     CHECK_THROWS_AS(apply_and_verify(rig.env, rig.request(kProbeTarget, 600), dl), CrashSim);
     REQUIRE(rig.store.state());
@@ -6062,16 +7209,6 @@ TEST_CASE("ttl: an expiry release says so, and the one logged line it leaves car
         REQUIRE(apply_and_verify(manual.env, manual.request(kProbeTarget, 120), d3).status == "active");
         CHECK_FALSE(contains(release(manual.env, ReleaseRequest{}, d3).notes, "ttl_expired=1"));
     }
-    SECTION("a lapsed limit deferred to a legacy containment has not expired anything yet") {
-        ScriptRig script;
-        auto rec = make_record();
-        rec.ttl_expires = script.now - 1;
-        REQUIRE(script.store.save(rec));
-        script.leg.refuse = "legacy_quarantine_active";
-        const auto deferred = release(script.env, due, dl);
-        CHECK(contains(deferred.notes, "ttl_deferred_legacy=1"));
-        CHECK_FALSE(contains(deferred.notes, "ttl_expired=1"));
-    }
 }
 
 TEST_CASE("ttl: a wall clock stepped behind the apply time is reported, and adds no way to expire",
@@ -6149,8 +7286,6 @@ TEST_CASE("log: what is logged for an outcome, at which level; the ticks stay qu
          LogLevel::none, nullptr},
         {"repair", "active", "", {"repair_tick=1", "repaired=1", "repairs=1"}, LogLevel::info,
          "firewall: repair -> active repair_tick=1 repaired=1 repairs=1"},
-        {"repair", "partial", "legacy_quarantine_active", {"repair_tick=1", "repair_deferred_legacy=1"},
-         LogLevel::warn, "firewall: repair -> partial:legacy_quarantine_active repair_tick=1 repair_deferred_legacy=1"},
         {"repair", "degraded", "policy_not_blocking", {"repair_tick=1"}, LogLevel::warn,
          "firewall: repair -> degraded:policy_not_blocking repair_tick=1"},
         {"repair", "degraded", "state_unreadable", {"repair_tick=1"}, LogLevel::warn,
@@ -6500,7 +7635,7 @@ TEST_CASE("repair: an unreadable store is never acted on; no record means nothin
     CHECK(trig.registered.empty());
 }
 
-TEST_CASE("repair: never over a record that is not active, a read that cannot help, or a legacy containment",
+TEST_CASE("repair: never over a record that is not active or a read that cannot help; always converges otherwise",
           "[agent][firewall_quarantine]") {
     ScriptRig rig;
     Deadline dl;
@@ -6538,20 +7673,8 @@ TEST_CASE("repair: never over a record that is not active, a read that cannot he
         CHECK(o.reason == "os_unreadable");
         CHECK(rig.leg.applies == 0);
     }
-    SECTION("a legacy containment that appeared underneath defers, with no mutation") {
+    SECTION("a repairable gap converges, with no deferral") {
         REQUIRE(rig.store.save(make_record()));
-        const auto raw = rig.store.raw;
-        rig.leg.refuse = "legacy_quarantine_active";
-        const auto o = repair(rig.env, dl);
-        CHECK(o.status == "partial");
-        CHECK(o.reason == "legacy_quarantine_active");
-        CHECK(contains(o.notes, "repair_deferred_legacy=1"));
-        CHECK(rig.leg.applies == 0);
-        CHECK(rig.store.raw == raw);
-        CHECK(log_level("repair", o) == LogLevel::warn);
-
-        // any OTHER preflight answer must not stop a repair: the converge re-checks it itself
-        rig.leg.refuse = "firewall_disabled:Public";
         const auto fixed = repair(rig.env, dl);
         CHECK(fixed.status != "partial");
         CHECK(rig.leg.applies == 1);

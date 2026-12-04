@@ -19,13 +19,6 @@ Runbook for the Yuzu `/test` pipeline. This skill is a **bash-first orchestrator
                          only. Skips build/upgrade/sanitizers/coverage. Use when content
                          changes (yaml under `content/definitions/`) or after touching the
                          instruction-engine dispatch path.
-/test --instructions-quarantine
-                       — quarantine ceremony (~30-40s): exercises the security.quarantine
-                         cluster (isolate / release / status / whitelist) with the
-                         self-disconnect/auto-resume dance. DO NOT RUN ON A REMOTE / SSH-ONLY
-                         HOST — see safety section below. Destructive and forensic
-                         InstructionDefinitions are never run by /test; drive the runner by
-                         hand (see "`--instructions` mode" below).
 /test --force-cleanup  — tear down THIS RUN's dangling test containers before starting
 /test --keep-stack     — leave docker stacks running after the run (debugging)
 ```
@@ -608,10 +601,10 @@ else
 fi
 
 # Instructions content-suite gate — schema-driven REST exerciser.
-# Drives every default-risk (safe + mutating) InstructionDefinition and
+# Drives the default-risk (safe + mutating) InstructionDefinitions, less the rows skipped by name (below), and
 # records per-instruction pass/fail/timing into the test-runs DB.
-# The destructive, forensic, server-internal, interactive and network-disrupt
-# classes are opt-in via --risks; default-mode invocation excludes them.
+# The destructive, forensic, server-internal, interactive, network-disrupt and
+# default-off classes are opt-in via --risks; default-mode invocation excludes them.
 # Destructive and forensic additionally need --target-agent-id, --confirm-target,
 # --run-id, a --params-override file and (off loopback) --allow-remote; /test never runs them.
 gate_run "Instructions" "instructions.log" \
@@ -640,6 +633,8 @@ When the operator runs `/test --instructions`, the orchestration is **truncated*
 - A YAML under `content/definitions/` changed (added/edited/removed an InstructionDefinition).
 - The instruction-engine dispatch path (`workflow_routes.cpp` `POST /api/instructions/:id/execute`, `agent_service_impl.cpp` `cmd_execution_ids_`, response store) was touched.
 - Investigating a content regression flagged by the trend tooling.
+
+Four definitions are always skipped by name and two more on opt-in (ids and reasons are printed at the start, and each reason is in the row's note and the `--output` JSON): `agent.http_client.get`/`head` (the plugin SSRF-blocks every target the runner can reach offline), `crossplatform.echo.configure` (any synthesised value would overwrite each reached agent's Echo byte budget) and `windows.rdp.set_state` (the synthesised `enable` would turn remote desktop on) always, and `device.network_actions.ping`/`flush_dns` only when `YUZU_INSTRUCTIONS_SKIP_PRIVILEGED=1` is exported (a rig whose agent has no `sudo -n resolvectl` grant or raw sockets, such as a bwrap netns). Skips never count as passes.
 
 Wall clock is dominated by Phase 4 (~60-90s) and the gate itself (5-15 min for the runnable instructions at parallelism=4). The gate writes per-instruction timings to `test_timings` so `bash scripts/test/test-db-query.sh --trend timing=phase5-instructions.<id>` shows latency drift over time.
 
@@ -694,52 +689,12 @@ The manifest (`--manifest PATH`, default `instructions-runner-<run-id>.manifest.
 
 Side effects / how to restore (the runner undoes none of them; this list is NOT exhaustive and every destructive/forensic row in the risk table applies): `device.tags.clear` and `agent.storage.clear` delete the target's tags and storage keys with no undo; `crossplatform.echo.rollup` permanently deletes Echo rows past retention, is not recoverable and has no approval gate; `security.certificates.delete` deletes a certificate; `agent.content_dist.stage`/`execute_staged`/`cleanup`/`upload_file` (`execute_staged` RUNS the staged artefact); `crossplatform.printing.clear_queue` is irreversible; `crossplatform.service.set_start_mode`; `device.script_exec.*` runs arbitrary script text; `agent.http_client.download`; `device.wol.wake`; `workflow.config_search_and_replace`; filesystem writes, registry values and the power plan stay changed until you revert them by hand. The destructive `server.*` definitions (for example `server.policy.invalidate_all`) are skipped, never sent. Forensic rows read behavioural data from the target, and the responses are stored in the server's response store. `testing.chargen.start` streams until stopped, so a targeted run skips it (even with an override); start and stop it by hand through the dashboard or REST with `agent_ids`.
 
-### `--instructions-quarantine` mode (the self-disconnect ceremony)
-
-> **DO NOT RUN ON A REMOTE / SSH-ONLY HOST.** The ceremony briefly cuts ALL external network. If your only access path to the box is SSH-over-the-network, you will lock yourself out until the un-quarantine fires (~25-30s) — and if the un-quarantine fails, you stay locked out until you physically reach the box. Run only on your local dev box (the one with a keyboard and a screen).
->
-> Additional preconditions:
-> - The agent account must have the privileges declared in `docs/agent-privilege-model.md`. Run `sudo bash scripts/install-agent-user.sh` (Linux/macOS) or `powershell -ExecutionPolicy Bypass scripts/install-agent-user.ps1` from an elevated PowerShell (Windows) once per box before the first ceremony run; the install script is idempotent. Verify with `--check` / `-Check`.
-> - If the agent is running as an account WITHOUT the `pfctl` / `iptables` / `netsh` grants, the survivor will dispatch isolate but the firewall won't actually close — the survivor catches that in `confirm-blackout`, dispatches emergency release, and exits FAIL/1 without locking the box. That's the *safe* failure mode; it tells you the install script hasn't been run on this host.
-
-This mode exercises the four-instruction quarantine cluster (`security.quarantine.{isolate,release,status,whitelist}`) including the part the schema-driven runner can't: **the actual network blackout**. Because the blackout cuts Claude Code's path to api.anthropic.com, the ceremony is driven by a detached survivor (`scripts/test/instructions_quarantine_survivor.py`) that:
-
-1. Probes preconditions (UAT reachable, plugin loaded, external connectivity present, Yuzu localhost reachable).
-2. Dispatches `security.quarantine.isolate` with `server_ip=127.0.0.1` and `whitelist_ips=127.0.0.1`. The plugin auto-whitelists loopback on every platform, so localhost endpoints stay reachable.
-3. After a 5s grace, probes external destinations (1.1.1.1, 8.8.8.8, github.com, api.anthropic.com on :443) — they MUST be unreachable. Probes Yuzu localhost (8080, 50051, 8081) — they MUST be reachable.
-4. Sleeps 10s, re-probes external to confirm sustained blackout.
-5. Dispatches `security.quarantine.release`. Probes external to confirm recovery.
-6. Writes `results.json` to the state dir.
-7. (If `--launch-resume`) Tries to spawn a new Terminal with `claude --resume <session-id>` via `osascript` (macOS) or `tmux` (other platforms). Always falls back to writing `<state-dir>/relaunch.sh` for manual use.
-
-**Operator workflow inside Claude Code**:
+**`--risks network-disrupt` (the firewall containment ceremony).** Opt-in, by hand, never part of `/test` or the default batch. The bash entry does not dispatch the three containment definitions; it runs `scripts/test/instructions_firewall_containment.py --apply-containment` against the one `--target-agent-id`, which must be a disposable agent. A containment whose agent's control endpoint is one of its host's own addresses (agent and server on one host) ends `refused|self_host` (exit 2) by design (the check compares addresses only: a server in a container or VM reached at a bridge address is not refused), so the round trip needs the server on another host: pass `--target-agent-hostname NAME` (the agent's own hostname) and `--console-access-to-agent` and the script runs `--remote` (this machine is the server's host, the agent is registered exactly once under NAME and is not this machine; no local install check, so `install-agent-user.sh --check` on the agent host is your precondition; the wrapper forwards none of `--record`, `--probe-target`, `--ttl-seconds` and `--exceptions`, so a retained record or a verified containment needs the script run directly). Without them the agent must be on the machine you are sitting at (registered once under this host's name and OS, a loopback `--dashboard`, refused over SSH unless the script's own `--i-have-console-access` is passed by hand, POSIX hosts only), and it then ends `refused|self_host` when its server is at one of this host's own addresses. It applies `firewall.quarantine` with a dead-man limit, reads `firewall.quarantine_status`, then always dispatches `firewall.release` and requires the status to read `inactive` again; an exclusive run lock (`yuzu_firewall_containment_ceremony.lock` in the temp directory) stops a second run from releasing the first one's containment. `network-disrupt` runs alone (with any other class it exits 2), the password goes to the script through `YUZU_PASSWORD`, and the exit codes are the script's: 0 passed, 1 a check failed (a refused dispatch is `dispatch refused`, never exit 3, though a release refused after an apply went out can still be exit 3; an `own_addresses_unreadable` refusal is exit 1), 2 nothing changed (a one-host `self_host` run ends here), 3 the release could not be confirmed (clear the firewall by hand: `docs/user-manual/security-hardening.md`, the section "A device that is its own server refuses new containment"). `quarantine_allow` is not exercised.
 
 ```bash
-bash scripts/test/instructions-quarantine.sh \
-    --dashboard http://localhost:8080 \
-    --user admin --password 'YuzuUatAdmin1!' \
-    --launch-resume      # macOS only — opens a new Terminal window
+bash scripts/test/instructions-tests.sh --dashboard http://127.0.0.1:8080 \
+    --user uat-admin --password 'PASSWORD' --risks network-disrupt --target-agent-id AGENT_ID
 ```
-
-This script captures the current Claude session UUID from `~/.claude/projects/-Users-<user>-Yuzu/<uuid>.jsonl` (most recent), backgrounds the survivor via `setsid nohup`, prints PID + state-dir + instructions, and exits 0 immediately. The survivor runs ~30-40s asynchronously.
-
-**During the blackout**, this Claude Code session may lose its connection to api.anthropic.com. The user has three options:
-- Type `/exit` and let the survivor's auto-resume open a new Terminal
-- Wait for the connection to recover (it usually does after un-quarantine)
-- Manually run `bash /tmp/yuzu-quarantine-test/relaunch.sh` after the survivor finishes
-
-**On resume, read the results**:
-```bash
-cat /tmp/yuzu-quarantine-test/results.json
-```
-
-The results document each phase, every probe (with TCP latency), the agent's responses to isolate/release, and any operator-actionable note. Exit codes:
-- 0 — full ceremony passed: blackout sustained, recovery confirmed
-- 1 — blackout incomplete or recovery probe failed (firewall partially or fully not actually closed; OR external reachable mid-blackout)
-- 2 — precondition fail (login, plugin not loaded, no external connectivity at start) — no firewall change happened
-- 3 — release dispatch failed: **operator must clear firewall manually** (`pfctl -F all` / `iptables -F` / `netsh advfirewall reset`). The note in `results.json` tells you which.
-
-**Probe-only mode** (`--probe-only`) runs only the precondition checks via the schema-driven runner — verifies the quarantine plugin is loaded without any firewall side effect. Use this first if you've never run the ceremony on this box.
 
 ## Phase 6 — Sanitizers (PR2)
 
@@ -930,7 +885,6 @@ The skill is designed so a single gate failure does NOT short-circuit the run. G
 | default | 0, 0b, 1, 2, 4, 5, 8 | 25-45 min | "About to push to dev" |
 | `--full` | 0-8 (PR2/PR3 features lit) | 60-120 min | "About to tag a release" |
 | `--instructions` | 0, 4, 5-instructions, 8 | 8-20 min | "Content YAML changed / dispatch path edited" |
-| `--instructions-quarantine` | 0, 4, ceremony | 30-40s | "Quarantine plugin / firewall behaviour edited" |
 
 Default mode is the recommended pre-push gate. The upgrade test in Phase 2 catches the highest-stakes class of bugs (silent data loss on schema migration) which no other local gate finds.
 

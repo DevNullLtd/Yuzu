@@ -1,9 +1,16 @@
 # Unit tests for docs/prometheus/yuzu-alerts.yml, run with promtool.
 #
 # WHERE THESE RUN. CI runs them in the `docs-lint` workflow's own
-# `prometheus-rules` job (its own job deliberately -- it is the only Docker Hub
+# Prometheus jobs (their own jobs deliberately -- they are the only Docker Hub
 # dependency in that workflow, and a registry outage must report under a
-# name that says so). `meson test --suite docs` runs them too, via
+# name that says so): each `prometheus-rules-slice` leg runs every Nth case,
+# and the `prometheus-rules` job checks the legs together ran every case.
+# Slicing cuts this file's bytes case by case, so CI fails at once on a shape
+# it cannot cut exactly: a YAML anchor or alias, a merge key, a repeated key,
+# or a flow-style `tests:` list (a file of one case or none is not cut at all,
+# and only the anchor/alias and repeated-key refusals apply to it). Keep each
+# case a plain block entry.
+# `meson test --suite docs` runs them too, via
 # `tests/prometheus/run_promtool_tests.py`, but ONLY where a promtool is
 # actually available: that harness needs a native promtool of the pinned major,
 # or an explicit `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` opt-in, and skips
@@ -2661,7 +2668,7 @@ tests:
     name: dispatch target rejected - unknown-plugin denials never fire the targeting alert
     input_series:
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="unknown_plugin"}'
-        values: "0 0 0 40x30"
+        values: "0+40x30"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuDispatchTargetRejected"}'
         eval_time: 10m
@@ -2676,7 +2683,7 @@ tests:
     name: dispatch target rejected - kill-switched-os withholdings never fire the targeting alert
     input_series:
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="kill_switched_os"}'
-        values: "0 0 0 40x30"
+        values: "0+40x30"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuDispatchTargetRejected"}'
         eval_time: 10m
@@ -2685,26 +2692,47 @@ tests:
         eval_time: 25m
         exp_samples: []
 
-  # CASE 62b -- a real targeting mistake still fires alongside ALL THREE excluded
-  # reasons on the same route, so no exclusion widened into a silencer.
+  # CASE 61d -- a client looping on a params key the agent would truncate (refused at the ingress,
+  # `param_key_invalid`) is a refused malformed request, not a targeting near-miss: silent. The series keep rising through
+  # both probes, so the 15m increase is non-zero at each; only the exclusion keeps the alert quiet.
   - interval: 1m
-    name: dispatch target rejected - a real targeting mistake still fires alongside all three exclusions
+    name: dispatch target rejected - param_key_invalid refusals never fire the targeting alert
+    input_series:
+      - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="param_key_invalid"}'
+        values: "0+40x30"
+      - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="schedule",reason="param_key_invalid"}'
+        values: "0+40x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDispatchTargetRejected"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuDispatchTargetRejected"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE 62b -- a real targeting mistake still fires alongside ALL FOUR excluded
+  # reasons on the same route, so no exclusion widened into a silencer. The excluded series keep
+  # rising through the probe, so their 15m increase is non-zero and only the exclusion hides them.
+  - interval: 1m
+    name: dispatch target rejected - a real targeting mistake still fires alongside all four exclusions
     input_series:
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="agent_ids_empty"}'
         values: "0 0 0 0+1x30"
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="quarantined"}'
-        values: "0 0 0 40x30"
+        values: "0+40x30"
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="unknown_plugin"}'
-        values: "0 0 0 40x30"
+        values: "0+40x30"
       - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="kill_switched_os"}'
-        values: "0 0 0 40x30"
+        values: "0+40x30"
+      - series: 'yuzu_server_dispatch_target_rejected_total{job="yuzu",instance="s1",route="command",reason="param_key_invalid"}'
+        values: "0+40x30"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuDispatchTargetRejected", alertstate="firing"}'
         eval_time: 20m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuDispatchTargetRejected", alertstate="firing", route="command", reason="agent_ids_empty", severity="warning"}'
             value: 1
-      - expr: 'sum by (route, reason) (increase(yuzu_server_dispatch_target_rejected_total{reason!~"quarantined|unknown_plugin|kill_switched_os"}[15m]))'
+      - expr: 'sum by (route, reason) (increase(yuzu_server_dispatch_target_rejected_total{reason!~"quarantined|unknown_plugin|kill_switched_os|param_key_invalid"}[15m]))'
         eval_time: 20m
         exp_samples:
           - labels: '{route="command", reason="agent_ids_empty"}'
@@ -2937,6 +2965,58 @@ tests:
             value: 1
       - expr: 'ALERTS{alertname="YuzuQuarantineEndpointUnconfirmed", alertstate="firing"}'
         eval_time: 55m
+        exp_samples: []
+
+  # ── YuzuQuarantineReleasePending (PRQ.2) ──────────────────────────────────
+  #
+  # `yuzu_server_quarantine_release_pending{reachability="connected"} > 0`,
+  # for: 15m, warning. A GAUGE like the unconfirmed rule above: `for:` alone is the
+  # sustain requirement. A connected device that cannot finish a requested release
+  # pages; an offline one never does, and a release that completes in time never does.
+
+  # CASE 70 -- a connected release pending for 40 minutes: quiet at 12m (before the hold),
+  # firing a warning at 20m with the full label set.
+  - interval: 1m
+    name: quarantine release pending - a sustained connected release fires warning
+    input_series:
+      - series: 'yuzu_server_quarantine_release_pending{job="yuzu",instance="s1",reachability="connected"}'
+        values: "1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineReleasePending", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuQuarantineReleasePending", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuQuarantineReleasePending", alertstate="firing", instance="s1", job="yuzu", reachability="connected", severity="warning"}'
+            value: 1
+
+  # CASE 71 -- reachability="offline" NEVER fires, at any volume or duration: a device that
+  # is off cannot confirm a release, and paging on that is paging on correct behaviour.
+  - interval: 1m
+    name: quarantine release pending - offline reachability never fires
+    input_series:
+      - series: 'yuzu_server_quarantine_release_pending{job="yuzu",instance="s1",reachability="offline"}'
+        values: "5x90"
+      - series: 'yuzu_server_quarantine_release_pending{job="yuzu",instance="s1",reachability="connected"}'
+        values: "0x90"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineReleasePending"}'
+        eval_time: 90m
+        exp_samples: []
+
+  # CASE 72 -- a pending release that clears before the 15m hold never fires.
+  - interval: 1m
+    name: quarantine release pending - a release that completes before 15m never fires
+    input_series:
+      - series: 'yuzu_server_quarantine_release_pending{job="yuzu",instance="s1",reachability="connected"}'
+        values: "1x10 0x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineReleasePending"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuQuarantineReleasePending"}'
+        eval_time: 40m
         exp_samples: []
 
   # ── YuzuSessionReapClockAnomaly (HA WS-1/1a, ADR-2002 §4) ─────────────────
@@ -3663,6 +3743,24 @@ tests:
           - labels: 'ALERTS{alertname="YuzuGuardianReadDegraded", alertstate="firing", reason="statement_timeout", source="guardian_census_device", severity="warning"}'
             value: 1
 
+  # CASE - a sustained statement_timeout on the fleet application usage read (dex_usage)
+  # pages on its OWN source and reason labels: the unfiltered expr covers the new source
+  # with no expression change. for: 5m pinned both sides, as above.
+  - interval: 1m
+    name: guardian read degraded - a sustained dex_usage statement_timeout pages
+    input_series:
+      - series: 'yuzu_server_guardian_read_degrade_total{job="yuzu",instance="s1",reason="statement_timeout",source="dex_usage"}'
+        values: "0+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianReadDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianReadDegraded", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianReadDegraded", alertstate="firing", reason="statement_timeout", source="dex_usage", severity="warning"}'
+            value: 1
+
   # CASE — the boot-time pre-seed alone (the seeded sources x all three reasons
   # present at zero, never incremented) must stay quiet: present-at-zero is
   # the HEALTHY steady state, not a degrade.
@@ -3695,8 +3793,8 @@ tests:
   # `sum(increase(yuzu_server_guardian_reconciles_total{result="degraded"}
   # [10m])) > 0` OR `sum(increase(yuzu_server_guardian_reconcile_exceptions_total
   # [10m])) > 0`, for: 10m, warning. The reconciles counter family is
-  # pre-seeded to 0 for all five results and the exceptions counter to 0, so
-  # the healthy shape is six flat series.
+  # pre-seeded to 0 for all seven results and the exceptions counter to 0, so
+  # the healthy shape is eight flat series.
 
   # CASE: a store outage that keeps aborting reconciles pages, and only the
   # degraded series counts: the sent series climbing alongside it is the
@@ -4397,6 +4495,23 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayUpstreamAuthRefused", alertstate="firing"}'
         eval_time: 30m
         exp_samples: []
+
+  # WP01 review fix: the enforce refusal is counted as code 16 on a healthy gateway, so the alert text
+  # must say the peer guard is not the only source. RED if the amended description is lost.
+  - interval: 1m
+    name: gateway upstream auth refused - the text names the enforce re-registration refusal as a second source
+    input_series:
+      - series: 'yuzu_gw_upstream_rpc_errors_total{job="yuzu-gateway",instance="g1",rpc_name="proxy_register",code="16"}'
+        values: "_x5 1+1x30"
+    alert_rule_test:
+      - alertname: YuzuGatewayUpstreamAuthRefused
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {instance: g1, rpc_name: proxy_register, severity: warning}
+            exp_annotations:
+              summary: "The server refused this gateway's upstream call as unauthenticated (proxy_register on g1)"
+              description: "g1 received gRPC status 16 (UNAUTHENTICATED) on proxy_register for at least 2 minutes. On the gateway-upstream service that is either the server's peer-authorization guard refusing this gateway's certificate or, under --agent-reregistration-proof=enforce, the server's uniform refusal of one agent's re-registration (the gateway counts it as code 16 too, and does not treat it as a breaker failure). Tell them apart first: if yuzu_register_reregistration_total{mode=\"enforce\"} refusals are rising while yuzu_server_gateway_peer_denied_total is flat, the gateway and its pin are healthy and YuzuAgentReregistrationRefused is the alert to follow. For the guard, look at the server side for the reason: yuzu_server_gateway_peer_denied_total by reason, or the server log line \"gateway peer denied\" with the spki= prefix of the key the gateway presented, then follow the YuzuGatewayPeerDenied remedies (a pin that does not match the gateway's current certificate key, a certificate that expired while the connection was open, a certificate without serverAuth). Status 16 is an RPC result, not a transport failure, so the gateway does not redial by itself. If the cause was on the server side (a pin or acknowledgement), fix it, restart the serving replicas, and do not restart the gateways first unless the checks below fail, because on agents without the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged; see \"What happens when the server restarts\" in docs/user-manual/gateway.md. Only on a gateway that has the #1197 consumer (#5383) does the gateway then recover through its replay path. Check three separate things: the registration counts with sum(yuzu_gw_agents_current) - sum(yuzu_agents_connected{job=\"yuzu-server\"}) (summed across all gateway nodes and all replicas; the server gauge also counts direct agents and counts registration, not placement), no rise in the raw yuzu_gw_upstream_rpc_errors_total{rpc_name=\"notify_stream\",code=\"16\"} or yuzu_gw_upstream_notify_dropped_total, and a read-only command to a sample agent that returns a result (the exact request is in the runbook). Agreeing counts alone do not prove placement. If the cause is on the gateway side (a certificate that expired or was renewed, a rotated key), the gateway presents its current files only when it redials, and a server restart forces a redial, so first check whether it already has: read yuzu_server_gateway_peer_denied_total and yuzu_gw_upstream_rpc_errors_total{code=\"16\"} twice, a minute apart, and see that they have stopped rising, and compute the SPKI prefix of the certificate file the gateway is configured with. A redial can still present the old certificate for about 2 minutes after the files change (Erlang ssl PEM cache; measured on OTP 28.4.2 with a stub, not on a Yuzu gateway). Restart that gateway node, one at a time, only if denials continue and its agents can take the disconnect, because unless the agents run a build with the #5183 fix (shipped in 0.15.0) a gateway restart leaves released agents wedged. For placement loss after a refusal window, restart the agent service on the unreachable agents (the observed fix), and restart the gateway node only if many agents behind one node are affected and the checks still fail. This alert stays active for about 11 minutes after the last refusal (a 10 minute window, so the gateway's circuit breaker, which can leave up to 300 seconds between two calls it makes, cannot blank it): check that the counter is flat rather than waiting for it to clear. See docs/user-manual/server-admin.md \"Gateway upstream peer authorization\"."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#gateway-upstream-peer-authorization"
 
   # CASE T -- sustained TLS handshake failures fire the warning after the 5m
   # `for:`, labelled with instance and kind (the rpc_name label is aggregated
@@ -8101,6 +8216,1433 @@ tests:
         eval_time: 16m
         exp_samples: []
 
+  # ── YuzuGuardianBaselineUnpersisted (#5605) ──────────────────────────────
+  #
+  # yuzu_fleet_guardian_baseline_unpersisted is the fleet SUM of Spark baseline captures staged on
+  # an agent and not yet written to its local KV store: an unlabelled server-owned gauge,
+  # recomputed every sweep and exported PER core replica, so these cases feed it directly. The
+  # rule is `sum by (job) (max_over_time(<gauge>[5m])) > 0`, `for: 15m`, severity=warning, the
+  # same shape as YuzuDedupStoreDegraded and the same five-shape template: fires at 15m and not
+  # 14m (T20), count not `== 1` (T21), zero stays quiet (T22), a transient stays quiet (T23),
+  # gaps (T24, T24b, T25), clearing (T26) and the window width (T27a, T27b). CH-1 is a
+  # characterisation pin of a documented limit, not a requirement.
+  #
+  # The whole file passes under the harness (the digest-pinned promtool 3.13.1 image) on the tree
+  # that added the rule. The mutation and must-fail-before runs below were direct `promtool test
+  # rules` runs of ONE case at a time, in the same v3.13.1 image, against the rule's own text in a
+  # scratch rules file (the must-fail-before run used the full pre-rule rules file).
+  # Mutation-checked, each case run alone against each mutant, RED cases listed (re-measured in
+  # governance fix round 1 against the v3.13.1 image; the first version of this table was wrong
+  # for several rows, notably `for:` dropped, which left T22 AND T23 green and is NOT "every case"):
+  #   max_over_time window dropped (bare gauge)  -> T24, T24b, T26, T27b, CH-1
+  #   `> 0` changed to `>= 0`                    -> T22, T23, T26, T27a, T27b
+  #   `> 0` changed to `== 1`                    -> T21, T25
+  #   `for: 16m`                                 -> T20, T27b, CH-1
+  #   `for: 14m`                                 -> T20, T24, T24b, T27a, T27b
+  #   `for:` dropped                             -> T20, T23, T24, T24b, T27a, T27b (T23 only
+  #                                                 through its 7m evaluation)
+  #   `sum by (job)` dropped                     -> T25 (the alert then carries an `instance`
+  #                                                 label, which also reddens T20, T21, T24, T24b,
+  #                                                 T26, T27b and CH-1, whose expected labels omit it)
+  #   window [4m]                                -> T26, T27b
+  #   window [6m]                                -> T26, T27a, T27b
+  #   window [1m]                                -> T24, T24b, T26, T27b, CH-1
+  # Must-fail-before (#2553): the same cases run against the rules file as it stood before this
+  # rule existed (origin/dev 3a76ef9ac3) are RED for T20, T21, T24, T25, T26 and T27b (each
+  # expects a firing alert that does not exist), while T22, T23 and T27a pass vacuously there
+  # because they expect silence; the six RED cases are the ones that prove the rule exists.
+  #
+  # T24 uses `stale` for its gaps, not `_`. A `_` gap shorter than the 5m lookback leaves the bare
+  # gauge readable, so it does NOT go red without the window (measured: the bare-gauge mutant
+  # passes a `_` version of T24). The dormant rule can only be shown to fire here: a live-rig
+  # firing check is a row of the flip evidence checklist in docs/spark-flip-gate.md (prefer_spark
+  # is off in every released agent).
+
+  # CASE T20 -- fires once the backlog has held for the full 15m, and not before. RED if `for:` is
+  # dropped (fires at 14m) or lengthened to 16m or more (the 15m eval is the only one that
+  # catches 16m exactly).
+  - interval: 1m
+    name: baseline unpersisted - sustained for 15m fires, and not before
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE T21 -- several staged captures fire the same single alert (the gauge is a COUNT, so the
+  # threshold is `> 0`, not `== 1`). RED if the rule were written as `== 1`.
+  - interval: 1m
+    name: baseline unpersisted - more than one staged capture still fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "3x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE T22 -- an empty backlog stays quiet: a flat 0 is the published "nothing waiting"
+  # reading. RED if the rule were `>= 0`, which would page a healthy fleet forever.
+  - interval: 1m
+    name: baseline unpersisted - zero staged captures stays quiet
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted"}'
+        eval_time: 50m
+        exp_samples: []
+
+  # CASE T23 -- a short transient backlog never fires: 3 samples of 1 between zeros (minutes 2 to
+  # 4), stretched to about 7 minutes by the 5m window, is under the 15m `for:`. The 7m evaluation
+  # is the one that discriminates: the expression is true from minute 2 through minute 8, so with
+  # `for:` removed the alert is firing at 7m (the 12m, 16m and 30m evaluations all fall after the
+  # expression has gone false again, so they stay quiet with or without `for:`). RED at 7m if
+  # `for:` is removed.
+  - interval: 1m
+    name: baseline unpersisted - a 3 minute backlog stays quiet
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "0 0 1 1 1 0x55"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE T24 -- the series goes ABSENT for two scrapes at a time (a heartbeat missed past the 90 s
+  # staleness prune, or a replica restart: the gauge is then not exported and Prometheus marks the
+  # series stale). On the bare gauge each gap resets `for:` and a persistent backlog never alerts.
+  # The gaps are `stale`, not `_`: a `_` gap shorter than the 5m lookback leaves the bare gauge
+  # readable and would not discriminate. RED if the max_over_time window is removed.
+  - interval: 1m
+    name: baseline unpersisted - repeated two scrape gaps do not reset for
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 55m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE T24b -- the OTHER gap shape: with other agents still reporting, the 90 s staleness prune
+  # lowers the SUM instead of removing the series, so a heartbeat slower than the prune window
+  # alternates 1, 0, 1, 0 at the 1m evaluation interval (the dedup rule's case F). On the bare
+  # gauge `for:` restarts on every 0. RED if the max_over_time window is removed or shortened to
+  # 1m.
+  - interval: 1m
+    name: baseline unpersisted - a sum that alternates 1 and 0 still fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE T25 -- the reporting replica changes (s1 then s2, overlapping for two minutes): the
+  # `instance` label differs, so without `sum by (job)` each replica starts its own 15m clock and
+  # the alert would also carry an `instance` label. `sum by (job)` joins them into one alert that
+  # never resets. RED if `sum by (job)` is dropped (the labels then include instance, and the
+  # alert is quiet at 30m while s2's own clock runs).
+  - interval: 1m
+    name: baseline unpersisted - moving between replicas does not reset for
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1x20 stale"
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s2"}'
+        values: "_x18 1x42"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE T26 -- it clears after the backlog drains. The last 1 is at minute 20 and the 5m window is
+  # left-open (Prometheus 3.x), so the alert is still firing at 24m and gone at 25m. Boundary
+  # measured with promtool 3.13.1. RED if the alert latches.
+  - interval: 1m
+    name: baseline unpersisted - resolves after the backlog drains
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1x20 0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 24m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE T27a -- the measured lower bound of the firing window (same expression and result as the
+  # dedup rule's case I). A backlog SPANNING 10 minutes (11 samples at a 1m scrape) is NOT enough:
+  # a backlog that drained is not paged. RED if the window is widened.
+  - interval: 1m
+    name: baseline unpersisted - a 10 minute span of backlog does not fire
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1x10 0x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+
+  # CASE T27b -- a backlog SPANNING 11 minutes (12 samples) DOES fire, at exactly the 15 minute
+  # mark, and the alert is gone a minute later. RED if the window is narrowed.
+  - interval: 1m
+    name: baseline unpersisted - an 11 minute span of backlog fires at the 15 minute mark
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1x11 0x49"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+
+  # CASE CH-1 -- CHARACTERISATION of a documented limit, NOT a defect (UP-1; owner ruling Q2:
+  # the rule keeps the `> 0` shape). The gauge is already a fleet SUM when Prometheus sees it, so
+  # the rule cannot tell one stuck capture from a stream of healthy short backlogs: here a single
+  # one-scrape blip of 1 (a different agent each time, in real life) lands every 4 minutes, no
+  # capture is older than a scrape, and the 5m `max_over_time` window still holds a nonzero sample
+  # at every evaluation, so the alert FIRES at 15m and stays firing at 20m. A per-agent age signal
+  # would be needed to tell the two apart; that is a design change tracked as a follow-up, not
+  # something a PromQL edit fixes. This case pins today's behaviour so a change to it is
+  # deliberate; it is not an endorsement of the behaviour.
+  - interval: 1m
+    name: baseline unpersisted - a one scrape blip every 4 minutes fires (documented limit of the ruled > 0 shape)
+    input_series:
+      - series: 'yuzu_fleet_guardian_baseline_unpersisted{job="yuzu",instance="s1"}'
+        values: "1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # ── YuzuSparkFileMechanismInert / YuzuSparkRegistryMechanismInert (#2084) ──────
+  #
+  # yuzu_fleet_spark_reporting{os} and yuzu_fleet_spark_mechanisms{os,mechanism} are server-owned
+  # gauges, cleared and rebuilt each sweep and exported PER core replica, so these cases feed them
+  # directly. A mechanism nobody lists has NO series. Both rules are
+  #   last_over_time((sum by (job, os) (reporting) - (sum by (job, os) (mechanisms) or
+  #                   sum by (job, os) (reporting) * 0))[5m:1m]) > 0,   for: 10m
+  # over os="windows". Unless a case isolates one mechanism, it feeds `file` and `registry` the
+  # same series and selects both alerts at once, so each case pins both rules.
+  #
+  # Every boundary below was measured with promtool 3.13.1 (the digest-pinned image) at a 1m
+  # sample and evaluation interval, by evaluating every minute of each case. Left-open ranges
+  # (Prometheus 3.x) set them. The cases do not cover a 15s or 30s rule interval.
+  #
+  # Mutation-checked, each case run alone against each mutant of the rules' own text. RED cases
+  # listed are for the mutation applied to BOTH rules; every mutation with a red case here was
+  # also red with only the File rule mutated and with only the Registry rule mutated:
+  #   `> 0` -> `>= 0`                 -> SM2 SM3 SM4a SM4b SM5 SM6 SM6b SM8 SM13 SM15a SM15b SM16
+  #                                      SM18 SM19 SM20 SM21 SM23a SM23b
+  #   `> 0` -> `== 1`                 -> SM7 SM8 SM12
+  #   `for: 9m`                       -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9d SM9e SM10 SM10b
+  #                                      SM11 SM12 SM14a SM14b SM20 SM21 SM22 SM23a SM23b
+  #   `for: 11m`                      -> SM1 SM3 SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10 SM10b
+  #                                      SM11 SM12 SM14a SM15a SM15b SM17 SM18 SM20 SM21 SM22 SM23a
+  #                                      SM23b
+  #   `for:` removed                  -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10
+  #                                      SM10b SM11 SM12 SM14a SM14b SM19 SM20 SM21 SM22 SM23a
+  #                                      SM23b
+  #   subquery window [4m:1m]         -> SM9c SM9e SM14a SM14c
+  #   subquery window [6m:1m]         -> SM9d SM9e SM14a SM14b SM14c
+  #   subquery window [1m:1m]         -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
+  #   subquery step [5m:2m]           -> SM3 SM4b SM8 SM9c SM14c SM20 SM21
+  #   last_over_time -> max_over_time -> SM4a SM4b SM5 SM6 SM6b SM20 SM21 SM23a SM23b
+  #   subquery removed (instant)      -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
+  #   max_over_time[5m] per operand,  -> SM3 SM4b SM6 SM6b SM8 SM10 SM20 SM21 SM22 SM23a SM23b
+  #   no subquery                        (measured: SM10 never fires; SM3 and SM8 fire at
+  #                                      25m, not 21m; SM21 fires at 10m, not 18m, because it
+  #                                      does bridge one replica's failed scrape)
+  #   `or` fallback removed           -> SM7 SM8 SM10b
+  #   fallback `* 0` removed          -> SM7 SM8 SM10b
+  #   `sum by (job, os)` removed      -> every case except SM14b
+  #   -> `sum`, `sum by (os)`, or     -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
+  #      `sum by (job, os, instance)`    SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
+  #                                      SM20 SM21 SM22 SM23a SM23b
+  #   all os="windows" removed        -> SM16
+  #   mechanism selector swapped      -> SM15a SM15b
+  #   mechanism selector removed      -> SM1 SM3 SM4b SM5 SM6 SM6b SM9 SM9b SM9c SM9d SM9e SM10
+  #                                      SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18 SM20 SM21 SM22
+  #                                      SM23a SM23b
+  #   static `mechanism` label gone   -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
+  #                                      SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
+  #                                      SM20 SM21 SM22 SM23a SM23b
+  # NOT caught, and not expected to be: removing os="windows" from only ONE of the three selectors
+  # (reporting left side, mechanisms, or fallback) leaves every case green, because the other
+  # windows-only selectors drop the extra operating systems again through vector matching.
+  # Also NOT caught: changing the subquery from [5m:1m] to [5m:] (no step) in both rules leaves
+  # every case green.
+  # Must-fail-before: against the rules file as it stood before these rules (origin/dev
+  # 23c175e505) every case that expects a firing alert is RED (28); SM2, SM4a, SM13, SM14b, SM16
+  # and SM19 expect silence only and pass vacuously there.
+
+  # CASE SM1 -- a deficit present from the first evaluation fires after the 10 minute hold and not
+  # before. The label set is asserted exactly: job, os, mechanism, severity, no instance.
+  - interval: 1m
+    name: spark mechanism inert - hold boundary
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM2 -- every reporting agent lists both mechanisms: quiet, checked past the hold.
+  - interval: 1m
+    name: spark mechanism inert - healthy fleet stays quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM3 -- healthy history first, then one agent drops the mechanism (first deficit sample at
+  # minute 11): no extra delay from the history, firing at minute 21.
+  - interval: 1m
+    name: spark mechanism inert - onset after healthy history
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x29"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x29"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM4a -- healthy history, a deficit on 10 consecutive samples (minutes 11 to 20), healthy again:
+  # the longest episode on this series that never fires.
+  - interval: 1m
+    name: spark mechanism inert - an episode of 10 samples never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x9 10x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x9 10x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM4b -- one sample longer (minutes 11 to 21): fires at minute 21, gone at minute 22.
+  - interval: 1m
+    name: spark mechanism inert - an episode of 11 samples fires once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x10 10x23"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x10 10x23"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+
+  # CASE SM5 -- recovery is a measured zero and clears at the next evaluation: the last deficit
+  # sample is minute 15, quiet at minute 16.
+  - interval: 1m
+    name: spark mechanism inert - recovery clears at once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 10x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 10x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM6 -- the affected agent leaves (reporting falls from 10 to 9, the mechanism count stays 9):
+  # a measured zero, so it clears at once although the population shrank.
+  - interval: 1m
+    name: spark mechanism inert - recovery by the affected agent leaving
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 9x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM6b -- recovery in the same sample as a large population drop (10 reporting, 9 listing, to 5
+  # and 5): clears at once, the earlier larger counts are not carried.
+  - interval: 1m
+    name: spark mechanism inert - recovery with population shrinkage
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 5x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 5x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 5x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM7 -- no agent anywhere lists the mechanism, so the mechanism series does not exist. A bare
+  # subtraction would return nothing; the `or ... * 0` fallback reads it as zero.
+  - interval: 1m
+    name: spark mechanism inert - mechanism series absent everywhere
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM8 -- the mechanism series goes stale mid run (the last agent listing it drops it) while
+  # reporting stays: the fallback takes over at the first stale sample (minute 11).
+  - interval: 1m
+    name: spark mechanism inert - mechanism series going stale mid run
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9 -- a one sample gap in BOTH families (for example one failed scrape of the only replica)
+  # does not reset the hold. `stale`, not `_`, for the reason given at T24.
+  - interval: 1m
+    name: spark mechanism inert - a one sample gap in both families is bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale 10x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale 9x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale 9x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9b -- the same gap repeated: 3 samples present, 2 stale, over and over.
+  - interval: 1m
+    name: spark mechanism inert - repeated two sample gaps are bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9c -- the longest bridged gap: 4 consecutive stale samples (minutes 5 to 8).
+  - interval: 1m
+    name: spark mechanism inert - a gap of 4 samples is bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale 10x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale 9x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale 9x31"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9d -- 5 consecutive stale samples (minutes 5 to 9) reset the hold: the deficit is seen again
+  # at minute 10 and fires at minute 20.
+  - interval: 1m
+    name: spark mechanism inert - a gap of 5 samples resets the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale stale 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale stale 9x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale stale 9x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9e -- a gap longer than 5 minutes while firing: carried for 4 more evaluations (last sample
+  # minute 12, still firing at 16), resolved at 17, and a full new hold after return (back
+  # at minute 20, firing at 30).
+  - interval: 1m
+    name: spark mechanism inert - a long gap resolves the alert and restarts the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x12 stale stale stale stale stale stale stale 10x20"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x12 stale stale stale stale stale stale stale 9x20"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x12 stale stale stale stale stale stale stale 9x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM10 -- one inert agent and one healthy agent swap between two replicas every minute, so each
+  # replica series alternates while the fleet deficit is 1 throughout. A form that takes a
+  # per operand max_over_time reads 0 here and never fires.
+  - interval: 1m
+    name: spark mechanism inert - inert agent swapping between replicas every minute
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "1x39"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "1x39"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM10b -- the only agent, inert, moves between replicas every minute with no overlap and no
+  # mechanism series anywhere.
+  - interval: 1m
+    name: spark mechanism inert - lone inert agent moving between replicas
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM11 -- partial absence: replica s1 holds 5 healthy agents, s2 holds one inert agent and so
+  # exports no mechanism series at all. One alert per mechanism.
+  - interval: 1m
+    name: spark mechanism inert - mechanism series absent on one replica only
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "1x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "5x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM12 -- failover with overlap (the agents are counted on both replicas for minutes 6 and 7):
+  # one alert per mechanism, no reset, no instance label.
+  - interval: 1m
+    name: spark mechanism inert - replica failover keeps one alert and its hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 10x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 9x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 9x34"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM13 -- healthy fleet churn: agents leave and join and the population on s1 changes almost every
+  # minute, plus agents counted on two replicas for a while. Reporting and the mechanism
+  # counts move together, so the deficit is 0 throughout.
+  - interval: 1m
+    name: spark mechanism inert - healthy churn stays quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+
+  # CASE SM14a -- all reporting stops just before the hold completes (last sample minute 6): the value is
+  # still carried at minute 10, so the alert FIRES with no live series, then resolves.
+  - interval: 1m
+    name: spark mechanism inert - reporting lost late in the hold still fires once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE SM14b -- one sample earlier (last sample minute 5): the carry ends before the hold does.
+  - interval: 1m
+    name: spark mechanism inert - reporting lost earlier in the hold never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE SM14c -- all reporting stops while firing (last sample minute 15): still firing at 19, resolved
+  # at 20. With no Windows agent reporting, the rule is silent from then on.
+  - interval: 1m
+    name: spark mechanism inert - a firing alert resolves after reporting stops
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+
+  # CASE SM15a -- isolation (and the rendered annotations, verbatim): only the File count is short.
+  - interval: 1m
+    name: spark mechanism inert - file deficit raises only the file alert
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkFileMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: file, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine file mechanism missing on about 1 windows agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 1 agent(s) reported SparkEngine running without listing the file mechanism.
+                That can include a double count or a value carried after reporting stops. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
+  # CASE SM15b -- isolation (and the rendered annotations, verbatim): only the Registry count is short.
+  - interval: 1m
+    name: spark mechanism inert - registry deficit raises only the registry alert
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkRegistryMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: registry, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine registry mechanism missing on about 1 windows agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 1 agent(s) reported SparkEngine running without listing the registry mechanism.
+                That can include a double count or a value carried after reporting stops. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
+  # CASE SM16 -- cross OS: Windows healthy; Linux agents list only service and macOS agents list no
+  # mechanism at all. Neither is a File or Registry deficit.
+  - interval: 1m
+    name: spark mechanism inert - linux and darwin stay quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "50x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "50x40"
+      - series: 'yuzu_fleet_spark_reporting{os="darwin",job="yuzu",instance="s1"}'
+        values: "5x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM17 -- an extra target label on both families is aggregated away: one alert per mechanism
+  # with no component or instance label.
+  - interval: 1m
+    name: spark mechanism inert - extra target label
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1",component="server"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1",component="server"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1",component="server"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM18 -- two scrape jobs: only the job with the deficit alerts, and a healthy job with the same
+  # counts does not cancel it.
+  - interval: 1m
+    name: spark mechanism inert - jobs are kept apart
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="other",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="other",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="other",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM19 -- one scrape that has reporting but no mechanism series (what a scrape landing between the
+  # two server writes would look like; inferred from the code, not reproduced) reads as a
+  # full deficit for one evaluation on a healthy fleet. It does not fire, also
+  # when both families then go stale for 4 samples and the spike is carried.
+  - interval: 1m
+    name: spark mechanism inert - a one sample spike never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x7 stale stale stale stale 10x28"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x6 stale stale stale stale stale 10x28"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x6 stale stale stale stale stale 10x28"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM20 -- CHARACTERISATION of a limit: one measured zero (minute 7) restarts the hold, so the
+  # deficit that returns at minute 8 fires at minute 18, not 10.
+  - interval: 1m
+    name: spark mechanism inert - one measured zero restarts the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 10 9x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 10 9x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM21 -- CHARACTERISATION of a limit: with two replicas, one failed scrape (minute 7) of the
+  # replica that holds the inert agent leaves a healthy remainder, which is a measured
+  # zero, not a gap. The hold restarts and fires at minute 18.
+  - interval: 1m
+    name: spark mechanism inert - one failed scrape of the affected replica restarts the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "3x6 stale 3x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "2x6 stale 2x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "2x6 stale 2x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM22 -- CHARACTERISATION of a limit: the figure is a fleet count, so a deficit handed from one
+  # agent to another with no healthy evaluation between them reads as one long deficit
+  # (here 1 on s1 for minutes 0 to 5, then 1 on s2): it fires at minute 10, when neither
+  # replica has shown it for more than 6 samples.
+  - interval: 1m
+    name: spark mechanism inert - successive deficits on different replicas add up (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "4x5 5x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "4x5 5x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "5x5 4x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "5x5 4x34"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23a -- CHARACTERISATION of a limit: ONE server restarts while firing. Minute 15 has no
+  # series; the agents then report back one at a time, healthy ones first (4 of 4 at minute 16, 9 of
+  # 9 at minute 17, which compute 0 and resolve the alert), and the affected agent at minute 18. The
+  # alert is pending again from minute 18 and fires at minute 28.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resolves a firing alert (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x14 stale 4 9 10x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 27m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 28m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23b -- CHARACTERISATION of a limit: the same restart during the hold (no series at
+  # minute 7, healthy agents back at minutes 8 and 9, the affected one at minute 10). The hold
+  # restarts: quiet at minute 10, when it would otherwise have fired, and firing at minute 20.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resets the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale 4 9 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
   # -- Workflow-run saturation and integrity (group yuzu-dispatch, #2146) -----------------------
   #
   # Four rules, four metric families, every series pre-seeded to 0 at boot by
@@ -8808,163 +10350,164 @@ tests:
 
   # -- YuzuEchoDbCorruptionDetected / YuzuPluginInitFailed (#5065, #6696; alert half of #5033) --
   #
-  # Mutation-checked, YuzuEchoDbCorruptionDetected: [1h] -> [5m] reddens A and D; [1h] -> [2h]
-  # reddens A (90m); [59m] or [61m] redden A (the 89m and 90m evals pin the window to the minute);
-  # dropping the uptime guard or 3600 reddens C and D; `<= 3900` reddens D; `increase` reddens E;
-  # `unless on (job)` reddens E3; a plain `unless` without `on` reddens C (its gauge series carries
-  # a stray label); `sum by (job)` reddens E2; the shipped annotations are pinned by E2 at 40m.
-  # Mutation-checked, YuzuPluginInitFailed: `for:` 5m or 16m, the bare gauge, a [1m], [4m] or [6m]
+  # Mutation-run, YuzuEchoDbCorruptionDetected (counter rule, #7486), against the pinned promtool
+  # (prom/prometheus:v3.13.1); each mutant changed only the counter expression, and the cases that
+  # went RED (by case number below) were: [1h] -> [5m] reddens cases 1 (89m), 6 (45m) and 7 (46m);
+  # [1h] -> [2h] reddens case 1 only (90m); [59m] reddens case 1 only (89m) and [61m] case 1 only
+  # (90m), so those two evals pin the window to the minute; the bare counter (`sum by (job)
+  # (yuzu_server_echo_db_quarantines_total) > 0`) reddens cases 1 (90m), 2, 3 (35m and 65m) and 5
+  # (a flat or restarted counter fires); `increase` -> `delta` reddens case 7 only (a restart from
+  # 5 followed by a new quarantine reads as -4); dropping `sum by (job)` or keeping `instance`
+  # each redden cases 1 (31m and 89m), 6 (45m) and 7 (46m): the surviving `instance` label breaks
+  # the expected label set, and case 6 additionally shows two alerts, one per replica. Case 4 is
+  # not reddened by any mutant above (it guards an absent series). The shipped annotations are
+  # pinned by case 6.
+  # YuzuPluginInitFailed: the mutations `for:` 5m or 16m, the bare gauge, a [1m], [4m] or [6m]
   # window, `sum by` keeping `instance` or dropping `plugin`, `max by` for `sum by` (case F has two
-  # replicas reporting), and an Echo-only selector each redden at least one case.
+  # replicas reporting), and an Echo-only selector were reasoned to redden at least one case, not
+  # mutation-run.
 
-  # CASE A -- the corruption gauge steps 0 -> 1 at minute 31 (no uptime series present: an absent
-  # right-hand side must not suppress). Fires at 31m and still at 89m (the last eval whose window
-  # reaches back to the 0 sample at 30m), and is gone at 90m: pins the [1h] window to the minute.
+  # CORRUPTION CASE 1 -- a pre-seeded counter steps 0 -> 1 at minute 31. Quiet at 30m, fires from
+  # the first eval after the step (31m) and still at 89m (the last eval whose window reaches back
+  # to the 0 sample at 30m), and is gone at 90m: pins the [1h] window to the minute.
   - interval: 1m
-    name: echo corruption gauge rising by one fires, window is 1h
+    name: echo quarantine counter stepping 0 to 1 fires, window is 1h
     input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
         values: "0x30 1x70"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
         eval_time: 31m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
         eval_time: 89m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
         eval_time: 90m
         exp_samples: []
 
-  # CASE B -- negative control: a flat non-zero gauge (old, already-counted quarantines) stays quiet.
+  # CORRUPTION CASE 2 -- negative control: a high but flat counter (old, already-counted
+  # quarantines) stays quiet for two hours. RED if the rule reads the raw counter.
   - interval: 1m
-    name: echo corruption gauge flat and non-zero stays quiet
+    name: echo quarantine counter high and flat stays quiet for two hours
     input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
-        values: "2x90"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "100000x90"
-    alert_rule_test:
-      - eval_time: 31m
-        alertname: YuzuEchoDbCorruptionDetected
-        exp_alerts: []
-
-  # CASE C -- a server restart: the gauge is 3, the replica restarts (absent for the gap), then
-  # the gauge ramps 0 1 2 3 as agents reconnect, with the uptime counter reset at the same moment.
-  # An hour later the 1h window start lands in the ramp (a bare delta is positive from 160m to
-  # 167m) and fires with no new corruption; the guard keeps it quiet. Uptime is exactly 3600 s at
-  # 166m, which pins the threshold against 3600. The gauge series carries a stray `pod` label the
-  # uptime series lacks, so a plain `unless` (no `on`) would not match and the rule would fire.
-  - interval: 1m
-    name: echo corruption gauge ramp after a server restart stays quiet
-    input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1",pod="a"}'
-        values: "3x100 _x5 0 1 2 3x120"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "100000x100 _x5 0+60x130"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
+        values: "5x130"
     promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 166m
-        exp_samples: []
-
-  # CASE D -- a genuine rise 31 minutes into a replica's life is held back by the guard until
-  # uptime reaches 3900 s (65m), then fires: quiet at 64m, firing at 65m (pins `<` against `<=`).
-  - interval: 1m
-    name: echo corruption rise inside the guard window fires once uptime passes 65m
-    input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
-        values: "0x30 1x60"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "0+60x90"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 64m
-        exp_samples: []
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 65m
-        exp_samples:
-          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
-            value: 1
-
-  # CASE E -- an agent leaves and returns (2 -> 1 -> 2): delta is 0 and stays quiet, `increase`
-  # would read the return as a rise. Uptime is above the guard throughout, so only delta decides.
-  - interval: 1m
-    name: echo corruption gauge falling then returning to its old value stays quiet
-    input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
-        values: "2x40 1x10 2x40"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "100000x100"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
         eval_time: 60m
         exp_samples: []
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 90m
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 120m
         exp_samples: []
 
-  # CASE E2 -- a failover (or the agent shuffle of a rolling upgrade) moves 3 agents from old
-  # replica s1 to old replica s2: s2 gains agents, so its per-instance gauge rises with no new
-  # corruption and fires once (accepted for a warning; the description says so). s1 falling is
-  # quiet. RED if the rule becomes `sum by (job)` (the sum stays flat at 3 and 40m goes empty).
-  # The 40m alert also pins the shipped annotations, verbatim: this is the only case that does, so
-  # a change to the summary, description or runbook link must update the strings here.
+  # CORRUPTION CASE 3 -- a 3-replica rolling restart: each replica's counter (3, already counted)
+  # goes absent for three minutes and returns at 0, one replica after another, with no new
+  # quarantine. Quiet throughout, including an hour after each restart (no uptime guard needed:
+  # the counter has no ramp).
   - interval: 1m
-    name: echo corruption - a failover onto an old replica fires that replica once
+    name: echo quarantine counter rolling restart of three replicas stays quiet
     input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
-        values: "3x30 0x60"
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s2"}'
-        values: "0x30 3x60"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "100000x90"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s2"}'
-        values: "100000x90"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
+        values: "3x30 _x3 0x150"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s2"}'
+        values: "3x60 _x3 0x120"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s3"}'
+        values: "3x90 _x3 0x90"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 35m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 65m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 95m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 150m
+        exp_samples: []
+
+  # CORRUPTION CASE 4 -- the counter is not exposed at all (a server that predates it): no series,
+  # no alert. An unrelated series keeps the test input non-empty.
+  - interval: 1m
+    name: echo quarantine counter absent stays quiet
+    input_series:
+      - series: 'up{job="yuzu",instance="s1"}'
+        values: "1x120"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 60m
+        exp_samples: []
+
+  # CORRUPTION CASE 5 -- why the server pre-seeds the counter: a series whose first sample is
+  # already 1 (no 0 sample before it) shows no increase, so a first quarantine on an unseeded
+  # counter would be invisible. Documents the dependency; the server seeds it at boot.
+  - interval: 1m
+    name: echo quarantine counter first seen at 1 with no zero sample does not fire
+    input_series:
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
+        values: "1x90"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 31m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate=~"firing|pending"}'
+        eval_time: 60m
+        exp_samples: []
+
+  # CORRUPTION CASE 6 -- two replicas each record one quarantine in the hour (s1 at minute 31, s2
+  # at minute 41): ONE alert for the job, with no instance label. RED if `sum by (job)` is dropped
+  # or keeps `instance` (two alerts). The 45m alert pins the shipped annotations, verbatim: this
+  # is the only case that does, so a change to the summary, description or runbook link must
+  # update the strings here.
+  - interval: 1m
+    name: echo quarantine two replicas each record one gives one alert for the job
+    input_series:
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
+        values: "0x30 1x60"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s2"}'
+        values: "0x40 1x50"
     alert_rule_test:
-      - eval_time: 40m
+      - eval_time: 45m
         alertname: YuzuEchoDbCorruptionDetected
         exp_alerts:
           - exp_labels:
               severity: warning
               job: yuzu
-              instance: s2
             exp_annotations:
-              summary: "The count of agents with a quarantined Echo database rose in the last hour"
-              description: "At least one more agent than an hour ago reports that its Echo database failed its integrity check and was quarantined. This is a net rise in the agents reporting a quarantine history, not an event count: the gauge counts agents once per sweep, so an agent returning from offline with an old quarantine raises it, a repeat quarantine on an agent already counted does not, and an agent leaving in the same window can mask one arriving. A rise seen while the reporting replica has been up under 65 minutes is held until the guard lifts. A failover, a rolling upgrade, agents returning after a site or gateway outage, or ordinary endpoint churn can all raise it with no new corruption, once per replica that gains agents; treat it as a ticket, not a page. The signal is agent-self-reported, so one agent can raise or mask it; the echo.db.corruption_quarantined audit rows name the affected agents but corroborate rather than prove it."
+              summary: "An agent quarantined its Echo database in the last hour"
+              description: "The server recorded at least one new Echo database quarantine in the last hour: an agent's echo.db failed its integrity check and was moved aside. Open the echo.db.corruption_quarantined audit rows to see which agents, then check each agent's log for the cause (disk fault, full disk, unclean shutdown). Each row is a new quarantine identity, so an agent returning from offline, a failover and a reconnect wave add none. Any increase in an hour fires: that is a starting default, not sized from fleet data. The count is the server's own audit-row writes, so a row pruned by audit retention and reported again, or two HA replicas racing on one identity, counts twice, and a crash between a write and the next scrape loses that count; the audit rows stay the record. No alert does not mean no quarantine: a quarantine a replica records before Prometheus has scraped it once can be missed (the first sample is already above 0), and no row is written, so none is counted, while the audit store is closed or the gate is waiting out a failed audit lookup or write (every agent after an agent's first failure; only that agent when it fails again, for up to 16 failing agents the gate remembers). The signal is agent-self-reported, so one agent can raise it; treat it as a ticket, not a page."
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/echo.md#corrupt-database-quarantine"
-    promql_expr_test:
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 40m
-        exp_samples:
-          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", instance="s2", job="yuzu", severity="warning"}'
-            value: 1
-      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
-        eval_time: 91m
-        exp_samples: []
 
-  # CASE E3 -- two replicas: s1 is old and sees a real rise at minute 30; s2 is young (uptime
-  # 0..90 min) and flat. The guard must join on the SAME replica: s1 fires, and a young sibling
-  # does not silence it. RED if the join is `on (job)` (s2's young uptime then suppresses s1).
+  # CORRUPTION CASE 7 -- a replica restarts (its counter was 5, back to 0) and then records a new
+  # quarantine: still fires, and is gone once the window passes it. RED if `increase` becomes
+  # `delta` (1 - 5 reads as a fall, so a real quarantine after a restart is missed) and RED if
+  # the window is shortened to [5m]: the series is 5 for 0-30m, absent 31-33m, 0 for 34-41m and 1
+  # from 42m, so the last 0 sample is at 41m and the 46m window, (41m, 46m] under the pinned
+  # promtool's left-open range windows, holds only 1s. Executed: the [5m] mutant reddens the 46m
+  # eval (as it does case 1 at 89m and case 6 at 45m). That holds by one sample: re-apply the [5m]
+  # mutation to confirm this case reddens after any change to this series or the eval time.
   - interval: 1m
-    name: echo corruption - a young sibling replica does not silence an old one
+    name: echo quarantine a new quarantine after a replica restart still fires
     input_series:
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s1"}'
-        values: "0x30 1x60"
-      - series: 'yuzu_fleet_echo_db_corruption_agents{job="yuzu",instance="s2"}'
-        values: "0x90"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s1"}'
-        values: "100000x90"
-      - series: 'yuzu_server_uptime_seconds{job="yuzu",instance="s2"}'
-        values: "0+60x90"
+      - series: 'yuzu_server_echo_db_quarantines_total{job="yuzu",instance="s1"}'
+        values: "5x30 _x3 0x7 1x80"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
         eval_time: 40m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing"}'
+        eval_time: 46m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuEchoDbCorruptionDetected", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
   # CASE F -- held for the full 15m: quiet at 14m, firing at 15m and 16m, with the plugin label and
@@ -8988,7 +10531,7 @@ tests:
               plugin: echo
             exp_annotations:
               summary: "About 2 agent(s) report plugin echo failed to initialise"
-              description: "For more than 10 minutes, about 2 agent(s) (summed across core replicas, so a failover can count one twice for a few minutes) have reported that plugin echo failed init (heartbeat tag yuzu.plugins_failed); it is loaded but not running, as distinct from not installed. plugin=\"unknown\" sums the well-formed names the server's plugin catalogue does not know, counted as reported names (tokens), so one agent can add several (the agent log names them; yuzu_fleet_plugin_init_failed_rejected counts the agents sending them). The runbook link is the Echo upgrade note; for any other plugin the agent log is the source. For plugin=\"echo\" the usual causes are a failed tar.db adoption after the rename (including a sidecar present under both names) and a corrupt echo.db that could not be moved aside; the upgrade notes cover adoption under 'Two cases the agent refuses, and what to do', and the corrupt-database case is under Corrupt-database quarantine in the Echo manual. An Echo that loads offline for lack of free space is not counted here (#7290). The value and the plugin label are agent-self-reported: the server bounds the label to its catalogue, so an agent cannot displace a real plugin, but it can still report a real plugin's name as failed, or not report a failure, so the signal is not authoritative."
+              description: "For more than 10 minutes, about 2 agent(s) (summed across core replicas, so a failover can count one twice for a few minutes) have reported that plugin echo failed init (heartbeat tag yuzu.plugins_failed); it is loaded but not running, as distinct from not installed. plugin=\"unknown\" sums the well-formed names the server's plugin catalogue does not know, counted as reported names (tokens), so one agent can add several (the agent log names them; yuzu_fleet_plugin_init_failed_rejected counts the agents sending them). The runbook link is the Echo upgrade note; for any other plugin the agent log is the source. For plugin=\"echo\" the usual causes are a failed tar.db adoption after the rename (including a sidecar present under both names) and a corrupt echo.db that could not be moved aside; the upgrade notes cover adoption under 'Two cases the agent refuses, and what to do', and the corrupt-database case is under Corrupt-database quarantine in the Echo manual. An Echo that loads offline (for lack of free space, or after a failed v10 migration) is not counted here; see YuzuEchoStorageOffline (#7290). The value and the plugin label are agent-self-reported: the server bounds the label to its catalogue, so an agent cannot displace a real plugin, but it can still report a real plugin's name as failed, or not report a failure, so the signal is not authoritative."
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/upgrading.md#behaviour-change-the-activity-record-feature-is-renamed-echo-tardb-adopted-as-echodb-stored-references-migrated"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuPluginInitFailed", alertstate="firing"}'
@@ -9093,6 +10636,185 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="YuzuPluginInitFailed", alertstate="firing", job="yuzu", plugin="wmi", severity="warning"}'
             value: 1
+  # CASE M (#7290) -- Echo storage offline: held for the full 30m, quiet at 29m, firing at 30m, with the
+  # reason label and no `instance`. Two replicas report it, so the annotations read "2 agent(s)": RED
+  # if `max by` replaces `sum by`. RED if `for:` is shortened (fires at 29m) or lengthened; the shipped
+  # annotations are pinned here, verbatim.
+  - interval: 1m
+    name: echo storage offline held past 30m fires, not before
+    input_series:
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="migration_failed"}'
+        values: "1x45"
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s2",reason="migration_failed"}'
+        values: "1x45"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: YuzuEchoStorageOffline
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: yuzu
+              reason: migration_failed
+            exp_annotations:
+              summary: "About 2 agent(s) have Echo storage offline (migration_failed)"
+              description: "For more than 25 minutes, about 2 agent(s) (summed across core replicas, so a failover can count one twice for a few minutes) have reported that their Echo database could not be opened, or was closed at run time after a failed rollback, and Echo is offline (heartbeat tag yuzu.plugin.echo.storage_offline), reason migration_failed: free_space is too little free disk for the v10 roll-up migration, migration_failed is a migration that failed or ran past its deadline and was rolled back with the old data intact, open_failed is any other failure on a retry, rollback_wedged is a database that opened and was then closed because a transaction could not be rolled back. reason=\"unknown\" sums values the server does not recognise. Nothing is collected on an affected endpoint, but the agent keeps retrying (1, 5 and 15 minutes, then hourly) and recovers by itself once the cause is gone, except an open_failed where the database opened but collection failed to start and every rollback_wedged: neither is retried and both need an agent restart. The agent log and `echo status` on the device name the cause. The value and the reason are agent-self-reported, so the signal is not authoritative."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/echo-storage-offline.md"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing", job="yuzu", reason="migration_failed", severity="warning"}'
+            value: 1
+
+  # CASE N (#7290) -- the fixed label family at 0 for every reason (a healthy fleet) never fires.
+  # RED if the expression loses its `> 0`.
+  - interval: 1m
+    name: echo storage offline - an all-zero family never fires
+    input_series:
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="free_space"}'
+        values: "0x60"
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="migration_failed"}'
+        values: "0x60"
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="open_failed"}'
+        values: "0x60"
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="unknown"}'
+        values: "0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE O (#7290) -- a replica restart mid-condition (absent a minute, then one sweep at 0) does not
+  # reset the `for:` clock. RED if the max_over_time window is removed or shortened to 1m.
+  - interval: 1m
+    name: echo storage offline - a replica restart mid-condition does not reset for
+    input_series:
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="free_space"}'
+        values: "1x20 _x1 0x1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing", job="yuzu", reason="free_space", severity="warning"}'
+            value: 1
+
+
+  # CASE P (#8099) -- a database closed at run time after a failed rollback is published as
+  # reason=rollback_wedged: quiet at 29m, firing at 30m, with the shipped annotations. RED if the
+  # rule stops selecting the reason (a `reason=~` filter that omits it) or if the description
+  # loses the not-retried wording.
+  - interval: 1m
+    name: echo storage offline - rollback_wedged held past 30m fires, not before
+    input_series:
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="rollback_wedged"}'
+        values: "1x45"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: YuzuEchoStorageOffline
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: yuzu
+              reason: rollback_wedged
+            exp_annotations:
+              summary: "About 1 agent(s) have Echo storage offline (rollback_wedged)"
+              description: "For more than 25 minutes, about 1 agent(s) (summed across core replicas, so a failover can count one twice for a few minutes) have reported that their Echo database could not be opened, or was closed at run time after a failed rollback, and Echo is offline (heartbeat tag yuzu.plugin.echo.storage_offline), reason rollback_wedged: free_space is too little free disk for the v10 roll-up migration, migration_failed is a migration that failed or ran past its deadline and was rolled back with the old data intact, open_failed is any other failure on a retry, rollback_wedged is a database that opened and was then closed because a transaction could not be rolled back. reason=\"unknown\" sums values the server does not recognise. Nothing is collected on an affected endpoint, but the agent keeps retrying (1, 5 and 15 minutes, then hourly) and recovers by itself once the cause is gone, except an open_failed where the database opened but collection failed to start and every rollback_wedged: neither is retried and both need an agent restart. The agent log and `echo status` on the device name the cause. The value and the reason are agent-self-reported, so the signal is not authoritative."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/echo-storage-offline.md"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing", job="yuzu", reason="rollback_wedged", severity="warning"}'
+            value: 1
+
+  # CASE Q (#8099) -- negative control: rollback_wedged at 0 beside another reason firing raises no
+  # rollback_wedged alert. RED if the alert stops being per reason (a label dropped from `sum by`).
+  - interval: 1m
+    name: echo storage offline - rollback_wedged at 0 beside another firing reason stays quiet
+    input_series:
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="rollback_wedged"}'
+        values: "0x60"
+      - series: 'yuzu_fleet_echo_storage_offline{job="yuzu",instance="s1",reason="free_space"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuEchoStorageOffline", alertstate="firing", job="yuzu", reason="free_space", severity="warning"}'
+            value: 1
+
+
+  # ── YuzuQuarantineDriftRepeated (#7622) ───────────────────────────────────
+  #
+  # `increase(yuzu_server_quarantine_reapply_total{result="drift"}[1h]) >= 3`, no hold, warning.
+  # The counters below start at 5 (a server that has already counted earlier drifts), so the
+  # window's first sample is not 0 and the extrapolation cannot clamp to zero: three drifts read
+  # a little over 3, two read a little over 2, which keeps both sides clear of the threshold.
+
+  # CASE M -- three drifts inside the hour fire; two on another instance do not. RED if the alert
+  # is removed, or its threshold moves to 4 or more (the firing side reads about 3.05 and goes
+  # quiet) or to 2 or less (the other instance reads about 2.03 and fires). It cannot tell >= 3
+  # from > 3: both sit under 3.05.
+  - interval: 1m
+    name: quarantine drift - three drifts in an hour fire, two do not
+    input_series:
+      - series: 'yuzu_server_quarantine_reapply_total{job="yuzu",instance="s1",result="drift"}'
+        values: "5x20 6 7 8 8x20"
+      - series: 'yuzu_server_quarantine_reapply_total{job="yuzu",instance="s2",result="drift"}'
+        values: "5x20 6 7 7x22"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineDriftRepeated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuQuarantineDriftRepeated", alertstate="firing", instance="s1", job="yuzu", result="drift", severity="warning"}'
+            value: 1
+
+  # ── YuzuQuarantineReconcilerStalled (#7623) ───────────────────────────────
+  #
+  # `time() - max by (job) (yuzu_server_quarantine_reconciler_last_tick_unixtime) > 300`,
+  # for: 5m, warning. Under promtool `time()` is the evaluation time in seconds from the start of
+  # the test, so a series whose value equals its own timestamp is a gauge that is being stamped
+  # every scrape ("0+60x40" at a 1m interval) and a series stuck at 0 is a thread that stopped.
+
+  # CASE N -- a gauge that stopped at t=0 fires once it is older than five minutes AND has stayed
+  # so for the hold: quiet at 8m (stale since 5m, still pending), firing at 20m. RED if the age
+  # threshold or the hold is removed.
+  - interval: 1m
+    name: quarantine reconciler stalled - a stale last-tick gauge fires after the hold
+    input_series:
+      - series: 'yuzu_server_quarantine_reconciler_last_tick_unixtime{job="yuzu",instance="s1"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineReconcilerStalled", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuQuarantineReconcilerStalled", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuQuarantineReconcilerStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE O -- a gauge stamped on every scrape never fires, and neither does a job where ONE of
+  # two instances is stale and the other is fresh (a follower that does not tick: the max over the
+  # job is the leader's). RED if `max by (job)` becomes a per-instance comparison.
+  - interval: 1m
+    name: quarantine reconciler stalled - a fresh instance keeps the job quiet
+    input_series:
+      - series: 'yuzu_server_quarantine_reconciler_last_tick_unixtime{job="yuzu",instance="s1"}'
+        values: "0+60x40"
+      - series: 'yuzu_server_quarantine_reconciler_last_tick_unixtime{job="yuzu",instance="s2"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuQuarantineReconcilerStalled"}'
+        eval_time: 30m
+        exp_samples: []
+
   # CASE -- the one-minute recheck clears a fixed database: the gauge goes 1 -> 0 while the server keeps
   # running, the alert fires after the hold and is gone once the gauge reads 0. Red if the rule
   # latched (e.g. read a max_over_time) so a fix needed a restart.
@@ -9533,6 +11255,195 @@ tests:
         eval_time: 250m
         exp_samples: []
 
+  # CASE -- YuzuDeviceCiWritesPaused: one device refused at the slowest agent cadence (every 15
+  # minutes: 10 min backoff ceiling plus 5 min jitter) while the mismatch gauge reads 1. Refusals
+  # (ingest counter jumps) at 10, 25, 40, 55 and 70 minutes, the last one at 70m; the op="delete"
+  # series stays flat, so the sum over op is exercised. Pending from 10m, firing from about 20m
+  # (the 10m hold), still firing at 54m (just before a jump) and at 85m (the window of [20m]
+  # carries the last refusal to about 88m), quiet at 100m. Asserted below: pending and not firing
+  # at 15m, firing at 22m, 40m, 54m and 85m, nothing at 100m. A window of 15m or less would drop
+  # to 0 between two refusals and reset the hold (a [15m] mutant measured red at 40m, 54m and 85m,
+  # not at 22m); a hold of 4m or less would fire at 15m (red); a window of 32m or more would still
+  # fire at 100m (red). It does not pin the
+  # exact hold or window to the minute.
+  - interval: 1m
+    name: device ci writes paused - refusals at the slowest cadence fire after the hold and resolve
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="ingest"}'
+        values: "0x9 1x14 2x14 3x14 4x14 5x80"
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="delete"}'
+        values: "0x130"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1"}'
+        values: "1x130"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="pending", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 54m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 85m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate=~"firing|pending"}'
+        eval_time: 100m
+        exp_samples: []
+
+  # CASE -- the repair clears the alert at once. Refusals at 10, 25 and 38 minutes; the mismatch
+  # gauge goes 1 -> 0 at 40m (the next collation check found the versions equal and writes
+  # resumed). Firing at 35m; at 45m the [20m] window still holds the 38m refusal (it would stay
+  # true to about 56m), so only the `and yuzu_pg_collation_version_mismatch == 1` conjunct makes
+  # it quiet: red if the conjunct were dropped, or if the rule read another gauge.
+  - interval: 1m
+    name: device ci writes paused - a repaired mismatch clears the alert without waiting out the window
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="ingest"}'
+        values: "0x9 1x14 2x12 3x100"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1"}'
+        values: "1x39 0x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate=~"firing|pending"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE -- a mismatched replica that refuses nothing stays quiet (an idle replica, or one with no
+  # connected device: YuzuPgCollationVersionMismatch is its signal). The counters are the
+  # pre-seeded zeros the server exports. Red if the comparison were `>= 0`.
+  - interval: 1m
+    name: device ci writes paused - a mismatch with no refusals stays quiet
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="ingest"}'
+        values: "0x100"
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="delete"}'
+        values: "0x100"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1"}'
+        values: "1x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused"}'
+        eval_time: 60m
+        exp_samples: []
+
+  # CASE -- per replica, and any op counts. s1 refuses ingest, s2 refuses only decommission
+  # removals (op="delete"), s3 has the mismatch but refuses nothing. At 30m s1 and s2 fire, each
+  # keyed on its own instance, and s3 does not. Red if the sum dropped the instance label, if the
+  # rule read only op="ingest", or if the join matched on job alone.
+  - interval: 1m
+    name: device ci writes paused - fires per replica and counts either op
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",op="ingest"}'
+        values: "0x9 1x14 2x14 3x100"
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s2",op="delete"}'
+        values: "0x11 1x14 2x14 3x100"
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s3",op="ingest"}'
+        values: "0x130"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1"}'
+        values: "1x130"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s2"}'
+        values: "1x130"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s3"}'
+        values: "1x130"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s2", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE -- the shipped scrape configs (deploy/prometheus/*.yml) add component="server" to every
+  # server series, so both the counter and the gauge carry a label the rule's left side drops
+  # (`sum by (job, instance)`). Same shape as the first case (refusals at 10, 25, 40, 55 and 70
+  # minutes, gauge 1) with that extra label on BOTH series. Red if the join were a plain `and`
+  # (it matches on the whole label set, so nothing would ever match and the alert could never
+  # fire). The alert carries only job and instance (the left side's labels).
+  - interval: 1m
+    name: device ci writes paused - fires when the series carry the extra component label
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",component="server",op="ingest"}'
+        values: "0x9 1x14 2x14 3x14 4x14 5x80"
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",component="server",op="delete"}'
+        values: "0x130"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1",component="server"}'
+        values: "1x130"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing"}'
+        eval_time: 54m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuDeviceCiWritesPaused", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE -- the same extra component label, but the gauge reads 0 (no mismatch) while the counter
+  # still rose inside the window: the alert stays quiet. Red if the join ignored the gauge's
+  # value (for example if the `== 1` filter were dropped, the gauge series would still match on
+  # job and instance), and a guard that the extra-label join does not turn into "always true".
+  - interval: 1m
+    name: device ci writes paused - the extra component label with no mismatch stays quiet
+    input_series:
+      - series: 'yuzu_device_ci_writes_deferred_total{job="yuzu",instance="s1",component="server",op="ingest"}'
+        values: "0x9 1x14 2x14 3x100"
+      - series: 'yuzu_pg_collation_version_mismatch{job="yuzu",instance="s1",component="server"}'
+        values: "0x130"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuDeviceCiWritesPaused"}'
+        eval_time: 50m
+        exp_samples: []
+
+  # CASE -- YuzuInventoryHighNeedFullRatio ignores outcome="deferred" in its denominator. A paused
+  # device_ci fleet counts one deferred per refused report (400 per minute here), while another
+  # source is in a real need_full surge (30 of 100 non-deferred outcomes, 30%). With the deferred
+  # outcomes in the denominator the ratio would read 30 / 500 = 6% and the alert would stay quiet
+  # for the whole pause; without them it is 30% and fires after its 15m hold. Red if the
+  # `outcome!="deferred"` matcher were dropped. The deferred series does not count in the
+  # numerator either (it is not need_full).
+  - interval: 1m
+    name: inventory need_full ratio - deferred outcomes do not dilute the denominator
+    input_series:
+      - series: 'yuzu_inventory_ingest_total{job="yuzu",instance="s1",source="installed_software",outcome="need_full"}'
+        values: "0+30x100"
+      - series: 'yuzu_inventory_ingest_total{job="yuzu",instance="s1",source="installed_software",outcome="stored"}'
+        values: "0+70x100"
+      - series: 'yuzu_inventory_ingest_total{job="yuzu",instance="s1",source="device_ci",outcome="deferred"}'
+        values: "0+400x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryHighNeedFullRatio", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryHighNeedFullRatio", alertstate="firing", severity="warning"}'
+            value: 1
+
   # SAM-33 plugin-health alerts. Series are the yuzu_software_facet_devices gauge: 30 collecting
   # devices of which 3 time out (10%) and 0 are otherwise failing. Timeout share 10% > 5% but
   # failing share 10% < 20%. The series are one sample per minute (the rule file's evaluation
@@ -9638,6 +11549,150 @@ tests:
       - expr: 'ALERTS{alertname=~"YuzuSoftwareFacet.*", alertstate="firing"}'
         eval_time: 29h
         exp_samples: []
+
+  # YuzuInventoryComponentCycleAtLimit. The gauge yuzu_software_facet_devices_at_limit has no status
+  # label; its denominator is the full and delta devices of the facet. Series are one sample per
+  # minute because a sparser series goes stale after 5 minutes and would restart the 24h hold.
+  # Cases: fires (10 of 100 at the limit), under 5% (4 and exactly 5 of 100), above 5% under the
+  # 20-device floor and exactly on it, no device that sent rows (a division by nothing), and two or
+  # three replicas holding different snapshots (one alert for the facet, no matching error).
+  - interval: 1m
+    name: component cycle at limit - fires after 24h, not at 23h; the other facets and statuses do not count
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "90x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="not_collected"}'
+        values: "500x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="installed_software.dpkg"}'
+        values: "90x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 23h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
+
+  # 4 of 100 devices at the limit is 4%, and 5 of 100 is exactly the threshold (the rule is `> 0.05`):
+  # neither fires.
+  - interval: 1m
+    name: component cycle at limit - 5% or less never fires
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+        values: "95x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+        values: "5x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+        values: "4x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+        values: "95x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+        values: "5x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+        values: "5x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # 10 of 19 devices (52%) are at the limit, but 19 is under the 20-device floor: quiet.
+  - interval: 1m
+    name: component cycle at limit - above 5% but under 20 devices never fires
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "10x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "9x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # Exactly 20 devices sent rows, which is on the floor (the rule is `>= 20`): 10 of them at the
+  # limit fires.
+  - interval: 1m
+    name: component cycle at limit - exactly 20 devices is enough to fire
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "11x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "9x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
+
+  # No device has sent component rows (every device is still held, not collected or disabled): the
+  # denominator is 0. At the limit 0 of 0 is not a number, and 3 of 0 is infinite but under the
+  # floor; neither fires and the rule evaluates without an error.
+  - interval: 1m
+    name: component cycle at limit - no device that sent rows does not divide by nothing
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="not_collected"}'
+        values: "40x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+        values: "3x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # Replicas hold different snapshots of the same fleet. core-a sees 10 of 100 at the limit, core-b
+  # sees 0 of 100 and core-c sees 8 of 100. Each replica is judged on its own snapshot, the verdicts
+  # are collapsed, and the rule evaluates with no many-to-one matching error: one alert for the
+  # facet, not one per replica and not none.
+  - interval: 1m
+    name: component cycle at limit - replicas with different snapshots raise one alert for the facet
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="full"}'
+        values: "60x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="delta"}'
+        values: "40x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-a:9568",facet="component_inventory"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="full"}'
+        values: "100x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="delta"}'
+        values: "0x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-b:9568",facet="component_inventory"}'
+        values: "0x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="full"}'
+        values: "92x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="delta"}'
+        values: "8x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-c:9568",facet="component_inventory"}'
+        values: "8x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 23h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
 
   # ── yuzu-delivery: webhook and offload delivery backlog ─────────────────────────────────────
   #
@@ -10236,4 +12291,615 @@ tests:
             value: 1
       - expr: 'ALERTS{alertname="YuzuCrlSourceResolverBusy", alertstate=~"firing|pending"}'
         eval_time: 17m
+        exp_samples: []
+
+  # ── YuzuServerMetricsScrapeDown (/metrics authentication) ────────────────────
+  #
+  # CASE - a scrape that fails for a long time fires (a job sending no credential reads 401, so
+  # `up` is 0). RED if the comparison is inverted or the job label drifts from the shipped
+  # prometheus.yml's `yuzu-server`. This case does NOT pin the `for:` clause (s1 is down for 9
+  # minutes at the check, which fires under any `for:` up to 8m); the next case does.
+  - interval: 1m
+    name: metrics scrape down - sustained up==0 fires
+    input_series:
+      - series: 'up{job="yuzu-server",instance="s1"}'
+        values: "1x3 0x10"
+      - series: 'up{job="yuzu-server",instance="s2"}'
+        values: "1x13"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServerMetricsScrapeDown", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServerMetricsScrapeDown", alertstate="firing", instance="s1", job="yuzu-server", severity="critical"}'
+            value: 1
+
+  # CASE - a one-scrape blip stays quiet, and the gateway job is not this rule's business.
+  - interval: 1m
+    name: metrics scrape down - a blip and other jobs stay quiet
+    input_series:
+      - series: 'up{job="yuzu-server",instance="s1"}'
+        values: "1x5 0 1x10"
+      - series: 'up{job="yuzu-gateway",instance="g1"}'
+        values: "0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServerMetricsScrapeDown"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # ── YuzuAgentPluginMetaDropped ────────────────────────────────────────────
+  - interval: 1m
+    name: plugin meta dropped - an increase fires per field, a flat counter stays quiet
+    input_series:
+      - series: 'yuzu_server_agent_registry_plugin_meta_dropped_total{job="yuzu-server",instance="s1",field="name"}'
+        values: "0x5 3x10"
+      - series: 'yuzu_server_agent_registry_plugin_meta_dropped_total{job="yuzu-server",instance="s1",field="version"}'
+        values: "0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentPluginMetaDropped", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentPluginMetaDropped", alertstate="firing", field="name", instance="s1", job="yuzu-server", severity="warning"}'
+            value: 1
+
+  # CASE - the `for: 5m` clause is pinned from both sides. s_short is down for 4 samples
+  # (t=4..7m, a 3m span): it must NOT be firing at 7m. s_long is down from t=4m to 12m: pending at
+  # 8m, firing at 10m. RED if `for:` is dropped or shortened to 1m (s_short fires at 7m) and RED if
+  # it is lengthened to 8m (s_long is not firing at 10m).
+  - interval: 1m
+    name: metrics scrape down - for 5m is pinned from both sides
+    input_series:
+      - series: 'up{job="yuzu-server",instance="s_short"}'
+        values: "1x3 0x4 1x10"
+      - series: 'up{job="yuzu-server",instance="s_long"}'
+        values: "1x3 0x9"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServerMetricsScrapeDown", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuServerMetricsScrapeDown", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServerMetricsScrapeDown", alertstate="firing", instance="s_long", job="yuzu-server", severity="critical"}'
+            value: 1
+
+  # ── YuzuScheduleArmingUnavailable / YuzuCommandOutboxArmingUnavailable ────
+  # CASE 1 - `for: 15m` is pinned from both sides on a counter that increases every minute from
+  # t=1m (the condition is true from 1m over a 5m window, so the rule is pending from 1m and fires
+  # at 16m). Not firing at 14m, firing at 18m: RED if `for:` is dropped, shortened (to 10m) or
+  # lengthened (to 20m). A flat counter stays quiet on BOTH rules (the outbox flat series is what
+  # makes a `> 0` -> `>= 0` mutation RED).
+  - interval: 1m
+    name: arming unavailable - for 15m pinned, a steady fault fires and a flat counter does not
+    input_series:
+      - series: 'yuzu_schedule_arming_unavailable_total{job="yuzu-server",instance="s_steady"}'
+        values: "0+1x30"
+      - series: 'yuzu_schedule_arming_unavailable_total{job="yuzu-server",instance="s_flat"}'
+        values: "0x30"
+      - series: 'yuzu_server_command_outbox_deliver_arming_unavailable_total{job="yuzu-server",instance="s_steady"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_command_outbox_deliver_arming_unavailable_total{job="yuzu-server",instance="s_flat"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuScheduleArmingUnavailable|YuzuCommandOutboxArmingUnavailable", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuScheduleArmingUnavailable|YuzuCommandOutboxArmingUnavailable", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuScheduleArmingUnavailable", alertstate="firing", instance="s_steady", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuCommandOutboxArmingUnavailable", alertstate="firing", instance="s_steady", severity="warning"}'
+            value: 1
+
+  # CASE 2 - a SHORT fault that has already cleared must not page. The counter rises 2,4,6 over
+  # minutes 2-4 and then stays flat for 40 minutes; with the old [15m] window the rule fired 16-17
+  # minutes in on a fault that had ended at minute 4. With a [5m] window the condition is false from
+  # about minute 9, so the 15m hold never completes: nothing firing at 17m or later.
+  - interval: 1m
+    name: arming unavailable - a short fault that cleared does not fire (5m window, 15m hold)
+    input_series:
+      - series: 'yuzu_schedule_arming_unavailable_total{job="yuzu-server",instance="s_short"}'
+        values: "0 0 2 4 6 6x40"
+      - series: 'yuzu_server_command_outbox_deliver_arming_unavailable_total{job="yuzu-server",instance="s_short"}'
+        values: "0 0 2 4 6 6x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuScheduleArmingUnavailable|YuzuCommandOutboxArmingUnavailable", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuScheduleArmingUnavailable|YuzuCommandOutboxArmingUnavailable", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # ── YuzuScheduleDueHeld ───────────────────────────────────────────────────
+  # CASE - a gauge held above zero fires once min_over_time[5m] has been above zero for the 5m hold
+  # (the gauge is above zero from 10m, the condition is true from 14m and the rule fires at 19m):
+  # not firing at 17m, firing at 22m. A gauge that is 0, and one that
+  # blips for 2 minutes and clears, stay quiet. RED if `for:` is dropped or shortened to 2m (the
+  # blip would fire), or if `> 0` becomes `>= 0` (the zero gauge would fire).
+  - interval: 1m
+    name: due held - sustained hold fires, a zero gauge and a short blip do not
+    input_series:
+      - series: 'yuzu_schedule_due_held{job="yuzu-server",instance="s_held"}'
+        values: "0x9 2x30"
+      - series: 'yuzu_schedule_due_held{job="yuzu-server",instance="s_zero"}'
+        values: "0x30"
+      - series: 'yuzu_schedule_due_held{job="yuzu-server",instance="s_blip"}'
+        values: "0 3 3 0x38"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuScheduleDueHeld", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuScheduleDueHeld", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuScheduleDueHeld", alertstate="firing", instance="s_held", severity="warning"}'
+            value: 1
+
+  # ── WP01 agent re-registration proof rollout ─────────────────────────────
+  - interval: 1m
+    name: reregistration would-refuse in audit mode fires
+    input_series:
+      - series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="no_proof",mode="audit"}'
+        values: "0+1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: reregistration healthy proven re-registrations stay quiet
+    input_series:
+      - series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="proven_by_leaf",mode="audit"}'
+        values: "0+5x60"
+      - series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="no_proof",mode="audit"}'
+        values: "0+0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  - interval: 1m
+    name: reregistration seeded-at-zero series first incrementing fires (5177 trap)
+    input_series:
+      - series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="gateway_proxy",outcome="unattested_gateway",mode="audit"}'
+        values: "0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: supersede failure fires
+    input_series:
+      - series: 'yuzu_server_ca_supersede_failed_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1 1 1 1 1 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentLeafSupersedeFailed", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentLeafSupersedeFailed", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: mixed reregistration modes fire, uniform modes do not
+    input_series:
+      - series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="audit"}'
+        values: "1+0x30"
+      - series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="enforce"}'
+        values: "0+0x30"
+      - series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="audit"}'
+        values: "0+0x30"
+      - series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="enforce"}'
+        values: "1+0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # --- proposed killers
+  - interval: 1m
+    name: K uniform audit does not fire
+    input_series:
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="audit"}', values: "1+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="enforce"}', values: "0+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="off"}', values: "0+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="audit"}', values: "1+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="enforce"}', values: "0+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="off"}', values: "0+0x30"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed"}', eval_time: 25m, exp_samples: []}
+  - interval: 1m
+    name: K would-refuse unattested_gateway fires
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="unattested_gateway",mode="audit"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: K would-refuse revoked_identity fires
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="revoked_identity",mode="audit"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: K would-refuse lookup_failed fires
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="lookup_failed",mode="audit"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: K enforce mode does not fire audit rule
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="no_proof",mode="enforce"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse"}', eval_time: 30m, exp_samples: []}
+  - interval: 1m
+    name: K unattested direct path or other outcome does not fire
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="unattested_gateway",mode="audit"}', values: "0+1x60"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="gateway_proxy",outcome="no_proof",mode="audit"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway"}', eval_time: 30m, exp_samples: []}
+
+  # --- enforce-phase alerts and the transient-mixed case (M8: `for:` must hold)
+  - interval: 1m
+    name: enforce refusals fire
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="no_proof",mode="enforce"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: enforce lookup_failed fires, audit-mode lookup_failed does not fire the enforce rule
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s1",path="direct",outcome="lookup_failed",mode="enforce"}', values: "0+1x60"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="s2",path="direct",outcome="lookup_failed",mode="audit"}', values: "0+1x60"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReregistrationLookupFailed", alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: token refusal burst fires above 5 and stays quiet at 3
+    input_series:
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="s1",reason="multi_use_token"}', values: "0+1x60"}
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="s2",reason="not_found"}', values: "0 0 0 1 2 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertname="YuzuAgentReenrolTokenRefusedBurst", alertstate="firing", instance="s2"}', eval_time: 20m, exp_samples: []}
+      - {expr: 'count(ALERTS{alertname="YuzuAgentReenrolTokenRefusedBurst", alertstate="firing", instance="s1"})', eval_time: 30m, exp_samples: [{labels: '{}', value: 1}]}
+  - interval: 1m
+    name: mixed modes - for:10m holds exactly (quiet at 9m, firing from 11m, severity warning)
+    input_series:
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="audit"}', values: "1+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s1",mode="enforce"}', values: "0+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="audit"}', values: "0+0x30"}
+      - {series: 'yuzu_server_agent_reregistration_proof_mode{job="yuzu",instance="s2",mode="enforce"}', values: "1+0x30"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed", alertstate="firing"}', eval_time: 9m, exp_samples: []}
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAgentReregistrationModeMixed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # WP01 Gate 8 pass 3: exact-value cases. Every counter starts at 0 and steps once, so increase() is
+  # exact (no extrapolation) and each window / threshold / severity / alternative mutant changes the
+  # verdict.
+  - interval: 1m
+    name: would-refuse - single step fires within 1h only, severity warning, every alternative
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="a",path="direct",outcome="no_proof",mode="audit"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="b",path="direct",outcome="unattested_gateway",mode="audit"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="c",path="direct",outcome="revoked_identity",mode="audit"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="d",path="direct",outcome="lookup_failed",mode="audit"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="e",path="direct",outcome="proven_by_leaf",mode="audit"}', values: "0x10 1 1x65"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing", instance="b", job="yuzu", severity="warning"}', value: 1}
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing", instance="c", job="yuzu", severity="warning"}', value: 1}
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing", instance="d", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationWouldRefuse", alertstate="firing"}', eval_time: 75m, exp_samples: []}
+
+  - interval: 1m
+    name: enforce refusals - each alternative fires per instance at warning, window 15m, exact threshold
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="a",path="direct",outcome="no_proof",mode="enforce"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="b",path="direct",outcome="unattested_gateway",mode="enforce"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="c",path="direct",outcome="revoked_identity",mode="enforce"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="d",path="direct",outcome="no_proof",mode="audit"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="e",path="direct",outcome="proven_by_leaf",mode="enforce"}', values: "0x10 1 1x25"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing", instance="b", job="yuzu", severity="warning"}', value: 1}
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing", instance="c", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationRefused", alertstate="firing"}', eval_time: 30m, exp_samples: []}
+
+  - interval: 1m
+    name: enforce lookup_failed - critical, enforce only, window 10m
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="a",path="direct",outcome="lookup_failed",mode="enforce"}', values: "0x10 1 1x20"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="b",path="direct",outcome="lookup_failed",mode="audit"}', values: "0x10 1 1x20"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="c",path="direct",outcome="no_proof",mode="enforce"}', values: "0x10 1 1x20"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationLookupFailed", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationLookupFailed", alertstate="firing", instance="a", job="yuzu", severity="critical"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationLookupFailed", alertstate="firing"}', eval_time: 25m, exp_samples: []}
+
+  - interval: 1m
+    name: token refusal burst - exact boundary (4 and 5 refusals quiet, 6 fires), window 15m, per instance
+    input_series:
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="a",reason="multi_use_token"}', values: "0x5 1 2 3 4 4x35"}
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="b",reason="not_found"}', values: "0x5 1 2 3 4 5 5x35"}
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="c",reason="expired"}', values: "0x5 1 2 3 4 5 6 6x35"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReenrolTokenRefusedBurst", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReenrolTokenRefusedBurst", alertstate="firing", instance="c", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReenrolTokenRefusedBurst", alertstate="firing"}', eval_time: 40m, exp_samples: []}
+
+  - interval: 1m
+    name: supersede failed - single step fires within 1h at warning, quiet after
+    input_series:
+      - {series: 'yuzu_server_ca_supersede_failed_total{job="yuzu",instance="a"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_server_ca_superseded_leaf_total{job="yuzu",instance="b"}', values: "0x10 1 1x65"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentLeafSupersedeFailed", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentLeafSupersedeFailed", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentLeafSupersedeFailed", alertstate="firing"}', eval_time: 75m, exp_samples: []}
+
+  - interval: 1m
+    name: audit write failures fire at warning and stay quiet after the window
+    input_series:
+      - {series: 'yuzu_register_reregistration_audit_write_failures_total{job="yuzu",instance="a",reason="store_unavailable"}', values: "0x10 1 1x25"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditWriteFailed", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationAuditWriteFailed", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditWriteFailed", alertstate="firing"}', eval_time: 30m, exp_samples: []}
+
+  # WP01 Gate 8 pass 4: the new alerts, and the UnattestedGateway window.
+  - interval: 1m
+    name: unattested gateway - fires inside its 30m window, quiet after it (a 2h window would still fire)
+    input_series:
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="a",path="gateway_proxy",outcome="unattested_gateway",mode="enforce"}', values: "0x10 1 1x40"}
+      - {series: 'yuzu_register_reregistration_total{job="yuzu",instance="b",path="direct",outcome="unattested_gateway",mode="enforce"}', values: "0x10 1 1x40"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationUnattestedGateway", alertstate="firing"}', eval_time: 45m, exp_samples: []}
+
+  - interval: 1m
+    name: token consumed but no leaf - fires at warning per instance, quiet after 15m, ignores other counters
+    input_series:
+      - {series: 'yuzu_register_reenrol_token_no_leaf_total{job="yuzu",instance="a",reason="no_csr"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reenrol_token_no_leaf_total{job="yuzu",instance="b",reason="signer_threw"}', values: "0x40"}
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="c",reason="expired"}', values: "0x10 1 1x25"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReenrolTokenNoLeaf", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReenrolTokenNoLeaf", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReenrolTokenNoLeaf", alertstate="firing"}', eval_time: 30m, exp_samples: []}
+
+  - interval: 1m
+    name: audit ids truncated - fires at warning, window 1h
+    input_series:
+      - {series: 'yuzu_register_reregistration_audit_ids_truncated_total{job="yuzu",instance="a"}', values: "0x10 4700 4700x65"}
+      - {series: 'yuzu_register_reregistration_audit_ids_truncated_total{job="yuzu",instance="b"}', values: "0x80"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditIdsTruncated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationAuditIdsTruncated", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditIdsTruncated", alertstate="firing"}', eval_time: 75m, exp_samples: []}
+
+  - interval: 1m
+    name: audit summary dropped - fires at warning, window 15m
+    input_series:
+      - {series: 'yuzu_register_reregistration_audit_summary_dropped_total{job="yuzu",instance="a",reason="queue_full"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_audit_summary_dropped_total{job="yuzu",instance="b",reason="shutdown"}', values: "0x40"}
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditSummaryDropped", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="YuzuAgentReregistrationAuditSummaryDropped", alertstate="firing", instance="a", job="yuzu", severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertname="YuzuAgentReregistrationAuditSummaryDropped", alertstate="firing"}', eval_time: 30m, exp_samples: []}
+
+  # WP01 Gate 8 pass 6: the alloc_failed reason fires too, and the annotation names the right counter.
+  - interval: 1m
+    name: audit summary dropped - alloc_failed fires, and the description points at the ids counter
+    input_series:
+      - {series: 'yuzu_register_reregistration_audit_summary_dropped_total{job="yuzu",instance="a",reason="alloc_failed"}', values: "0x10 1 1x15"}
+    alert_rule_test:
+      - alertname: YuzuAgentReregistrationAuditSummaryDropped
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {job: yuzu, instance: a, severity: warning}
+            exp_annotations:
+              summary: "A dropped-row summary chunk for re-registration audit rows was not written"
+              description: "A summary chunk was discarded (reason queue_full, write_failed, shutdown or alloc_failed). The ids it would have named are now UNNAMED and counted by id in yuzu_register_reregistration_audit_ids_truncated_total (yuzu_register_reregistration_audit_dropped_total counts rows, not ids). The unbudgeted yuzu_register_reregistration_total still counts every decision."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/security-hardening.md#yuzuagentreregistrationauditsummarydropped"
+
+  # WP01 pass 7: the first-weeks-after-flip alert fires on any refused token re-enrolment, within 1h.
+  - interval: 1m
+    name: token refused first weeks - one refusal fires (info), quiet after 1h, other reasons and counters count
+    input_series:
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="a",reason="not_found"}', values: "0x10 1 1x65"}
+      - {series: 'yuzu_register_reenrol_token_refused_total{job="yuzu",instance="b",reason="multi_use_token"}', values: "0x80"}
+      - {series: 'yuzu_register_reenrol_token_no_leaf_total{job="yuzu",instance="c",reason="no_csr"}', values: "0x10 1 1x65"}
+    alert_rule_test:
+      - alertname: YuzuAgentReenrolTokenRefusedFirstWeeks
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels: {job: yuzu, instance: a, severity: info}
+            exp_annotations:
+              summary: "A token re-enrolment was refused (first weeks after enforce)"
+              description: "An enrollment token was refused for an agent id that holds a live leaf (reason multi_use_token, not_found, expired, revoked, already_consumed or invalid_input_length). The audit-mode soak cannot exercise the token path, so for the first weeks after --agent-reregistration-proof=enforce was switched on every refusal is a lost-key agent that still has no way back in, or a wrong token. Mint a fresh single-use token (max_uses 1); if the agent still holds a certificate file, remove its cert_dir first."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/security-hardening.md#yuzuagentreenroltokenrefusedfirstweeks"
+      - alertname: YuzuAgentReenrolTokenRefusedFirstWeeks
+        eval_time: 75m
+        exp_alerts: []
+
+  # WP01 review fix: an enforce refusal row dropped by the older budget is counted by action only.
+  - interval: 1m
+    name: refusal audit dropped - only the refused action fires, window 15m, at warning
+    input_series:
+      - {series: 'yuzu_register_reregistration_audit_dropped_total{job="yuzu",instance="a",action="agent.reregistration_refused"}', values: "0x10 1 1x25"}
+      - {series: 'yuzu_register_reregistration_audit_dropped_total{job="yuzu",instance="b",action="agent.reregistration_unproven"}', values: "0x10 1 1x25"}
+    alert_rule_test:
+      - alertname: YuzuAgentReregistrationRefusalAuditDropped
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {job: yuzu, instance: a, severity: warning}
+            exp_annotations:
+              summary: "Enforce-mode re-registration refusal rows were dropped and are named nowhere"
+              description: "An agent.reregistration_refused audit row lost the older per-key budget (10 rows per outcome and agent id, 64 distinct keys, then one overflow allowance per outcome, per 10 s window). Unlike audit-mode agent.reregistration_unproven rows, a dropped refusal row is counted only by action: no summary row names its id and yuzu_register_reregistration_audit_ids_truncated_total does not count it. The unbudgeted yuzu_register_reregistration_total still counts every decision."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/security-hardening.md#yuzuagentreregistrationrefusalauditdropped"
+      - alertname: YuzuAgentReregistrationRefusalAuditDropped
+        eval_time: 30m
+        exp_alerts: []
+
+  # CASE WP07-A -- a sustained stream of skipped collect targets fires YuzuPolicyCollectSkipped.
+  - interval: 1m
+    name: policy collect skipped - a sustained skip fires
+    input_series:
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s1",phase="collect_target"}'
+        values: "0+1x120"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # CASE WP07-B -- the other phases of the same counter (dispatch, claim, ...) are NOT this alert.
+  - interval: 1m
+    name: policy collect skipped - other phases stay quiet
+    input_series:
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s1",phase="dispatch"}'
+        values: "0+1x120"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE WP07-C -- a counter that is pre-seeded at 0 and then increments (the first skip) fires.
+  # Without the pre-seed the series would be born at 1 and increase() would see no increase.
+  - interval: 1m
+    name: policy collect skipped - the first skip after a pre-seeded 0 fires
+    input_series:
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s1",phase="collect_item"}'
+        values: "0x20 1x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # CASE WP07-D -- the encoding gauge at 1 fires YuzuPgServerEncodingNotUtf8; at 0 it stays quiet.
+  - interval: 1m
+    name: pg server encoding - not UTF8 fires
+    input_series:
+      - series: 'yuzu_pg_server_encoding_not_utf8{job="yuzu",instance="s1"}'
+        values: "1x30"
+    promql_expr_test:
+      # Still inside `for: 5m`: pending, not firing (catches a `for: 0m` regression).
+      - expr: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  - interval: 1m
+    name: pg server encoding - UTF8 stays quiet
+    input_series:
+      - series: 'yuzu_pg_server_encoding_not_utf8{job="yuzu",instance="s1"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE WP07-E -- two replicas of one deployment share ONE database, so both reporting 1 is ONE alert.
+  - interval: 1m
+    name: pg server encoding - two replicas report one alert
+    input_series:
+      - series: 'yuzu_pg_server_encoding_not_utf8{job="yuzu",instance="s1"}'
+        values: "1x30"
+      - series: 'yuzu_pg_server_encoding_not_utf8{job="yuzu",instance="s2"}'
+        values: "1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
+  #    management plane. Behind a dead `--gateway-command-addr` node the
+  #    only server-side signal was this counter rising (spike finding 5). ------
+
+  # CASE 13.7-A -- the counter is pre-seeded at 0, then 3 forwards drop after their
+  # third attempt at t = 6m. The rule is pending for its 2 m hold and fires from 8m.
+  - interval: 1m
+    name: gateway forward unavailable - a dropped forward fires after the hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x5 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+
+  # CASE 13.7-B -- a healthy server (series pre-seeded at 0, never moving) never alerts,
+  # and neither does an old total that stopped rising: the rule reads the increase over
+  # the last 10 m, so it resolves once the drops are 10 m old.
+  - interval: 1m
+    name: gateway forward unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
+        values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
+        eval_time: 30m
         exp_samples: []

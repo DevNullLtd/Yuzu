@@ -14,14 +14,14 @@ cadences.
   `install_location`. The daily sync calls eleven inventory actions in-process,
   one at a time, and reports each as its own section (see "The per-source
   report (blob v3)" below): `installed_apps` `list_inventory` (Windows: `HKLM`
-  plus the agent service account's own `HKCU`; Linux: `dpkg`/`rpm`/`pacman`/`apk`;
+  plus the agent service account's own `HKCU`; Linux: the `dpkg` and `rpm` databases read in-process, `pacman`/`apk` run as tools;
   macOS: `system_profiler`), `pkg_inventory` `packages` and `managers` (Homebrew;
   Chocolatey and winget on Windows) and `store_packages` (Linux snaps and
   flatpaks; the Windows Appx roster), and
   `windows_optional_features` `list` and `msi_packages` `list_inventory`
   (Windows machine-context MSI products), `runtimes` `python`, `dotnet` and `jvm` (installed
   Python, .NET and Java runtimes), `middleware` `ibm_mq` (IBM MQ
-  installations; Linux) and `hardware` `drivers_inventory` (Windows PnP signed drivers; Linux
+  installations; Linux and Windows) and `hardware` `drivers_inventory` (Windows PnP signed drivers; Linux
   loaded kernel modules). Each action runs on its own bounded worker, 120 seconds for
   `installed_apps`, `windows_optional_features` and `hardware`, 60 for the rest. **A source that
   cannot answer costs only its own section, never the report.** A plugin that is not loaded, or
@@ -81,8 +81,9 @@ cadences.
   `bundle_id` is `-` for rows the bounded bundle-id pass (30 s, at most 5000
   applications, one pass in flight) did not reach; that run leads with a
   `warning|bundle_id_*` row and reports CONSTRAINED -- never silently.
-  A degraded acquisition on any OS (Linux/macOS: timeout, kill, spawn failure,
-  truncation, or a nonzero exit; Windows: an unreadable Uninstall root or
+  A degraded acquisition on any OS (Linux pacman/apk and macOS: timeout, kill, spawn failure,
+  truncation, or a nonzero exit; Linux dpkg/rpm: an unreadable, locked, damaged
+  or over-limit package database; Windows: an unreadable Uninstall root or
   application subkey) now emits a single `error|installed_apps: acquisition
   degraded (...)` row and a nonzero result instead of an empty or partial
   `app|` list; on macOS a `list` may begin with a `warning|bundle_id_*` row --
@@ -106,7 +107,7 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | Last Modified | epoch seconds | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | Last Modified | epoch seconds | epoch seconds (the receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 
@@ -134,13 +135,21 @@ cadences.
   the rpmdb (is a signature recorded), never a live `rpm -K` cryptographic
   verification. `distro_id`/`distro_version` are host-level (`/etc/os-release`
   `ID`/`VERSION_ID`), stamped on every Linux row. deb rows include **held**
-  packages (they are installed). Machine-scope Homebrew
+  packages (they are installed). Machine-prefix Homebrew
   is collected through `pkg_inventory` with `ecosystem` `brew`: each formula is
   `kind` `pkg`, each cask `kind` `app` (`source` `pkg_inventory.packages`), plus
   one `kind` `app` row named `homebrew` (`publisher` `Homebrew`) with `source`
   `pkg_inventory.managers` that records Homebrew itself is present — one row however many prefixes
-  exist (`/opt/homebrew` and `/usr/local` on one Mac collapse to one). Per-user
-  Homebrew stores are out of scope; the sync is machine-scope. Only Homebrew,
+  exist (`/opt/homebrew` and `/usr/local` on one Mac collapse to one). The formula and cask rows
+  are one per prefix, so a formula under both prefixes is two rows, each with its own
+  `install_location`; a formula row's `install_date` is its receipt's install time (a claim the
+  installing account wrote). A Homebrew a user installed in their own home (`~/homebrew`,
+  `~/.homebrew`) is listed by `pkg_inventory.packages` as a `user`-scope row that the sync never
+  collects: the sync is machine-scope. A user row carries the package, its version, the home
+  directory's name as its owner and the `~/` prefix only: its install time, tap and requested
+  flag are always `-`, because the agent opens no receipt under a user-owned prefix. The owner name
+  is command output: whoever can dispatch the action sees it, and every `Response:Read` holder sees
+  the stored rows for the response retention window, with no per-user erasure. Only Homebrew,
   Chocolatey and winget are mapped from `managers`: the Linux manager rows (dpkg,
   apt, rpm, dnf, pacman, apk, snap, flatpak) are read but not collected as
   software, and a
@@ -213,9 +222,10 @@ cadences.
   rather than a product silently disappearing. The same product normally also has an `app`/`windows`
   row from `installed_apps`' registry walk, so a Windows host normally carries
   two rows per MSI product. The `msi` row adds the product code (stored as
-  `package_id`; the REST and MCP software routes do not return that column yet)
-  and the machine-context guarantee. Install location and uninstall string are
-  not collected (wire slots 13-14 stay reserved and empty, #5186). If the
+  `package_id`, which the REST and MCP software routes return on each row)
+  and the machine-context guarantee. An `msi` row's `install_location` (wire slot
+  13) is empty, no uninstall string is read, sent or stored, and slot 14 is the
+  `attributes` field described below. If the
   enumeration itself fails the source is reported `constrained` (see Troubleshooting).
 
   **Python interpreters** are collected through `runtimes` `python` (all three OSes;
@@ -258,7 +268,8 @@ cadences.
 
   **Java runtimes** are collected through `runtimes` `jvm` (all three OSes; `source`
   `runtimes.jvm`) as one `app` row per JVM home, `ecosystem` `jvm`, `name` `Java JDK`, `Java JRE`
-  or `Java` (when the build does not say), `version` from the home's `release` file (when the home has
+  or `Java` (when the build does not say; on Linux the `release` file's `IMAGE_TYPE` decides and,
+  where it has none, the home's `bin/javac` and java entries do), `version` from the home's `release` file (when the home has
   none: empty on Linux, the bundle's `Info.plist` version on macOS, the registry's version key on
   Windows) and `publisher` the file's `IMPLEMENTOR` (on macOS, a bundle with an openable `Contents` and no `release` file
   under `Contents/Home` reports its `Info.plist` `JVMVendor`), else `via:jvm` (the home reports no vendor, or it is a
@@ -276,22 +287,32 @@ cadences.
   stored `jvm` rows stay, shown as unconfirmed. The macOS Java leg is verified against fixture
   trees built from the documented bundle layout, not a real JDK install.
 
-  **IBM MQ** is collected through the `middleware` plugin's `ibm_mq` action (Linux; `source`
-  `middleware.ibm_mq`) with `kind` `app`, `ecosystem` `ibm_mq`, `name` `IBM MQ` and `publisher`
-  `IBM`, taken from the plugin's product table. `version` is VRM (version.release.modification,
-  for example `9.4.5`); the fix-pack level is not carried. The install path and edition
+  **IBM MQ** is collected through the `middleware` plugin's `ibm_mq` action (Linux and Windows;
+  `source` `middleware.ibm_mq`) with `kind` `app`, `ecosystem` `ibm_mq`, `name` `IBM MQ` and `publisher`
+  `IBM`, taken from the plugin's product table. On Linux `version` is VRM
+  (version.release.modification, for example `9.4.5`) and the fix-pack level is not carried; on
+  Windows it is the `VRMF` registry value as the installer wrote it. The install path and edition
   are shown by the `middleware` definition, not carried into installed software. This is a
-  metadata-only read with no subprocess: `mqinst.ini` and the
-  swidtag file names, readable by an unprivileged account (measured as a throwaway
+  metadata-only read with no subprocess: on Linux `mqinst.ini` and the
+  swidtag file names, on Windows the `HKLM\SOFTWARE\IBM\WebSphere MQ\Installation` subkeys in
+  both registry views (`FilePath` and `VRMF` values). The key and both Windows value names were
+  confirmed on one real IBM MQ 9.4.5.0 install, so that leg is declared `supported`; an installation key whose `FilePath` is missing or not text shows as
+  `windows:middleware:installation_key:malformed` when none has one, a `FilePath` the registry
+  refuses shows as `windows:middleware:installation_key:permission_denied` (one that failed to
+  read in any other way as `windows:middleware:installation_key:unreadable`), and a `VRMF` value
+  missing on every installation shows as `windows:middleware:vrmf:malformed` with the rows kept at
+  version `-`: each is a status token, never a quietly shorter list. A key that is present with no
+  subkey is `supported` with no rows. The Linux read is
+  readable by an unprivileged account (measured as a throwaway
   unprivileged uid on one IBM MQ 9.4.5.0 Ubuntu-debs install; not measured as the packaged
-  `yuzu-agent` account or on another version or distribution). If the answer is `constrained`
+  `yuzu-agent` account or on another version or distribution; the Windows read is measured on one real 9.4.5.0 install in an elevated administrator session, not as a standard (non-administrator) user, as the service account, on another version, on a 32-bit-only registration or with several installations). If the answer is `constrained`
   (an access or walk fault such as a refused read or a cap; an unusable `mqinst.ini` stanza
   beside a usable one is only logged) the collector reports this source `constrained` with the
   tokens, logs a warning, and carries on with every other source. The stored IBM MQ rows are
   kept (shown as unconfirmed) until a later read confirms them; a `constrained` section is the
   signal the server holds, and it cannot by itself tell a device with no IBM MQ from one whose
-  read keeps failing: run the `ibm_mq` action on the device and read its status row. Windows and
-  macOS answer `unsupported` (planned) and are reported `not_collected`.
+  read keeps failing: run the `ibm_mq` action on the device and read its status row. macOS
+  answers `unsupported` (planned) and is reported `not_collected`.
 
   **macOS `app` rows** carry `publisher` and `signature_status` read natively
   through CoreFoundation + Security.framework (`CFBundleCreate`,
@@ -347,6 +368,85 @@ cadences.
   Linux an empty result is often honest — a host may legitimately have `rpm`
   installed and no rpm packages — so that check is not applied there.
 
+  **Linux dpkg and rpm rows come from an in-process database read.** This plugin
+  no longer runs `dpkg-query` or `rpm` (other plugins still run their own tools):
+  it reads the dpkg status file (and the `/var/lib/dpkg/status.d/` directory
+  minimal images use) and the rpm database (sqlite, ndb or Berkeley DB, whichever
+  the host uses) itself, read-only and without following a symlink at the file,
+  within 20 seconds, 50,000 packages (for dpkg, stanzas) and fixed byte limits
+  (32 MiB of dpkg text in total, 32 MiB per rpm header, 1 GiB of rpm headers and
+  8 MiB of retained text across them). The rows, and therefore the section hash,
+  are byte-for-byte what the tools produced on every host measured, so a fleet
+  upgrade resends nothing, with one exception: a host that carries a tab, pipe or
+  newline inside a maintainer or vendor sends those rows once more, with the full
+  value the tools used to truncate. What else is different from the tools:
+
+  - **`status.d`.** A host whose packages live only there (minimal images with no
+    shell) now reports them, as new install rows; and a host with a healthy status
+    file and one `status.d` control file that does not hold exactly one stanza, and that one in the installed state (a `not-installed` stanza beside it is ignored; unparseable, zero-byte and comment-only files are refused, and so is a second stanza of any other kind, or a single one in another state such as config-files or half-installed) is degraded
+    (`dpkg_status_d:corrupt`, no rows, the server keeps its stored ones) where
+    `dpkg-query` ignored the directory. The token does not name the file: list
+    `/var/lib/dpkg/status.d` and look for a zero-byte, comment-only or hand-edited
+    one, one holding two stanzas, one whose `Status` is not installed, or two files that name the same package. Restore it (reinstall the package
+    that owns it) rather than delete it: a deleted control file drops its package
+    from the roster, which is then read as complete. A name with a leading dot is
+    skipped, which costs the same as deleting it.
+  - **Which manager is read.** It is chosen by its database file, not its binary.
+    A dpkg status with no installed package (empty, or only config-files and
+    half-installed stanzas) falls through to rpm, and an rpm database that holds no
+    package falls through to `pacman` (and, for `list_inventory`, the daily sync,
+    `apk`); a host with such an empty database and no other manager reports an
+    empty collection, not a degraded one.
+  - **dpkg `Status`.** A `Status` is accepted only as dpkg writes it (dpkg's own
+    words, lowercase, one space between them). A status file hand-edited to mixed
+    case or repeated blanks, which `dpkg-query` read, is `dpkg_status:corrupt` (no
+    rows, the server keeps its stored ones) until dpkg next rewrites it.
+  - **Symlinks.** A symlinked status file, `status.d` directory or rpm database
+    file is refused (`symlink_refused`) where the tools followed the link. A
+    symlinked rpm directory is skipped, never followed; when a database file sits
+    behind such a link in a directory this reader did not read, the read is
+    `rpmdb:symlink_refused` rather than an empty list, and so is a populated
+    directory read after such a link that hides a different database (a link on
+    a later candidate is not examined). The current Fedora, RHEL and SUSE layout,
+    where `/var/lib/rpm` links to the directory that is read, is unaffected. A
+    regular file where an rpm database directory belongs is `rpmdb:not_regular`.
+  - **A writer is running.** On a host that keeps an ndb or Berkeley DB rpm
+    database, a running rpm transaction answers `locked` (the reader asks whether
+    rpm's transaction lock is held and never takes it); and on any host with a
+    pending update journal (a file named with digits only in
+    `/var/lib/dpkg/updates`, left by a dpkg run in progress or an interrupted one),
+    including an rpm host that carries a stale dpkg tree, the read answers
+    `dpkg_updates:locked`, where `dpkg-query` printed the merged view. Both
+    keep the server's stored rows. The rpm one clears when the transaction ends;
+    the dpkg one when dpkg next completes a run, and after an interrupted run
+    `dpkg --configure -a` (when no dpkg run is in progress) completes the journal
+    and clears it; on an rpm host there is no dpkg to run, so the leftover record
+    is removed by hand. An rpm lock file moved out of the database directory is not
+    seen.
+  - **Unprivileged read.** An rpm sqlite database without its WAL sidecars is
+    readable by an unprivileged account (measured on one AlmaLinux 9 image, where
+    `rpm -qa` failed as `nobody`); other accounts and images were not measured.
+
+  When the read fails, the collection is degraded exactly as above, with no rows and
+  a named reason in the agent log, the `list`/`query` error row and the result's
+  provenance (`installed_apps:<source>:<cause>`, source one of `dpkg_status`,
+  `dpkg_status_d`, `dpkg_updates`, `rpm_sqlite`, `rpm_ndb`, `rpm_bdb`, `rpmdb` or
+  `pkgdb`): `locked` (a writer holds the database: sqlite write-locked past its
+  timeout, an rpm transaction running on ndb or Berkeley DB, or a pending dpkg
+  update journal), `changed_during_read` (a transaction rewrote the rpm database
+  during the read), `corrupt` or `truncated` (a damaged database or record: one
+  bad rpm header fails the whole read rather than publishing a shorter list),
+  `unsupported_format` (a database layout the reader does not decode, for example
+  an LMDB rpm database or a Berkeley DB hash version other than 9),
+  `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
+  `symlink_refused` and `not_regular` (the database, its directory or its
+  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error). The daily sync's own
+  constrained token does not carry the reason yet; read it from the agent log
+  (where that is, `--log-file` or the console and your service manager, is under
+  "Where the lines go" in the Guardian `T_*` log-lines entry of
+  [server-admin.md](server-admin.md)). A degraded Linux host keeps its last-known
+  rows, shown as unconfirmed, until the database is readable again.
+
   **Windows degrades the same way (#4711).** The registry walk is native, so the
   subprocess cases above do not apply, but an Uninstall root that cannot be
   opened or enumerated to the end, or an application subkey whose open fails
@@ -377,13 +477,14 @@ cadences.
   `--inventory-disable`. The same holds for `list_inventory` dispatched directly
   as a command (it has no instruction definition, but the catalogue admits it at
   `Inventory:Read`): its fourteenth token is the raw location, minimised only by
-  the daily-sync writer, and the Response store keeps it as sent. The sync blob also has `install_location` and
-  `uninstall_string` slots. In the v2 blob they are reserved: the server ignores
-  them and stores neither, and an agent that fills them gets a full-resend request
-  every cycle. The sectioned v3 blob stores `install_location` and keeps
-  `uninstall_string` reserved (see "Install type, scope and location, and the
-  sectioned report" below). This build's agent sends `install_location` (the Windows
-  `InstallLocation`, the macOS `.app` path) and never `uninstall_string`; since a path under a
+  the daily-sync writer, and the Response store keeps it as sent. The sync blob also has two
+  trailing slots, 13 and 14: `install_location` and the `attributes` field (slot 14 was
+  reserved for an uninstall string until 2026-11-21 and never carried one). In the v2 blob the server stores neither,
+  and an agent that fills them gets a full-resend request every cycle. The sectioned v3 blob
+  stores both (see "Install type, scope and location, and the sectioned report" below, where
+  the `attributes` bullet lives). This build's agent sends `install_location` (the Windows
+  `InstallLocation`, the macOS `.app` path, a Homebrew machine prefix) and, in slot 14, only a
+  validated attribute field, never an uninstall string; since a path under a
   user's profile names an account, the location is an allowlist: the agent canonicalises the
   value (quotes, padding, doubled separators, `.` and `..` segments, the `\\?\` prefix and the
   macOS `/System/Volumes/Data` spelling) and keeps it, in one spelling (case is kept), only when it sits under a
@@ -420,13 +521,18 @@ trees, and the libraries nested one level inside them (`BOOT-INF/lib/`, `WEB-INF
 It reads the archive files themselves in-process; no process is started and no nested archive is
 unpacked (the archive's directory and, when needed, two small entries are read).
 
-- **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. Linux:
+- **Where.** Linux, macOS and Windows, in machine-wide locations only, walked in this order. Linux:
   `/usr/lib/jvm`, `/usr/share/java`, `/usr/share/maven`, `/usr/local/lib`, `/usr/local/share` and
-  `/opt`. macOS: `/Library/Java`, `/usr/local`, `/opt/homebrew` and `/Applications`. The root list
-  holds no per-user location, so an archive under a home directory is not looked for (a property of
-  the list: an archive found under a root is read wherever it sits). Windows is not read yet: it
-  answers one `unsupported` status row (`windows:planned`). Python and Node components are not
-  collected.
+  `/opt`. macOS: `/Library/Java`, `/usr/local`, `/opt/homebrew` and `/Applications`. Windows: the
+  `Program Files` directory, then `Program Files (x86)`, named by the shell's known-folder lookup
+  (never an environment variable), on fixed local drives only; the `WindowsApps` directory directly
+  under each is not entered, and no reparse point (a junction, a symbolic link, a mount point) is ever
+  followed. The Windows leg is declared `supported` in the capability matrix on the measured scope: one
+  host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` when a directory is refused or a bound is reached. The root list holds no per-user location, so
+  an archive under a home directory is not looked for (a property of the list: an archive found under
+  a root is read wherever it sits). Python distributions and Node packages are listed by the
+  `python` and `node` actions, described below; neither has a Windows leg yet and each answers one
+  `unsupported` status row (`windows:planned`).
 - **What a row holds.** Kind (`java`), name, version, where the version came from (`filename`,
   `pom`, `manifest`, or `unreadable` when no source gives one), path (a nested library is
   `<archive path>!<entry>`), size, modification time and the application folder it sits under.
@@ -451,7 +557,9 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory
   could not be listed (`dir_unreadable`) or was cut at its cap (`dir_truncated`), an archive could
   not be enumerated or changed while it was read (`archive_unenumerated`, `archive_changed`), or the
-  mount table could not be read so nothing was walked (`mount_table_unreadable`). Each token is
+  mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where
+  there is no mount table, a Program Files location could not be named or is not a walkable
+  directory, or a drive's type could not be told). Each token is
   prefixed `<os>:component_inventory:`. The rows already read are still returned, but when time
   runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
   Only `supported` means the scan finished: no bound was reached and every directory and archive
@@ -464,9 +572,13 @@ unpacked (the archive's directory and, when needed, two small entries are read).
 - **Reported without blocking the answer.** On a `supported` answer, a root dropped because it is a
   link (`root_link_skipped`), a link met inside a tree (`link_skipped`: the scan follows no link, so
   the link is neither entered nor listed), a root or directory on a network mount that was passed
-  over (`network_fs_skipped`) and a row with no readable version (`version_unreadable`) ride the
-  status row as information. A `constrained` answer names its one cause only. A missing root is
-  skipped silently.
+  over (`network_fs_skipped`; on Windows, a root on a UNC path or on a drive that is not a fixed local
+  disk), a package-owned tree that was not entered (`package_tree_skipped`: `WindowsApps` on Windows)
+  and a row with no readable version (`version_unreadable`) ride the status row as information. On
+  Windows a file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
+  Windows Overlay Filter) is counted in `link_skipped` and not read. A `constrained` answer names its one cause only. A missing root is
+  skipped silently on Linux and macOS. On Windows the answer is `constrained`: `mount_table_unreadable`
+  when the Program Files directories cannot be named, `dir_unreadable` when a named root cannot be listed.
 - **What to do about a token.** Terminal (a repeat gives the same answer): `budget_entries`,
   `section_rows`, `anchor_rows`, `depth`, `dir_truncated`, and `archive_unenumerated` for that
   archive. Retryable: `budget_time` (run again off-peak), `archive_changed`,
@@ -480,18 +592,146 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   between archives, so one blocked read is not interrupted. On the packaged Linux unit the agent
   holds `CAP_DAC_READ_SEARCH`, so permission-restricted directories are readable there and
   `dir_unreadable` is rare.
-- **Switching it off.** The per-plugin kill switch (`component_inventory/scan`,
-  `PUT /api/v1/plugin-config/component_inventory/kill-switch`) turns the action off. The permanent
-  customer opt-out of ADR-0028 Decisions 2 and 8 is still open (#7737).
+- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/component_inventory/kill-switch?action=scan`)
+  turns the action off, and with it Java archives in the daily
+  collection. The plugin-wide switch, or a switch on the `sweep` action, stops the whole daily
+  component collection on every device; see "How to opt out" in
+  [The Daily Sync](daily-sync.md#how-to-opt-out).
 - **What the rows reveal.** Names, versions, paths and application folder names as they appear on
   disk, which is a detailed software inventory for the device; the names of nested libraries can
   reveal a customer's internal dependency names.
-- **When it runs.** On demand only, as an instruction. The daily report does not carry these rows
-  yet, so they do not appear in the software inventory views.
+- **When it runs.** On demand, as an instruction, and with the daily sync: the rows are sent with
+  the daily software sync, one walk for all kinds, and appear in the software inventory views
+  (`GET /api/v1/inventory/software/components`). See [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
+- **When the walk stops at a limit.** The daily collection holds its bounds per collection, for all
+  kinds together, with the 45 seconds and 400,000 directory entries of one cycle. When a walk stops
+  at a limit, the rows it did not reach this time are **removed** from that device's list (all of a
+  kind's rows when it reached none), and they return when a later walk reaches them. One shared
+  budget for all kinds makes this more frequent on large hosts. The device reads `unconfirmed`,
+  never `current`, and is listed by the coverage filter of the hosts route; absence from a
+  component search is not proof for it.
+
+### Native libraries (`component_inventory`, `native`)
+
+The `component_inventory` plugin's `native` action (instruction `crossplatform.components.native`)
+lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux,
+Mach-O `.dylib` files on macOS and PE `.dll` files on Windows. It reads each library's header in-process;
+no process is started.
+**It is on by default**, on demand and in the daily collection, and an operator can switch it off
+(below).
+
+- **Switching it off.** `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native`
+  with `enabled` false in the body refuses the action and stops native libraries in the daily
+  collection: the kind is not walked and its rows leave each device's list at its next report. The
+  row is separate from `scan`, which stays on. No `component_inventory.native` row exists unless an
+  operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
+- **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
+  `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
+  roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
+  package manager's own trees are not read: on Linux `/usr/lib` and the other system library
+  directories are not roots, on macOS the Homebrew Cellar trees (`/usr/local/Cellar`,
+  `/opt/homebrew/Cellar`) are not entered, and on Windows `WindowsApps` under each root is not
+  entered. Extension-less macOS framework binaries are not listed.
+- **What a row holds.** Kind (`native`), name (the SONAME on Linux or the install name on macOS,
+  without its suffix and version; on Windows the file name without `.dll`), version, where the
+  version came from (`filename`, `elf`, `macho`, `pe` or `unreadable`), path, size, modification
+  time and the application folder it sits under.
+- **How the version is read.** On Linux, from the file name's `.so.<version>` suffix
+  (`libssl.so.3.0.13` reads `3.0.13`), else from the SONAME's suffix. On macOS, from the library's
+  Mach-O `current_version` when it is not `0.0.0`, else from the file name's version
+  (`libfoo.1.2.dylib` reads `1.2`). On Windows, from the fixed file version of the PE's version
+  resource (source `pe`; `.dll` and `.DLL` are both read, `.dll.mui` is not; a file whose PE
+  header is read and does not set `IMAGE_FILE_DLL` is not listed, some .NET application entry
+  assemblies such as `pwsh.dll` included); a DLL with no version
+  resource, or one whose fixed version is `0.0.0.0`, is listed with `version_source` `unreadable`. A
+  library whose header cannot be read inside the fixed
+  bounds, or that names no version, is still listed from its file name with `version_source`
+  `unreadable`; that is a gap in one row and does not make the scan incomplete. A file whose name
+  looks like a library but whose header says it is not one is not listed, even when the rest of it
+  is damaged.
+- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 32 levels, 50,000 entries per
+  directory, 3,000 rows per application folder) with 5,000 rows in all. A file that matches by name
+  counts toward those row caps even when it gives no row. Per library, at most 128
+  ELF program headers, 4,096 dynamic entries, a 255-byte name, 16 fat slices and 1,024 load
+  commands in 512 KiB, and for a PE 96 sections, 4,096 resource directory entries, 256 KiB of
+  version data and 512 version nodes; a count past one of those makes that library `unreadable`,
+  never a partial answer. A universal Mach-O file is read through its first slice that has no error and is a
+  dynamic library.
+- **When the list may be incomplete.** The status row reads `constrained` for the same causes as
+  `scan` (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
+  `dir_truncated`, `mount_table_unreadable`), and `archive_changed` when a library changed or
+  vanished while it was read. On a `supported` answer, the package-owned trees the scan did not
+  enter (the Homebrew Cellar trees on macOS, `WindowsApps` on Windows) are named by the informational
+  token `package_tree_skipped`, beside the `scan` tokens.
+  A Mac with very large application bundles can use the whole entry budget in `/Applications`, so
+  read a `budget_entries` answer as the part of the host reached.
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
+  read of up to 45 seconds on one device that cannot be cancelled once started. `native` publishes
+  no heartbeat cost counters.
+- **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all
+  kinds, see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)). A native walk that
+  stops at a limit removes the rows it did not reach, as described for Java above.
+
+### Python distributions and Node packages (`component_inventory`, `python` and `node`)
+
+The `component_inventory` plugin's `python` action (instruction `crossplatform.components.python`)
+lists installed Python distributions, and its `node` action (instruction
+`crossplatform.components.node`) lists installed Node packages. Both read each package's metadata
+file in-process; no process is started, no `python` or `node` is run and no script is run. Unlike
+`native`, **both are switched on from the start**: there is no kill-switch row to lift.
+
+- **Switching it off.** Either action can be turned off with the kill switch:
+  `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=python` (or `?action=node`)
+  with the JSON body `{"enabled": false}` and an optional `reason`. The row is separate for each
+  action and from `scan` and `native`.
+- **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. `python`
+  on Linux: each `python3` or `python3.<digits>` directory in `/usr/local/lib`, then `/opt`; on
+  macOS: `/Library/Frameworks/Python.framework/Versions`, then each `python3.<digits>` directory in
+  `/opt/homebrew/lib` and `/usr/local/lib`. `/usr/lib` is not a root on Linux: the package manager
+  owns the interpreters under it and their distributions are already package rows. `node` on Linux:
+  `/usr/lib/node_modules`, `/usr/local/lib/node_modules` and `/opt`; on macOS:
+  `/opt/homebrew/lib/node_modules`, `/usr/local/lib/node_modules` and `/Applications`. Per-user
+  installs (home directories, `~/.local`, `~/.nvm`), custom prefixes and packages packed into an
+  Electron `asar` archive are not looked for. Windows is not read yet (planned, #8440): each action answers one
+  `unsupported` status row (`windows:planned`).
+- **What a row holds.** Kind (`python` or `node`), name, version, where the version came from
+  (`version_source`), path of the metadata file, size, modification time and the application folder
+  it sits under. For `python` the value is `metadata`, `filename` or `unreadable`; for `node` it is
+  `package_json` or `unreadable`.
+- **How the version is read.** For `python`, from the first 16 KiB of a `METADATA` file (in a
+  `.dist-info` directory), a `PKG-INFO` file (in an `.egg-info` directory) or a single-file
+  `.egg-info`. A row with `version_source` `filename` means the metadata file could not be read or
+  parsed and the version came from the directory name; such a row is not counted by the
+  informational `version_unreadable` token. For `node`, from the first 64 KiB of the `package.json`
+  of a package directly under `node_modules` (or `node_modules/@scope`); a file larger than that, or
+  one that is not a JSON object or nests too deeply, is still listed from its directory name with
+  `version_source` `unreadable`. An unreadable metadata file is a gap in one row and does not make
+  the scan incomplete.
+- **Bounds.** The scan's (400,000 directory entries, 45 seconds, 3,000 rows per application folder)
+  with 20,000 rows in all. `python` walks to a depth of 8; `node` nests at most 8 levels of
+  `node_modules`. Inside `site-packages` and `dist-packages` only the `.dist-info` and `.egg-info`
+  directories are listed, and for `node` nothing below a package other than its own `node_modules`
+  is listed, so an installed package's source tree is never walked; that is by design, not a gap,
+  and the count of directories passed over is logged by the plugin at info level, not put on the
+  status row.
+- **When the list may be incomplete.** The status row reads `constrained` and names one cause: a
+  bound that was reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`,
+  `dir_truncated`), a directory or the mount table that could not be read (`dir_unreadable`,
+  `mount_table_unreadable`), `archive_changed` when a metadata file's size or modification time
+  changed while it was read, or `internal_error`. `supported` with no rows means none was found at
+  those roots, not that none is installed.
+- **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
+  read of up to 45 seconds on one device that cannot be cancelled once started. `python` and `node`
+  publish no heartbeat cost counters.
+- **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all kinds,
+  see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)); the rows appear in the
+  software inventory views. On Windows neither kind is collected yet: such a device's section
+  carries `python=na,node=na` and is listed by the coverage filter for those kinds. A walk that
+  stops at a limit removes the rows it did not reach, as described for Java above.
 
 ### Install type, scope and location, and the sectioned report
 
-Each stored software row carries four more attributes. They are read-side facts today: the
+Each stored software row carries five more attributes. They are read-side facts today: the
 fleet query, catalogue and device pages do not return them yet, so they are visible only in the
 database.
 
@@ -510,7 +750,8 @@ database.
 - **`install_location`** is the folder the software was installed into, when the collector reports
   one. It is stored only from the v3 blob (the v2 blob's slot is ignored), so a device that has not
   yet sent a v3 report has none. The agent fills it for Windows applications (the registry's
-  `InstallLocation`) and macOS applications (the `.app` path); Linux packages, MSI products, store
+  `InstallLocation`), macOS applications (the `.app` path) and Homebrew formulae and casks (the
+  machine prefix, `/opt/homebrew` or `/usr/local`); Linux packages, MSI products, store
   packages and the other sources have no single install folder, so it is empty for them. Only a
   folder under a known machine root is sent (the allowlist above); a location outside those roots
   is blanked, and the row is still reported with its name, version and publisher.
@@ -523,6 +764,16 @@ database.
   v3 blob: a row from a v2 report has an empty `purl` until its device's first v3 report. The
   value is indexed, and the store can look up the devices carrying exactly one `purl`; the REST
   installs lookup returns it and filters on it, and the dashboard and the MCP tool do not yet.
+- **`attributes`** is a validated `key=value` field a collector can attach to a row (wire slot 14),
+  empty for a row that has none: pairs joined by `;`, keys in ascending order, each at most once.
+  One key exists today, `upgrade_code`: the MSI UpgradeCode of a Windows product, which is the same
+  for every version of that product, written as a braced GUID in upper-case hex, for example
+  `upgrade_code={12345678-90AB-CDEF-1234-567890ABCDEF}`. The server stores it only from the v3 blob
+  (the v2 blob's slot is ignored), keeps it in the row's section hash, and does not return it from
+  any read route, dashboard page or MCP tool yet. The Windows `msi_packages.list_inventory` collector reports an `upgrade_code` for a product named under exactly one upgrade code; no other collector reports one yet. A
+  value the server cannot read as a valid attribute field refuses that one section (reason
+  `bad_attributes`, below). Two rows that differ only in `attributes` are two rows, and an
+  attribute-only change at the same version writes no change-feed entry.
 
 **The per-source report (blob v3).** A v3 report is a list of sections, one per collector source,
 each with a status (`full`, `delta`, `constrained`, `timeout`, `oversize`, `not_collected` or
@@ -564,9 +815,17 @@ section hash (an out-of-band change to the table) set the starting point and pro
 the last case is logged as a warning and, by decision, no counter or alert counts it. Removed
 software is simply deleted from the device's list; the history entry is the record that it was
 there. History older than 400 days is pruned, and decommissioning a device deletes its history
-and its components with it. The change
+and its components with it. A development or UAT database that already holds a Mac's Homebrew rows
+from an earlier build (not a supported starting point: a fresh database baselines instead) records
+one `remove` and one `install` for each of that Mac's Homebrew formula and cask rows, at an
+unchanged version, on its first sync from the build that fills `install_location`, because the
+location is part of a row's identity. The pair is recognisable (the same device, facet
+`pkg_inventory.packages`, name and version, one `observed_at`; there is no cause label), happens
+once per Mac and is pruned with the rest of the history after 400 days; see
+[Upgrading](upgrading.md), section 4. The change
 history is read through `GET /api/v1/inventory/software/changes` and the components through
-`GET /api/v1/inventory/software/components` (see the REST API reference); the dashboard shows
+`GET /api/v1/inventory/software/components` (see the REST API reference; the MCP tool
+`query_software_components` answers the same question); the dashboard shows
 neither yet. The agent of this build
 sends v3 (and no longer has a v2 writer). Operators can see the outcome of each section in
 `yuzu_inventory_section_ingest_total{facet,outcome}`, where `outcome` is `stored`, `status_only`,
@@ -593,9 +852,9 @@ whatever the source: the older per-source behaviours that removed a constrained 
 section that broke the blob v3 grammar, and the warn-level server log line "v3 section(s) ...
 refused" names the agent and the reason. The reason is one of `unknown_facet`, `duplicate_facet`,
 `unknown_status`, `rows_in_status_only`, `delete_in_full`, `wrong_record_for_facet`,
-`source_mismatch`, `unknown_record`, `bad_record`, `bad_row_hash`, `bad_version_source`, `row_cap`,
-`nul_byte` or `unterminated`. The agent resends the same bytes, so a refusal never clears on its
-own, and the refused facet keeps its previous rows and section hash (its rows go stale; nothing is
+`source_mismatch`, `unknown_record`, `bad_record`, `bad_row_hash`, `bad_version_source`,
+`bad_attributes`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
+refusal never clears on its own, and the refused facet keeps its previous rows and section hash (its rows go stale; nothing is
 deleted) until the agent is fixed. The one exception is a device's first v3 call that applies a section: its v2 rows were
 already replaced, so a facet refused then has no rows to keep. `facet="unknown"` on the counter means the server does not
 recognise the name: that is a version-skew incident (an agent and a server of different builds),
@@ -606,90 +865,21 @@ whole source name.
 
 ## How the sync behaves (and why it's quiet on the network)
 
-- **Daily, per source.** Installed software syncs every ~24 h.
-- **Spread, not lockstep.** Each endpoint picks a stable, per-agent time offset,
-  so a fleet does not all report at once (installed software: see the nightly
-  window below). A freshly enrolled (or long-offline) agent does its first sync
-  shortly after connecting, jittered to avoid a mass-enrollment thundering herd.
-- **Nightly window for installed software.** The regular daily installed-software
-  sync runs at a stable per-agent moment between 01:00 and 05:00 on the
-  endpoint's own clock and time zone. The first sync after enrolment, retries
-  after a skipped or refused sync, and an operator's Sync now can still land
-  outside it. Because the window is local, a fleet in one time zone reports
-  within four hours of the day, about six times the per-second rate of an even
-  spread. An endpoint with no time zone configured (a container, a VDI image, a
-  service with `TZ` unset) uses UTC, and 01:00 to 05:00 UTC can be working hours
-  where its users are. A laptop that is off during its window syncs when it next
-  wakes (see Gentle catch-up) and then returns to the next window. The window
-  is a collection setting (see Collection settings below); the agent's own
-  moment between 01:00 and 05:00 applies until the settings push lands.
-- **Gentle catch-up.** An agent that was switched off, or a laptop that slept
-  through its sync, does not report the moment it wakes. A sync more than 15
-  minutes overdue is spread over the next 30 minutes by a stable per-agent
-  offset, and a schedule more than two days ahead (a clock stepped back) is
-  corrected the same way. The rule also applies while the server is
-  unreachable: an agent retries every 30 seconds for up to 15 minutes, then
-  pauses for its offset (up to 30 minutes) before the next burst.
-- **Sync now can be spread too.** The agent's `__sync__.now` command takes a
-  list of sources and an optional `delay_max_s` (0 to 86400 seconds); with it
-  the agent reports at a stable offset within that many seconds instead of
-  immediately. Nothing in the console sends either yet, so Sync now is
-  immediate today. If its first send fails (the server is unreachable), the
-  retries follow the pattern in Gentle catch-up, so it can arrive up to about
-  45 minutes after the click.
-- **Sections and deltas.** The installed-software report is sectioned per source (see "The
-  per-source report (blob v3)"). The first report, and any section the server asks for again, is
-  sent in full; after that a changed source sends only a delta (the rows that left by hash, the
-  rows that arrived) and an unchanged source sends nothing. A source that did not answer sends a
-  status-only section naming why; the server keeps its previous rows. Sources run one at a time,
-  each on its own bounded worker (120 s for `installed_apps`, `windows_optional_features` and
-  `hardware`, 60 s for the rest), so one plugin that hangs costs its own sections only, and it is
-  not entered again, by any of its actions, while the earlier run is still going (`busy`). A first report larger than one
-  call (20,000 rows or 3 MiB) is split across successive calls 30 seconds apart. A source whose
-  rows alone cannot fit in one report is `oversize` and sends no rows. Sync now and a server request
-  for the whole source resend every section in full; there is no weekly full resend of this report,
-  because a section that has drifted is refused by the server and asked for again on its own.
-  A worker abandoned at its limit is left to finish inside its plugin: at shutdown the agent waits up
-  to 3 seconds for such workers, then exits with code 3 rather than unload a plugin under one (the
-  log carries a critical `collector worker(s) still inside a plugin` line); a stop that lands while a
-  source is still waiting out its limit ends in the 20-second shutdown watchdog (exit code 4). On
-  Windows that exit happens before the service reports stopped, so the Service Control Manager's
-  recovery action restarts the agent after 60 seconds even when an operator asked for the stop
-  (bounded to three restarts a day; a later stop with no worker inside a plugin stops cleanly).
-- **Hash-skip.** If a device's installed software hasn't changed since its last
-  successful sync, the agent sends only a small **content hash** (the `v3:` report hash, over the
-  sections it holds) instead of any section. The server replies asking for the full list only when it can't match
-  the hash (e.g. a fresh/restored server). Unlike the other sources, the installed-software
-  report has no weekly full resend: the server checks every delta against the section it holds
-  and asks for the full section again when they differ.
-- **Resilient.** Sync state is kept on the agent and survives reconnects and
-  reboots; a failed sync simply retries on the next cycle.
+This section moved to [The Daily Sync](daily-sync.md#how-the-sync-behaves-and-why-its-quiet-on-the-network),
+which covers the schedule, hash-skip, full sends and what a timeout does for every source.
+
 
 ## Collection settings
 
-How often installed software is collected, in which local-time window, in which
-time zone, and which collectors run is set per management group. Each group
-holds one document (an interval of 1 hour to 7 days, an optional window, a zone,
-a switch per collector and a priority), written through
-`PUT /api/v1/inventory/software/collection-settings/{group_id}`
-([REST API](rest-api.md#software-collection-settings)). Settings are managed by
-fleet administrators (the global `ManagementGroup:Write` grant, or the
-administrator role while RBAC enforcement is off); group-scoped delegation is
-not part of this build.
+This section moved to [The Daily Sync](daily-sync.md#collection-settings): how often installed
+software is collected, in which local-time window and time zone, and which collectors run, set per
+management group.
 
-A device belongs to many groups, so the server resolves one document for it:
-each group the device belongs to is a branch (a group that is an ancestor of
-another of its groups gives way to the nearer one), the nearest group with a
-document wins inside a branch, priority decides between branches, and the root
-group's document is the fleet-wide default layer. The plugin kill switches
-always win over a document, and registered apps collection cannot be turned off
-by a document. A window needs a whole-day interval because the agent fires a
-window once per local day.
+### How saved settings reach machines
 
-Settings take effect on agents only when the settings push lands. Until then the
-server stores and resolves them, shows the effective result for a device
-(`GET /api/v1/inventory/software/hosts/{agent_id}/collection-settings`), and
-saving a document never starts a collection.
+This section moved to [The Daily Sync](daily-sync.md#how-saved-settings-reach-machines): how a saved
+document and the plugin kill switches reach the machines.
+
 
 ## Reading the inventory
 
@@ -734,8 +924,8 @@ migration lock and then refuses to start. Avoid long-running
 starting that one: a replica still running the old version queues its
 `installed_software` reads and writes behind the lock, holding a pooled
 connection for up to 10 s each before erroring, and a custom `options` in the
-database connection string turns off the pool's timeouts, so they then wait for
-the whole migration. If you are unsure of the row count, stop every replica
+database connection string that names its own `lock_timeout`, such as 0, replaces the pool's,
+so they then wait for the whole migration, up to the 30 second statement timeout. If you are unsure of the row count, stop every replica
 first.
 
 The migration is one transaction and logs nothing until `migrated to v7`; watch
@@ -825,13 +1015,17 @@ active" filter.)
 The **`query_installed_software`** MCP tool exposes the same data to agentic
 workers, gated SOLELY by `AuthRoutes::require_fleet_read` (#3290 Phase 2):
 
-- Filter by software `name` and/or `agent_id`; omit both for a fleet-wide scan.
+- Filter by software `name` and/or `agent_id`; omit both for a fleet-wide scan. The lookup
+  filters of the REST route are accepted too: `q`, `kind`, `ecosystem`, `source`, `match`
+  (`exact`, `prefix` or `contains`), `status` and `version_min` / `version_max`; the rows
+  carry the lookup fields and the result carries `count` and `totals`, exactly as the REST
+  `data` object (both call one function). `purl` and `vers` are REST-only.
 - Returns up to `limit` rows (max 1000; any integer that fits int64 is clamped to 1..1000).
   When `result_truncated_by_cap` is `true` more rows may exist: pass `next_cursor` back as
   `cursor` to continue the keyset walk (the cursor is opaque and bound to the filter set).
   Optional `version` filter; each row also carries `source`. A wrongly typed argument (a
-  non-string `agent_id`, `name`, `version` or `cursor`, or a non-integer `limit`) is refused
-  with `kInvalidParams`, never ignored or converted.
+  non-string `agent_id`, `name`, `version`, `cursor` or lookup filter, or a non-integer
+  `limit`) is refused with `kInvalidParams`, never ignored or converted.
 - **The caller's scope is applied in SQL** — the gate composes management-group
   visibility with the caller's service-scope tag
   (`meet(management-group, service-scope)`), so a management-group-confined
@@ -852,6 +1046,11 @@ workers, gated SOLELY by `AuthRoutes::require_fleet_read` (#3290 Phase 2):
   response as "unknown — do **not** proceed as if nothing is installed". A
   genuinely empty result (no error, zero rows) means the query succeeded and
   matched nothing in your scope.
+- **Components and sync runs.** `query_software_components` is the twin of
+  `GET /api/v1/inventory/software/components` (same gate, scope, filters and `totals` rule;
+  strict input, and no CSV export). `sync_hardware_software` starts a paced on-demand sync
+  (`confirm`, `last_synced_before`) and returns an `execution_id`; `get_software_sync_status`
+  reads that run's progress (the twin of `GET /api/v1/hardware/sync/{execution_id}`).
 
 ### REST (for automation / scripts)
 
@@ -868,13 +1067,13 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software?agent_id=<agent-id>"
 
-# The zero-day question, in one call each. Which devices run an affected version range of a
+# A newly disclosed flaw, in one call each. Which devices run an affected version range of a
 # title, still confirmed by their last poll (status=current), with the fleet totals for an
 # unfiltered caller (a version filter reads the totals live, so it is not affected by the
 # catalogue ceiling):
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software?name=OpenSSL&version_min=3.0.0&version_max=3.0.6&status=current"
-# The same for a component bundled inside applications (empty until agents report components):
+# The same for a component bundled inside applications:
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software/components?name=log4j-core&version_min=2.0&version_max=2.14.1"
 # The same range as a vers: string (percent-encoded: >= is %3E%3D, | is %7C, < is %3C), which can
@@ -898,18 +1097,20 @@ curl -H "Authorization: Bearer $TOKEN" -o affected.csv \
   `vers:<scheme>/...` string), `purl` (exact Package URL), `status`, `limit` (max 1000; 10000
   with `format`), `cursor` and `format` (`json` or `csv`: an export). Omit `name` and
   `agent_id` for a fleet-wide scan. The full parameter and error tables are in
-  [rest-api.md](rest-api.md); everything except `name`, `agent_id`, `version`, `limit` and
-  `cursor` is REST-only (the MCP tool takes only those).
+  [rest-api.md](rest-api.md); `format`, `purl` and `vers` are REST-only (the MCP tool takes
+  every other parameter).
 - Success body: `{"data": {"software": [...], "count": N, "devices_omitted": M, "totals":
-  {...} | null, ...}, "meta": {"api_version": "v1"}}`. Each REST row has 23 fields: the 14
+  {...} | null, ...}, "meta": {"api_version": "v1"}}`. Each REST row has 24 fields: the 15
   package fields `{agent_id, name, version, publisher, install_date, kind, ecosystem, epoch,
-  release, arch, signature_status, distro_id, distro_version, source}` — `""` where the
+  release, arch, signature_status, distro_id, distro_version, source, package_id}` — `""` where the
   ecosystem does not store them (see the availability matrix above); `source` is the
-  `<plugin>.<action>` that produced the row — plus the lookup fields `hostname`, `last_seen`
+  `<plugin>.<action>` that produced the row; `package_id` is the source's own package
+  identifier (the Windows Installer product code on `msi_packages.list_inventory` rows, an
+  empty string when the source sets none) — plus the lookup fields `hostname`, `last_seen`
   (the device's last poll), `status` (`current`, `unconfirmed` or `disabled`),
   `last_confirmed_at`, `install_type`, `install_scope`, `install_location`,
   `instance_key` and `purl` (the canonical Package URL, `null` when the row has none). The MCP
-  tool's rows keep the 14 package fields until its twin catches up.
+  tool's rows carry the same 24 fields.
 - **Searching by Package URL and by `vers:` range.** `purl=` returns the rows whose stored
   purl equals the value byte for byte (no prefix or case matching, and it must start `pkg:`),
   so give the full canonical purl as the row shows it, URL-encoded; it needs no `name`, and it
@@ -978,6 +1179,42 @@ a position count, so a long run of out-of-scope rows costs proportionally more t
 a statement timeout there degrades the page to a 503 (tracked in #5698). A continuation that would pass over more than 100 000 out-of-scope rows since the last row served is refused (the dashboard shows the same text as a notice) (`cursor refused: more than 100000 rows outside the caller's scope were passed since the last row served; narrow the filter (name, version or agent_id) and restart from the first page, or page with a scope of at most 10000 devices`): in page mode that is 25 consecutive empty pages of the maximum size, and an export, which reads up to 10 000 rows per request, reaches it after a few continuations. The limit is checked when a cursor is presented, so a `next_cursor` the server handed out can itself be refused on use; narrow the filter and restart from the first page, or page with a scope of at most 10 000 devices. Keep paging until
 `next_cursor` is `null`.
 
+### Exporting the installed-software inventory
+
+`GET /api/v1/inventory/software/export?format=jsonl|csv|xlsx` writes every installed-software row
+that matches your filters as one download, with no paging: JSONL is one JSON object per line,
+CSV is the 24 columns of the list under a single header row, and XLSX is the same 24 columns as a
+one-sheet workbook you can open directly (a bold, frozen header row, every cell text). It takes the filters of the
+route above (`format=json` is not accepted, and `cursor` and `limit` are refused). It is
+confined to your scope like the rest of the Inventory reads; a wide scope is filtered on the
+server, so those exports read more rows than they return.
+
+```bash
+# The whole inventory visible to you, as a spreadsheet file
+curl -H "Authorization: Bearer $TOKEN" -o software.csv \
+  "$SERVER/api/v1/inventory/software/export?format=csv"
+
+# The same, as a workbook
+curl -H "Authorization: Bearer $TOKEN" -o software.xlsx \
+  "$SERVER/api/v1/inventory/software/export?format=xlsx"
+
+# One title, as lines for a script
+curl -H "Authorization: Bearer $TOKEN" \
+  "$SERVER/api/v1/inventory/software/export?format=jsonl&name=OpenSSL"
+```
+
+A few rules for what you build on it:
+
+- **XLSX is built first, then sent.** A workbook cannot be sent before it is finished, so the server builds the whole file before the first byte (it can take minutes for a large estate) and a problem shows up as an ordinary error instead of a cut transfer: `413` when the result is over the sheet's limit of 1,048,575 rows or over a size limit (narrow the filters, or use JSONL or CSV), `503` when the server cannot read the data, is shutting down, is out of disk space for the file, has no usable export directory, or could not write the workbook completely (the server reads the finished file back and checks it before it sends a byte). A `200` is a complete workbook. A cell that begins with `=`, `+`, `-` or `@` is shown as text and never evaluated.
+- **A cut-short transfer is an incomplete file.** The server cannot change the status after the first byte, so a failed read, a run past 900 seconds or a server shutdown ends the response without its final chunk and your HTTP client reports an aborted transfer. Start again; do not use the partial file. A clean end means complete.
+- **Two exports at a time by default.** Each open export holds a server worker and one lease from the server's held-open stream budget, so a third request gets `503` with `retry_after_ms` 5000. The limit is `--inventory-export-concurrency`, shared by every caller of the server ([Server administration](server-admin.md)). The same `503` is returned when the server's whole held-open budget (`--max-sse-streams`) is full; retry shortly.
+- **There is a size limit.** One export writes at most 5,000,000 rows and 1 GiB by default (`--inventory-export-max-rows`, `--inventory-export-max-bytes`, [Server administration](server-admin.md)). Past either, a JSONL or CSV transfer is cut like any other failure, so an over-large request never produces a file that looks complete, and an XLSX request is refused with `413`. For XLSX the byte limit counts the uncompressed sheet including its markup, so it is reached well before the cell text alone would reach it. Narrow the filters and export in parts. A spreadsheet may stop at its own row limit (commonly 1,048,576 rows) with no error from the server.
+- **It is a live walk, not a snapshot.** A device that reports while the export runs can have rows repeated or missed.
+- **Audited once, up front** as `inventory.software.export` (see [Audit log](audit-log.md)), and counted in `yuzu_server_software_export_total` ([Metrics](metrics.md)).
+- **REST only.** A streamed file is not a tool call, so there is no MCP tool; an agentic worker pages the same rows with `query_installed_software`.
+
+Wire reference: [REST API](rest-api.md#get-apiv1inventorysoftwareexport).
+
 ### REST: software title catalogue
 
 `GET /api/v1/inventory/software/catalogue` returns one row per software title across the
@@ -995,8 +1232,10 @@ Three REST reads show how installed-software collection is going. Parameters and
 [REST API](rest-api.md#get-apiv1inventorysoftwarehosts).
 
 - **`GET /api/v1/inventory/software/plugin-health`** is the fleet view: one entry per facet (collector) with the number of devices in each status, the share timing out or failing, collection time and bytes read (p50, p95, max) and the ten slowest devices. Start here.
-- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet.
+- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
 - **`GET /api/v1/inventory/software/summary`** gives devices reporting and stale (no report for 48 hours), install, removal and upgrade counts for the last 24 hours and 7 days, and the catalogue size.
+
+**MCP access.** Each read has an MCP twin that returns the same `data` object as the route: `list_software_hosts`, `get_software_host`, `list_software_changes`, `get_software_summary` and `get_software_plugin_health`. They need the same `Inventory:Read` grant, apply the same management-group scope, and are strict about input: an unknown argument or an out-of-range value is refused where the REST route clamps. A device outside the caller's scope and an unknown device answer the same not-found.
 
 **Reading collection health.**
 
@@ -1046,7 +1285,7 @@ authed-only destination) — old bookmarks and links keep working, nothing to ch
 your end beyond expecting a redirect. The sidebar's **Estate** group carries two separate links in its
 place, **Hardware** and **Software**, each its own page:
 
-- **`/hardware`** — a ServiceNow-style Configuration-Item list and record; the successor
+- **`/hardware`** — a CMDB-style Configuration-Item list and record; the successor
   to the old **Devices** tab, extended with a generic action runner. The list shows
   hostname, **IP** (new — read live from the Echo fleet-snapshot cache, so it is honestly
   blank once a device goes offline rather than a stale last-known address), OS,
@@ -1247,39 +1486,83 @@ place, **Hardware** and **Software**, each its own page:
     refused for lack of permission the dialog goes on to the confirm step without a count; any
     other preview error (an invalid expression, for example) is shown in the dialog before you
     can confirm. After you confirm, a
-    notice says how many devices were asked to sync and how many were skipped. It calls
-    `POST /api/v1/hardware/sync`.
+    notice says how many devices were asked to sync and how many were skipped; a repeat that
+    joins a run still spreading is told so, and that nothing new was sent, with that run's
+    counts. It calls `POST /api/v1/hardware/sync`.
     - **Who may.** The route needs `Execution:Execute`, checked as a **global** grant (or
       RBAC off). An operator whose `Execution:Execute` is limited to management groups is
       refused with `403` for every choice, including a single device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The route also
-      confines its targets to the caller's own `Execution:Execute` visible set and refuses
-      **Whole fleet** (`403`) unless that set is unfiltered; with a global grant neither
-      changes the outcome today, and both stay in place as defence in depth for when the
-      gate becomes scope-aware.
+      confines its targets to the caller's own `Execution:Execute` visible set. **Whole fleet**
+      needs a **fleet administrator**: an unfiltered `Execution:Execute` and the global
+      `ManagementGroup:Write` grant (`403` otherwise).
+    - **Confirmation.** A whole group (`group:<id>`) and the whole fleet are refused with
+      `400` unless the request carries `"confirm": true`; a single device and a scope
+      expression never need it. The page's dialog sends it for **Whole fleet** and for a
+      `group:<id>` typed as the scope, once you confirm. An API or MCP caller
+      sends `"confirm": true` itself.
     - **Which devices.** A run reaches agents attached to **this server process** only.
       `skipped_offline` counts the devices this server process did not reach that are not too old: it has no live session for them (a disconnected device, or one attached to another server), or the send was refused by the live stream (for example a gateway-attached agent whose gateway lacks the dispatch capability).
       Which devices are candidates depends on the scope: a group or a single named device lists its disconnected members too, but an `__all__` or scope-expression run lists only this server's own sessions plus the shared presence record, so a device that is offline everywhere is never counted, and if the presence read is degraded an `__all__` run lists fewer devices (those attached to other servers are not listed) while a scope-expression run is refused with 503 (the scope could not be evaluated) and sends nothing.
-      `requested` and `skipped_offline` therefore describe what this server could reach; they are not a census of the fleet. Agents older than 0.13.1 are skipped
-      and counted separately (`skipped_version`). One request reaches at most 500 devices (`413` above that, counted after the skips:
-      narrow the scope). A scope expression may be up to 1,024 bytes and a device or group id
-      up to 256 bytes.
-    - **Limits.** A group, scope or fleet run is limited to one per operator per 60 seconds
-      (`429` with `Retry-After`; an attempt refused for exceeding 500 devices, or with no live target, counts as a run, a send every device refused does not) and one at a time per server process (`409`); a single device
-      is exempt from both. A `409` can follow a slow agent connection: the server sends to its
-      targets one after another, and a connected agent that has stopped reading holds the run
-      for at most 120 seconds, after which the next request takes the run over (`retry_after_ms` on the `409` is the time until that lease lapses; the stalled send itself is not cancelled). At most three runs are alive at once: while three stalled sends are still alive, no further takeover is allowed, the `409` keeps answering, and a WARN line is logged, until one of those sends unwinds (the agent reads, or its connection is cut) or the server restarts. A server clock that steps backwards
-      cannot lock an operator out: a last-run time in the future is ignored. Both limits are
-      held in each server process, not across a cluster: with several active servers every
-      one allows its own run and keeps its own per-operator cooldown, and each run is still
-      bounded by the 500-device cap. One run can make up to 500 agents upload their
-      inventory at nearly the same moment; see the connection-pool note in
-      [Server administration](server-admin.md).
-    - **Audit and result.** The request is audited as `inventory.sync.request` before
-      anything is sent, and is refused if the audit row cannot be written. `202` means the
-      request was sent, not that the devices have synced: the page's figures change when each
-      device reports back. In the `202` body `agents_reached` is the number of agents that
-      accepted the request; the audit row's `reached` is the number the run planned to send
-      to.
+      `requested` and `skipped_offline` therefore describe what this server could reach; they are not a census of the fleet.
+      If the fleet list was read partially (unreadable presence), the record's coverage reads `unrecorded` and the run can finish `completed` at best.
+      In the run's execution record (#2673) the selected devices that were offline or too old count as intended and not reached, so such a run finishes `completed`, not `succeeded`; devices skipped as already fresh are not intended. For an `__all__` or scope-expression run the record's `population` is `connected_only`. A run with no device to ask (all selected devices offline, too old or fresh) creates no execution record, and a record whose every send is refused is cancelled. Agents older than 0.13.1 are skipped
+      and counted separately (`skipped_version`). A request may also carry `last_synced_before`
+      (epoch seconds): only devices whose last accepted report is older are asked, and the rest
+      are counted in `skipped_fresh`. A scope expression may be up to 1,024 bytes and a device
+      or group id up to 256 bytes.
+    - **Pacing.** There is no limit on the number of devices. The server sends the request to
+      every reachable device at once, and asks each agent to report at a stable per-device
+      offset inside `delay_max_s` seconds (at most 86,400; `0` for a run small enough to go
+      at once). Every run still spreading shares one budget of 50 reports per second per
+      server process, and a run takes at most half of what is free: a run that finds the
+      budget used is refused with `429` (`Retry-After`), and one that could not be spread
+      inside 86,400 seconds even then is refused with `413`. `delay_max_s` and the
+      `estimated_completion_at` derived from it are **estimates**: the budget bounds what the
+      server asks for, not the rate reports arrive at, because an agent keeps a fire it already
+      armed when that is sooner than the offset it was given, so a device whose own scheduled
+      sync is due sooner reports then, as a full send. A fleet run that lands shortly before
+      the nightly sync window turns that window's scheduled syncs into full sends at the
+      window's own rate. One run can still make many agents upload their inventory within a
+      few seconds; see the connection-pool note in [Server administration](server-admin.md).
+    - **Joining and the cooldown.** A request for a group, scope expression or the fleet that
+      finds a run of the same target still spreading **joins** it: `202` with that run's
+      counts and `"joined": true`, and nothing is sent. Callers share a run only when they
+      are sent the same devices: administrators share the fleet's run, callers with an
+      unfiltered `Execution:Execute` share a group's run, and a caller confined to part of a
+      group has runs of their own and never receives another caller's counts. A scope
+      expression belongs to the operator who sent it and to its exact text. A request the
+      running run does not cover (a later or absent `last_synced_before` over a filtered run)
+      is `409` with the time left in `retry_after_ms`. After a run starts, the same group,
+      scope expression or fleet waits out a cooldown, 600 seconds by default
+      (`--inventory-sync-cooldown`, `0` for none): `429` with `Retry-After`. A run that no
+      device accepted does not start the cooldown. A single device is exempt from the
+      spread, the join and the cooldown. At most three send loops are alive in a server
+      process at once, and a fourth is `409`: the server sends to its targets one after
+      another, so each directly connected agent that does not accept the command delays the
+      run until the server cancels that agent's stream.
+      When a directly connected agent has not accepted a command by the write
+      deadline (30 seconds for an ordinary command, at most 32 minutes for the largest), the
+      server cancels that agent's stream; a command whose write had not completed is counted
+      in `skipped_offline`, and the agent reconnects once it sees the closed stream and the
+      commands it has already accepted have finished. A server clock that steps backwards
+      cannot lock a key out: a last-run time in the future is ignored. The run state, the
+      cooldown and the budget are held in memory in each server process, not across a
+      cluster: with several active servers every one paces and joins on its own, and a
+      restart forgets them (agents keep the delays they already armed).
+    - **Audit and result.** The request is audited as `inventory.sync.request` (the
+      whole-fleet row as `software_estate.sync.fleet_wide`) before anything is sent, and is
+      refused if the audit row cannot be written. `202` means the request was sent, not that
+      the devices have synced: the page's figures change when each device reports back. In
+      the `202` body `agents_reached` is the number of agents that accepted the request; the
+      audit row's `reached` is the number the run planned to send to. The body also carries
+      an `execution_id`: `GET /api/v1/hardware/sync/{execution_id}` reports the frames
+      accepted and the agents that armed the sync or failed (the MCP tool
+      `get_software_sync_status` reads the same record). An agent answers when it arms
+      the sync, not when its report lands, so those figures count requests taken up, not
+      reports received. When the run's coverage is recorded, `failed` counts device
+      answers only, and `timed_out`, `not_delivered`, `unknown` and `not_reached` are
+      reported separately. A silent device is `timed_out` after 300 seconds plus
+      `delay_max_s` (at least 660 seconds).
   - **Who sees what.** The catalogue is a fleet-wide aggregate that cannot be narrowed to
     a management group, so the fleet view, the strip and the version counts need an
     unfiltered `Inventory:Read`; a management-group-scoped account is told so and refused
@@ -1337,7 +1620,11 @@ alongside a degraded roster is a `200` carrying both `identity_state` and `ci_st
 `degraded`. The **per-device CI record's Overview lens**, by contrast, has always been
 an authoritative three-state read: found / genuinely-not-yet-synced ("no CI record
 synced yet") / degraded (an explicit "CI record unavailable" banner) are never
-conflated.
+conflated. Both degraded displays also appear while the server's collation gate is not
+Trusted (a PostgreSQL collation mismatch, or no conclusive collation check yet): the CI
+read is then not attempted, so the degrade is the gate and not a failed read, and
+`yuzu_inventory_read_degrade_total` does not move; see "PostgreSQL collation version" in
+[Server administration](server-admin.md#postgresql-collation-version).
 
 The Hardware list and its KPI strip serve at most the 100,000 most recently seen
 endpoints within the 30-day window. A fleet above that sees a **"Partial list"** notice
@@ -1436,12 +1723,50 @@ could not be read for a reason other than the product not having it (or, as
 `windows:msi_prop:oversized`, the value was implausibly long); it behaves the same
 way. A token is cut at 64 bytes and characters outside `A-Z a-z 0-9 _ . : = , -` become `_`, so a long
 list of constraint tokens is shortened. The server keeps the latest status and token of each source
-per device; no server page or API returns them yet, so read the cause from the agent's own log. Fix
+per device and returns them through `GET /api/v1/inventory/software/plugin-health` (which facets
+fail) and `/hosts/{agent_id}` (the device's token per facet), described above under "Collection
+health, hosts and the change feed"; the full token list of a facet whose token was cut is the
+action's own status row, in the agent's log. Fix
 the failing action, or remove its plugin, and the next daily sync recovers; `timeout` and `busy`
 are the exception: a worker that never returns holds its plugin's flag across passes and
 reconnects, so recovery is the worker returning or an agent restart, and that restart is the
 3-second drain and exit code 3 described under "Sections and deltas" (expect the critical
 `collector worker(s) still inside a plugin` journal line).
+
+**A Mac's Homebrew software is marked unconfirmed, and the `pkg_inventory.packages` token names a
+user prefix (`macos:user_homes:...`, `macos:homebrew_user_prefix:...`,
+`macos:homebrew_user_cellar:...` or `macos:homebrew_user_caskroom:...`).**
+The agent also walks the `~/homebrew` and `~/.homebrew` prefixes of each home under `/Users`, and a
+failed read of any of them makes the whole `packages` answer constrained: the server keeps the
+device's stored Homebrew rows, shown as unconfirmed, and no other source is affected. Find the
+affected device from its unconfirmed Homebrew row (`GET /api/v1/inventory/software/plugin-health` shows
+only whether the facet is affected across the fleet and lists the ten slowest devices), read the
+token on `/hosts/{agent_id}`, and look
+the detail up here and in the plugin's README (`agents/plugins/pkg_inventory/README.md`, caveats 1
+and 4). The tokens never name a user or a path.
+
+| Token (after `macos:`) | Meaning | Remedy |
+|---|---|---|
+| `user_homes:mounts_unreadable` | The mount table could not be read, so no home is opened. | Clears when the table reads again. |
+| `user_homes:network_mount`, `homebrew_user_prefix:network_mount` | `/Users`, a home or a candidate prefix is on a network mount and is never touched. | None while it is mounted. |
+| `user_homes:not_a_directory` | `/Users` is a symlink and was refused. It constrains every run. (A symlinked home under `/Users` is skipped silently, as "not a home".) | Make `/Users` a real directory. |
+| `user_homes:permission_denied` | The agent cannot open `/Users` or a home: a non-root agent against another account's home (unless its group or an ACL admits it). | Run the agent as root, or remove the prefix (the section stays unconfirmed until then). |
+| `homebrew_user_prefix:owner_mismatch` | The prefix is not owned by its home's owner; nothing under it is opened. | Fix the ownership, or remove the prefix. |
+| `homebrew_user_prefix:owner_name_unsupported` | A home whose directory name has a non-ASCII, control, pipe or backslash character (or is over 255 bytes) holds a Cellar or Caskroom. | Rename the home, or remove the prefix. It never clears on its own. |
+| `homebrew_user_cellar:not_a_directory`, `homebrew_user_caskroom:not_a_directory` | The Cellar or Caskroom is a symlink or a file. | Replace it with a real directory, or remove it. |
+| `user_homes`, `homebrew_user_prefix`, `homebrew_user_cellar` or `homebrew_user_caskroom` with `permission_denied`, `symlink_refused` or `io_error` | The directory could not be opened. | Correct its permissions or links. |
+| the same four with `entry_cap`, `enumeration_error`, `row_cap`, `byte_cap` or `walk_budget` | A size or time bound stopped the walk (4,096 names per directory, 20,000 rows, 1 MiB of rows, 200,000 entries or 10 seconds per action). | Reduce what the prefix holds. |
+
+A local account can hold its own Homebrew section at "unconfirmed" this way; that is an accepted
+trade-off (README caveat 1). There is no switch for the user-prefix walk alone. The collection
+setting `plugins.pkg_inventory=false` and the plugin-wide kill switch each switch off all three
+`pkg_inventory` facets of the scheduled collection; an on-demand `pkg_inventory.packages` dispatch still
+walks the user homes unless the plugin kill switch is set (a kill switch set for one operating system or one action does not stop the
+daily collection; see [Collection settings](daily-sync.md#collection-settings)); otherwise remove or re-own the
+prefix. A `timeout` or `busy` token recovers when the worker returns or the agent restarts (the
+paragraph above). The first sync of a build that fills `install_location` can also add one `remove`
+and one `install` per Homebrew row to a carried database's change feed; see [Upgrading](upgrading.md),
+section 4.
 
 **A device's Python (or IBM MQ, .NET or Java) rows are marked unconfirmed, but the rest of its
 software is still reported; the log shows `sync: runtimes.python constrained (<tokens>) — reported
@@ -1529,7 +1854,7 @@ and it ends when the lagging side upgrades. Deploy **server first, then agents**
 
 **Observability.** The server emits `yuzu_inventory_ingest_total{source,outcome}`
 (outcome ∈ `stored` / `touched` / `need_full` / `error` / `dropped` / `rejected` /
-`rejected_depth`: `rejected` is a whole report rejected at the source-map cap,
+`rejected_depth` / `deferred`: `deferred` is a report skipped without being read or written, not a failure (for `device_ci`, because device-CI writes are paused by a PostgreSQL collation mismatch and the agent was told to resend; see "PostgreSQL collation version" in [Server administration](server-admin.md#postgresql-collation-version)), `rejected` is a whole report rejected at the source-map cap,
 `rejected_depth` is a single generic (non-typed) source blob rejected for
 nesting past `kMcpMaxJsonDepth`, kept as its own outcome specifically so it
 does not page the `YuzuInventoryReportRejected` alert's source-map-cap
@@ -1551,7 +1876,7 @@ ingest is failing. Four further series sharpen the picture:
   `pool_acquire_timeout` / `query_error`, plus `sections_query_error` for `source="device_ci"` only: the hardware record read answered but its v2 sections did not, the case the REST record route answers `503` and the MCP tool with a retryable error, where `query_error` is the record read itself failing; plus `keyed_read_budget` for `source="device_ci"` only: the Hardware list's roster-keyed CI read ran out of its overall budget between chunks, so the list shows "CI columns unavailable" and never partial CI; plus `admission_full` for `source="installed_software"` and `source="ca_issued"` only: a `/crypto` read refused by its in-flight bound before any store call; source ∈ `installed_software` / `device_ci` /
   `software_licensing` / `product_registry` / `app_usage` / `generic`, and the `/crypto` sources `ca_issued` (Yuzu-issued certificate reads) and `crypto_layout` (dashboard layouts), see [metrics.md](metrics.md#crypto-dashboard-metrics)) — an
   **authoritative read** that returned
-  a degrade (no data) rather than a silent empty. `/readyz` stays green under pure
+  a degrade (no data) rather than a silent empty. A degrade caused by the server's collation gate (a mismatch, or no conclusive collation check yet; see [Server administration](server-admin.md#postgresql-collation-version)) is NOT counted here, because that read is refused before the store is called. `/readyz` stays green under pure
   pool saturation, so without this counter a degraded fleet software query is
   otherwise invisible. The per-degrade WARN is sampled per site — the leading edge
   of each outage *episode* (a degrade arriving after a quiet gap), then every 100th
@@ -1697,7 +2022,8 @@ Shipped alert rules live in the `yuzu-inventory` group of
 `docs/prometheus/yuzu-alerts.yml`: `YuzuInventorySustainedIngestErrors` (a non-zero
 `error` rate held for 15m), `YuzuInventoryHighNeedFullRatio` (>20% of ingests are
 `need_full` for 15m — hash-skip is not taking, so agents keep re-sending full
-payloads), `YuzuInventoryDroppedBlobs` (an over-cap blob, or a v3 blob that cannot be split into
+payloads; ingests counted `deferred`, the device-CI writes paused by a collation mismatch, are
+left out of the denominator), `YuzuInventoryDroppedBlobs` (an over-cap blob, or a v3 blob that cannot be split into
 sections, dropped + nacked),
 `YuzuInventoryReportRejected` (a whole report rejected at the source-map cap),
 `YuzuInventoryGenericBlobRejectedDepth` (a generic source blob rejected for
@@ -1746,7 +2072,7 @@ rollout) are not counted, so a zero there does not rule out a skipping collector
 
 **The Hardware list shows "Hardware roster unavailable" (or `GET /api/v1/hardware` answers `503`).** The persisted device roster could not be read. Check `yuzu_server_agent_presence_store_failed_total{op="query_stale_within"}`: `reason="store_unavailable"` means no database connection could be obtained (the pool wait is 0.5-2 s, plus up to 10 s to connect to an unreachable database; see `/readyz` `pg_reachable` and the Postgres pool alerts: `YuzuPgPoolSaturated` with `pg_reachable` green points at pool saturation), `reason="db_error"` means the query itself failed (detail in the server's `query_stale_within failed` warn line). The audit row is `inventory.devices` with `result=failure` and detail `hardware roster read failed`; the REST `503` message `hardware roster unavailable` tells it apart from the audit-persist `503` (`audit subsystem unavailable`), which shares the same `retry_after_ms`. The CI-record symptoms ("Device roster unreadable", "Device identity unavailable", the record `503`) share the counter but audit as `inventory.device.ci` / `inventory.device.software`. The banner clears on the next successful read; no restart is needed. A fleet with more than 100,000 endpoints in the window is **not** this fault: it shows the "Partial list" notice with the table, and `yuzu_server_agent_presence_roster_truncated_total` counts each truncated read (a steady state on such a fleet, so it has no alert). The per-device record's identity lookup counts its own failures under `op="find_within"` of the same failure counter.
 
-**The Hardware list shows "CI columns unavailable".** The device-CI read failed or ran out of its 20-second budget, so a blank CI cell is a failed read, not "no CI". The list reads CI for the listed devices only, in chunks of 10,000 on one connection. Split `yuzu_inventory_read_degrade_total{source="device_ci"}` by `reason`: `keyed_read_budget` or `pool_acquire_timeout` points at pool saturation or a slow database (`yuzu_pg_pool_waiters`, `yuzu_pg_acquire_wait_seconds`, `yuzu_pg_acquire_timeout_total`, the `YuzuPgPoolSaturated` alert); `query_error` has its detail in the `DeviceInventoryStore` warning in the server log; `store_not_open` means the store failed at boot. The banner clears on the next successful render; no restart is needed.
+**The Hardware list shows "CI columns unavailable".** Either the device-CI read failed or ran out of its 20-second budget, so a blank CI cell is a failed read, not "no CI", or the server's collation gate is not Trusted (a PostgreSQL collation mismatch, or no conclusive collation check yet) and the CI read was not attempted. The gate cause does NOT increment `yuzu_inventory_read_degrade_total`, so if the split below returns nothing, check `yuzu_pg_collation_version_mismatch`, the `[PG]` collation lines in the server log and the "What a mismatch pauses and refuses" section of [Server administration](server-admin.md#postgresql-collation-version); it does not clear by retrying and no restart clears it, only a repaired database or a concluded check does. For a failed read: the list reads CI for the listed devices only, in chunks of 10,000 on one connection; split `yuzu_inventory_read_degrade_total{source="device_ci"}` by `reason`: `keyed_read_budget` or `pool_acquire_timeout` points at pool saturation or a slow database (`yuzu_pg_pool_waiters`, `yuzu_pg_acquire_wait_seconds`, `yuzu_pg_acquire_timeout_total`, the `YuzuPgPoolSaturated` alert); `query_error` has its detail in the `DeviceInventoryStore` warning in the server log; `store_not_open` means the store failed at boot. The banner clears on the next successful render; no restart is needed.
 
 **`install_location` is `-` for many Windows applications and every Linux application.** `-` means the OS
 reported no location, not that collection failed. Windows reads each Uninstall key's `InstallLocation`, which many
@@ -1769,20 +2095,21 @@ The server turns every distinct installed-software title into a stable identity 
 - **Cadence.** A quiet fleet is checked once an hour. A tick covers up to 200,000 titles or 60 seconds of work in total, whichever comes first. When it stops at either limit with more waiting (a new pack version, or the first run on a large fleet), the next tick starts after 60 seconds instead of an hour, so a backlog is worked off in back-to-back ticks rather than one tick an hour. The same 60 seconds applies right after a server start or upgrade when the catalogue rollup has not yet produced the title list: the job finds nothing to do and keeps checking every 60 seconds until the rollup has produced the title list, instead of waiting an hour. A tick that fails or times out is retried at the hourly interval, because an immediate retry would pick the same batch and fail the same way.
 - **The alias pack.** Resolution is driven by a versioned alias pack (`YYYY.MM.N`) stored in Postgres. A seed pack ships inside the server and is loaded on first boot only when no pack exists; a newer server build does not replace a pack that is already loaded (the boot log names both versions). If the pack cannot be loaded for any reason, including a transient database error, the server refuses to start and logs `[PG] Refusing to start`.
 - **Settled titles are re-resolved only when something changes.** A title is resolved when it first appears and again when the pack version changes, its product is deleted, or a registry write marks it stale. A curated alias (`POST /api/v1/inventory/software/normalization/aliases`) or a replaced pack (`POST .../pack`) marks every title stale in the same transaction, so the next hourly passes pick the fleet up again; rejecting a queue entry does not.
-- **Unnormalized never means guessed.** A title resolves only through a curated or pack alias, or to the product whose key is exactly the title's cleaned-up publisher, product and edition; similar-looking products are never used, so a companion title such as a remote-desktop host does not resolve to the main product. A title that does not resolve this way is labelled `unnormalized`, keeps its cleaned-up publisher, product and edition, and has no product. A name that reduces to nothing once versions, architectures and edition words are removed (for example `2019` or `Pro`) is always `unnormalized`. The title is also added to the curation queue with its device count, so the most widely installed unknowns surface first. The queue follows the fleet: counts are refreshed every hour (only when a count changed, or at least daily) and a title that has left the fleet is dropped and comes back, still open, when the title does. A title a curator has rejected stays rejected, even after the title later resolves.
+- **Unnormalized never means guessed.** A title resolves only through a curated or pack alias, or to the product whose key is exactly the title's cleaned-up publisher, product and edition; similar-looking products are never used, so a companion title such as a remote-desktop host does not resolve to the main product. A title that does not resolve this way is labelled `unnormalized`, keeps its cleaned-up publisher, product and edition, and has no product. A name that reduces to nothing once versions and architectures are removed (for example `2019` or `(x64)`) is always `unnormalized`. The title is also added to the curation queue with its device count, so the most widely installed unknowns surface first. The queue follows the fleet: counts are refreshed every hour (only when a count changed, or at least daily) and a title that has left the fleet is dropped and comes back, still open, when the title does. A title a curator has rejected stays rejected, even after the title later resolves.
+- **How a title and a publisher are cleaned up.** The product key is built from the publisher, the title and the edition, each cleaned the same way every time. Case is folded for ASCII letters and runs of spaces collapse. A title loses its standalone version words (`2019`, `16.0.1`, `v2.1`; the first is kept as the title's version), its architecture words (`x64`, `(64-bit)`) and a bare `-` separator. An edition word (`Standard`, `Enterprise`, `Pro`, `Home`, ...) is the edition only after a title word: `Windows 11 Pro` is `windows` with edition `pro`, while a title that is one (`Home`) or starts with one (`Pro Display Calibrator`) keeps it as part of the title. The word `edition` right after an architecture word, or after a word taken as the edition, is dropped (`7-Zip 26.04 (x64 edition)` is `7-zip`); a leading edition word kept as part of the title does not arm it (`Home Edition` is `home edition`). A Homebrew `name@version` keeps the name and supplies the version (`openssl@3` is `openssl`, version `3`). A year range such as `2015-2022` stays in the title because it names a runtime generation; a version glued to a name (`python3.14`, `postgresql-18`) is not stripped, since such package names are legitimate, so the seed pack lists those it knows. A publisher loses only the trailing run of legal-suffix words (`Inc.`, `Corporation`, `GmbH`, `L.L.C.`, `Software`, `Foundation`, ...) and never its last word, so `Python Software Foundation` is `python`, `macOS Software Signing` keeps its name and `Software` stays `software`; compound forms such as `GmbH & Co. KG` are not reduced. These rules decide the keys the pack and the curation queue use; see [Upgrading](upgrading.md) for what a change to them does to a server that already holds a pack.
 - **Origin labels.** A publisher of the form `via:<ecosystem>` (for example `via:brew`) names where a row came from, not a vendor, so it normalises to no vendor. It is the title's raw key: the queue and `GET .../queue` show it as `raw_publisher`, and a title the pack or a curated alias covers resolves through that alias like a title with no publisher.
 - **Editions are distinct products.** An alias binds exactly one edition, and a title is never matched to a different edition of the same product, so SQL Server Standard and SQL Server Enterprise resolve separately and an edition the pack does not list lands in the queue rather than on its neighbour.
 - **Automatic product creation is off.** The job does not create products for unmatched titles; they wait in the queue.
 - **What is kept, and for how long.** The title dimension is permanent: it keeps one row for every distinct title the fleet has ever reported, and is never pruned. Titles that embed a version in their name (many do) therefore add rows over time, so the table grows with the number of distinct titles ever seen, not with the current fleet. `yuzu_software_titles` shows how many titles are in the current fleet; the table's size is visible in Postgres. A future retention policy would be a separate decision. The curation queue is different: its open rows always mirror the current fleet, and an empty title list (see below) empties it; only each row's first-queued time is lost, because the rows are rebuilt as titles return.
 - **Titles that are too long.** A title whose name, publisher and ecosystem together exceed 2,400 bytes is left out of the title list, and so is never normalised or queued; this is far beyond any real software name and exists so that one malformed report cannot stop the whole catalogue refresh. Each catalogue refresh that leaves such titles out writes one warning to the server log with their count.
-- **Where to look.** `GET /api/v1/inventory/software/normalization/status` gives the pack version and the title and queue counts, and `GET .../queue` lists the titles waiting for curation, most-installed first (see [REST API](rest-api.md#software-normalisation-curation)). There is no MCP tool or page for this yet (the MCP twin is a recorded ADR-1005 exception, revisit by 2026-12-31). The Postgres tables `product_registry_store.title_dimension` (one row per title) and `product_registry_store.curation_queue`, and the metrics below, remain available.
+- **Where to look.** `GET /api/v1/inventory/software/normalization/status` gives the pack version and the title and queue counts, and `GET .../queue` lists the titles waiting for curation, most-installed first (see [REST API](rest-api.md#software-normalisation-curation)). The same operations are MCP tools: `get_software_normalization_status`, `list_software_curation_queue`, `curate_software_alias`, `reject_software_curation` and `replace_software_normalization_pack` each call the same function as their route, under the same global grant and the same audit-before-write rows (the MCP `requested` row omits the correlation id the REST row carries; see [Audit log](audit-log.md)), and the three writes need a supervised-tier MCP token ([MCP tools](mcp.md)); over MCP the whole JSON-RPC request is also capped at 4 MiB before routing. There is no page for this yet. The Postgres tables `product_registry_store.title_dimension` (one row per title) and `product_registry_store.curation_queue`, and the metrics below, remain available.
 - **Known limits of the seed pack.** The seed is a starting set, not a measured one. Its Windows rows bind to the `windows` ecosystem only, so the same product reported as an `msi`, `optional_feature` or `macos_pkgutil` title is queued rather than matched. Several raw names will not match what a collector really reports (a locale suffix, or an edition word the real title omits). The version token recorded for a title is its first version-like word, so `SQL Server 2019` records `2019`. A short generic name with no vendor (a `via:` label: `git`, `curl`, `bash`) matches a pack row that carries a product token, so `normalized` does not mean the publisher was verified. And the pack names products with short canonical titles, so a deployment whose registry already holds a longer name for the same product may hold both.
 - **Metrics and alerts.** `yuzu_software_titles{norm_status}`, `yuzu_software_unnormalized_ratio` (install-weighted, the headline coverage figure), `yuzu_software_normalization_curation_queue_size`, `yuzu_software_normalization_pack_info{pack_version}` and the job's run, duration and last-success series. `YuzuSoftwareNormalizationStale` fires when no clean tick has completed for over two hours; `YuzuSoftwareNormalizationFailing` fires when two hourly ticks fail within three hours. The ratio is not exported until the title list has had a first non-empty read, and it keeps its last value if the list later becomes empty; an empty list is never reported as a perfect score.
 - **When the catalogue rollup stalls.** The job's title list is rebuilt by the hourly catalogue rollup, so it inherits that rollup's limits, including its scale ceiling of about 6,000 endpoints. When the rollup stops completing, the title list stops refreshing, the normalisation gauges freeze at their last values and no new title is picked up, while the job itself keeps ticking cleanly, so neither normalisation alert fires. The signal is the catalogue rollup's own alerts (`YuzuInventoryCatalogRollupStale` and `YuzuInventoryCatalogRollupFailing`): check them first.
 
 ### Software lifecycle (server store)
 
-The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. Only the store and the evaluator exist so far: nothing reads it yet (no REST route, MCP tool, page or background job), and no host reports lifecycle dates yet.
+The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. The store, the evaluator and the REST routes that import, list and remove the imported rule set exist so far: nothing reads the evaluated state yet (no REST route, MCP tool, page or background job), and no host reports lifecycle dates yet.
 
 - **Two tables, no stored state.** Rules (`lifecycle_rule`) carry a product key, a version prefix, an event (`end_of_support` or `end_of_life`), a date and the public page the date came from. Host-declared facts (`lifecycle_declared`) carry a product key, one exact version, an event, a date and when a host last repeated it. A fact is global: one row per distinct date, never one per host. The state of a version is computed on every read from those two tables, so changing a rule or correcting a date never leaves an old answer behind.
 - **Keys.** A software title is `product:` plus its registry key (for example `product:postgresql:postgresql`). An operating system is `os:<distro id>` on Linux (the version is the distro version), or `os:windows` / `os:macos` with the OS version.
@@ -1791,33 +2118,28 @@ The server keeps the dates after which a software title or an operating system v
 - **A corrected date.** Both dates stay stored, each with its own last-seen time. While hosts keep repeating the old date it stays current; once they stop and 48 hours pass, the old date is stale, never wins again and raises no conflict. A declaration that no host repeats falls below every rule.
 - **The shipped rules.** The server ships rules for PostgreSQL, Python, Node.js, .NET (runtime and SDK), Ubuntu, Debian and Red Hat Enterprise Linux, each row naming the public page its date came from, in `content/software-lifecycle/rules.csv`. The shipped dates were read from those pages in November 2026. A release whose date could not be confirmed is left out and reads `unknown`; Windows and macOS releases are not covered yet. At every start the server replaces its stored shipped rules with the ones in the binary, so a newer server's rules always apply. Rule files are limited to 256 KiB, 5000 rows and 256 bytes per field, and a file with any defect is refused whole.
 - **If the store cannot open.** The schema is created at start, so the database role needs `CREATE` on the database. The server refuses to start, like the other Postgres stores, when the store cannot open or when the shipped rules cannot be parsed, are empty or cannot be loaded; the log line (`[PG] Refusing to start: software lifecycle ...`) states which and why, and `/readyz` lists `software_lifecycle_store` among its checks. An unparseable or empty shipped rule set is a defective build; a failed open or a failed load is a database fault, so check the role's `CREATE` right and then the Postgres log. A read that cannot be answered is reported as unavailable, never as an empty or `supported` answer. The two counters are in [Metrics](metrics.md#software-lifecycle-store-metrics).
+- **Importing rules.** An administrator loads a rule file with `POST /api/v1/inventory/software/lifecycle/rules` (global `Inventory:Write`), lists the stored rules of a source with `GET` (`Inventory:Read`) and removes the imported set with `DELETE` ([REST API](rest-api.md#software-lifecycle-rules)). The formats are `csv` and `cle` only. `csv` is the rule-file grammar above. `cle` is a Common Lifecycle Enumeration document (ECMA-428 1st edition, schema 1.0.0). An import **replaces the whole `imported` set** and never touches the `shipped` or `external` rules. The file is read all or nothing: a `csv` body of at most 256 KiB, a `cle` body of at most 4 MiB, and at most 5000 rules either way. An imported CLE rule applies to every version of its product: a CLE record that names one exact version, or a version range, is skipped and counted in the answer's `skipped` list, never stored as a prefix, because the rule model matches by dot-component prefix (a stored `3.8` would also claim `3.8.10`). A CLE identifier that lists more than 5000 aliases is refused. Because `imported` outranks `shipped` for the same event, an imported rule overrides the shipped date for the versions it covers. OpenEoX import is not offered yet: its published schema does not name a product (follow-up: #8000). The same three operations are MCP tools, `list_software_lifecycle_rules`, `import_software_lifecycle_rules` and `delete_software_lifecycle_rules`: each calls the same function as its route, under the same global grant, limits, refusals and audit rows, and is available to a supervised-tier MCP token ([MCP tools](mcp.md)); the whole JSON-RPC request is also capped at 4 MiB before routing, so a large `cle` file whose JSON-escaped form plus the envelope passes that cap is refused by the transport. The catalogue identity and `package_id` half of the lifecycle surface is not part of this and is not built yet (#8357).
 - **What is not kept.** Superseded declared dates are not deleted yet; nothing writes them until hosts report support-end dates, and their retention ships with that reporting.
 
 ## Device-identity inventory (`device_ci`)
 
 A second daily-sync source, **`device_ci`** (ADR-0016 source #3), is live on the
 agent and server. It collects the machine's stable hardware/OS identity — a
-ServiceNow-CMDB-style configuration item — and persists one row per device in the
+CMDB-style configuration item — and persists one row per device in the
 Postgres schema **`device_inventory_store`** (table `device_ci`): manufacturer,
 model, **serial number**, **system UUID**, BIOS vendor/version/date, CPU
 model/cores/threads, RAM, a disk summary, **primary MAC** + MAC summary + NIC
 count, OS name/version/build, and architecture. Serial number and system UUID are
-the CMDB correlation key.
+the CMDB correlation key. Each row also carries **`changed_at`** (epoch seconds, stamped from
+the database clock, in the same behavioural-PII tier as the rest of the row): the time the
+record's content last changed. It moves only when the content hash changes, so the daily sync
+that finds nothing new leaves it alone, unlike `last_seen`. It is deleted with the row when the
+device is decommissioned.
 
-It is collected via the existing `hardware` (incl. a new `system` action for
-serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
-**excludes volatile telemetry** — free disk space, uptime, IP addresses —
-deliberately: those change between cycles and would flip the content hash every
-sync, defeating the hash-skip protocol.
+The agent's side moved to [The Daily Sync](daily-sync.md#device-identity-inventory-device_ci): how
+the record is collected and what it excludes, the Windows reads, scope and privacy, and the sections
+and levels the agent sends.
 
-- **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
-  are device-persistent identifiers — treat as potentially personal data where a
-  device is person-assigned. The same **`--inventory-disable`** flag suppresses
-  `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
-  or partition mount point under a user profile or under `/Volumes` is replaced with
-  `[redacted]` before it is sent. That removes one route to a personal name and is not a
-  consent mechanism; other folder mounts, free text in the other columns, and the device
-  name, domain and OU are sent as the machine reports them.
 - **Observability.** Ingest shares
   `yuzu_inventory_ingest_total{source="device_ci"}` +
   `yuzu_inventory_ingest_duration_seconds{source="device_ci"}`; read degrades use
@@ -1899,31 +2221,78 @@ sync, defeating the hash-skip protocol.
   Chassis, board and DIMM serial numbers are personal data on the same footing as the
   device serial and system UUID. Agents keep working unchanged; upgrade the server
   before the agents.
-- **What the agent sends.** An agent that carries this change always sends the versioned
-  record; there is no flag to fall back to the earlier format, and `--inventory-disable`
-  still stops the collection. Each section reports one of four levels:
-  `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
-  read on this host) and `permission_denied` (the agent was refused). A section that is
-  `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
-  levels means "not collected", not "the device has none". A reason of the form
-  `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
-  means the installed plugin predates the section; `agent:plugin_not_loaded` means the
-  disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
-  Windows volume probe was not run, because it has no deadline and the daily sync must not
-  block on a wedged drive, so the Windows `volume` section is `unavailable` with no rows;
-  `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. The Windows reason
-  is expected on every Windows host and needs no action; the operator-triggered `volumes` action
-  still works there. To see how many devices report each state, query
-  `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
-  A reason ending `agent_cap:<kept>/<total>`
-  means the agent kept only the first `kept` of `total` rows (it caps each list to
-  the same limits the server applies, and trims the least valuable lists first if the whole
-  record would be too large); `server_cap:<n>` is the server's own cap. Sections fail
-  independently: one section being unavailable never stops the others, or the base device
-  fields, from being reported.
-
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu` and `dimm` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. Those values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+- **Bulk pull.** To read every stored record without one call per device, page through
+  `GET /api/v1/hardware-ci` (MCP: `list_hardware_ci_records`): the scalar `ci` fields of each
+  device plus its stored `content_hash` and `blob_version`, 100 devices per page by default (the MCP tool defaults to 20) and
+  1000 at most, with no sections. A page also ends early at a byte bound (REST: device rows up to
+  4 MiB of JSON, so the body is at most 4 MiB plus a few KB; MCP: 1 MiB of rows, and the payload
+  is emitted twice, so the body can reach about 3 MiB), signalled by `page_bytes_capped: true`: a
+  page is therefore sometimes shorter than `limit`, so follow `next_cursor` until it is empty and
+  never take a short page as the last. A page always holds at least one device and a row is never
+  truncated. The byte bound limits the response only: a `limit=1000` request still reads 1001 rows
+  from the store, and only the per-replica read cap bounds that (a read refused for it is a retryable `503`; see [Server administration](server-admin.md#bulk-device-ci-read-concurrency)). It reads the stored records, not the 30-day device roster, so a
+  device that has been offline longer still appears while its record exists. Walk the pages one
+  at a time and off-peak; do not fan pages out in parallel. Every page leases one connection from
+  the server's shared PostgreSQL pool (`--postgres-pool-size`), which also serves RBAC checks and
+  audit writes. Rows are ordered by the byte value of `agent_id`, not by the database's collation, and every `agent_id` comparison it makes (the single-device `?agent_id=` read included) is byte-ordered, so a change to the operating system's collation rules cannot make this READ skip or miss a device; an index on that byte order makes an index scan available for each page (the planner decides, and the representative plans measured use it). Writes, decommission and the per-device reads (`GET /api/v1/hardware/{id}`, `get_hardware_ci`) still go through the primary key, which follows the database collation. If the collation changes and the indexes are not rebuilt, an emulation (20,000 devices, one run; an upper bound, not a prediction for a real upgrade) showed about 6 in 10 existing devices not found by those per-device reads, every report inserting a new row instead of updating the record (about 38,000 rows after four rounds), some reports refused, duplicate and divergent records for one device served by this walk (and for some devices not the newest copy), and a decommission reporting success while removing only about 4 records in 10, so decommissioned devices stayed stored and kept being served. Once a replica has detected the mismatch, it pauses device-CI writes (ingest is answered `need_full` and not stored, decommission removal is not attempted) and refuses this read with a retryable `503` (`retry_after_ms` 60000); the per-device reads then answer in their degraded state. After such a refusal restart the walk from the first page rather than resuming the old cursor, and compare with your copy. A gate that is Unproven because the check cannot conclude (the database records a collation version while the host reports none, the catalog read is refused, or the versions are equal while an invalid index exists in the schema `device_inventory_store`, a `REINDEX ... CONCURRENTLY` still running included) does not clear on its own and has no override flag: the read stays refused, while writes are not paused. The invalid-index case clears when the index is dropped or rebuilt. The pause does not repair rows duplicated before it began, detection can take up to an hour, and every other keyset read still follows the database collation and is not gated: see "PostgreSQL collation version" in [Server administration](server-admin.md#postgresql-collation-version). A complete walk is not a snapshot: confirm a device with `?agent_id=<id>` (byte-exact; refused too while the collation gate is not Trusted, so retire nothing while you cannot confirm) before acting on its absence, and treat an empty confirm page as "not found" (no stored record, or outside the credential's scope), not as "deleted". `GET /api/v1/devices/{id}` is no substitute: it answers only for a device with a live session, so a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from absence in a walk or a `404` there. **Delta pulls.** `changed_since` (epoch seconds) returns only the rows whose `changed_at` is at or after it, and each row carries `changed_at`. The first response of a walk (the one with no `cursor` and no `agent_id`) carries `next_changed_since`, the database clock minus 300 seconds; cursor pages and `?agent_id=` reads omit it. Keep only that first value for the next pull, never one derived from `max(changed_at)`, a later page or your own clock, and restart a failed walk from the first page rather than resuming a saved cursor. Delivery is at-least-once (upsert by `agent_id`), a delta carries no removal signal, and `last_seen` goes stale on an unchanged device under a delta, so run a periodic full walk as the backstop. A delta needs a credential with a fleet-wide `Inventory:Read` grant: a scope-confined caller is refused. Do not send `changed_since` on a `?agent_id=` confirm read: an empty page there means nothing changed, not that the device is not found. See [REST API](rest-api.md#get-apiv1hardware-ci) "Delta sync".
+- **Delta pulls and the removals feed.** A scheduled pull into an external CMDB reads only what
+  changed: `GET /api/v1/hardware-ci?changed_since=<value>` returns the records whose content
+  changed at or after the value (each row carries `changed_at`), and the first response of a walk
+  carries `next_changed_since` to keep for the next run. A delta never says that a device is gone.
+  That signal is the device removals feed, `GET /api/v1/inventory/removals?removed_since=<value>`
+  (MCP: `list_device_removals`): one tombstone per decommissioned device, holding the `agent_id` and
+  `removed_at` only (no serial, MAC address or system UUID), kept for 90 days, with `complete_since`
+  naming how far back it is complete, `epoch` (every page: the database's identity token) and `next_removed_since` (first response of a walk only);
+  keep the last two together, as a pair, for the next run, and send the epoch back as `epoch` on every pull. One feed covers the hardware CI AND the installed software, because a
+  decommission removes both. The consumer recipe: for each `agent_id`, erase the hardware CI and the
+  installed software the CMDB holds for the device, unless the device registered again after
+  `removed_at` (the hardware record's `changed_at`, or the software's `last_seen`, is at or after it:
+  the test is `>=`, so a same-second re-registration keeps the row); a
+  tombstone does not block re-ingest, so a decommission of a device whose agent is still running is
+  undone by that agent's next report. A tombstone means the device store deleted its rows, not that
+  all ten cascade stores did: apply the re-registration test to EVERY row of any later walk for a
+  tombstoned `agent_id`, because a partial cascade can leave software rows that a walk made before
+  the operator retries the decommission returns again. `removed_at` is the database clock and the
+  software `last_seen` is the server receipt time on a replica, so a gap under 300 seconds is "keep
+  it and verify on the next full walk". Delivery is at-least-once (a repeat tombstone is harmless, the
+  erase must be idempotent), and the periodic full walk of the hardware CI and of the installed
+  software is the backstop: the 300 second margin on both watermarks is an estimate, and the feed
+  says nothing about a device that stopped reporting without being decommissioned. A pull whose
+  `removed_since` is older than `complete_since` receives the terminal `400`; `complete_since` is never
+  later than about 90 days back (except on a store younger than about 90 days, where it is the
+  seed, the creation time minus 300 s, and after a repair, where it is the database clock of the repair
+  until the 90 day cutoff overtakes it, about 90 days), so a consumer that pulls within 90 days is not refused, except that a repair of the claim refuses every consumer whose kept watermark predates it (a longer gap
+  may be served or refused: always act on the refusal). To start
+  (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
+  current time of an NTP-synchronised host (a consumer clock more than 60 s ahead of the server is
+  refused as a future value), without `epoch`, and keep the `next_removed_since` and the `epoch` of that first page (right after a repair of the
+  completeness claim that first page can be a retryable error for up to 300 seconds: wait the `Retry-After` hint and send the same request again); then run the full walks of the
+  hardware CI and of the installed software and reconcile; then continue pulling from the kept values.
+  The watermark comes first so that a removal landing during the walks is still delivered. A database
+  restore or failover changes the epoch: a pull that sends `epoch` (or carries a cursor issued under the
+  old one) is then refused with a terminal `400` (`database epoch changed (restore or failover): request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`), and the
+  consumer discards its kept pair and saved cursor and repeats the start sequence, sending the first page
+  without the stale `epoch` (a first page that carries it is refused again). The epoch detects a point-in-time or base-backup restore promoted onto a new
+  timeline, a dump restored into a new cluster or as a new table, a failover (also when nothing was lost,
+  which costs each consumer one re-baseline) and the promotion of a logical replica. It does not detect on its own a
+  reverted file-system or virtual-machine snapshot of a stopped primary, a base backup restored without a
+  recovery signal file, a data-only restore into the same table, two promotions that land on the same
+  timeline number from the same base backup, or `TRUNCATE ... RESTART IDENTITY` on the removal table: the
+  an administrator closes those by calling the epoch bump after the restore (`POST
+  /api/v1/inventory/removals/epoch-bump`, MCP `bump_device_removals_epoch`: it stores a fresh random nonce,
+  which becomes part of the epoch, so every consumer that sends `epoch` is refused on its next pull; see
+  [Device removals feed: operator epoch bump after a
+  restore](server-admin.md#device-removals-feed-operator-epoch-bump-after-a-restore)). The bump is manual and
+  helps only if it is called; if it was not, the administrator must tell every consumer to repeat the start
+  sequence (the periodic full walk is the only other cover). A consumer that sends no `epoch` is not protected
+  against a restore at all (its cursors still are). Yuzu gives no per-consumer acknowledgement; a consumer past the 90
+  day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
+  as controller. A tombstone holds the `agent_id`, which is operator-set and can embed a hostname, so
+  it is personal data on the same footing as the device identity and leaves the table only through the
+  90 day prune. Both routes need a fleet-wide
+  `Inventory:Read` credential and share the per-replica bulk-read slots (see [Server
+  administration](server-admin.md#bulk-device-ci-read-concurrency)). Details and the client loop:
+  [REST API](rest-api.md#get-apiv1inventoryremovals).
 
 The operator-facing read surface — the **Hardware** list's CI columns and the CI
 record's **Overview** lens — is live; see the **`/hardware`** bullet above for its
@@ -1937,13 +2306,8 @@ derives machine-scope executable usage evidence read-only from Echo's `usage` fo
 the typed Postgres schema **`app_usage_store`**: per-executable run counts, total
 seconds, first/last-seen, and a distinct-user count over a 30-day sliding window.
 
-- **Scope / privacy.** No pid, command line, or user name is ever emitted —
-  `distinct_users` is a `COUNT(DISTINCT user)` only. Even so, executable names and
-  run times are a working-hours/presence proxy: a host whose interactive tools
-  cluster their usage in a narrow daily window says something about when its
-  operator is active, regardless of who that operator is — treat this source as
-  behaviorally sensitive. The same **`--inventory-disable`** flag suppresses
-  `app_usage` along with the other sources (it gates the whole daily-sync thread).
+- **Agent side.** The scope and privacy of what is collected is in
+  [The Daily Sync](daily-sync.md#app-usage-inventory-app_usage), with the per-host executable cap.
 - **Observability.** Ingest shares `yuzu_inventory_ingest_total{source="app_usage"}`
   + `yuzu_inventory_ingest_duration_seconds{source="app_usage"}`; read degrades use
   `yuzu_inventory_read_degrade_total{source="app_usage"}`. The store joins
@@ -1954,16 +2318,6 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
   `get_agent_app_usage`), scoped to the device and floored to Administrator under
   RBAC-off. See `docs/authz-model.md` §4 and the `execution_artifacts`/`app_usage`
   rows in `.claude/routed-concerns.md`.
-- **Per-host executable cap.** The agent-side `last_used` action is capped at 5000
-  distinct executables in the retained window; a host past the cap still reports
-  5000 of them (lexicographically first by `exe_key`, not by recency or any usage
-  metric) plus a trailing truncation marker (never a silent drop). Known
-  limitation, tracked in
-  [#4489](https://github.com/Tr3kkR/Yuzu/issues/4489): a host that stays
-  *continuously* over the cap has its whole daily-sync cycle skipped rather than
-  syncing a partial result — build servers, CI runners and dev workstations with
-  heavy toolchain churn are the plausible case. There is currently no
-  operator-facing alert for this state.
 
 ## Certificate inventory (`certificate_inventory`) - server side
 

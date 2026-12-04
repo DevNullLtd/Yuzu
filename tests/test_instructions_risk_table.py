@@ -114,7 +114,7 @@ class RiskTable(unittest.TestCase):
         self.assertEqual({self.rows[(d.plugin, d.action)] for d in matched}, {"forensic", "destructive"})
 
     def test_default_run_excludes_every_opt_in_class(self):
-        opt_in = {"destructive", "forensic", "server-internal", "network-disrupt", "interactive"}
+        opt_in = {"destructive", "forensic", "server-internal", "network-disrupt", "interactive", "default-off"}
         self.assertEqual(set(ir.DEFAULT_RISKS) & opt_in, set())
 
     def test_risk_table_matches_definitions(self):

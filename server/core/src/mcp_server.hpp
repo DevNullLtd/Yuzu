@@ -11,6 +11,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
@@ -18,6 +19,7 @@
                          // rather than re-declared, so the two error-prefix constants stay one copy.
 #include "ca_store.hpp"
 #include "instruction_execute.hpp" // #2146: Ports for execute_instruction_definition
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
@@ -30,7 +32,11 @@
 #include "file_retrieval_routes.hpp"
 #include "dex_perf_model.hpp"
 #include "discovered_devices_model.hpp" // list_discovered_devices read seam (DiscoveredDevicesReadFn)
+#include "software_collection_settings_api.hpp" // the four collection-settings tools: the shared REST body
+#include "software_list_model.hpp"    // query_installed_software + query_software_components: the shared lookup core
+#include "software_read_api.hpp"       // the five installed-software v3 read tools: the shared REST body
 #include "software_sync_runner.hpp"      // sync_hardware_software: the shared fleet-run (Runner)
+#include "software_sync_status.hpp"      // get_software_sync_status: the shared status function
 #include "network_api.hpp" // ADR-0031 WS-A4: the public in-process /network API seam
 #include "verify_api.hpp" // ADR-0031 WS-A4 #4250: the public in-process VERIFY API seam
 #include "dex_api.hpp"    // ADR-0031 WS-A4 (fifth family): the public in-process DEX signals API seam
@@ -104,6 +110,8 @@ class MetricsRegistry; // optional bundle-metrics sink (yuzu_bundle_*)
 namespace yuzu::server {
 class HttpRouteSink; // #2542 PR-6: register_routes(HttpRouteSink&, ...) overload
 class SoftwareInventoryStore; // typed daily-sync software store (ADR-0016)
+class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delete_software_lifecycle_rules)
+class ProductRegistryStore;  // SAM-29: normalisation curation twins
 class SoftwareLicensingStore; // ADR-0024 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
@@ -111,6 +119,7 @@ class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // engine-principal lifecycle tools (ADR-1005 item 2b). Forward-declared
 // (pointer-only here); the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2) — the campaign store plus the
 // optional read-model enrichment dep. Forward-declared (pointer-only in
 // build_handler/register_routes); the .cpp includes access_review_store.hpp /
@@ -479,6 +488,14 @@ public:
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
     }
+    /// #6969 - the cross-store grant owner `export_access_review` and `open_access_review` read
+    /// the grant population through (fleet-wide AND management-group role grants, one
+    /// statement). Borrowed; must outlive this object; set BEFORE the first request (same
+    /// contract as `set_engine_principal_store`). Unset (nullptr) = both tools answer
+    /// `kInternalError` with a retry hint, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
     /// The SAME `ApiTokenStore` instance server.cpp wires everywhere else —
     /// not an engine-only store. Used here for `create_token`(engine
     /// readonly)/`rotate_engine_credential`/`list_active_for_principal`/
@@ -742,15 +759,69 @@ public:
     /// own null-callback contract: `push_guardian_rules` degrades to ack-only
     /// with `agents:0` rather than failing (dispatch isn't wired — production
     /// always wires this; the unwired path is a test-only affordance).
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// The fourth parameter is the #5718 push-intent hook described on
+    /// `RestApiV1::GuardianPushFn`: called once with the resolved target list before the first
+    /// send, and a false return makes the fan-out send nothing and return
+    /// `guardian::kPushAuditRefused`.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     void set_guardian_push_fn(GuardianPushFn fn) { guardian_push_fn_ = std::move(fn); }
 
     /// The fleet "Sync now" run behind `sync_hardware_software` - the SAME instance
-    /// `POST /api/v1/hardware/sync` uses, so the per-operator cooldown and the single in-flight
-    /// slot bind both surfaces. Wired once before register_routes (permanent when unset).
+    /// `POST /api/v1/hardware/sync` uses, so the run keys, the cooldown window and the pacing
+    /// budget bind both surfaces. Wired once before register_routes (permanent when unset).
     void set_software_sync_runner(std::shared_ptr<software_sync::Runner> runner) {
         software_sync_runner_ = std::move(runner);
     }
+
+    /// The lookup reads behind query_installed_software and query_software_components: ONE
+    /// software_list::bind_lookup_reads over the SAME store and the SAME device-table roster the
+    /// REST lookup routes bind, so the two surfaces answer from one core (lookup_installs /
+    /// lookup_components). Unset = both tools answer "Software inventory store unavailable".
+    void set_software_lookup_reads(software_list::LookupReads reads) {
+        software_lookup_reads_ = std::move(reads);
+    }
+
+    /// The tracker read and the unfiltered-Execution:Execute answer behind get_software_sync_status:
+    /// the SAME two closures `GET /api/v1/hardware/sync/{execution_id}` is given. Wired once
+    /// before register_routes (permanent when unset): an unset read answers an internal error with
+    /// no retry hint (never an empty result); an unset unfiltered fn means nobody is unfiltered
+    /// (a caller reads only the runs it started).
+    void set_software_sync_status_fns(software_sync::StatusReadFn read,
+                                      software_sync::UnfilteredFn unfiltered) {
+        software_sync_status_fn_ = std::move(read);
+        software_sync_unfiltered_fn_ = std::move(unfiltered);
+    }
+
+    /// The installed-software v3 read context behind list_software_hosts, get_software_host,
+    /// list_software_changes, get_software_summary and get_software_plugin_health: the SAME
+    /// software_read_api::Ctx construction the REST SoftwareReadRoutes get (the store reads, the
+    /// roster and the fleet snapshot), so the two surfaces answer from one body. Unset = those
+    /// tools answer "unavailable" (a build without the software inventory store).
+    void set_software_read_ctx(software_read_api::Ctx ctx) { software_read_ctx_ = std::move(ctx); }
+
+    /// The collection-settings stores behind the four *_software_collection_settings tools (the
+    /// SAME instances SoftwareCollectionSettingsRoutes borrows) and the RBAC-unavailable-aware
+    /// permission probe (AuthRoutes::probe_permission_unavailable_aware) the per-group read and the
+    /// write decide authority from. Unset = those tools answer "unavailable"; an unset probe fails
+    /// the per-group read and the write closed.
+    void set_collection_settings_deps(software_collection_settings_api::Stores stores,
+                                      PermFn probe_perm_fn) {
+        collection_settings_stores_ = stores;
+        collection_settings_probe_perm_fn_ = std::move(probe_perm_fn);
+    }
+
+    /// The lifecycle rule store behind list/import/delete_software_lifecycle_rules: the SAME
+    /// instance SoftwareLifecycleRoutes borrows. Wired once at construction; unset = those tools
+    /// answer an internal error with no retry hint.
+    void set_software_lifecycle_store(SoftwareLifecycleStore* store) { software_lifecycle_store_ = store; }
+
+    /// The product registry behind get_software_normalization_status, list_software_curation_queue,
+    /// curate_software_alias, reject_software_curation and replace_software_normalization_pack: the
+    /// SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
+    /// answer an internal error with no retry hint.
+    void set_product_registry_store(ProductRegistryStore* store) { product_registry_store_ = store; }
 
     /// #4143 review fix (external colleague review, BLOCKING, confirmed against
     /// ADR-0017 INV-4/INV-7 by direct source inspection): `list_echo_process_
@@ -903,6 +974,24 @@ public:
     /// is never draining: a harness that does not wire it. server.cpp wires `draining_`.
     void set_draining_fn(std::function<bool()> fn) { draining_fn_ = std::move(fn); }
 
+    /// The typed per-device scoped gate: the SAME body as `ScopedPermFn` (server.cpp wires the one
+    /// `scoped_gate_fn` lambda it hands the REST routes), returning the refusal class instead of a
+    /// bool. `get_device_live` uses it at its #7110 re-decision only, to tell a withdrawn
+    /// permission from a gate that could not read its authority (a store degrade, which is
+    /// retryable and is not a revocation). Unset (a harness that does not wire it) = the re-decision
+    /// fails closed: `get_device_live` answers a retryable `gate_unreadable` and sends nothing.
+    using ScopedGateFn = std::function<ScopedGateOutcome(
+        const httplib::Request&, httplib::Response&, const std::string& securable_type,
+        const std::string& operation, const std::string& agent_id)>;
+    void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
+
+    /// The service-token ceiling over the pairs a live kind dispatches (`live::ServiceCeilingFn`,
+    /// the same `AuthRoutes::service_ceiling_pair` the REST route holds). `get_device_live` decides
+    /// it for a service-scoped session before the `requested` row and again at the #7110
+    /// re-decision. Unset (a harness that does not wire it) refuses every service-scoped session on
+    /// that tool (fail closed); a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
     /// The wait before the single retry of an indeterminate per-step credential check in an
     /// `execute_workflow` run. Unset (the production default) is `kReauthorizeRetryDelay`; set
     /// only by a test that drives the indeterminate path.
@@ -982,7 +1071,7 @@ public:
     /// exactly as the REST `POST /api/v1/users/{name}/unlock` handler does,
     /// without pulling in rest_api_v1.hpp for one nested type (same mirror-not-
     /// reuse discipline as `PublishCrlFn` below, which mirrors `CaRoutes::
-    /// PublishCrlFn`). Wraps `AuthDB::clear_failed_logins`. Returns true when
+    /// PublishCrlFn`). Wraps `AuthDB::clear_account_lockouts` (password lockout AND MFA failure budget). Returns true when
     /// the underlying auth store write succeeded. Empty/unset callback = the
     /// tool answers "lockout subsystem unavailable" (503-equivalent), matching
     /// the REST route's degrade when `lockout_clear_fn` is unwired.
@@ -1386,6 +1475,7 @@ private:
     // BOTH to the same store. Follow-up: unify onto the member. Nullable;
     // every tool checks before use and answers a clean "unavailable" error.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     ApiTokenStore* engine_credential_store_{nullptr};
     OwnerExistsFn owner_exists_fn_;
     // #3685 — see ClassifyFn's doc comment above: unset means
@@ -1459,6 +1549,17 @@ private:
     // #2146 Batch B1 — see set_guardian_push_fn above.
     GuardianPushFn guardian_push_fn_;
     std::shared_ptr<software_sync::Runner> software_sync_runner_;
+    // SAM-21 - see set_software_lookup_reads / set_software_sync_status_fns above.
+    std::optional<software_list::LookupReads> software_lookup_reads_;
+    software_sync::StatusReadFn software_sync_status_fn_;
+    software_sync::UnfilteredFn software_sync_unfiltered_fn_;
+    // SAM-35 - see set_software_read_ctx / set_collection_settings_deps above.
+    std::optional<software_read_api::Ctx> software_read_ctx_;
+    software_collection_settings_api::Stores collection_settings_stores_;
+    PermFn collection_settings_probe_perm_fn_;
+    // SAM-29 - see set_software_lifecycle_store / set_product_registry_store above.
+    SoftwareLifecycleStore* software_lifecycle_store_{nullptr};
+    ProductRegistryStore* product_registry_store_{nullptr};
     // #2146 Batch B3 — see set_viz_deps above.
     FleetTopologyStore* fleet_topology_store_{nullptr};
     yuzu::server::OfflineRosterFn offline_roster_fn_;
@@ -1479,6 +1580,8 @@ private:
     WorkflowRunFn workflow_run_fn_;                          // see set_workflow_run_fn
     WorkflowIdempotencyLookupFn workflow_idempotency_lookup_fn_; // see set_workflow_idempotency_lookup_fn
     std::function<bool()> draining_fn_;                      // see set_draining_fn
+    ScopedGateFn scoped_gate_fn_;                            // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_;              // see set_service_ceiling_fn
     std::function<std::optional<std::string>(std::string_view)> workflow_digest_fn_; // see set_workflow_digest_fn
     std::optional<std::chrono::milliseconds> workflow_reauthorize_retry_delay_; // see set_workflow_reauthorize_retry_delay
     StreamRevalidateFn workflow_revalidate_fn_;              // see set_workflow_revalidate_fn

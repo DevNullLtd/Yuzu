@@ -250,6 +250,10 @@ public:
                                                      std::string_view os = "");
 
 private:
+    /// The one INSERT behind the seed (an empty `action` = the plugin level).
+    [[nodiscard]] bool seed_default_off_row(std::string_view plugin, std::string_view action,
+                                            std::string_view reason, std::string_view os);
+
     pg::PgPool& pool_;
     pg::SecretCodec& secret_codec_;
     bool open_{false};

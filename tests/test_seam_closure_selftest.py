@@ -70,6 +70,14 @@ EXPECTED_FAMILIES = {
             "server/core/src/device_api_local.hpp",
             "server/core/src/device_lens_routes.cpp",
             "server/core/src/device_lens_routes.hpp",
+            "server/core/src/live_model.cpp",
+            "server/core/src/live_model.hpp",
+            "server/core/src/live_result_json.cpp",
+            "server/core/src/live_result_json.hpp",
+            "server/core/src/live_outcome.hpp",
+            "server/core/src/live_admission.hpp",
+            "server/core/src/utf8_clamp.hpp",
+            "server/core/src/live_zero_reach_outcome.hpp",
         ],
     },
     "network": {
@@ -264,6 +272,7 @@ EXPECTED_MCP_REGISTRY_HEADERS = [
 # The store-free types headers the lane enrols DIRECTLY (not merely by being reached: a header
 # nothing includes any more would otherwise leave the lane unguarded).
 EXPECTED_MCP_REGISTRY_TYPES_HEADERS = [
+    "server/core/src/collation_gate_types.hpp",
     "server/core/src/device_inventory_types.hpp",
     "server/core/src/discover_catalog_types.hpp",
     "server/core/src/inventory_types.hpp",

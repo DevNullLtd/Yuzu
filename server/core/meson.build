@@ -625,6 +625,8 @@ yuzu_key_provider_lib = static_library(
   'yuzu_key_provider',
   files('src/key_provider.cpp'),
   dependencies: [spdlog_dep, openssl_dep],
+  # log_token.hpp (F54): header-only, no link edge.
+  include_directories: include_directories('../../common/include'),
 )
 yuzu_key_provider_dep = declare_dependency(
   link_with: yuzu_key_provider_lib,
@@ -670,9 +672,22 @@ yuzu_key_provider_dep = declare_dependency(
 # linker folds silently (see yuzu_server_core_dep below).
 yuzu_server_core_cpp_args = https_cpp_args + ['-DCPPHTTPLIB_LISTEN_BACKLOG=128'] + (cxx.get_id() == 'msvc' ? ['/bigobj'] : []) + switch_werror_args
 yuzu_server_core_incs = include_directories('include', '../../common/include')
+# libxlsxwriter (SAM-36b, `format=xlsx` of the installed-software export), used by ONE translation
+# unit (software_export_xlsx.cpp). pkg-config only: the vcpkg port installs `xlsxwriter.pc` and NO
+# CMake package, so a cmake lookup could never succeed. minizip is a direct dependency of that same
+# translation unit: after workbook_close it reads the finished workbook back through minizip's
+# unzip API (`xlsx_verify_workbook`), because the library does not report a failed write of its
+# temporary files. The .pc also lists `zlib minizip` as public requirements, so the static link
+# would carry minizip through it anyway; it is declared on its own because this code calls it, and
+# the server tests read workbooks back through it too. Both are server-feature ports (vcpkg.json),
+# absent from the agent-only Windows and macOS installs, and this file is only processed when the
+# server is built (Linux, ADR-0035).
+xlsxwriter_dep = dependency('xlsxwriter', method: 'pkg-config', required: true, include_type: 'system')
+minizip_dep = dependency('minizip', method: 'pkg-config', required: true, include_type: 'system')
+
 yuzu_server_core_deps = [yuzu_sdk_dep, yuzu_proto_dep, spdlog_dep, httplib_dep,
                          sqlite3_dep, nlohmann_json_dep, re2_dep, qrcodegen_dep,
-                         libpq_dep, yuzu_key_provider_dep]
+                         libpq_dep, yuzu_key_provider_dep, xlsxwriter_dep, minizip_dep]
 yuzu_server_core_deps += auth_crypto_deps
 yuzu_server_core_deps += https_deps
 yuzu_server_core_deps += saml_deps
@@ -748,6 +763,8 @@ yuzu_server_core_lib = static_library(
     'src/audit_store.cpp',
     'src/credential_change_owner.cpp', # #5342: ADR-0012 §3 query owner — one-transaction
                                        # local credential change (auth + session_store + audit_store)
+    'src/mfa_disable_owner.cpp', # #6079 PR 2c: ADR-0012 §3 query owner, one-transaction
+                                 # MFA factor clear + session end + outcome audit row
     'src/tag_store.cpp',
     'src/scope_engine.cpp',
     'src/scope_preview.cpp', # #2146 Batch B2: shared REST v1 + MCP scope-preview builder
@@ -798,6 +815,7 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/engine_principal_store.cpp',
+    'src/access_review_grant_owner.cpp',
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
@@ -854,6 +872,9 @@ yuzu_server_core_lib = static_library(
     'src/license_model.cpp', # #2146 Batch B5 -- shared REST+MCP builder (Rule 1)
     'src/software_deployment_model.cpp', # #2146 Batch B5 -- shared REST+MCP builder (Rule 1)
     'src/dex_perf_model.cpp',
+    'src/live_model.cpp', # #2146 -- live-read kind table + parsers hoisted out of device_routes.cpp (pure, device seam family)
+    'src/live_result_json.cpp', # per-device live read: the ONE `data` JSON builder shared by REST and MCP (pure, device seam family)
+    'src/live_read_poll.cpp', # per-device live read: the shared response-store poll + the pure row reducer (REST and MCP)
     'src/dex_app_perf_model.cpp',
     'src/network_perf_model.cpp',
     'src/network_api.cpp', # ADR-0031 WS-A4: the first per-family in-process API seam pilot
@@ -864,6 +885,8 @@ yuzu_server_core_lib = static_library(
     'src/inventory_ci_join.cpp',
     'src/hardware_list_model.cpp',
     'src/hardware_section_integrity.cpp', # #7159: section-integrity counter + sampled WARN (the pure model stays metrics-free)
+    'src/hardware_ci_page_model.cpp', # bulk device-CI keyset page (GET /api/v1/hardware-ci + MCP twin)
+    'src/device_removals_page_model.cpp', # device removals keyset page (GET /api/v1/inventory/removals + MCP twin)
     'src/device_containment_render.cpp',
     'src/device_estate_render.cpp',
     'src/software_catalog_rollup.cpp',
@@ -874,6 +897,9 @@ yuzu_server_core_lib = static_library(
     'src/software_hosts_model.cpp',
     'src/software_changes_model.cpp',
     'src/software_plugin_health_model.cpp',
+    'src/software_read_api.cpp', # SAM-35: transport-neutral body shared by the REST routes and the MCP twins
+    'src/software_collection_settings_api.cpp', # SAM-35: transport-neutral body shared by the REST routes and the MCP twins
+    'src/software_lifecycle_api.cpp', # SAM-29: transport-neutral body shared by the REST routes and the MCP twins
     'src/crypto_cbom.cpp',    # /crypto CBOM export: pure CycloneDX 1.7 shaper
     'src/crypto_library_model.cpp', # /crypto slice 1: pure curated table + shared REST/MCP model
     'src/crypto_api.cpp',     # /crypto slice 1: store-backed CryptoApi seam impl
@@ -884,6 +910,8 @@ yuzu_server_core_lib = static_library(
     'src/preflight_eval.cpp',
     'src/preflight_run_store.cpp',
     'src/preflight_runner.cpp',
+    'src/file_search_job_store.cpp',
+    'src/file_search_job_runner.cpp',
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)
@@ -917,6 +945,8 @@ yuzu_server_core_lib = static_library(
     'src/app_perf_cohort_reader.cpp',
     'src/app_perf_ingestion.cpp',
     'src/app_perf_rollup.cpp',
+    'src/dex_app_usage_owner.cpp',
+    'src/dex_usage_json.cpp',
     'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
@@ -925,6 +955,7 @@ yuzu_server_core_lib = static_library(
     'src/product_normalize.cpp',
     'src/product_registry_store.cpp',
     'src/software_collection_settings_store.cpp',
+    'src/collection_settings_push.cpp', # heartbeat-driven settings push: borrows the settings, group and kill-switch stores
     'src/software_lifecycle_store.cpp',
     'src/software_normalization_pack.cpp',
     'src/software_licensing_store.cpp',
@@ -1054,8 +1085,12 @@ yuzu_server_routes_lib = static_library(
     'src/device_ui.cpp',
     'src/inventory_routes.cpp',
     'src/software_curation_routes.cpp',
+    'src/software_curation_api.cpp', # SAM-29: shared body of the curation routes and the MCP twins; routes lib because it calls the curation_keys codecs defined in software_curation_routes.cpp
     'src/software_collection_settings_routes.cpp',
+    'src/software_lifecycle_routes.cpp',
     'src/software_read_routes.cpp',
+    'src/software_export_routes.cpp',
+    'src/software_export_xlsx.cpp', # SAM-36b: the only TU that includes libxlsxwriter
     'src/inventory_ui.cpp',
     'src/device_containment_routes.cpp',
     'src/device_estate_routes.cpp',
@@ -1155,10 +1190,11 @@ yuzu_server_exe = executable(
 # TARGET stays: the CI link-provenance assertions on all four Tier-1 legs
 # (ldd/otool/dumpbin in ci.yml) inspect this binary path. Do not remove or
 # rename without updating those workflow steps.
-executable(
+pg_canary_exe = executable(
   'yuzu_pg_canary',
   files('src/pg/canary_main.cpp'),
   dependencies: [libpq_dep],
+  include_directories: include_directories('../../common/include'), # pg_raii.hpp -> log_token.hpp
   install: false,
 )
 

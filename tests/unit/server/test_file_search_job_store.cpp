@@ -1,0 +1,631 @@
+// FileSearchJobStore tests: the creation backstop, owner scope, the execute-once
+// fenced claim, the one-transaction answer record (whole-text de-duplication and
+// the store-decided row cap) and the "a terminal job holds no capacity" rule.
+// Born-on-Postgres store, schema `file_search_job_store`. PG-gated: skips when
+// YUZU_TEST_POSTGRES_DSN is unset, fails when it is set but broken.
+//
+// The claim fence reads `leader_elector.leader_state`, so the template migrates
+// that schema too and each fixture mints a real epoch on a live elector
+// (test_command_outbox_store.cpp's shape).
+
+#include "file_search_job_store.hpp"
+#include "leader_elector.hpp"
+
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+#include "../test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/metrics.hpp>
+
+#include <libpq-fe.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using yuzu::server::FileSearchJobStore;
+using yuzu::server::LeaderElector;
+using yuzu::server::pg::PgConn;
+using yuzu::server::pg::PgPool;
+using yuzu::server::pg::PgResult;
+
+namespace {
+
+using CreateResult = FileSearchJobStore::CreateJobResult;
+
+yuzu::test::PgTestTemplate file_search_job_tpl{
+    "filesearchjob", [](const std::string& dsn) {
+        PgPool pool{{.conninfo = dsn, .size = 1}};
+        FileSearchJobStore store{pool};
+        if (!store.is_open())
+            throw std::runtime_error("file_search_job template: store failed to migrate");
+        LeaderElector le{LeaderElector::Config{.dsn = dsn, .holder_id = "template"}};
+        if (!le.is_open())
+            throw std::runtime_error("file_search_job template: leader_elector failed to migrate");
+    }};
+
+// Ephemeral DB + pool + store + a LIVE elector holding leadership. Destruction
+// order: elector_/store_ before pool_ before db_.
+class JobPg {
+public:
+    JobPg() {
+        if (yuzu::test::pg_admin_dsn_env() == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+        db_.emplace(file_search_job_tpl);
+        INFO("[JobPg] fixture status (blank == OK): " << db_->error());
+        REQUIRE(db_->available());
+        pool_.emplace(PgPool::Options{.conninfo = db_->dsn(), .size = 4});
+        REQUIRE(pool_->valid());
+        store_ = std::make_unique<FileSearchJobStore>(*pool_);
+        REQUIRE(store_->is_open());
+        elector_ = std::make_unique<LeaderElector>(
+            LeaderElector::Config{.dsn = db_->dsn(), .holder_id = "test-leader"});
+        REQUIRE(elector_->is_open());
+        REQUIRE(elector_->try_acquire());
+        REQUIRE(elector_->epoch().has_value());
+        epoch_ = *elector_->epoch();
+    }
+
+    JobPg(const JobPg&) = delete;
+    JobPg& operator=(const JobPg&) = delete;
+
+    FileSearchJobStore& store() noexcept { return *store_; }
+    PgPool& pool() noexcept { return *pool_; }
+    FileSearchJobStore::Fence fence() const {
+        return {yuzu::server::kServerBackgroundLeaderLock, epoch_};
+    }
+
+    // One statement on a second connection (DDL the API cannot reach).
+    void exec(const std::string& sql) {
+        PgConn conn{PQconnectdb(db_->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+    }
+
+    // One value from a second connection, for state the API does not expose.
+    std::string scalar(const std::string& sql) {
+        PgConn conn{PQconnectdb(db_->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+        return PQntuples(r.get()) > 0 ? std::string(PQgetvalue(r.get(), 0, 0)) : std::string();
+    }
+
+private:
+    std::optional<yuzu::test::PostgresTestDb> db_;
+    std::optional<PgPool> pool_;
+    std::unique_ptr<FileSearchJobStore> store_;
+    std::unique_ptr<LeaderElector> elector_;
+    std::int64_t epoch_{0};
+};
+
+FileSearchJobStore::JobRow make_job(const std::string& id, const std::string& owner = "alice") {
+    FileSearchJobStore::JobRow j;
+    j.job_id = id;
+    j.created_by = owner;
+    j.root = "/srv";
+    j.pattern = "*.log";
+    j.kinds = "file";
+    j.created_at_ms = 1000;
+    j.canary_deadline_ms = 2000;
+    j.deadline_at_ms = 3000;
+    return j;
+}
+
+std::vector<std::string> numbered(const std::string& prefix, int n) {
+    std::vector<std::string> out;
+    for (int i = 0; i < n; ++i)
+        out.push_back(prefix + std::to_string(1000 + i));
+    return out;
+}
+
+void create(JobPg& fx, const std::string& job_id, const std::vector<std::string>& agents) {
+    REQUIRE(fx.store().create_job(make_job(job_id), agents, {}) == CreateResult::created);
+}
+
+std::optional<FileSearchJobStore::DeviceRow> claim(JobPg& fx, const std::string& job_id,
+                                                   const std::string& agent, int slices,
+                                                   const std::string& execution_id) {
+    return fx.store().claim_for_dispatch(job_id, agent, slices, execution_id, 1500, fx.fence());
+}
+
+FileSearchJobStore::DeviceRow device(JobPg& fx, const std::string& job_id,
+                                     const std::string& agent) {
+    const auto all = fx.store().list_devices(job_id, "", 1000);
+    REQUIRE(all.has_value());
+    const auto it = std::ranges::find(*all, agent, &FileSearchJobStore::DeviceRow::agent_id);
+    REQUIRE(it != all->end());
+    return *it;
+}
+
+FileSearchJobStore::DeviceUpdate answer(const std::string& next_state,
+                                        const std::string& cursor = "") {
+    return {next_state, cursor, 0, 0, "complete", ""};
+}
+
+std::string match_count(JobPg& fx, const std::string& job_id, const std::string& agent) {
+    return fx.scalar("SELECT count(*) FROM file_search_job_store.job_match WHERE job_id = '" +
+                     job_id + "' AND agent_id = '" + agent + "'");
+}
+
+} // namespace
+
+TEST_CASE("FileSearchJobStore is not open on an unreachable database",
+          "[pg][store][file_search_job]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+    FileSearchJobStore store{pool};
+    CHECK_FALSE(store.is_open());
+    CHECK(store.create_job(make_job("j"), {"a"}, {}) == CreateResult::error);
+    CHECK_FALSE(store.get_job_checked("j", "alice").has_value()); // a fault, not a miss
+    const auto active = store.list_active();
+    REQUIRE_FALSE(active.has_value()); // a fault, never "no jobs"
+    CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
+    CHECK_FALSE(store.list_devices("j", "", 10).has_value());
+    CHECK_FALSE(store.count_in_flight().has_value());
+}
+
+TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason",
+          "[pg][store][file_search_job]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+    FileSearchJobStore store{pool};
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto reads = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    const auto writes = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total", {{"reason", reason}})
+            .value();
+    };
+
+    (void)store.list_active();
+    (void)store.list_devices("j", "", 10);
+    (void)store.count_in_flight();
+    (void)store.get_job_checked("j", "alice");
+    CHECK(reads("store_not_open") == 4.0);
+
+    (void)store.create_job(make_job("j"), {"a"}, {});
+    (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
+    (void)store.revert_claim("j", "a", "e");
+    (void)store.advance_job("j", 1);
+    (void)store.finish_job("j", "running", "failed", "x", 1);
+    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", ""}, {});
+    CHECK(writes("store_not_open") == 6.0);
+
+    // Neither direction counted the other's reason.
+    CHECK(reads("query_error") == 0.0);
+    CHECK(writes("pool_acquire_timeout") == 0.0);
+}
+
+TEST_CASE("FileSearchJobStore counts a write that could not run and never a guarded miss",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto writes = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    const auto all_writes = [&] {
+        return writes("store_not_open") + writes("pool_acquire_timeout") + writes("query_error");
+    };
+
+    SECTION("a guarded miss is not a degrade") {
+        create(fx, "j1", {"a1"});
+        CHECK_FALSE(fx.store().advance_job("nope", 1));                           // no such job
+        CHECK_FALSE(fx.store().finish_job("nope", "canary", "failed", "x", 1));   // txn, no row
+        CHECK_FALSE(claim(fx, "j1", "a1", 7, "e1").has_value());                  // wrong slice
+        CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1"));                   // not in flight
+        CHECK_FALSE(fx.store().record_answer("j1", "a1", "e1", answer("done"), {}).applied); // stale
+        CHECK(all_writes() == 0.0);
+    }
+
+    SECTION("every connection leased out is a pool timeout, on a transaction and a statement") {
+        // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
+        auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        REQUIRE((lease1 && lease2 && lease3 && lease4));
+        CHECK(fx.store().create_job(make_job("j2"), {"a1"}, {}) == CreateResult::error);
+        CHECK(writes("pool_acquire_timeout") == 1.0);
+        CHECK_FALSE(fx.store().advance_job("j2", 1));
+        CHECK(writes("pool_acquire_timeout") == 2.0);
+        CHECK(writes("query_error") == 0.0);
+    }
+
+    SECTION("a statement that fails is one query error, never counted twice") {
+        create(fx, "j1", {"a1"});
+        fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+        // finish_job's first statement runs, its second fails inside the transaction: the
+        // body counts it and run_txn must not count it again.
+        CHECK_FALSE(fx.store().finish_job("j1", "canary", "failed", "x", 5000));
+        CHECK(writes("query_error") == 1.0);
+        CHECK_FALSE(claim(fx, "j1", "a1", 0, "e1").has_value());
+        CHECK(writes("query_error") == 2.0);
+        CHECK(writes("pool_acquire_timeout") == 0.0);
+        fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
+    }
+}
+
+TEST_CASE("FileSearchJobStore list_active reports a lease timeout and a query error as faults",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto reads = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total", {{"reason", reason}})
+            .value();
+    };
+
+    SECTION("an empty store is a result, not a fault") {
+        const auto idle = fx.store().list_active();
+        REQUIRE(idle.has_value());
+        CHECK(idle->empty());
+        CHECK(reads("query_error") == 0.0);
+    }
+
+    SECTION("every connection leased out is a pool timeout") {
+        // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
+        auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        REQUIRE((lease1 && lease2 && lease3 && lease4));
+        const auto held = fx.store().list_active();
+        REQUIRE_FALSE(held.has_value());
+        CHECK(held.error() == FileSearchJobStore::StoreReadError::pool_acquire_timeout);
+        CHECK(reads("pool_acquire_timeout") == 1.0);
+    }
+
+    SECTION("a statement that fails is a query error") {
+        fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+        const auto broken = fx.store().list_active();
+        REQUIRE_FALSE(broken.has_value());
+        CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
+        CHECK(reads("query_error") == 1.0);
+        fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+        CHECK(fx.store().list_active().has_value());
+    }
+}
+
+TEST_CASE("FileSearchJobStore is not open on a migration failure", "[pg][store][file_search_job]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult s{PQexec(conn.get(), "CREATE SCHEMA file_search_job_store")};
+        REQUIRE(s.ok());
+        PgResult t{PQexec(conn.get(), "CREATE TABLE file_search_job_store.jobs (bogus int)")};
+        REQUIRE(t.ok());
+    }
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    FileSearchJobStore store{pool};
+    CHECK_FALSE(store.is_open());
+}
+
+TEST_CASE("FileSearchJobStore creation: confirmation backstop, total and refusals",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const auto many = numbered("agent-", 101);
+    const auto jobs = [&] {
+        return fx.scalar("SELECT count(*) FROM file_search_job_store.jobs");
+    };
+    const auto devices = [&] {
+        return fx.scalar("SELECT count(*) FROM file_search_job_store.job_device");
+    };
+
+    CHECK(fx.store().create_job(make_job("big"), many, {}) == CreateResult::confirmation_required);
+    CHECK(jobs() == "0");
+    CHECK(devices() == "0");
+
+    // A repeated id, a canary outside the targets, an empty target set, an empty
+    // id and a terminal initial status are errors that write nothing.
+    CHECK(fx.store().create_job(make_job("e1"), {"a", "a"}, {}) == CreateResult::error);
+    CHECK(fx.store().create_job(make_job("e2"), {"a"}, {"b"}) == CreateResult::error);
+    CHECK(fx.store().create_job(make_job("e3"), {}, {}) == CreateResult::error);
+    CHECK(fx.store().create_job(make_job("e4"), {"a", ""}, {}) == CreateResult::error);
+    auto finished = make_job("e5");
+    finished.status = "complete";
+    CHECK(fx.store().create_job(finished, {"a"}, {}) == CreateResult::error);
+    auto repeated = many; // over the threshold and unconfirmed: still `error`
+    repeated.back() = repeated.front();
+    CHECK(fx.store().create_job(make_job("e6"), repeated, {}) == CreateResult::error);
+    CHECK(jobs() == "0");
+    CHECK(devices() == "0");
+
+    auto confirmed = make_job("big");
+    confirmed.confirmed = true;
+    confirmed.total = 7; // never trusted
+    REQUIRE(fx.store().create_job(confirmed, many, {many[0], many[1]}) == CreateResult::created);
+    const auto read = fx.store().get_job_checked("big", "alice");
+    REQUIRE(read.has_value());
+    REQUIRE(read->has_value());
+    CHECK((*read)->total == 101);
+    CHECK((*read)->confirmed);
+    CHECK((*read)->status == "canary");
+    CHECK((*read)->pattern == "*.log");
+    CHECK((*read)->deadline_at_ms == 3000);
+    CHECK(devices() == "101");
+
+    const auto first = fx.store().list_devices("big", "pending", 3);
+    REQUIRE(first.has_value());
+    REQUIRE(first->size() == 3);
+    CHECK((*first)[0].canary);
+    CHECK((*first)[1].canary);
+    CHECK_FALSE((*first)[2].canary);
+
+    auto hundred = many;
+    hundred.pop_back();
+    CHECK(fx.store().create_job(make_job("hundred"), hundred, {}) == CreateResult::created);
+}
+
+TEST_CASE("FileSearchJobStore reads are owner-scoped; terminal jobs refuse status changes",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+
+    const auto other = fx.store().get_job_checked("j1", "bob");
+    REQUIRE(other.has_value());
+    CHECK_FALSE(other->has_value()); // not-yours reads as absent
+    const auto none = fx.store().get_job_checked("j1", "");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+
+    REQUIRE(fx.store().list_active().value().size() == 1);
+    CHECK_FALSE(fx.store().finish_job("j1", "running", "failed", "x", 5000)); // wrong source
+    CHECK_FALSE(fx.store().finish_job("j1", "canary", "running", "x", 5000)); // not terminal
+    CHECK(fx.store().advance_job("j1", 5000));
+    CHECK_FALSE(fx.store().advance_job("j1", 5000)); // already running
+    CHECK(fx.store().finish_job("j1", "running", "complete", "", 6000));
+    CHECK(fx.store().list_active().value().empty());
+
+    CHECK_FALSE(fx.store().advance_job("j1", 7000));
+    CHECK_FALSE(fx.store().finish_job("j1", "complete", "failed", "x", 7000));
+    CHECK_FALSE(fx.store().finish_job("j1", "running", "cancelled", "x", 7000));
+    const auto done = fx.store().get_job_checked("j1", "alice");
+    REQUIRE(done.has_value());
+    REQUIRE(done->has_value());
+    CHECK((*done)->status == "complete");
+    CHECK((*done)->completed_at_ms == 6000);
+}
+
+TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a", "b"});
+
+    CHECK_FALSE(claim(fx, "j1", "a", 1, "x0").has_value()); // wrong expected_slices
+    auto stale = fx.fence();
+    --stale.epoch;
+    CHECK_FALSE(fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, stale).has_value());
+    CHECK_FALSE(fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, {}).has_value());
+
+    // Two claims of one device: exactly one wins, whatever the interleaving.
+    std::optional<FileSearchJobStore::DeviceRow> first, second;
+    std::thread t1([&] { first = claim(fx, "j1", "a", 0, "x1"); });
+    std::thread t2([&] { second = claim(fx, "j1", "a", 0, "x2"); });
+    t1.join();
+    t2.join();
+    REQUIRE(first.has_value() != second.has_value());
+    const auto won = first ? *first : *second;
+    CHECK(won.state == "in_flight");
+    CHECK(won.slices == 1);
+    CHECK(won.dispatched_at_ms == 1500);
+    CHECK_FALSE(claim(fx, "j1", "a", 1, "x3").has_value()); // not pending
+    CHECK(fx.store().count_in_flight() == 1);
+
+    CHECK_FALSE(fx.store().revert_claim("j1", "a", "other"));
+    CHECK(fx.store().revert_claim("j1", "a", won.execution_id));
+    CHECK_FALSE(fx.store().revert_claim("j1", "a", won.execution_id));
+    CHECK(device(fx, "j1", "a").slices == 1); // never decremented
+    CHECK(claim(fx, "j1", "a", 1, "x4").has_value());
+
+    // The job-status guard on its own: force a pending device onto a terminal job.
+    REQUIRE(fx.store().finish_job("j1", "canary", "cancelled", "stop", 4000));
+    fx.scalar("UPDATE file_search_job_store.job_device SET state = 'pending' "
+              "WHERE job_id = 'j1' AND agent_id = 'b'");
+    CHECK_FALSE(claim(fx, "j1", "b", 0, "x5").has_value());
+}
+
+TEST_CASE("FileSearchJobStore record_answer: stale and replayed answers change nothing",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+
+    const auto stale = fx.store().record_answer("j1", "a", "x0", answer("done"), {"match|1"});
+    CHECK_FALSE(stale.applied);
+    CHECK(match_count(fx, "j1", "a") == "0");
+    CHECK(device(fx, "j1", "a").state == "in_flight");
+    // Only the four answer states are accepted.
+    CHECK_FALSE(fx.store().record_answer("j1", "a", "x1", answer("capped"), {}).applied);
+
+    FileSearchJobStore::DeviceUpdate update{"pending", "tok", 1, 1, "partial", "why"};
+    const auto first = fx.store().record_answer("j1", "a", "x1", update, {"match|1", "match|1"});
+    REQUIRE(first.applied);
+    CHECK(first.state == "pending");
+    CHECK(first.matches == 1);
+    CHECK(first.dropped == 0);
+    const auto replay = fx.store().record_answer("j1", "a", "x1", answer("done"), {"match|2"});
+    CHECK_FALSE(replay.applied);
+    CHECK(match_count(fx, "j1", "a") == "1");
+    const auto d = device(fx, "j1", "a");
+    CHECK(d.state == "pending");
+    CHECK(d.cursor == "tok");
+    CHECK(d.stalls == 1);
+    CHECK(d.restarts == 1);
+    CHECK(d.coverage == "partial");
+    CHECK(d.reason == "why");
+    CHECK(d.matches == 1);
+}
+
+TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+
+    // Poorly compressible, so a btree entry over the text could not hold it.
+    std::mt19937 rng{42};
+    std::string big = "match|";
+    while (big.size() < 190u * 1024)
+        big.push_back(static_cast<char>('0' + rng() % 64));
+    std::string other = big;
+    other.back() = other.back() == 'a' ? 'b' : 'a';
+
+    const auto r =
+        fx.store().record_answer("j1", "a", "x1", answer("pending", "tok"), {big, other, big});
+    REQUIRE(r.applied);
+    CHECK(r.matches == 2);
+    CHECK(r.dropped == 0);
+    CHECK(fx.scalar("SELECT count(DISTINCT \"row\") FROM file_search_job_store.job_match") == "2");
+    CHECK(fx.scalar("SELECT octet_length(\"row\") FROM file_search_job_store.job_match "
+                    "WHERE seq = 0") == std::to_string(big.size()));
+
+    REQUIRE(claim(fx, "j1", "a", 1, "x2").has_value());
+    const auto again = fx.store().record_answer("j1", "a", "x2", answer("done"), {big});
+    REQUIRE(again.applied);
+    CHECK(again.matches == 2);
+    CHECK(again.state == "done");
+}
+
+TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"replay", "over", "full-cursor", "full-final"});
+    for (const char* agent : {"replay", "over", "full-cursor", "full-final"})
+        REQUIRE(claim(fx, "j1", agent, 0, std::string("x1-") + agent).has_value());
+
+    // A replay after a cursor restart: 30 held + 5 new is 35, not capped.
+    auto rows = numbered("match|", 30);
+    REQUIRE(fx.store()
+                .record_answer("j1", "replay", "x1-replay", answer("pending", "tok"), rows)
+                .applied);
+    REQUIRE(claim(fx, "j1", "replay", 1, "x2-replay").has_value());
+    for (const auto& extra : numbered("match|new-", 5))
+        rows.push_back(extra);
+    const auto replayed =
+        fx.store().record_answer("j1", "replay", "x2-replay", answer("pending", "tok"), rows);
+    REQUIRE(replayed.applied);
+    CHECK(replayed.matches == 35);
+    CHECK(replayed.dropped == 0);
+    CHECK(replayed.state == "pending");
+    CHECK_FALSE(device(fx, "j1", "replay").row_capped);
+
+    // A final answer with a 51st distinct row: capped, not done, in answer order.
+    const auto over =
+        fx.store().record_answer("j1", "over", "x1-over", answer("done"), numbered("match|", 51));
+    REQUIRE(over.applied);
+    CHECK(over.matches == 50);
+    CHECK(over.dropped == 1);
+    CHECK(over.state == "capped");
+    CHECK(device(fx, "j1", "over").row_capped);
+    CHECK(match_count(fx, "j1", "over") == "50");
+    CHECK(fx.scalar("SELECT \"row\" FROM file_search_job_store.job_match "
+                    "WHERE agent_id = 'over' AND seq = 49") == "match|1049");
+
+    const auto with_cursor = fx.store().record_answer(
+        "j1", "full-cursor", "x1-full-cursor", answer("pending", "tok"), numbered("match|", 50));
+    REQUIRE(with_cursor.applied);
+    CHECK(with_cursor.dropped == 0);
+    CHECK(with_cursor.state == "capped");
+    CHECK(device(fx, "j1", "full-cursor").row_capped);
+
+    const auto exact = fx.store().record_answer("j1", "full-final", "x1-full-final", answer("done"),
+                                                numbered("match|", 50));
+    REQUIRE(exact.applied);
+    CHECK(exact.state == "done");
+    CHECK_FALSE(device(fx, "j1", "full-final").row_capped);
+}
+
+TEST_CASE("FileSearchJobStore: a failure between two writes undoes them all",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a", "b"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+
+    // Fails every write that CHANGES a device's state. In record_answer that comes
+    // after the cursor update and the match insert; in finish_job, after the job
+    // update. State is read back on a second connection.
+    fx.scalar("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.scalar("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+              "FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) "
+              "EXECUTE FUNCTION file_search_job_store.fault()");
+    const auto job_row = [&] {
+        return fx.scalar("SELECT concat_ws('|', status, reason, completed_at_ms) "
+                         "FROM file_search_job_store.jobs WHERE job_id = 'j1'");
+    };
+    const auto device_rows = [&] {
+        return fx.scalar("SELECT string_agg(concat_ws('|', agent_id, state, cursor, coverage, "
+                         "matches), ';' ORDER BY agent_id) "
+                         "FROM file_search_job_store.job_device WHERE job_id = 'j1'");
+    };
+    const auto record = [&] {
+        return fx.store().record_answer("j1", "a", "x1", answer("done", "tok"), {"match|1"});
+    };
+
+    CHECK_FALSE(record().applied);
+    CHECK(match_count(fx, "j1", "a") == "0");
+    CHECK(device_rows() == "a|in_flight|||0;b|pending|||0");
+
+    CHECK_FALSE(fx.store().finish_job("j1", "canary", "failed", "x", 5000));
+    CHECK(job_row() == "canary||0");
+    CHECK(device_rows() == "a|in_flight|||0;b|pending|||0");
+
+    // Without the fault the same calls succeed.
+    fx.scalar("DROP TRIGGER fault ON file_search_job_store.job_device");
+    CHECK(record().applied);
+    CHECK(match_count(fx, "j1", "a") == "1");
+    CHECK(device_rows() == "a|done|tok|complete|1;b|pending|||0");
+    CHECK(fx.store().finish_job("j1", "canary", "failed", "x", 5000));
+    CHECK(job_row() == "failed|x|5000");
+    CHECK(device_rows() == "a|done|tok|complete|1;b|unknown|||0");
+}
+
+TEST_CASE("FileSearchJobStore: a finished job holds no admission capacity",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", numbered("a", 5));
+    for (const auto& agent : numbered("a", 3))
+        REQUIRE(claim(fx, "j1", agent, 0, "x-" + agent).has_value());
+    CHECK(fx.store().count_in_flight() == 3);
+
+    REQUIRE(fx.store().finish_job("j1", "canary", "failed", "canary_no_answer", 9000));
+    CHECK(fx.store().count_in_flight() == 0);
+    const auto unknown = fx.store().list_devices("j1", "unknown", 100);
+    REQUIRE(unknown.has_value());
+    CHECK(unknown->size() == 5);
+    for (const auto& d : *unknown)
+        CHECK(d.reason == "job_failed");
+
+    const auto late =
+        fx.store().record_answer("j1", "a1000", "x-a1000", answer("done"), {"match|late"});
+    CHECK_FALSE(late.applied);
+    CHECK(match_count(fx, "j1", "a1000") == "0");
+    CHECK(device(fx, "j1", "a1000").state == "unknown");
+
+    const auto next = numbered("b", 100);
+    create(fx, "j2", next);
+    for (const auto& agent : next)
+        REQUIRE(claim(fx, "j2", agent, 0, "y-" + agent).has_value());
+    CHECK(fx.store().count_in_flight() == 100);
+}

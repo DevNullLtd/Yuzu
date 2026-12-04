@@ -678,7 +678,7 @@ TEST_CASE("Echo rename: definition-id references follow in schedules and executi
         REQUIRE(responses.is_open());
     }
     CHECK(version_of(dsn, "schedule_engine") == "2");
-    CHECK(version_of(dsn, "execution_tracker") == "10"); // v8 is the rename step; v9 (#3678) and v10 follow it
+    CHECK(version_of(dsn, "execution_tracker") == "11"); // v8 is the rename step; v9 (#3678), v10 and v11 follow it
     CHECK(version_of(dsn, "approval_manager") == "4");
     CHECK(version_of(dsn, "device_token_store") == "2");
     CHECK(version_of(dsn, "policy_store") == "5");
@@ -810,7 +810,7 @@ TEST_CASE("Echo rename: plugin_config_store v4 moves configs and every kill-swit
                        "FROM plugin_config_store.secrets") == "tar.token|tar|0102");
 
         // The migrated units are judged by the consumer that classifies them, not only read back
-        // as text: they load unquarantined, name nothing this release does not know except the
+        // as text: they load without a quarantine, name nothing this release does not know except the
         // control unit, and switch the echo plugin and its query action off.
         yuzu::server::EnablementStore enablement{pool, make_overlay(), selector_kinds()};
         REQUIRE(enablement.is_open());
@@ -948,7 +948,7 @@ TEST_CASE("Echo rename: the history scans of response_store v3 and execution_tra
     REQUIRE(responses.is_open());
     REQUIRE(tracker.is_open());
     CHECK(version_of(dsn, "response_store") == "4");
-    CHECK(version_of(dsn, "execution_tracker") == "10"); // v8 is the rename step; v9 (#3678) and v10 follow it
+    CHECK(version_of(dsn, "execution_tracker") == "11"); // v8 is the rename step; v9 (#3678), v10 and v11 follow it
     CHECK(one(dsn, "SELECT instruction_id || '/' || plugin FROM response_store.responses") ==
           "crossplatform.echo.query/echo");
     CHECK(one(dsn, "SELECT definition_id FROM execution_tracker.executions WHERE id = 'e1'") ==

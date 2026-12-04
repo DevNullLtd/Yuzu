@@ -12,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "software_list_model.hpp"
 #include "software_read_routes.hpp"
 #include "test_route_sink.hpp"
 
@@ -55,6 +56,26 @@ SoftwareHostRow host_row(const std::string& id, std::int64_t last_seen = 1'699'0
     r.last_seen = last_seen;
     r.facets.push_back({"software.installed", "full", "tok", true, 1'699'000'100, 12, 345});
     return r;
+}
+
+// A device with a component_inventory facet row as given.
+SoftwareHostRow host_with_components(const std::string& id, const std::string& status,
+                                     const std::string& token, bool enabled = true) {
+    auto r = host_row(id);
+    r.facets.push_back({"component_inventory", status, token, enabled, 1'699'000'100, 1, 1});
+    return r;
+}
+
+// The store's component_incomplete rule, from the C++ twin of kRowStatusCaseSql.
+bool component_incomplete(const SoftwareHostRow& h, const std::string& kind) {
+    for (const auto& f : h.facets) {
+        if (f.facet != "component_inventory")
+            continue;
+        if (software_list::derive_component_status(f.status, f.enabled, f.token) != "current")
+            return true;
+        return !kind.empty() && ("," + f.token).contains("," + kind + "=");
+    }
+    return true;
 }
 
 SoftwareChangeRow change_row(std::int64_t id, const std::string& agent, std::int64_t observed_at) {
@@ -166,6 +187,8 @@ struct Harness {
                     if (h.agent_id <= q.after)
                         continue;
                     if (q.last_synced_before > 0 && h.last_seen >= q.last_synced_before)
+                        continue;
+                    if (q.component_incomplete && !component_incomplete(h, q.component_kind))
                         continue;
                     if (out.size() >= static_cast<std::size_t>(q.limit))
                         break;
@@ -386,6 +409,63 @@ TEST_CASE("hosts: a confined caller sees only its own devices, and a cursor neve
     CHECK(h.audits("inventory.software.hosts", "success") == 2);
 }
 
+TEST_CASE("hosts: the component coverage filter composes with scope and binds the cursor",
+          "[software][routes][software_read_routes]") {
+    Harness h;
+    h.hosts = {host_with_components("a", "full", ""),
+               host_with_components("b", "constrained", ""),
+               host_with_components("c", "full", "cut=rows"),
+               host_with_components("d", "not_collected", "awaiting_settings"),
+               host_with_components("e", "full", "native=off"),
+               host_row("f")};
+    const std::string base = "/api/v1/inventory/software/hosts?component_coverage=incomplete";
+
+    // Unfiltered: every device, and the response keeps its shape.
+    CHECK(ids_of(body_of(*h.sink.Get("/api/v1/inventory/software/hosts")).at("data").at("hosts")) ==
+          std::vector<std::string>{"a", "b", "c", "d", "e", "f"});
+
+    h.scope = scope_of({"a", "c", "d", "e"}); // a confined caller
+    auto res = h.sink.Get(base + "&limit=1");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto data = body_of(*res).at("data");
+    CHECK(ids_of(data.at("hosts")) == std::vector<std::string>{"c"});
+    REQUIRE(data.at("next_cursor").is_string());
+    const auto cursor = data.at("next_cursor").get<std::string>();
+    res = h.sink.Get(base + "&limit=5&cursor=" + cursor);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    data = body_of(*res).at("data");
+    CHECK(ids_of(data.at("hosts")) == std::vector<std::string>{"d"}); // b and f are out of scope
+    CHECK(data.at("next_cursor").is_null());
+
+    // With a kind, e (native off) joins; the cursor of the other filter is refused.
+    CHECK(ids_of(body_of(*h.sink.Get(base + "&component_kind=native")).at("data").at("hosts")) ==
+          std::vector<std::string>{"c", "d", "e"});
+    CHECK(h.sink.Get(base + "&component_kind=native&cursor=" + cursor)->status == 400);
+    CHECK(h.sink.Get("/api/v1/inventory/software/hosts?cursor=" + cursor)->status == 400);
+    CHECK(h.sink.Get("/api/v1/inventory/software/hosts?component_coverage=complete")->status == 400);
+    CHECK(h.sink.Get("/api/v1/inventory/software/hosts?component_kind=java")->status == 400);
+
+    // The audit row names the filter.
+    bool named = false;
+    for (const auto& a : h.audit_log)
+        named = named || a.target_id.contains(";component_coverage=incomplete");
+    CHECK(named);
+}
+
+TEST_CASE("hosts: a degraded filtered read is a 503 with a failure audit row, never an empty 200",
+          "[software][routes][software_read_routes]") {
+    Harness h;
+    h.hosts = {host_with_components("a", "constrained", "")};
+    h.reads_degrade = true;
+    const auto res = h.sink.Get("/api/v1/inventory/software/hosts?component_coverage=incomplete");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(body_of(*res).at("error").at("retry_after_ms") == 5000);
+    CHECK(h.audits("inventory.software.hosts", "failure") == 1);
+}
+
 TEST_CASE("hosts: q is matched among the caller's own devices, so fleet-wide matches do not refuse it",
           "[software][routes][software_read_routes]") {
     Harness h;
@@ -512,6 +592,7 @@ TEST_CASE("host detail: an in-scope host returns its facets and one pinned insta
     h.hosts = {host_row("a1"), host_row("a2")};
     h.roster = {{"a1", "alpha"}};
     h.installs = {install_row("a1", 1), install_row("a1", 2), install_row("a2", 3)};
+    h.installs[0].entry.package_id = "{PID-1}"; // one row with a product code, one without
     h.scope = scope_of({"a1"});
 
     auto res = h.sink.Get("/api/v1/inventory/software/hosts/a1?limit=1&name=ignored");
@@ -523,6 +604,7 @@ TEST_CASE("host detail: an in-scope host returns its facets and one pinned insta
     CHECK(data.at("host").at("facets")[0].at("row_status") == "current");
     CHECK(ids_of(data.at("software")) == std::vector<std::string>{"a1"});
     CHECK(data.at("count") == 1);
+    CHECK(data.at("software")[0].at("package_id") == "{PID-1}");
     CHECK(h.last_install_agent == "a1"); // pinned to the device
     REQUIRE(data.at("next_cursor").is_string());
 
@@ -532,6 +614,7 @@ TEST_CASE("host detail: an in-scope host returns its facets and one pinned insta
     REQUIRE(res->status == 200);
     data = body_of(*res).at("data");
     CHECK(data.at("software")[0].at("version") == "1.2");
+    CHECK(data.at("software")[0].at("package_id") == "");
     CHECK(data.at("next_cursor").is_null());
 
     // An in-scope device with no report is the unknown-host 404.

@@ -398,6 +398,10 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      trees included), so they list PostgreSQL client libraries and other components the agent
      archive does not ship or load (verified against the v0.15.0 SBOMs). That is pre-existing; the
      release notes, `docs/user-manual/release-verification.md` and `upgrading.md` disclose it.
+     **Update (2026-11-18, supply-chain S8):** superseded. The release no longer scans `path: .`:
+     `scripts/ci/artifact-sbom.py` makes one SBOM per release file from that file's own contents
+     plus the vcpkg ports its binaries are built from, so the agent SBOMs list the agent's
+     libraries only (`docs/user-manual/release-verification.md` section 5, `upgrading.md`).
    - **The macOS "Notarize binaries" step** now reads the notarization status and fails unless it is
      `Accepted`. Like the rest of macOS signing it is dormant until a signing secret is set.
    - **The macOS codesign and notarization steps** pointed at `build-macos/yuzu-server` and
@@ -480,22 +484,35 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      libpgtypes, libpq, libxmlsec1, libxmlsec1-openssl, trantor), so the "verify afterwards" instruction above is a permanent
      gate, pinned (with mutants) in `tests/test_release_agent_only.py`. This supersedes step 2's
      note that the DLL sweep was left unchanged.
-   - **Not yet verified** (the first-RC checks are tracked in #7597). The release-time DLL refusal has never run on a real release (it
-     ran in the Windows rehearsal below, which is not a release), nothing was run on macOS
-     (no box), and the added publish wait below is untimed. If the refusal fails on
+   - **First release run: v0.16.0-rc1** (2026-11-28, run 46161076715; the first-RC checks are
+     recorded in #7597). The Windows "Verify the agent runs from the packaged archive" step
+     passed on a clean archive (`yuzu-agent.exe --help` ran with 75 plugin DLLs; the refusal did
+     not fire). The refusal BRANCH has never fired on a release, by design: a server DLL is never
+     planted in a public release. It ran in the Windows rehearsal below, and Docs Lint runs it on
+     every change, under pwsh against planted DLLs, with mutants (`tests/test_release_agent_only.py`).
+     The optional #7597 check that cancels `build-macos` mid-run, to confirm every publish job is
+     skipped and "Re-run failed jobs" then completes, was not run: those skip and recovery paths are
+     pinned by tests, not yet proven on a release. The macOS release job built and
+     packaged the agent; nothing was rehearsed on macOS (no box). The publish wait is measured:
+     all six publish jobs were created at 16:18:09, after the last build finished, and `:latest`
+     did not move. If the refusal fails on
      a release tag, no image is pushed (the other build jobs' attestations and workflow artifacts are
      still recorded; build-windows records neither, because the refusal precedes both): `docker-publish`, `docker-publish-chisel` and
      `docker-publish-postgres` all need `build-windows` and `build-macos` (UP-12, pinned in
      `tests/test_release_agent_only.py`), so a failed agent packaging step pushes no versioned
-     image. The first release tag after this change (an RC by plan) has to confirm the added wait
-     (the images now start after the slowest agent build, ~40 min).
+     image. On v0.16.0-rc1 the images started 38 min after the run began, behind the slowest
+     build chain, which was `build-linux` then `build-gateway` (`build-windows` finished 13 min
+     before `build-gateway` did);
+     the whole run took 68 min, and the six publish jobs queued for up to 20 min on the Big Tam
+     pool, because that day's scheduled Nightly (run 46158801699) held two of its four runners with its ASan and
+     TSan jobs until 16:27 and 16:48. The figures come from one run, with a warm macOS ccache.
    - **Release publish coupling (owner decision, 2026-11-12; wording confirmed by the owner the
      same day; recovery sentence corrected and re-confirmed by the owner the same day).** The three image-publish jobs (`docker-publish`, `docker-publish-chisel`,
      `docker-publish-postgres`) need all four build jobs (`build-linux`, `build-gateway`,
      `build-windows`, `build-macos`) as success gates; none takes a build's output as an input.
      Why: no `:X.Y.Z` image may exist for a release whose server or agent packaging failed (UP-12).
-     Costs: the images start only after the slowest build (the Windows agent, ~40 min, untimed
-     until an RC), and a failed or cancelled build job blocks every image and the GitHub Release. Recovery: a server-DLL refusal is deterministic (the release job installs from a clean checkout, so re-running the same tag refuses again): fix the cause and re-tag. 'Re-run failed jobs' on the newest run for the tag is only for a transient failure such as a runner or network fault. There is no sanctioned images-only publish
+     Costs: the images start only after the slowest build (38 min into the v0.16.0-rc1 run, behind
+     `build-linux` and `build-gateway`), and a failed or cancelled build job blocks every image and the GitHub Release. Recovery: a server-DLL refusal is deterministic (the release job installs from a clean checkout, so re-running the same tag refuses again): fix the cause and re-tag. 'Re-run failed jobs' on the newest run for the tag is only for a transient failure such as a runner or network fault. There is no sanctioned images-only publish
      path today (tracked in #7596).
    - **Interim gap until step 5: no native server stack on macOS.** `scripts/start-UAT.sh`
      and the native-stack phases of `/test` need a server binary, which macOS no longer
@@ -505,7 +522,7 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      `tests/test_release_agent_only.py` and `scripts/ci/test_runner_health_check.py` move to the
      new switch and the install opt-out.
    - Proof: static pins plus a Windows rehearsal on a build box (not a CI run, not a release;
-     the first release tag after this change, an RC by plan, is the first real run of the changed
+     the first release tag after this change was v0.16.0-rc1, the first real run of the changed
      release jobs).
      Rehearsal (2026-11-12, Windows 11 build box, MSVC 19.44, Meson 1.11.1, pwsh 7.6, scratch
      clones and a scratch vcpkg copy and binary cache; workflow step bodies extracted from the
@@ -521,7 +538,7 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
        Without `-Recurse` the refusal never fires (the reason the pin keeps it).
      - vcpkg reconcile in place, both directions, with `scripts/setup.sh`: full to agent-only
        removes the nine DLLs; agent-only to full restores them; killing vcpkg during a
-       binary-cache restore or during `Installing libpq` converges on the next run; the agent
+       binary-cache restore or during `Installing libpq` converges on the next run (one run each); the agent
        builds and `--suite agent` passes in both directions; a pre-step-3 checkout with no
        re-install fails its configure naming libpq, and its `setup.sh` fixes it. One gap: a
        kill while vcpkg is REMOVING libpq (full to agent-only) leaves libpq `purge ok

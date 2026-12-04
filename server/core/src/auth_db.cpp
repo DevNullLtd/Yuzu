@@ -21,6 +21,7 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
 #include "acquire_retry.hpp"
+#include "auth_lock_bounds.hpp" // kAuthRecheckLockTimeout: the write budget the owners stay below
 #include "auth_db_sql_helpers.hpp" // one copy of the soft-delete / role-write statements (#4966)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -190,9 +191,10 @@ constexpr const char* kStoreName = "auth";
 // statement / mutation paths get a little more room. Neither is unbounded —
 // unbounded `acquire()` is construction-only (used once, in the ctor).
 constexpr std::chrono::milliseconds kReadTimeout{1500};
-constexpr std::chrono::milliseconds kWriteTimeout{2000};
-// Also the lock_timeout of recheck_role_locked; CredentialChangeOwner::kWriteTimeout MUST stay
-// strictly below it (R22e).
+constexpr std::chrono::milliseconds kWriteTimeout{kAuthRecheckLockTimeout};
+// Also the lock_timeout of recheck_role_locked; CredentialChangeOwner::kWriteTimeout and
+// MfaDisableOwner::kWriteTimeout MUST both stay strictly below it (R22e). The value lives in
+// auth_lock_bounds.hpp, where a static_assert beside each owner enforces the ordering.
 
 // Bounded acquire-retry (issue #2396). The shared PG pool arms a short
 // connect-backoff breaker after a connectivity hiccup (pg_pool.cpp): for a
@@ -505,6 +507,12 @@ const std::vector<pg::PgMigration>& migrations() {
         // every new users query on a running peer queues behind them, so a short cap keeps that
         // stall short. A failed attempt rolls back and the next boot retries it.
         {3, migration_v3_sql()},
+        // v4 (WP03 F8/F15): durable per-account MFA failure budget, separate from the password
+        // lockout columns so a password success cannot reset it. Additive; defaults are inert.
+        {4,
+         "SET LOCAL lock_timeout = '3s'; "
+         "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
+         "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
     };
     return kMigrations;
 }
@@ -963,7 +971,7 @@ std::expected<void, AuthDBError> AuthDB::upsert_user(const std::string& username
                                                      const std::string& password_hash,
                                                      const std::string& salt_hex, auth::Role role) {
     if (!is_valid_username(username)) {
-        spdlog::warn("upsert_user rejected invalid username: '{}'", username);
+        spdlog::warn("upsert_user rejected invalid username: '{}'", ::yuzu::log_key_token(username));
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     std::string role_str = (role == auth::Role::admin) ? "admin" : "user";
@@ -1279,7 +1287,7 @@ std::expected<bool, AuthDBError> AuthDB::user_exists(const std::string& username
 std::expected<void, AuthDBError> AuthDB::update_role(const std::string& username,
                                                      auth::Role new_role) {
     if (!is_valid_username(username)) {
-        spdlog::warn("update_role rejected invalid username: '{}'", username);
+        spdlog::warn("update_role rejected invalid username: '{}'", ::yuzu::log_key_token(username));
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     std::string role_str = (new_role == auth::Role::admin) ? "admin" : "user";
@@ -1531,7 +1539,7 @@ std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& user
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "UPDATE auth.users SET is_active = TRUE, updated_at = now(), failed_login_count = 0, "
-        "last_failed_login_at = NULL, locked_until = NULL WHERE username = $1 RETURNING id",
+        "last_failed_login_at = NULL, locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = $1 RETURNING id",
         std::vector<std::string>{username});
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected(AuthDBError::WriteFailed);
@@ -1670,6 +1678,113 @@ std::expected<void, AuthDBError> AuthDB::clear_failed_logins(const std::string& 
     return {};
 }
 
+// ── Per-account MFA failure budget (WP03 F8/F15) ─────────────────────────────
+
+std::expected<AuthDB::LockoutStatus, AuthDBError>
+AuthDB::mfa_lockout_status(const std::string& username) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT mfa_failed_count, COALESCE((mfa_locked_until AT TIME ZONE 'UTC')::text, ''), "
+        "(mfa_locked_until IS NOT NULL AND mfa_locked_until > now()) "
+        "FROM auth.users WHERE username = $1 AND is_active = TRUE",
+        std::vector<std::string>{username});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::QueryFailed);
+    LockoutStatus out;
+    if (PQntuples(res.get()) > 0) {
+        out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
+        out.locked_until = col_str(res.get(), 0, 1);
+        out.locked = to_bool(col(res.get(), 0, 2));
+    }
+    return out;
+}
+
+std::expected<AuthDB::MfaReservation, AuthDBError>
+AuthDB::reserve_mfa_attempt(const std::string& username, int threshold, int window_secs) {
+    MfaReservation out;
+    if (threshold <= 0 || window_secs <= 0)
+        return std::unexpected(AuthDBError::WriteFailed); // misconfigured: refuse, never fail open
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    // ONE statement is the authority (kReserveMfaAttemptSql): the row lock serialises concurrent
+    // reservations (across replicas too) and `reserved` comes from the PRE-update state
+    // read under that lock, never from comparing timestamps.
+    pg::PgResult res = pg::exec_params(
+        lease.get(), auth_sql::kReserveMfaAttemptSql,
+        std::vector<std::string>{std::to_string(threshold), std::to_string(window_secs), username});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::WriteFailed);
+    if (PQntuples(res.get()) == 0)
+        return out; // no such active user: no budget to spend (reserved stays true, count 0)
+    out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
+    out.reserved = to_bool(col(res.get(), 0, 1));
+    out.locked = to_bool(col(res.get(), 0, 2));
+    out.just_locked = out.reserved && out.locked && out.failed_count == threshold;
+    return out;
+}
+
+std::expected<void, AuthDBError> AuthDB::refund_mfa_attempt(const std::string& username,
+                                                             int threshold) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    // Give back exactly ONE reservation (never a reset: concurrent failures stay counted) and
+    // lift the lock only if the count falls back under the threshold.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE auth.users SET mfa_failed_count = GREATEST(mfa_failed_count - 1, 0), "
+        "mfa_locked_until = CASE WHEN GREATEST(mfa_failed_count - 1, 0) < $1::int "
+        "    THEN NULL ELSE mfa_locked_until END "
+        "WHERE username = $2 AND is_active = TRUE",
+        std::vector<std::string>{std::to_string(threshold), username});
+    if (res.status() != PGRES_COMMAND_OK)
+        return std::unexpected(AuthDBError::WriteFailed);
+    return {};
+}
+
+std::expected<void, AuthDBError> AuthDB::clear_account_lockouts(const std::string& username) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
+        "locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, "
+        "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
+        std::vector<std::string>{username});
+    if (res.status() != PGRES_COMMAND_OK)
+        return std::unexpected(AuthDBError::WriteFailed);
+    return {};
+}
+
+std::expected<void, AuthDBError> AuthDB::clear_mfa_failures(const std::string& username) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE auth.users SET mfa_failed_count = 0, mfa_locked_until = NULL, "
+        "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
+        std::vector<std::string>{username});
+    if (res.status() != PGRES_COMMAND_OK)
+        return std::unexpected(AuthDBError::WriteFailed);
+    return {};
+}
+
 // ── Break-glass arming (hardened mode) ───────────────────────────────────────
 
 std::expected<AuthDB::BreakGlassStatus, AuthDBError>
@@ -1677,23 +1792,40 @@ AuthDB::break_glass_status(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
-    if (!lease)
+    // Bounded in time on every axis (the caller is the sso-only login gate, run for every request
+    // naming the break-glass user): the pool acquire, the table-lock wait and the statement are
+    // each capped, so a stuck read surfaces as a failed statement (QueryFailed -> the gate fails
+    // CLOSED), never a parked refresher.
+    std::optional<BreakGlassStatus> out;
+    const bool ok = impl_->pool.with_txn_for(kReadTimeout, [&](PGconn* conn) -> bool {
+        for (const char* guc : {"lock_timeout", "statement_timeout"}) {
+            pg::PgResult set = pg::exec_params(conn, "SELECT set_config($1, '1000', true)",
+                                               std::vector<std::string>{guc});
+            if (set.status() != PGRES_TUPLES_OK)
+                return false;
+        }
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "SELECT COALESCE((break_glass_armed_until AT TIME ZONE 'UTC')::text, ''), "
+            "(break_glass_armed_until IS NOT NULL AND break_glass_armed_until > now()), "
+            "COALESCE(GREATEST(0, (EXTRACT(EPOCH FROM (break_glass_armed_until - now())) * 1000)"
+            "::bigint), 0) "
+            "FROM auth.users WHERE username = $1 AND is_active = TRUE",
+            std::vector<std::string>{username});
+        if (res.status() != PGRES_TUPLES_OK)
+            return false;
+        BreakGlassStatus st;
+        if (PQntuples(res.get()) > 0) {
+            st.armed_until = col_str(res.get(), 0, 0);
+            st.armed = to_bool(col(res.get(), 0, 1));
+            st.remaining_ms = st.armed ? to_i64(col(res.get(), 0, 2)) : 0;
+        }
+        out = st;
+        return true;
+    });
+    if (!ok || !out)
         return std::unexpected(AuthDBError::QueryFailed);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "SELECT COALESCE((break_glass_armed_until AT TIME ZONE 'UTC')::text, ''), "
-        "(break_glass_armed_until IS NOT NULL AND break_glass_armed_until > now()) "
-        "FROM auth.users WHERE username = $1 AND is_active = TRUE",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected(AuthDBError::QueryFailed);
-    BreakGlassStatus out;
-    if (PQntuples(res.get()) > 0) {
-        out.armed_until = col_str(res.get(), 0, 0);
-        out.armed = to_bool(col(res.get(), 0, 1));
-    }
-    return out;
+    return *out;
 }
 
 std::expected<AuthDB::BreakGlassStatus, AuthDBError>
@@ -1709,7 +1841,10 @@ AuthDB::arm_break_glass(const std::string& username, int window_secs) {
         return std::unexpected(AuthDBError::WriteFailed);
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "UPDATE auth.users SET break_glass_armed_until = now() + make_interval(secs => $1::int) "
+        "UPDATE auth.users SET break_glass_armed_until = now() + make_interval(secs => $1::int), "
+        // Out-of-band recovery: arming also lifts any MFA failure lock, so a password-holder's
+        // guessing cannot keep the break-glass account's second factor wedged (WP03).
+        "mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL "
         "WHERE username = $2 AND is_active = TRUE "
         "RETURNING COALESCE((break_glass_armed_until AT TIME ZONE 'UTC')::text, ''), "
         "          (break_glass_armed_until IS NOT NULL AND break_glass_armed_until > now())",
@@ -2608,52 +2743,23 @@ AuthDB::mfa_disable_report(const std::string& username,
     // and reports `true` (unknown counts as enrolled, so the caller fails safe).
     //
     // #6079: with an expected generation the `pre` CTE gains `AND mfa_factor_gen = $2`, so the
-    // admitted generation is compared INSIDE the locking read (READ COMMITTED re-evaluates the
-    // predicate against the row a concurrent writer committed). Two compile-time statement texts,
-    // chosen in C++: `pg::exec_params` passes strings, so no SQL NULL is ever bound.
-    static constexpr const char* kClearSql =
-        "WITH pre AS (SELECT id, (mfa_enrolled_at IS NOT NULL) AS was_enrolled "
-        "FROM auth.users WHERE username = $1 AND is_active = TRUE FOR UPDATE) "
-        "UPDATE auth.users u SET mfa_totp_secret = NULL, mfa_enrolled_at = NULL, "
-        "mfa_disabled_at = now(), mfa_last_counter = 0, updated_at = now() "
-        "FROM pre WHERE u.id = pre.id RETURNING pre.was_enrolled";
-    static constexpr const char* kClearAtGenSql =
-        "WITH pre AS (SELECT id, (mfa_enrolled_at IS NOT NULL) AS was_enrolled "
-        "FROM auth.users WHERE username = $1 AND is_active = TRUE "
-        "AND mfa_factor_gen = $2::bigint FOR UPDATE) "
-        "UPDATE auth.users u SET mfa_totp_secret = NULL, mfa_enrolled_at = NULL, "
-        "mfa_disabled_at = now(), mfa_last_counter = 0, updated_at = now() "
-        "FROM pre WHERE u.id = pre.id RETURNING pre.was_enrolled";
+    // admitted generation is compared INSIDE the locking read. The statements, their
+    // classification and the recovery-code DELETE live in `auth_sql::clear_mfa_factor_in_txn`
+    // (auth_db_sql_helpers.hpp), ONE copy shared with `MfaDisableOwner`.
     bool was_enrolled = true;
     bool factor_changed = false;
     const bool ok = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        std::vector<std::string> params{username};
-        if (expected_factor_gen)
-            params.push_back(std::to_string(*expected_factor_gen));
-        pg::PgResult upd =
-            pg::exec_params(conn, expected_factor_gen ? kClearAtGenSql : kClearSql, params);
-        if (upd.status() != PGRES_TUPLES_OK)
+        std::string sql_err;
+        const auto report =
+            auth_sql::clear_mfa_factor_in_txn(conn, username, expected_factor_gen, sql_err);
+        if (!report)
             return false;
-        if (PQntuples(upd.get()) == 1) {
-            was_enrolled = to_bool(col(upd.get(), 0, 0));
-        } else if (expected_factor_gen) {
-            // Zero rows with a guard engaged: classify in the SAME transaction. An ACTIVE row at
-            // another generation is a refusal (nothing cleared, the recovery codes untouched);
-            // an absent or inactive row keeps the fail-safe below (reports true).
-            pg::PgResult cls = pg::exec_params(
-                conn, "SELECT is_active, mfa_factor_gen FROM auth.users WHERE username = $1",
-                std::vector<std::string>{username});
-            if (cls.status() != PGRES_TUPLES_OK)
-                return false;
-            if (PQntuples(cls.get()) == 1 && to_bool(col(cls.get(), 0, 0)) &&
-                to_i64(col(cls.get(), 0, 1)) != *expected_factor_gen) {
-                factor_changed = true;
-                return false; // roll back before the DELETE
-            }
+        if (report->status == auth_sql::MfaClearStatus::kFactorChanged) {
+            factor_changed = true;
+            return false; // roll back; nothing was cleared and the codes are untouched
         }
-        pg::PgResult del = pg::exec_params(conn, "DELETE FROM auth.mfa_recovery_codes WHERE username = $1",
-                                           std::vector<std::string>{username});
-        return del.status() == PGRES_COMMAND_OK;
+        was_enrolled = report->was_enrolled;
+        return true;
     });
     if (factor_changed)
         return std::unexpected(AuthDBError::FactorChanged);
@@ -2713,25 +2819,18 @@ bool read_pending_row(PGresult* res, int row, auth::PendingAgent& out) {
     return true;
 }
 
-/// True if `s` contains a byte that could corrupt a plain-string audit
-/// `detail` field or the comma-joined `bulk_audit_detail` list this store's
-/// caller (`settings_routes.cpp`) builds from `agent_id`s it reads back: any
-/// ASCII control character (0x00-0x1F, 0x7F — this subsumes `has_embedded_nul`;
-/// `\n`/`\r` in particular can forge additional log/audit lines) or a literal
-/// comma (the `bulk_audit_detail` delimiter). `agent_id` is the one field this
-/// store hard-rejects rather than sanitises (see `sanitize_enrollment_text`'s
-/// doc comment for why descriptive fields differ), so this is the single
-/// chokepoint — extend it, never add per-call-site escaping.
-bool has_audit_unsafe_byte(std::string_view s) {
-    for (const unsigned char c : s) {
-        if (c <= 0x1FU || c == 0x7FU || c == ',')
-            return true;
-    }
-    return false;
-}
-
+/// The one `agent_id` chokepoint of this store. The length and control-byte floor is the shared
+/// `auth::agent_id_is_audit_safe` (at most `auth::kMaxAgentIdLength` bytes, no byte below 0x20:
+/// this subsumes an embedded NUL, and `\n`/`\r` in particular can forge additional log/audit
+/// lines). On top of it this store hard-rejects an empty id, DEL (0x7F) and a literal comma,
+/// the `bulk_audit_detail` delimiter of the comma-joined list this store's caller
+/// (`settings_routes.cpp`) builds from `agent_id`s it reads back. `agent_id` is the one field
+/// this store hard-rejects rather than sanitises (see `sanitize_enrollment_text`'s doc comment
+/// for why descriptive fields differ), so this is the single chokepoint: extend it, never add
+/// per-call-site escaping.
 bool agent_id_ok(const std::string& id) {
-    return !id.empty() && id.size() <= auth::kMaxAgentIdLength && !has_audit_unsafe_byte(id);
+    return !id.empty() && auth::agent_id_is_audit_safe(id) &&
+           id.find_first_of("\x7f,") == std::string::npos;
 }
 
 bool pending_fields_ok(const auth::PendingAgent& a) {
@@ -2886,7 +2985,7 @@ std::expected<AuthDB::ConsumeEnrollResult, StoreError>
 AuthDB::consume_and_enroll(std::string_view raw_token, const std::string& agent_id,
                            const std::string& hostname, const std::string& os,
                            const std::string& arch, const std::string& agent_version,
-                           bool enforce_new_id_charset) {
+                           bool enforce_new_id_charset, bool require_single_use) {
     if (raw_token.empty() || raw_token.size() > auth::kMaxEnrollmentTokenLength ||
         has_embedded_nul(raw_token)) {
         return std::unexpected(StoreError::InvalidInput);
@@ -2923,8 +3022,12 @@ AuthDB::consume_and_enroll(std::string_view raw_token, const std::string& agent_
             "WHERE token_hash = $1 AND NOT revoked "
             "  AND (expires_at IS NULL OR expires_at > now()) "
             "  AND (max_uses = 0 OR use_count < max_uses) "
+            // WP01: a re-enrolment of an id that holds a live leaf accepts only a SINGLE-USE
+            // token. Decided INSIDE this guarded UPDATE so a multi-use token's use_count is
+            // never incremented (no consume-then-refuse burn, no rollback to get wrong).
+            "  AND (NOT $3::boolean OR max_uses = 1) "
             "RETURNING token_id, max_uses, use_count",
-            std::vector<std::string>{token_hash, agent_id});
+            std::vector<std::string>{token_hash, agent_id, require_single_use ? "t" : "f"});
         if (upd.status() != PGRES_TUPLES_OK)
             return false;
 
@@ -2940,7 +3043,7 @@ AuthDB::consume_and_enroll(std::string_view raw_token, const std::string& agent_
                 "SELECT revoked, "
                 "       (expires_at IS NOT NULL AND expires_at <= now()), "
                 "       (max_uses <> 0 AND use_count >= max_uses), "
-                "       last_consumed_by_agent_id "
+                "       last_consumed_by_agent_id, (max_uses <> 1) "
                 "FROM auth.enrollment_tokens WHERE token_hash = $1",
                 std::vector<std::string>{token_hash});
             if (cls.status() != PGRES_TUPLES_OK)
@@ -2950,7 +3053,12 @@ AuthDB::consume_and_enroll(std::string_view raw_token, const std::string& agent_
                     result.token_error = auth::EnrollmentTokenError::revoked;
                 else if (to_bool(col(cls.get(), 0, 1)))
                     result.token_error = auth::EnrollmentTokenError::expired;
-                else {
+                else if (!to_bool(col(cls.get(), 0, 2)) && require_single_use &&
+                         to_bool(col(cls.get(), 0, 4))) {
+                    // A valid multi-use token refused only because single-use was required.
+                    result.token_error = auth::EnrollmentTokenError::not_found;
+                    result.not_single_use = true;
+                } else {
                     // Exhausted — or (defence) the row changed between the
                     // UPDATE and this read; either way the honest label is
                     // "already consumed", never "not found".

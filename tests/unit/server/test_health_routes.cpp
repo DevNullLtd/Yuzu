@@ -24,6 +24,7 @@
 ///     (with /fragments/dashboard/health).
 
 #include "enablement_store.hpp"
+#include "file_search_job_store.hpp"
 #include "health_routes.hpp"
 #include "http_route_sink.hpp"
 #include "key_provider.hpp"
@@ -36,6 +37,8 @@
 #include "principal_class.hpp"
 #include "raw_close_probe.hpp"
 #include "test_route_sink.hpp"
+#include "test_execution_tracker_pg_helper.hpp"
+#include "pg/pg_exec.hpp"
 
 #include "../test_helpers.hpp"
 
@@ -112,7 +115,9 @@ struct Harness {
     const std::atomic<std::uint64_t>* leader_loop_errors{nullptr}; // HA WS-11
     NvdDatabase* nvd_db{nullptr}; // null unless a case wires one
     EnablementStore* enablement_store{nullptr}; // null unless a case wires one
+    FileSearchJobStore* file_search_job_store{nullptr}; // null unless a case wires one
     CaStore* ca_store{nullptr}; // #6527: null unless a case wires one
+    ExecutionTracker* execution_tracker{nullptr}; // null unless a case wires one
 
     bool session_present{true};
     std::string session_username{"alice"};
@@ -214,7 +219,9 @@ struct Harness {
         deps.server_start_time = std::chrono::steady_clock::now();
         deps.nvd_db = nvd_db;
         deps.enablement_store = enablement_store;
+        deps.file_search_job_store = file_search_job_store;
         deps.ca_store = ca_store;
+        deps.execution_tracker = execution_tracker;
         deps.plaintext_probe_sink =
             plain_override ? plain_override : (plain_wired ? &plain_sink : nullptr);
         deps.main_listener_serving_fn = [this] { return main_serving.load(); };
@@ -1060,6 +1067,43 @@ TEST_CASE("health_routes: GET /readyz with a null draining pointer degrades "
     CHECK(json::parse(r->body)["status"] != "draining");
 }
 
+// ── the file search job store on /readyz and /health ────────────────────
+
+TEST_CASE("health_routes: a null or not-open file_search_job_store fails /readyz and shows on /health",
+          "[server][routes][health_routes][file_search_job]") {
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        CHECK(std::find(failed.begin(), failed.end(), "file_search_job_store") != failed.end());
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        // An unparseable DSN gives an invalid pool, so the store never opens and no
+        // Postgres is needed.
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        FileSearchJobStore store{pool};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.file_search_job_store = &store;
+        h.wire();
+        const auto ready = h.sink.Get("/readyz");
+        REQUIRE(ready);
+        CHECK(ready->status == 503);
+        const auto failed =
+            json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+        CHECK(std::find(failed.begin(), failed.end(), "file_search_job_store") != failed.end());
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        CHECK(body["status"] == "degraded");
+        CHECK(body["stores"]["file_search_job_store"] == "error");
+    }
+}
+
 // ── ADR-3006: the enablement store on /readyz and /healthz ──────────────
 
 namespace {
@@ -1304,6 +1348,36 @@ TEST_CASE("health_routes: GET /health with a session gets the heavier "
     CHECK(body["agents"]["pending"].is_null());
     CHECK(body.contains("executions"));
     CHECK(body.contains("system"));
+}
+
+TEST_CASE("health_routes: /health counts succeeded and completed runs as completed in the last "
+          "hour",
+          "[server][routes][health_routes][pg]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    for (const char* status : {"succeeded", "completed", "failed"}) {
+        Execution exec;
+        exec.definition_id = "def-health";
+        exec.dispatched_by = "admin";
+        exec.status = "running";
+        const auto id = bundle->create_execution(exec);
+        REQUIRE(id.has_value());
+        auto conn = bundle.pool().acquire();
+        REQUIRE(conn);
+        auto res = pg::exec_params(
+            conn.get(),
+            "UPDATE execution_tracker.executions SET status = $2, "
+            "completed_at = extract(epoch FROM now())::bigint WHERE id = $1",
+            std::vector<std::string>{*id, status});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+    Harness h;
+    h.execution_tracker = bundle.get();
+    h.wire();
+    auto r = h.sink.Get("/health", {{"Cookie", "yuzu_session=abc"}});
+    REQUIRE(r);
+    const auto body = json::parse(r->body);
+    CHECK(body["executions"]["completed_last_hour"] == 2);
+    CHECK(body["executions"]["failed_last_hour"] == 1);
 }
 
 TEST_CASE("health_routes: /health and /api/health resolve a session only for a request that "

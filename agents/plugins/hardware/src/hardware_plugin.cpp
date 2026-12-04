@@ -23,7 +23,7 @@
 
 #include <yuzu/plugin.hpp>
 
-#include "hardware_estate_emit.hpp"     // result_code_for (typed status for a failed WMI query)
+#include "hardware_estate_emit.hpp"    // report_wmi_failure (typed status for a failed WMI query)
 #include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
 #include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
 #include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <format>
 #include <map>
 #include <optional>
@@ -79,10 +80,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h> // STORAGE_BUS_TYPE, for the bus-token static_asserts below
 #include <wmi_bounded.hpp> // shared bounded WMI query helper (#3404 -- kills the old unbounded Next() enumerator wait; pulls in comdef.h/wbemidl.h)
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+
+#include "hardware_disks_win.hpp" // the disks rows and the written answer
 #endif
 
 namespace {
@@ -164,6 +168,9 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
 // the whole enumeration, and the row count (BoundedQueryOptions defaults).
 namespace wmi = yuzu::shared::wmi;
 
+using yuzu::hardware::estate::report_wmi_failure;
+using yuzu::hardware::estate::WmiFailure;
+using yuzu::hardware::wmi_rows::wmi_row_has;
 using yuzu::hardware::wmi_rows::wmi_row_string;
 using yuzu::hardware::wmi_rows::wmi_row_uint32;
 using yuzu::hardware::wmi_rows::wmi_row_uint64;
@@ -175,10 +182,11 @@ using yuzu::hardware::wmi_rows::wmi_row_uint64;
 // not-found case, e.g. an empty accumulator string or a zero row count).
 //
 // #3404 sentinel-row decision: several callers below (do_bios,
-// do_processors, do_memory, do_disks) now track a `found`/`idx` flag across
-// this call and emit an explicit "unknown"-valued row when it stays
-// false/zero -- covering BOTH the connect/query failure case AND a
-// genuinely empty (connected, zero-row) result. The pre-migration WmiQuery
+// do_processors, do_memory) now track a `found`/`idx` flag across this call
+// and emit an explicit "unknown"-valued row when it stays false/zero (the
+// disks read does the same from an empty row list, in emit_disks) --
+// covering BOTH the connect/query failure case AND a genuinely empty
+// (connected, zero-row) result. The pre-migration WmiQuery
 // class only emitted that sentinel on a connect/query failure (`!wmi.valid()`);
 // a connected-but-empty query silently emitted no row at all, because the
 // per-row callback -- the only place those actions wrote output -- simply
@@ -200,13 +208,6 @@ using yuzu::hardware::wmi_rows::wmi_row_uint64;
 // do_disks/do_system) still discards it exactly as before; only do_drivers
 // below reads it, because it is the one action whose result set can
 // realistically exceed the row cap on a host with many installed drivers.
-// What a FAILED query left behind, so a caller can tell it from a genuinely empty result and classify
-// it with the stage-aware WMI classifier (which needs the real rows_before_error, not 0).
-struct WmiFailure {
-    std::string error;                 // empty = the query did not fail
-    std::size_t rows_before_error = 0; // rows the helper had yielded when it failed
-};
-
 template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* failure_out = nullptr) {
     auto result = wmi::run_bounded_wmi_query(L"ROOT\\CIMV2", wql);
     if (result.error) {
@@ -223,30 +224,15 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* f
         // actions surface result.error directly in their output; this
         // helper is a fire-and-forget accumulator instead (its callers embed
         // an "unknown" row, not an error token), so a log line is the place
-        // this is observed -- EXCEPT do_processors / do_memory, which pass a
-        // WmiFailure out-parameter and declare a typed result status from it.
+        // this is observed -- EXCEPT do_processors / do_memory (a WmiFailure
+        // out-parameter) and read_wmi_disks (returns it; emit_disks declares
+        // the first query's status).
         spdlog::warn("hardware: WMI query failed: {}", *result.error);
         return false;
     }
     for (const auto& row : result.rows)
         fn(row);
     return result.truncated;
-}
-
-// A sentinel row (`cpu|0|unknown|...`, `dimm|unknown|0|...`) is written both when the WMI query FAILED
-// and when it genuinely returned nothing. Without a typed status the failed case is
-// indistinguishable downstream and the device record would read it as an `ok` section. So when the
-// query itself failed, declare it (unavailable / permission_denied / constrained, with the cause),
-// through the same host-tested mapping the estate actions use. A genuinely empty result stays
-// undeclared, exactly as before.
-void report_wmi_failure(yuzu::CommandContext& ctx, std::string_view wmi_class, const WmiFailure& failure) {
-    if (failure.error.empty())
-        return;
-    const auto rep = yuzu::hardware::estate::wmi_failure_report(wmi_class, failure.error,
-                                                                failure.rows_before_error);
-    const auto rc = yuzu::hardware::estate::result_code_for(rep.outcome);
-    ctx.set_result_status(rc.status, rc.completeness,
-                          rc.carries_token ? std::string_view{rep.token} : std::string_view{});
 }
 #endif
 
@@ -379,7 +365,7 @@ int do_system(yuzu::CommandContext& ctx) {
 #ifdef __linux__
     // /sys/class/dmi/id/product_serial and product_uuid are 0400 (root-owned) and the agent
     // runs unprivileged. The packaged unit grants CAP_DAC_READ_SEARCH as an ambient
-    // capability (the dev install script uses setcap on the binary instead); this in-process
+    // capability (the dev/UAT launcher uses setpriv --ambient-caps instead; no file capability, WP13/F21); this in-process
     // ifstream reads with the effective set. The agent clears its inheritable and ambient
     // sets at start, so an exec'd child such as dmidecode does NOT get it, which is why the
     // read stays in-process. Without the capability (opt-out, dev/manual launch) both
@@ -473,8 +459,9 @@ int do_processors(yuzu::CommandContext& ctx) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
         for (auto& [id, c] : cpus) {
-            ctx.write_output(
-                std::format("cpu|{}|{}|{}|{}|{:.0f}|-|-", id, c.model, c.cores, c.threads, c.mhz));
+            // The model is /proc/cpuinfo text: format_cpu_row_sampled escapes a pipe (#7040).
+            ctx.write_output(yuzu::hardware::estate::format_cpu_row_sampled(id, c.model, c.cores,
+                                                                            c.threads, c.mhz));
         }
     }
 
@@ -487,8 +474,10 @@ int do_processors(yuzu::CommandContext& ctx) {
     // mhz stays 0.0 in that case, matching the pre-Wave-3 fallback exactly.
     auto freq = sysctl_value<uint64_t>("hw.cpufrequency");
     double mhz = freq ? static_cast<double>(*freq) / 1e6 : 0.0;
-    ctx.write_output(
-        std::format("cpu|0|{}|{}|{}|{:.0f}|-|-", brand.empty() ? "unknown" : brand, cores, threads, mhz));
+    // machdep.cpu.brand_string is firmware text: format_cpu_row_sampled escapes a pipe (#7040).
+    ctx.write_output(yuzu::hardware::estate::format_cpu_row_sampled(
+        0, brand.empty() ? std::string_view{"unknown"} : std::string_view{brand}, cores, threads,
+        mhz));
 
 #elif defined(_WIN32)
     int idx = 0;
@@ -643,6 +632,50 @@ int do_memory(yuzu::CommandContext& ctx) {
 
 // ── disks action ──────────────────────────────────────────────────────────
 
+#ifdef _WIN32
+namespace windisk = yuzu::hardware::windisk;
+
+// hardware_disks_win.hpp maps plain integers so every host can test it; these pin them to the SDK.
+static_assert(windisk::bus_token(BusTypeScsi) == "scsi");
+static_assert(windisk::bus_token(BusTypeAta) == "sata");
+static_assert(windisk::bus_token(BusTypeUsb) == "usb");
+static_assert(windisk::bus_token(BusTypeRAID) == "raid");
+static_assert(windisk::bus_token(BusTypeiScsi) == "iscsi");
+static_assert(windisk::bus_token(BusTypeSas) == "sas");
+static_assert(windisk::bus_token(BusTypeSata) == "sata");
+static_assert(windisk::bus_token(BusTypeSd) == "sd");
+static_assert(windisk::bus_token(BusTypeMmc) == "mmc");
+static_assert(windisk::bus_token(BusTypeVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
+static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
+static_assert(yuzu::agent::win::kMaxPhysicalDrives == 64,
+              "agents/plugins/hardware/README.md and content/definitions/hardware.yaml state this "
+              "limit; change them with it");
+
+// The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty), or what the failed
+// query left behind.
+std::expected<std::vector<windisk::WmiDisk>, WmiFailure> read_wmi_disks(const wchar_t* wql) {
+    std::vector<windisk::WmiDisk> disks;
+    WmiFailure failure;
+    wmi_query(
+        wql,
+        [&](const wmi::WmiRow& row) {
+            disks.push_back({wmi_row_has(row, "Index")
+                                 ? std::optional{wmi_row_uint32(row, "Index")}
+                                 : std::nullopt,
+                             wmi_row_string(row, "Model"),
+                             wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
+                             wmi_row_string(row, "MediaType"),
+                             wmi_row_string(row, "PNPDeviceID")});
+        },
+        &failure);
+    if (!failure.error.empty())
+        return std::unexpected(std::move(failure));
+    return disks;
+}
+#endif
+
 int do_disks(yuzu::CommandContext& ctx) {
 #ifdef __linux__
     // Native /sys/block walk instead of `lsblk -dno NAME,SIZE,TYPE,MODEL,
@@ -713,34 +746,17 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    bool found = false;
-    wmi_query(L"SELECT Index, Model, Size, MediaType, InterfaceType FROM Win32_DiskDrive",
-              [&](const wmi::WmiRow& row) {
-                  found = true;
-                  auto idx = wmi_row_uint32(row, "Index");
-                  auto model = wmi_row_string(row, "Model");
-                  auto size = wmi_row_uint64(row, "Size");
-                  auto media = wmi_row_string(row, "MediaType");
-                  auto iface = wmi_row_string(row, "InterfaceType");
-                  auto size_gb = size / (1024ULL * 1024 * 1024);
-                  // Simplify media type
-                  std::string type_str = "unknown";
-                  if (media.find("SSD") != std::string::npos ||
-                      media.find("Solid") != std::string::npos) {
-                      type_str = "SSD";
-                  } else if (media.find("Fixed") != std::string::npos ||
-                             media.find("Hard") != std::string::npos) {
-                      type_str = "HDD";
-                  } else if (media.find("Removable") != std::string::npos) {
-                      type_str = "Removable";
-                  }
-                  ctx.write_output(
-                      std::format("disk|{}|{}|{}|{}|{}", idx, model, size_gb, type_str, iface));
-              });
-    // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
-    // doc comment above.
-    if (!found)
-        ctx.write_output("disk|0|unknown|0|unknown|unknown");
+    // A failed first query keeps no row and falls through to the sentinel row, with its status.
+    const auto first =
+        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive");
+    windisk::emit_disks(
+        ctx, first.value_or(std::vector<windisk::WmiDisk>{}),
+        [](const auto& indices) {
+            return yuzu::agent::win::read_physical_drives(yuzu::agent::win::kPhysicalDrivesDeadline,
+                                                          indices);
+        },
+        [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); },
+        first ? WmiFailure{} : first.error());
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");
@@ -948,7 +964,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType "
          "SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp)",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_DiskDrive", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access "
+         "drive handle",
+         nullptr},
     },
     {
         /* .action      = */ "drivers",

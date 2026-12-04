@@ -62,11 +62,13 @@ inline constexpr std::string_view kReadOnlyOperation =
 
 /// The closed list of reasons a kExempt MCP row may carry. A new reason is a new constant in
 /// `step_up_policy.hpp` (or above) AND an entry here: the class name is the review record.
-inline constexpr std::array<std::string_view, 8> kMcpExemptReasons = {
+inline constexpr std::array<std::string_view, 11> kMcpExemptReasons = {
     step_up_detail::kExecutionDispatch, step_up_detail::kOperationalData,
     step_up_detail::kSyncTrigger,       step_up_detail::kEvidenceCapture,
     step_up_detail::kCancelsRecord,     step_up_detail::kCreatesRerunRecord,
     kReadOnlyOperation,                 step_up_detail::kContentAuthoring,
+    step_up_detail::kCollectionSettings, step_up_detail::kLifecycleRules,
+    step_up_detail::kReferenceDataReplace,
 };
 
 [[nodiscard]] constexpr McpStepUpPolicyEntry exempt(std::string_view tool, std::string_view reason,
@@ -107,6 +109,10 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("execute_instruction_definition",       step_up_detail::kExecutionDispatch, "POST",   R"(/api/v1/instructions/([^/]+)/execute)"),
     step_up_mcp_detail::exempt ("reevaluate_result_set",                step_up_detail::kOperationalData,   "POST",   R"(/api/v1/result-sets/(rs_[0-9a-f]+)/re-eval)"),
     step_up_mcp_detail::exempt ("sync_hardware_software",               step_up_detail::kSyncTrigger,       "POST",   R"(/api/v1/hardware/sync)"),
+    // ManagementGroup:Write (SAM-35): the REST twin is exempt (kCollectionSettings, owner decision). The
+    // MCP tier ladder is stricter: ticketed at the supervised tier (requires_approval keys on the
+    // (ManagementGroup, Write) pair), audited ahead of the write.
+    step_up_mcp_detail::exempt ("set_software_collection_settings",     step_up_detail::kCollectionSettings, "PUT",   R"(/api/v1/inventory/software/collection-settings/([a-f0-9]+))"),
     // GuaranteedState:Delete / Push / Write
     step_up_mcp_detail::pending("delete_guardian_rule",                 "DELETE", R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     step_up_mcp_detail::pending("push_guardian_rules",                  "POST",   R"(/api/v1/guaranteed-state/push)"),
@@ -139,6 +145,13 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("delete_instruction_set",               step_up_detail::kContentAuthoring,  "DELETE", R"(/api/v1/instruction-sets/([^/]+))"),
     // Inventory:Write
     step_up_mcp_detail::exempt ("create_result_set_from_inventory_query", step_up_detail::kOperationalData, "POST",   R"(/api/v1/result-sets/from-inventory-query)"),
+    // Inventory:Write (SAM-29): the REST twins' classes and exact patterns. Each REST reason itself says
+    // the MFA step-up question awaits an owner ruling; when it comes, REST and MCP rows move together.
+    step_up_mcp_detail::exempt ("import_software_lifecycle_rules",      step_up_detail::kLifecycleRules,    "POST",   R"(/api/v1/inventory/software/lifecycle/rules)"),
+    step_up_mcp_detail::exempt ("delete_software_lifecycle_rules",      step_up_detail::kLifecycleRules,    "DELETE", R"(/api/v1/inventory/software/lifecycle/rules)"),
+    step_up_mcp_detail::exempt ("curate_software_alias",                step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/aliases)"),
+    step_up_mcp_detail::exempt ("reject_software_curation",             step_up_detail::kOperationalData,   "POST",   R"(/api/v1/inventory/software/normalization/queue/([A-Za-z0-9_-]+)/reject)"),
+    step_up_mcp_detail::exempt ("replace_software_normalization_pack",  step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/pack)"),
     // License:Write
     step_up_mcp_detail::pending("activate_platform_license",            "POST",   R"(/api/v1/license)"),
     // ManagementGroup:Write
@@ -166,6 +179,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("mint_engine_credential",               "POST",   R"(/api/v1/engine-principals/([^/]+)/credentials)"),
     // On kMcpPendingBecauseRestTwinRequired: added after the baseline was frozen; the twin is kRequired.
     step_up_mcp_detail::pending("raise_guardian_policy_generation",     "POST",   R"(/api/v1/guaranteed-state/policy-generation/raise)"),
+    // Device removals feed epoch bump, likewise added after the baseline was frozen; the twin is kRequired.
+    step_up_mcp_detail::pending("bump_device_removals_epoch",           "POST",   R"(/api/v1/inventory/removals/epoch-bump)"),
     // ADR-0070 R1 (slice 2b-1a), likewise added after the baseline was frozen; each twin is kRequired.
     step_up_mcp_detail::pending("register_revocation_source",           "POST",   R"(/api/v1/crypto/revocation-sources)"),
     step_up_mcp_detail::pending("remove_revocation_source",             "DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))"),
@@ -207,7 +222,8 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 6> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 7> kMcpPendingBecauseRestTwinRequired = {
+    "bump_device_removals_epoch",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
@@ -229,7 +245,7 @@ inline constexpr std::size_t kMcpStepUpPolicyCount = std::size(kMcpStepUpPolicy)
 
 namespace step_up_mcp_detail {
 /// Slots of the tool-name index a check builds locally; kept at least 3x the row count.
-inline constexpr std::size_t kMcpKeySlots = 256;
+inline constexpr std::size_t kMcpKeySlots = 512;
 } // namespace step_up_mcp_detail
 static_assert(kMcpStepUpPolicyCount * 3 <= step_up_mcp_detail::kMcpKeySlots,
               "step_up_mcp_policy.hpp: the table outgrew its tool-name index; raise kMcpKeySlots "

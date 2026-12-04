@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -29,7 +31,65 @@ bool conninfo_sets(PQconninfoOption* opts, const char* keyword) {
     return false;
 }
 
+/// The value of an explicitly-set keyword, empty when absent.
+std::string conninfo_value(PQconninfoOption* opts, const char* keyword) {
+    for (PQconninfoOption* o = opts; o && o->keyword; ++o) {
+        if (std::string_view(o->keyword) == keyword)
+            return o->val != nullptr ? std::string(o->val) : std::string();
+    }
+    return {};
+}
+
 } // namespace
+
+std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
+                                       const std::string& operator_options) {
+    // Settings are joined by one space and nothing trails: a pooler such as PgBouncer refuses an
+    // `options` string with a trailing space, so the separator goes in only before operator text.
+    std::string options;
+    const auto add = [&options](const std::string& setting) {
+        if (!options.empty())
+            options += ' ';
+        options += setting;
+    };
+    if (statement_timeout_ms > 0)
+        add("-c statement_timeout=" + std::to_string(statement_timeout_ms));
+    if (lock_timeout_ms > 0)
+        add("-c lock_timeout=" + std::to_string(lock_timeout_ms));
+    if (options.empty())
+        return {}; // nothing to add: the operator's text then reaches the server through the DSN or PGOPTIONS
+    if (!operator_options.empty())
+        add(operator_options);
+    return options;
+}
+
+std::string operator_options_of(const std::string& conninfo) {
+    std::string out;
+    char* errmsg = nullptr;
+    // Owned from the moment of the parse, so a throwing allocation below cannot leak either buffer.
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> parsed{
+        PQconninfoParse(conninfo.c_str(), &errmsg), &PQconninfoFree};
+    std::unique_ptr<char, decltype(&PQfreemem)> err{errmsg, &PQfreemem};
+    if (parsed)
+        out = conninfo_value(parsed.get(), "options");
+    if (out.empty()) {
+        const char* env = std::getenv("PGOPTIONS");
+        if (env != nullptr)
+            out = env;
+    }
+    return out;
+}
+
+PgConn connect_dedicated_with_timeouts(const std::string& dsn, int statement_timeout_ms,
+                                       int lock_timeout_ms) {
+    const std::string options =
+        merge_pool_timeout_options(statement_timeout_ms, lock_timeout_ms, operator_options_of(dsn));
+    if (options.empty())
+        return PgConn{PQconnectdb(dsn.c_str())};
+    const char* keys[] = {"dbname", "options", nullptr};
+    const char* vals[] = {dsn.c_str(), options.c_str(), nullptr};
+    return PgConn{PQconnectdbParams(keys, vals, /*expand_dbname=*/1)};
+}
 
 PgPool::PgPool(Options opts)
     : conninfo_(std::move(opts.conninfo)), size_(opts.size > 0 ? opts.size : 1),
@@ -61,10 +121,13 @@ PgPool::PgPool(Options opts)
                             (env_timeout != nullptr && env_timeout[0] != '\0');
     // The pool injects statement/lock timeouts via the `options` keyword and
     // keepalives via `keepalives*`; never clobber an operator who set their
-    // own (conninfo wins). PGOPTIONS is the env analogue of `options`.
-    const char* env_options = std::getenv("PGOPTIONS");
-    conninfo_has_options_ = conninfo_sets(parsed, "options") ||
-                            (env_options != nullptr && env_options[0] != '\0');
+    // own (conninfo wins). PGOPTIONS is the env analogue of `options`. An
+    // `options` that sets OTHER settings (a search_path, an application_name)
+    // no longer switches the pool's timeouts off: the pool puts its own two
+    // settings FIRST and the operator's text AFTER them, and the server honours
+    // the last occurrence of a setting, so an operator who names a timeout
+    // (in any spelling, also as 0) wins without the pool parsing their text.
+    conninfo_options_ = operator_options_of(conninfo_);
     conninfo_has_keepalives_ = conninfo_sets(parsed, "keepalives");
     // No dedicated PG* env var exists for tcp_user_timeout (unlike
     // connect_timeout/options above) — conninfo is the only source to check.
@@ -289,16 +352,14 @@ PGconn* PgPool::connect_one() {
     const std::string timeout = std::to_string(connect_timeout_s_);
     const std::string keepalives_idle = std::to_string(keepalives_idle_s_);
     const std::string tcp_user_timeout = std::to_string(tcp_user_timeout_ms_);
-    std::string options;
-    if (!conninfo_has_options_) {
-        if (statement_timeout_ms_ > 0)
-            options += "-c statement_timeout=" + std::to_string(statement_timeout_ms_);
-        if (lock_timeout_ms_ > 0) {
-            if (!options.empty())
-                options += " ";
-            options += "-c lock_timeout=" + std::to_string(lock_timeout_ms_);
-        }
-    }
+    // The pool's own settings first, then the operator's `options` (or PGOPTIONS) text unchanged: the
+    // server keeps the last value of a setting, so the operator's wins. An explicit `options` keyword
+    // below overrides the DSN's own and the environment's, which is why the operator's text is carried
+    // over here. The operator's text is last and nothing follows it, so a value ending in a backslash
+    // swallows no separator; nothing trails the string either (a pooler refuses a trailing space).
+    const std::string options =
+        merge_pool_timeout_options(statement_timeout_ms_, lock_timeout_ms_, conninfo_options_);
+    const bool options_extended = !options.empty();
 
     std::vector<const char*> keys;
     std::vector<const char*> vals;
@@ -318,7 +379,7 @@ PGconn* PgPool::connect_one() {
         keys.push_back("tcp_user_timeout");
         vals.push_back(tcp_user_timeout.c_str());
     }
-    if (!conninfo_has_options_ && !options.empty()) {
+    if (options_extended) {
         keys.push_back("options");
         vals.push_back(options.c_str());
     }
@@ -327,11 +388,11 @@ PGconn* PgPool::connect_one() {
 
     PgConn conn{PQconnectdbParams(keys.data(), vals.data(), /*expand_dbname=*/1)};
     if (PQstatus(conn.get()) != CONNECTION_OK) {
-        // Safe to surface: connect errors from a *well-formed* conninfo name
-        // host/port and the failure cause, never credentials. The malformed
-        // case never reaches here (rejected at construction).
-        std::string err = conn ? PQerrorMessage(conn.get()) : "out of memory";
-        spdlog::warn("PgPool: connection attempt failed: {}", ::yuzu::log_key_token(err));
+        // NOT safe to surface raw (F56): libpq quotes the host/port/dbname it parsed from the DSN,
+        // and a URI password with an unescaped '/' or '@' leaks into those. Log and keep only a
+        // fixed cause chosen from the text.
+        std::string err = connect_failure_cause(conn ? PQerrorMessage(conn.get()) : "out of memory");
+        spdlog::warn("PgPool: connection attempt failed: {}", err);
         set_error(std::move(err));
         // Observer runs here: connect_one is always called WITHOUT mu_ held.
         if (observer_.on_connect_failure)

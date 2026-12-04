@@ -933,7 +933,8 @@ TEST_CASE("command_v1: a protective action never reports os_gate_unreadable, plu
     o.unknown_plugin_count = 1;
     o.kill_switched_os_count = 1;
     rig.canned = o;
-    const auto res = rig.post({{"plugin", "quarantine"}, {"action", "status"}, {"agent_ids", Ids{kA}}});
+    const auto res = rig.post(
+        {{"plugin", "firewall"}, {"action", "quarantine_status"}, {"agent_ids", Ids{kA}}});
     CHECK(res->status == 503);
     CHECK(reason_of(res) == "no_agents_reached");
 }
@@ -1608,4 +1609,25 @@ TEST_CASE("POST /api/v1/commands: a cancel that fails or throws after a recheck 
                       .value() == 1);
         }
     }
+}
+
+// sg10 / UP-1: a params key the agent would truncate is a 400 param_key_invalid and nothing is sent.
+TEST_CASE("command_v1: a params key with a NUL or control byte is refused 400 param_key_invalid",
+          "[server][command_v1][dispatch][security][sg10]") {
+    Rig rig;
+    rig.facts = {.legacy_open = true};
+    for (const std::string& key : {std::string("targets\0x", 9), std::string("a\tb")}) {
+        json body = kRead;
+        body["params"] = json::object();
+        body["params"][key] = "10.0.0.1";
+        const auto res = rig.post(body);
+        REQUIRE(res->status == 400);
+        CHECK(reason_of(res) == "param_key_invalid");
+        CHECK(rig.has_audit("denied", "reason=param_key_invalid"));
+    }
+    CHECK(rig.sent().empty());
+    CHECK(rig.metrics
+              .counter("yuzu_server_dispatch_target_rejected_total",
+                       {{"route", "command_v1"}, {"reason", "param_key_invalid"}})
+              .value() == 2.0);
 }

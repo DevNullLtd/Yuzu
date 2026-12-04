@@ -171,7 +171,7 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
                             std::string_view remediation = {}) {
         if (is_targeting_reason(reason) || reason == kReasonDestructiveUntargeted ||
             reason == kReasonForensicUntargeted || reason == kReasonDestructiveNoVisibleTarget ||
-            reason == kReasonBodyType)
+            reason == kReasonBodyType || reason == kReasonParamKeyInvalid)
             count_target_rejected(d.metrics, reason);
         (void)detail::emit_behavioral_audit(audit, req, res, "command.dispatch", "denied",
                                             "command", "", detail_of(reason));
@@ -718,6 +718,17 @@ ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_err
                     std::string(scope_error) +
                     "). This is a caller error, not a fleet-state fact.";
         r.remediation = "fix the scope expression and resubmit; retrying the same scope will not help";
+        break;
+    case ZeroReachCause::TargetResolutionFailed:
+        r.status = 503;
+        r.message = std::string(kTargetResolutionFailedMessage);
+        r.remediation = "retry after the retry_after_ms interval";
+        break;
+    case ZeroReachCause::NoTargets:
+        r.status = 422;
+        r.message = std::string(kNoTargetsMessage);
+        r.remediation = "check the agent ids, group or scope; retrying the same target will not "
+                        "help unless a matching agent connects or your access changes";
         break;
     case ZeroReachCause::ContainmentUnreadable:
         r.status = 503;

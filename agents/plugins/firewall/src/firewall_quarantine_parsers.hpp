@@ -16,11 +16,23 @@
  * fixtures through fakes and drives every decision path, including a crash
  * between any two runner calls.
  *
- * THIS FILE IS THE PRIVILEGE BOUNDARY. The sudoers lines that let the agent
- * run nft / iptables / pfctl narrow the argv SHAPE but cannot confine it (sudo
- * globs match concatenated args; `nft -f` and `pfctl -a ... -f` execute
- * agent-generated file content). What actually confines the privileged call is
- * that every token reaching an argv or a ruleset line is built here from a
+ * THIS FILE IS THE PRIVILEGE BOUNDARY. On Linux the agent is granted no
+ * iptables, ip6tables or file-taking nft command: it may run only the
+ * root-owned helper (kFwHelperPath), whose iptables grammar is
+ * iptables_helper_argv and whose `nft load <staged file>` action checks every
+ * line of the staged file against the text nft_ruleset_text emits and gives nft
+ * a ruleset it rebuilt itself; the helper enforces both itself. (`nft delete
+ * table` and `nft list table` are fixed commands, granted as they are.) On
+ * macOS the agent is granted no file-taking pfctl command either: the anchor
+ * load goes through the same helper (kFwHelperPathMacos), whose `pf load
+ * <staged file>` action checks every line against the text pf_anchor_ruleset
+ * emits and gives pfctl a ruleset it rebuilt itself. The enable reference is
+ * released with `pfctl -X <token>`, which sudoers pins to 1 to 24 digits with one
+ * bracket class per digit; the other pfctl lines are fixed commands, granted as
+ * they are. An agent that runs as root has no grant to bound and runs the
+ * tools directly (ToolAccess::direct). What confines the privileged call is the
+ * helper's grammar and, before it, that every token reaching an argv or a
+ * ruleset line is built here from a
  * typed, validated value and then re-checked against a strict charset
  * (is_safe_token: no whitespace, `;`, quote, `$`, backtick, `|`, `&`, `#`, `\` or
  * newline; is_safe_ruleset_line adds only space, braces, `,`, the `;` between nft
@@ -64,11 +76,9 @@ inline constexpr std::string_view kWinDisabledRulesKey = "win.disabled_rules";
 
 /// Windows Firewall rule group every rule we create carries; removal is by group.
 inline constexpr std::string_view kWinGroup = "Yuzu Firewall Quarantine";
-/// Our rule-name prefix. Deliberately NOT the legacy plugin's `YuzuQuarantine_`
-/// prefix: its netsh_matching_rule_names deletes every rule that starts with it.
+/// Our rule-name prefix. Removal sweeps every rule that starts with it (and every
+/// rule in kWinGroup), so nothing else may use it.
 inline constexpr std::string_view kWinRulePrefix = "YuzuFirewall_Quarantine_";
-inline constexpr std::string_view kLegacyWinRulePrefix = "YuzuQuarantine_";
-inline constexpr std::string_view kLegacyIptablesChain = "yuzu-quarantine";
 
 inline constexpr std::string_view kNftTable = "yuzu_quarantine";
 inline constexpr std::string_view kIptablesChainPrefix = "yuzu-fwq-";
@@ -767,6 +777,77 @@ build_allow_set(std::string_view control_ips_csv, std::string_view server_addres
         set.notes.push_back(std::format("resolvers_invalid={}", resolver_invalid));
 
     return add_exceptions(std::move(set), exceptions);
+}
+
+// ── Self-host refusal ───────────────────────────────────────────────────────
+
+namespace detail {
+
+/// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as the plain IPv4 it stands for, so a
+/// control address and an interface address compare equal whichever form either
+/// side was written in. Anything else is returned unchanged.
+[[nodiscard]] inline IpAddr unmap_v4(const IpAddr& a) noexcept {
+    if (!a.v6)
+        return a;
+    for (std::size_t i = 0; i < 10; ++i)
+        if (a.b[i] != 0)
+            return a;
+    if (a.b[10] != 0xff || a.b[11] != 0xff)
+        return a;
+    IpAddr v4;
+    for (std::size_t i = 0; i < 4; ++i)
+        v4.b[i] = a.b[12 + i];
+    return v4;
+}
+
+/// 0.0.0.0 or ::. A control endpoint that is unspecified names no other host, so it can
+/// only ever be reached on this one.
+[[nodiscard]] inline bool is_unspecified(const IpAddr& a) noexcept {
+    const std::size_t n = a.v6 ? 16 : 4;
+    for (std::size_t i = 0; i < n; ++i)
+        if (a.b[i] != 0)
+            return false;
+    return true;
+}
+
+} // namespace detail
+
+/// Why this host must not be contained, or nullopt when it may be: the plugin answers
+/// `refused|<reason>` before it builds a leg. A containment that cuts the host off from
+/// the server it is meant to reach is refused, because its own control endpoint would
+/// have to ride the same allow set that is meant to cut the host off, and the server
+/// would then be unable to release it. `control` is the allow set's control endpoints
+/// and `own_literals` every address the host answers to (loopback and link-local
+/// included), or nullopt when the enumeration failed. Order:
+///   1. a control address that is loopback or unspecified (v4, v6, v4-mapped):
+///      `self_host`, without consulting the enumeration;
+///   2. an enumeration that is nullopt, or in which no entry parses: `own_addresses_
+///      unreadable` -- unknown is not "not this host", so it fails closed;
+///   3. a control address equal to an own address (v4-mapped normalised): `self_host`.
+/// Port, protocol and direction play no part; an own entry that does not parse is
+/// skipped. Addresses only: a server reached at a bridge address of a container or VM on
+/// the same host is not an own address (documented limit, no heuristic).
+[[nodiscard]] inline std::optional<std::string_view>
+self_host_refusal(const std::vector<Endpoint>& control,
+                  const std::optional<std::vector<std::string>>& own_literals) {
+    for (const auto& c : control) {
+        const auto ip = detail::unmap_v4(c.ip);
+        if (is_loopback(ip) || detail::is_unspecified(ip))
+            return "self_host";
+    }
+    std::vector<IpAddr> own;
+    if (own_literals)
+        for (const auto& lit : *own_literals)
+            if (const auto ip = parse_ip(detail::trim(lit)))
+                own.push_back(detail::unmap_v4(*ip));
+    if (own.empty())
+        return "own_addresses_unreadable";
+    for (const auto& c : control) {
+        const auto ip = detail::unmap_v4(c.ip);
+        if (std::find(own.begin(), own.end(), ip) != own.end())
+            return "self_host";
+    }
+    return std::nullopt;
 }
 
 /// True when `e` names an allowance the quarantine cannot work without:
@@ -1470,10 +1551,6 @@ struct WinRuleSpec {
         }
     }
     return out;
-}
-
-[[nodiscard]] inline bool is_legacy_marker(std::string_view rule_name) noexcept {
-    return rule_name.starts_with(kLegacyWinRulePrefix);
 }
 
 /// A rule is ours when it is in our group or carries our name prefix; the one
@@ -2406,13 +2483,12 @@ using Argv = std::vector<std::string>;
     return static_cast<std::uint32_t>(*v);
 }
 
-/// What `iptables -S` shows of us (and of the legacy plugin).
+/// What `iptables -S` shows of us.
 inline constexpr std::array<std::string_view, 3> kIptBuiltins{"INPUT", "OUTPUT", "FORWARD"};
 
 struct IptablesListing {
     std::vector<std::string> chains;                          // yuzu-fwq-* user chains
     std::vector<std::pair<std::string, std::string>> jumps;   // {builtin, our chain}
-    bool legacy_chain = false;                                // `yuzu-quarantine` exists
     std::uint32_t max_gen = 0;
     /// The target of the FIRST `-A <builtin>` rule of INPUT / OUTPUT / FORWARD, empty
     /// when that rule has no `-j` (or the chain has no rule). A jump of ours that is
@@ -2445,8 +2521,6 @@ struct IptablesListing {
         const auto line = detail::trim(raw);
         const auto f = detail::split(line, ' ');
         if (f.size() == 2 && f[0] == "-N") {
-            if (f[1] == kLegacyIptablesChain)
-                out.legacy_chain = true;
             if (const auto g = ipt_chain_gen(f[1])) {
                 out.chains.emplace_back(f[1]);
                 out.max_gen = std::max(out.max_gen, *g);
@@ -2477,6 +2551,204 @@ struct IptablesListing {
             }
         }
     }
+    return out;
+}
+
+/// The root-owned helper the sudoers file grants in place of iptables, ip6tables and a file-taking
+/// nft (#7634): `scripts/install-agent-user.sh` writes it (root:root 0755) and names this path in
+/// sudoers with no argument and no wildcard. An agent that is not root never runs those tools
+/// itself. This is the Linux path; kFwHelperPathMacos is the macOS one, for the pf anchor load.
+inline constexpr std::string_view kFwHelperPath = "/usr/local/sbin/yuzu-fw-helper";
+
+/// The same helper as the installer writes it on macOS (root:wheel 0755, in the directory Apple
+/// keeps root-run helpers in), named in sudoers with no argument and no wildcard. It carries the
+/// pf anchor load (`pf load <staged file>`); a macOS agent that is not root never runs `pfctl -f`
+/// itself.
+inline constexpr std::string_view kFwHelperPathMacos = "/Library/PrivilegedHelperTools/yuzu-fw-helper";
+
+/// How a leg reaches the privileged tool. `helper`: through the root-owned helper (kFwHelperPath on
+/// Linux, kFwHelperPathMacos on macOS), the one program the sudoers file lets a non-root agent run
+/// for the work that takes a file name or a variable argument. `direct`: the agent is root, which
+/// sudo_wrap already treats as needing no sudo and which has no sudoers grant to bound, so the leg
+/// runs the tool itself and does not need the helper installed. A static decision on the euid,
+/// made by the shell (make_leg) and passed in; this header never reads the euid, and a leg is
+/// never built without saying which.
+enum class ToolAccess : std::uint8_t { direct, helper };
+
+/// The argv that has the helper load a staged nft ruleset (`<helper> nft load <staged file>`). The
+/// path is checked by Exec::call_staged like any staged path, and again by the helper, which
+/// accepts only `.../firewall-staging/yuzu-fwq-<token>.nft` and then only the ruleset text that
+/// nft_ruleset_text emits (the staging name is the stem and suffix NftLeg::apply hands to its
+/// Stage).
+[[nodiscard]] inline std::vector<std::string> nft_helper_load_argv(std::string_view path) {
+    return {std::string{kFwHelperPath}, "nft", "load", std::string{path}};
+}
+
+/// The macOS twin: the argv that has the helper load a staged pf anchor ruleset
+/// (`<helper> pf load <staged file>`). The helper accepts only
+/// `.../firewall-staging/yuzu-fwq-<token>.pf` (the stem and suffix PfLeg::apply hands to its
+/// Stage) and then only the ruleset text pf_anchor_ruleset emits; it loads it into the one anchor
+/// kPfAnchor, which is its own literal.
+[[nodiscard]] inline std::vector<std::string> pf_helper_load_argv(std::string_view path) {
+    return {std::string{kFwHelperPathMacos}, "pf", "load", std::string{path}};
+}
+
+namespace detail {
+
+/// `yuzu-fwq-<generation>[-f]`: the generation is 1 to 10 digits and at most 0x7fffffff.
+[[nodiscard]] inline bool helper_ours(std::string_view c) {
+    if (!c.starts_with(kIptablesChainPrefix))
+        return false;
+    auto gen = c.substr(kIptablesChainPrefix.size());
+    if (gen.ends_with("-f"))
+        gen.remove_suffix(2);
+    return is_digits(gen, 1, 10) && parse_uint(gen, 0x7fffffff).has_value();
+}
+
+/// The chain a jump of ours sits in (a `-D` takes it from the `-S` listing): 1 to 28 token
+/// characters, not starting with `-`.
+[[nodiscard]] constexpr bool helper_from_chain(std::string_view c) noexcept {
+    return c.size() <= 28 && !c.starts_with('-') && is_safe_token(c);
+}
+
+/// Plain decimal 1 to 65535: no sign, no leading zero.
+[[nodiscard]] inline bool helper_port(std::string_view p) {
+    return is_digits(p, 1, 5) && p.front() != '0' && parse_uint(p, 65535).has_value();
+}
+
+/// An IPv4 literal (four decimal parts of 0 to 255, no leading zero: parse_ipv4) or an IPv6 literal
+/// (lower-case hex and colons, two or more colons, no `:::`), then an optional `/<1 to 3 digits>`
+/// with no leading zero (`0` alone is allowed) and not above 32 or 128; at most 43 characters in
+/// all. The IPv4 half is a full parse, so no host name and no out-of-range quad (`999.1.1.1`) can
+/// pass for an address; the IPv6 half stays a charset-and-shape check (a name has no two colons
+/// and no all-hex-and-colon form the tool would resolve).
+[[nodiscard]] inline bool helper_addr(std::string_view t) {
+    if (t.size() > 43)
+        return false;
+    auto addr = t;
+    std::string_view prefix;
+    bool has_prefix = false;
+    if (const auto slash = t.find('/'); slash != std::string_view::npos) {
+        addr = t.substr(0, slash);
+        prefix = t.substr(slash + 1);
+        has_prefix = true;
+        if (!is_digits(prefix, 1, 3) || (prefix.size() > 1 && prefix.front() == '0'))
+            return false;
+    }
+    const auto colons = static_cast<std::size_t>(std::count(addr.begin(), addr.end(), ':'));
+    std::int64_t limit = 0;
+    if (colons >= 2) {
+        if (addr.find_first_not_of("0123456789abcdef:") != std::string_view::npos ||
+            addr.find(":::") != std::string_view::npos)
+            return false;
+        limit = 128;
+    } else if (colons == 1) {
+        return false;
+    } else {
+        if (!parse_ipv4(addr))
+            return false;
+        limit = 32;
+    }
+    return !has_prefix || parse_uint(prefix, limit).has_value();
+}
+
+/// The tokens of an `-A <ours>` rule: one of `-j DROP`, `-i lo -j ACCEPT`, `-o lo -j ACCEPT`,
+/// `-p icmpv6 --icmpv6-type 133..136 -j ACCEPT`, or
+/// `[-s|-d <addr>] -p tcp|udp [--sport <p>] [--dport <p>] [--tcp-flags ACK ACK|RST RST] -j ACCEPT`
+/// (the flags only with tcp): exactly what iptables_build_plan emits.
+[[nodiscard]] inline bool helper_rule(const Argv& a, std::size_t first) {
+    const std::size_t n = a.size() - first;
+    const auto at = [&](std::size_t i) -> std::string_view { return a[first + i]; };
+    if (n < 2)
+        return false;
+    if (at(0) == "-j")
+        return n == 2 && at(1) == "DROP";
+    if (at(0) == "-i" || at(0) == "-o")
+        return n == 4 && at(1) == "lo" && at(2) == "-j" && at(3) == "ACCEPT";
+    std::size_t i = 0;
+    bool has_addr = false;
+    if (at(0) == "-s" || at(0) == "-d") {
+        if (!helper_addr(at(1)))
+            return false;
+        has_addr = true;
+        i = 2;
+    }
+    if (n < i + 4 || at(i) != "-p")
+        return false;
+    const auto proto = at(i + 1);
+    if (proto == "icmpv6") {
+        const auto type = at(i + 3);
+        return !has_addr && n == 6 && at(i + 2) == "--icmpv6-type" &&
+               (type == "133" || type == "134" || type == "135" || type == "136") &&
+               at(i + 4) == "-j" && at(i + 5) == "ACCEPT";
+    }
+    if (proto != "tcp" && proto != "udp")
+        return false;
+    i += 2;
+    for (const std::string_view opt : {"--sport", "--dport"}) {
+        if (i + 1 < n && at(i) == opt) {
+            if (!helper_port(at(i + 1)))
+                return false;
+            i += 2;
+        }
+    }
+    if (i + 2 < n && at(i) == "--tcp-flags") {
+        if (proto != "tcp" || at(i + 1) != at(i + 2) || (at(i + 1) != "ACK" && at(i + 1) != "RST"))
+            return false;
+        i += 3;
+    }
+    return n == i + 2 && at(i) == "-j" && at(i + 1) == "ACCEPT";
+}
+
+} // namespace detail
+
+/// The argv that runs one iptables / ip6tables plan command through the root-owned helper
+/// (`<helper> iptables|ip6tables <the plan's tokens after the tool>`), or nothing when the plan argv
+/// is not one of the shapes the helper accepts. This is the SINGLE statement of those shapes on the
+/// agent side; the helper (scripts/install-agent-user.sh) enforces the same grammar itself, and
+/// tests/test_legacy_quarantine_plugin_removed_lexical.py runs it against the same cases.
+///   {tool, -S}                                      list
+///   {tool, -N, ours}                                create a generation chain
+///   {tool, -A, ours, rule...}                       append a rule (helper_rule) to a generation chain
+///   {tool, -I, INPUT|OUTPUT|FORWARD, 1, -j, ours}   insert the jump at the head
+///   {tool, -D, chain, -j, ours}                     remove a jump (the chain comes from the listing)
+///   {tool, -F, ours} / {tool, -X, ours}             flush / delete a generation chain
+/// where `tool` is `kIptablesPath` or `kIp6tablesPath` and `ours` is a `yuzu-fwq-<gen>[-f]` chain.
+/// Anything else (-P, a bare -F, -A on a built-in chain, -t raw, -m, an option glued to a value,
+/// another tool) yields nothing. Every call of the iptables leg goes through here; a refusal is
+/// `unsafe_argv` and nothing is spawned.
+[[nodiscard]] inline std::optional<Argv> iptables_helper_argv(const Argv& plan) {
+    if (plan.size() < 2)
+        return std::nullopt;
+    std::string_view family;
+    if (plan[0] == kIptablesPath)
+        family = "iptables";
+    else if (plan[0] == kIp6tablesPath)
+        family = "ip6tables";
+    else
+        return std::nullopt;
+    const std::string& op = plan[1];
+    const std::size_t n = plan.size();
+    bool ok = false;
+    if (op == "-S")
+        ok = n == 2;
+    else if (op == "-N" || op == "-F" || op == "-X")
+        ok = n == 3 && detail::helper_ours(plan[2]);
+    else if (op == "-A")
+        ok = n >= 5 && detail::helper_ours(plan[2]) && detail::helper_rule(plan, 3);
+    else if (op == "-I")
+        ok = n == 6 && (plan[2] == "INPUT" || plan[2] == "OUTPUT" || plan[2] == "FORWARD") &&
+             plan[3] == "1" && plan[4] == "-j" && detail::helper_ours(plan[5]);
+    else if (op == "-D")
+        ok = n == 5 && detail::helper_from_chain(plan[2]) && plan[3] == "-j" &&
+             detail::helper_ours(plan[4]);
+    if (!ok)
+        return std::nullopt;
+    Argv out;
+    out.reserve(n + 1);
+    out.emplace_back(kFwHelperPath);
+    out.emplace_back(family);
+    out.insert(out.end(), plan.begin() + 1, plan.end());
     return out;
 }
 
@@ -2532,6 +2804,11 @@ inline constexpr std::string_view kPfctlPath = "/sbin/pfctl";
 ///    The reply direction stays `from any port 67` (inbound only, no exit).
 ///  - ICMPv6 neighbour discovery is 133-136; redirect (137) is not needed.
 ///  - `block drop quick all` is last so nothing later can override containment.
+/// This text is also the grammar of the root-owned helper's `pf load` action
+/// (scripts/install-agent-user.sh): it accepts exactly the line forms emitted here and rebuilds
+/// every line itself, so a change to a line form is a change to the helper, and the golden text in
+/// tests/unit/test_firewall_quarantine_parsers.cpp (kGoldenPfRuleset) is run through the helper's
+/// own text by tests/test_legacy_quarantine_plugin_removed_lexical.py.
 [[nodiscard]] inline std::string pf_anchor_ruleset(const AllowSet& set) {
     std::vector<std::string> lines;
     lines.emplace_back("no nat all");
@@ -2610,6 +2887,9 @@ inline constexpr std::string_view kPfctlPath = "/sbin/pfctl";
 }
 [[nodiscard]] inline Argv pfctl_info_argv() { return {std::string{kPfctlPath}, "-s", "info"}; }
 [[nodiscard]] inline Argv pfctl_rules_argv() { return {std::string{kPfctlPath}, "-s", "rules"}; }
+/// The state and rules reads' top-level anchor list. Not pfctl_siblings_argv: `-a com.apple -s
+/// Anchors` lists only the com.apple children, a different answer with its own grant line.
+[[nodiscard]] inline Argv pfctl_anchors_argv() { return {std::string{kPfctlPath}, "-s", "Anchors"}; }
 [[nodiscard]] inline Argv pfctl_anchor_rules_argv() {
     return {std::string{kPfctlPath}, "-a", std::string{kPfAnchor}, "-s", "rules"};
 }
@@ -2853,6 +3133,10 @@ struct StepResult {
     std::string reason;  // token on failure
     std::string detail;  // sanitized first line of tool output, optional
     bool partial = false; // applied, but not completely (e.g. rules_not_disabled)
+    /// The step failed before the leg's first write attempt, to the host or to its own stored
+    /// keys. Read only by apply_and_verify, which then refuses without a rollback: there is
+    /// nothing to undo, and a removal would take out a containment this apply did not make.
+    bool untouched = false;
     std::vector<std::string> notes;
 
     [[nodiscard]] static StepResult success() {
@@ -2912,11 +3196,13 @@ class Leg {
 public:
     virtual ~Leg() = default;
     [[nodiscard]] virtual BackendKind kind() const = 0;
-    /// A reason to refuse before any mutation (a legacy quarantine in force).
+    /// A reason to refuse before any mutation (the iptables leg without a usable IPv6
+    /// path; the Windows leg when the firewall is switched off or under policy).
     [[nodiscard]] virtual std::optional<std::string> preflight(Deadline& dl) = 0;
     /// Make `next` the effective generation. On failure the previously effective
     /// generation must still be in force (an initial apply may leave partial
-    /// state, which the caller removes with remove()). A leg that cannot meet
+    /// state, which the caller removes with remove() unless the result is
+    /// `untouched`). A leg that cannot meet
     /// that after its commit point (the pf anchor load) reports success with
     /// `partial` for an update (`prev_gen != 0`), so the record and the output
     /// describe what is in force. `prev_gen == 0` means only "the driver rolls an
@@ -3014,6 +3300,19 @@ public:
         }
         return run(argv);
     }
+    /// An iptables / ip6tables command, given as the plan argv the builders above emit. A plan argv
+    /// outside the helper's grammar (iptables_helper_argv) is `unsafe_argv` and nothing is
+    /// spawned, in both modes. `helper` runs the helper's argv; `direct` (a root agent) runs the
+    /// plan argv as it is. The grammar is stricter than is_safe_token, so the charset check call()
+    /// makes is not repeated.
+    [[nodiscard]] std::optional<ToolResult> call_iptables(const Argv& plan, ToolAccess access) {
+        auto helper = iptables_helper_argv(plan);
+        if (!helper) {
+            reason_ = "unsafe_argv";
+            return std::nullopt;
+        }
+        return run(access == ToolAccess::helper ? *helper : plan);
+    }
     /// A command whose LAST token is a staged file: that one token is checked with
     /// is_safe_staged_path (a space in the data directory is fine), every other with
     /// the strict charset.
@@ -3051,26 +3350,13 @@ private:
 
 // ── Linux legs ──────────────────────────────────────────────────────────────
 
-/// Refuse when the retained legacy quarantine plugin's chain is present (its
-/// release would otherwise delete or restore under ours). An unreadable
-/// listing does not block: containment must not depend on a diagnostic read.
-[[nodiscard]] inline std::optional<std::string> linux_legacy_preflight(const Runner& run,
-                                                                       Deadline& dl) {
-    detail::Exec ex(run, dl);
-    const auto r = ex.call({std::string{kIptablesPath}, "-S"});
-    if (!r || !r->ok())
-        return std::nullopt;
-    if (parse_iptables_listing(r->output).legacy_chain)
-        return "legacy_quarantine_active";
-    return std::nullopt;
-}
-
 /// Can the Linux agent run the privileged tool at all? The packaged systemd unit
-/// runs as `yuzu-agent` with NoNewPrivileges=true, a one-capability bounding set and
+/// runs as `yuzu-agent` with NoNewPrivileges=true, no CAP_NET_ADMIN in its bounding set and
 /// no sudoers grant, so `sudo` cannot elevate: every containment tool call would
 /// fail AFTER the `applying` record was written, and the failed delete would then
 /// strand it. A non-root agent under no_new_privs is refused up front, before any
-/// record, `privilege_unavailable` (the privilege path is PRQ.2's). `no_new_privs`
+/// record, `privilege_unavailable` (the packaged unit has no privilege path; the
+/// server ends such a record with a forced DELETE). `no_new_privs`
 /// is prctl(PR_GET_NO_NEW_PRIVS): 1 set, 0 clear, negative when it could not be
 /// read, which is NOT a refusal (sudo will say so itself).
 [[nodiscard]] constexpr std::optional<std::string_view> linux_privilege_refusal(bool euid_root,
@@ -3082,14 +3368,17 @@ private:
 
 class NftLeg final : public Leg {
 public:
-    NftLeg(Runner run, Stage stage, NftChainReader reader = {})
-        : run_(std::move(run)), stage_(std::move(stage)), reader_(std::move(reader)) {}
+    /// `access` says how the ruleset load reaches nft: through the helper (a non-root agent) or
+    /// as `nft -f <staged file>` (a root agent). `delete` and `list` are the same in both.
+    NftLeg(Runner run, Stage stage, ToolAccess access, NftChainReader reader = {})
+        : run_(std::move(run)), stage_(std::move(stage)), access_(access),
+          reader_(std::move(reader)) {}
 
     [[nodiscard]] BackendKind kind() const override { return BackendKind::nft; }
 
-    [[nodiscard]] std::optional<std::string> preflight(Deadline& dl) override {
-        return linux_legacy_preflight(run_, dl);
-    }
+    // Nothing to refuse on: nft tables are ours by name, and an unreadable host state
+    // must not block containment.
+    [[nodiscard]] std::optional<std::string> preflight(Deadline&) override { return std::nullopt; }
 
     [[nodiscard]] StepResult apply(const AllowSet& next, std::uint32_t, std::uint32_t, OsPayload&,
                                    Deadline& dl, const PersistOs&) override {
@@ -3100,7 +3389,9 @@ public:
         if (!staged)
             return StepResult::fail("stage_failed");
         detail::Exec ex(run_, dl);
-        const auto r = ex.call_staged(nft_apply_argv(staged->path), *staged);
+        const auto argv = access_ == ToolAccess::helper ? nft_helper_load_argv(staged->path)
+                                                        : nft_apply_argv(staged->path);
+        const auto r = ex.call_staged(argv, *staged);
         if (!r)
             return StepResult::fail(ex.reason());
         if (!r->ok())
@@ -3150,6 +3441,7 @@ public:
 private:
     Runner run_;
     Stage stage_;
+    ToolAccess access_;
     NftChainReader reader_;
 };
 
@@ -3190,14 +3482,15 @@ enum class V6Mode : std::uint8_t {
 
 class IptablesLeg final : public Leg {
 public:
-    IptablesLeg(Runner run, V6Mode v6) : run_(std::move(run)), v6_(v6) {}
+    IptablesLeg(Runner run, V6Mode v6, ToolAccess access)
+        : run_(std::move(run)), v6_(v6), access_(access) {}
 
     [[nodiscard]] BackendKind kind() const override { return BackendKind::iptables; }
 
-    [[nodiscard]] std::optional<std::string> preflight(Deadline& dl) override {
+    [[nodiscard]] std::optional<std::string> preflight(Deadline&) override {
         if (const auto why = v6_refusal(v6_); !why.empty())
             return std::string{why};
-        return linux_legacy_preflight(run_, dl);
+        return std::nullopt;
     }
 
     [[nodiscard]] StepResult apply(const AllowSet& next, std::uint32_t gen, std::uint32_t,
@@ -3216,7 +3509,7 @@ public:
         detail::Exec ex(run_, dl);
         std::uint32_t max_gen = 0;
         for (auto& f : fams) {
-            const auto r = ex.call({std::string{f.tool}, "-S"});
+            const auto r = ex.call_iptables({std::string{f.tool}, "-S"}, access_);
             if (!r)
                 return StepResult::fail(ex.reason());
             if (!r->ok())
@@ -3231,7 +3524,7 @@ public:
         auto run_all = [&](const std::vector<Argv>& plan, std::string& why,
                            std::string& detail_out) {
             for (const auto& a : plan) {
-                const auto r = ex.call(a);
+                const auto r = ex.call_iptables(a, access_);
                 if (!r) {
                     why = ex.reason();
                     return false;
@@ -3261,7 +3554,7 @@ public:
                     plan.push_back({std::string{f.tool}, "-X", c});
                 }
                 for (const auto& a : plan)
-                    (void)cx.call(a);
+                    (void)cx.call_iptables(a, access_);
             }
         };
 
@@ -3283,7 +3576,7 @@ public:
         // is tidying, so a failure here is a note, not a failed update.
         for (const auto& f : fams) {
             for (const auto& a : iptables_remove_plan(f.tool, f.before, eff)) {
-                const auto r = ex.call(a);
+                const auto r = ex.call_iptables(a, access_);
                 if (!r || !r->ok()) {
                     ok.notes.emplace_back("old_generation_left=1");
                     break;
@@ -3303,7 +3596,7 @@ public:
         for (int pass = 0; pass < 2; ++pass) {
             bool clean = true;
             for (const auto tool : tools) {
-                const auto r = ex.call({std::string{tool}, "-S"});
+                const auto r = ex.call_iptables({std::string{tool}, "-S"}, access_);
                 if (!r)
                     return StepResult::fail(ex.reason());
                 if (!r->ok()) {
@@ -3318,7 +3611,7 @@ public:
                     continue;
                 clean = false;
                 for (const auto& a : iptables_remove_plan(tool, listing, 0)) {
-                    const auto c = ex.call(a);
+                    const auto c = ex.call_iptables(a, access_);
                     if (!c && ex.reason() == "deadline_exceeded")
                         return StepResult::fail(ex.reason());
                 }
@@ -3340,7 +3633,7 @@ public:
             tools.push_back(kIp6tablesPath);
         bool all = true;
         for (const auto tool : tools) {
-            const auto r = ex.call({std::string{tool}, "-S"});
+            const auto r = ex.call_iptables({std::string{tool}, "-S"}, access_);
             if (!r || !r->ok())
                 return st;
             const auto l = parse_iptables_listing(r->output);
@@ -3364,6 +3657,7 @@ private:
 
     Runner run_;
     V6Mode v6_;
+    ToolAccess access_;
 };
 
 // ── macOS leg ───────────────────────────────────────────────────────────────
@@ -3383,7 +3677,8 @@ private:
 ///      `anchor_not_referenced` (before anything is loaded or flushed).
 ///   4. `-a com.apple -s Anchors`: a sibling that sorts before ours makes the
 ///      result partial (`anchor_not_first`), never a clean success.
-///   5. `-a <anchor> -f <staged file>`: atomic per anchor.
+///   5. `-a <anchor> -f <staged file>`: atomic per anchor. A non-root agent has the helper
+///      do it (`<helper> pf load <staged file>`), which loads the same anchor.
 ///   6. `-F states`: pf passes a state-matched packet without evaluating any rule,
 ///      so pre-existing connections would survive the load. Retried once. A
 ///      failure on an INITIAL apply is a FAILED apply (`state_flush_failed`), never
@@ -3397,13 +3692,16 @@ private:
 /// removes the anchor (initial apply) or records the new generation.
 class PfLeg final : public Leg {
 public:
-    PfLeg(Runner run, Stage stage, BootTime boot)
-        : run_(std::move(run)), stage_(std::move(stage)), boot_(std::move(boot)) {}
+    /// `access` says how the anchor load reaches pfctl: through the helper (a non-root agent) or
+    /// as `pfctl -a <anchor> -f <staged file>` (a root agent). Every other pfctl call is the same
+    /// in both modes, including the release of the enable reference.
+    PfLeg(Runner run, Stage stage, BootTime boot, ToolAccess access)
+        : run_(std::move(run)), stage_(std::move(stage)), boot_(std::move(boot)), access_(access) {}
 
     [[nodiscard]] BackendKind kind() const override { return BackendKind::pf; }
 
-    // The retained plugin's pf path loads a whole main ruleset and leaves no
-    // marker in `pfctl -s rules` that could be refused on (design note section 3).
+    // Our pf rules live in a sub-anchor and leave no marker in `pfctl -s rules` that
+    // could be refused on (design note section 3).
     [[nodiscard]] std::optional<std::string> preflight(Deadline&) override { return std::nullopt; }
 
     [[nodiscard]] StepResult apply(const AllowSet& next, std::uint32_t, std::uint32_t prev_gen,
@@ -3484,7 +3782,9 @@ public:
             ok.notes.emplace_back("anchor_not_first=1");
         }
 
-        const auto ld = ex.call_staged(pfctl_load_argv(staged->path), *staged);
+        const auto ld = ex.call_staged(access_ == ToolAccess::helper ? pf_helper_load_argv(staged->path)
+                                                                     : pfctl_load_argv(staged->path),
+                                       *staged);
         if (!ld)
             return give_back(StepResult::fail(ex.reason()));
         if (!ld->ok())
@@ -3613,6 +3913,7 @@ private:
     Runner run_;
     Stage stage_;
     BootTime boot_;
+    ToolAccess access_;
 };
 
 // ── Drivers ─────────────────────────────────────────────────────────────────
@@ -3864,6 +4165,30 @@ inline Outcome roll_back(Env& env, QuarantineState st, std::string reason, std::
 
 } // namespace detail
 
+/// The note an apply carries when the device kept its stored allow set instead of applying
+/// the requested one: the device's own record is `active` and the requested operator
+/// EXCEPTIONS differ from the ones in force, as a set (order is not a difference). Not when
+/// only the control peer or the resolvers differ: the live peer leads a new request's control
+/// set and the resolvers are re-read, so those differ on a healthy retry. Any other record
+/// (applying, releasing, unreadable, absent) has no stored set to keep, so no note. The
+/// server keys on this note to learn that a new record's whitelist was not applied (the
+/// stored set was kept). It rides the two answers that call this helper, the `active` branch
+/// of apply_and_verify and the self-host refusal in do_quarantine, so the condition and the
+/// text cannot drift apart; the other refusals of an apply to an active record (the allow-set
+/// errors, `privilege_unavailable`, `unsupported_platform`, `staging_unavailable`) do not
+/// carry it (#8519).
+[[nodiscard]] inline std::optional<std::string_view>
+allow_set_unchanged_note(const StateLoad& stored,
+                         const std::vector<Endpoint>& requested_exceptions) {
+    if (stored.kind != StateLoad::Kind::ok || stored.state.phase != Phase::active)
+        return std::nullopt;
+    const auto& in_force = stored.state.allow.exceptions;
+    if (std::is_permutation(in_force.begin(), in_force.end(), requested_exceptions.begin(),
+                            requested_exceptions.end()))
+        return std::nullopt;
+    return "allow_set_unchanged_use_quarantine_allow=1";
+}
+
 struct ApplyRequest {
     AllowSet allow;
     std::string probe_target; // "ip:port" | "[v6]:port" | empty
@@ -3872,7 +4197,9 @@ struct ApplyRequest {
 
 /// `quarantine`. Order matters: validate, preflight, probe the target BEFORE
 /// touching anything, write the `applying` record, only then mutate; verify; on
-/// failure of an initial apply remove our own rules and the record.
+/// failure of an initial apply remove our own rules and the record. The one
+/// exception is a result the leg marks `untouched`: the record goes, the host is
+/// left alone.
 [[nodiscard]] inline Outcome apply_and_verify(Env& env, const ApplyRequest& req, Deadline& dl) {
     std::optional<ProbeTarget> target;
     if (!req.probe_target.empty()) {
@@ -3920,8 +4247,8 @@ struct ApplyRequest {
                 if (o.status != "degraded")
                     o.notes.emplace_back("already_active=1");
             }
-            if (!(cur.allow == req.allow))
-                o.notes.emplace_back("allow_set_unchanged_use_quarantine_allow=1");
+            if (const auto note = allow_set_unchanged_note(loaded, req.allow.exceptions))
+                o.notes.emplace_back(*note);
             // Same rule for the TTL: a retry never rewrites a contained host's expiry.
             if (req.ttl_seconds != 0)
                 o.notes.emplace_back("ttl_unchanged_release_then_quarantine=1");
@@ -3983,6 +4310,19 @@ struct ApplyRequest {
         return env.store.save(t);
     };
     const auto ap = env.leg.apply(st.allow, st.generation, 0, st.os, dl, persist);
+    if (!ap.ok && ap.untouched) {
+        // Nothing was written, so there is nothing to undo, and the host may already be
+        // contained with its record and restore image lost: a rollback would lift containment
+        // this apply did not make (with no image the Windows removal restores the default
+        // policy). Drop only the record written above. No record is handed on, so no trigger
+        // (the time limit's included) is registered.
+        auto r = refused(ap.reason);
+        if (!ap.detail.empty())
+            r.notes.push_back("detail=" + ap.detail);
+        if (!env.store.erase())
+            r.notes.emplace_back("state_not_erased=1");
+        return r;
+    }
     if (!ap.ok)
         return detail::roll_back(env, st, "apply_failed:" + ap.reason, ap.detail, dl, std::move(o));
     detail::add_notes(o, ap.notes);
@@ -4219,18 +4559,6 @@ struct ReleaseRequest {
             o.notes.emplace_back("ttl_not_expired=1");
             return o;
         }
-        // The TTL has passed. A containment from the retained quarantine plugin may
-        // have been applied underneath ours since; releasing here would restore
-        // rules and defaults under it (a manual release is stopped by the dispatch
-        // gate, this agent-local tick is not). Only a legacy marker defers: any other
-        // preflight answer must not stop a lapsed time limit from ending.
-        if (const auto why = env.leg.preflight(dl); why && *why == "legacy_quarantine_active") {
-            o.status = "partial";
-            o.reason = "legacy_quarantine_active";
-            o.state = loaded.state;
-            o.notes.emplace_back("ttl_deferred_legacy=1");
-            return o;
-        }
         // The limit lapsed and nothing defers it: this release is the expiry. The note
         // rides the outcome into the agent's one log line for it, the ONLY record of an
         // expiry release until the server records them (the trigger's output is dropped).
@@ -4276,7 +4604,7 @@ struct ReleaseRequest {
 
 /// Agent start (init(): after the KV store opens, before Register). Completes an
 /// interrupted release; re-applies an `applying`/`active` record as a generation
-/// update when the OS is not enforcing it (a reboot, a legacy release). It never
+/// update when the OS is not enforcing it (a reboot, a release by hand). It never
 /// rolls back and never releases: an unreachable server at boot must not lift
 /// containment. A re-apply that fails puts the record back as it was (an `active`
 /// one then reads through the leg on every later status; one already `applying`
@@ -4397,9 +4725,7 @@ struct ReleaseRequest {
 ///
 /// Never acts on an unreadable store (a fault is not "no record"), never converges a
 /// record that is not `active`, never re-applies over a read that says a re-apply
-/// cannot help, and defers (no mutation) to a legacy containment that appeared
-/// underneath -- the single-token rule release() uses for an expired limit. One leg
-/// read per call; every outcome carries `repair_tick=1` and every mutation is counted
+/// cannot help. One leg read per call; every outcome carries `repair_tick=1` and every mutation is counted
 /// on the record and says `repaired=1`.
 [[nodiscard]] inline Outcome repair(Env& env, Deadline& dl) {
     Outcome o;
@@ -4425,13 +4751,6 @@ struct ReleaseRequest {
     }
     const auto ls = env.leg.read_status(st.os, dl);
     if (ls.state == OsState::not_enforcing && ls.reapply_helps) {
-        if (const auto why = env.leg.preflight(dl); why && *why == "legacy_quarantine_active") {
-            detail::add_notes(o, ls.notes);
-            o.status = "partial";
-            o.reason = "legacy_quarantine_active";
-            o.notes.emplace_back("repair_deferred_legacy=1");
-            return o;
-        }
         auto r = detail::converge(env, st, st.allow, dl, /*repaired=*/true);
         if (detail::settled(r))
             r.notes.emplace_back("repaired=1");
@@ -4669,8 +4988,7 @@ enum class LogLevel : std::uint8_t { none, info, warn, error };
 /// this onto spdlog). A thrown action is `error`. The two unattended ticks are quiet
 /// unless they did or found something: the 30 s time-limit poll before expiry logs
 /// nothing; a repair tick logs when it re-applied the host (`info`, `repaired=1`) or
-/// when it found the host degraded, deferred to a legacy containment or failed to
-/// repair (`warn`), and stays silent for a healthy host, an operation in progress and a
+/// when it found the host degraded or failed to repair (`warn`), and stays silent for a healthy host, an operation in progress and a
 /// residue the record already carries (a persistent partial must not warn every
 /// minute). Every other action logs a state change at `info` (`quarantine_status` is a
 /// read and logs nothing when it is fine) and anything not OK at `warn`.
@@ -4682,9 +5000,8 @@ enum class LogLevel : std::uint8_t { none, info, warn, error };
     if (detail::has_note(o, "repair_tick=1")) {
         if (detail::has_note(o, "repaired=1"))
             return LogLevel::info;
-        const bool quiet = (o.status == "active" || o.status == "active_unproven" ||
-                            o.status == "inactive" || o.status == "partial") &&
-                           !detail::has_note(o, "repair_deferred_legacy=1");
+        const bool quiet = o.status == "active" || o.status == "active_unproven" ||
+                           o.status == "inactive" || o.status == "partial";
         return quiet ? LogLevel::none : LogLevel::warn;
     }
     if (o.status == "active" || o.status == "inactive")
@@ -4694,7 +5011,7 @@ enum class LogLevel : std::uint8_t { none, info, warn, error };
 
 /// `firewall: <action> -> <status>[:<reason>][ <note>...]`. The notes ride the line:
 /// an expiry release reads `firewall: release -> inactive ttl_expired=1`, and that line
-/// is the only record of it until the server records expiry releases. Notes are `k=v`
+/// is the agent's own record of it (the server's is its own status read). Notes are `k=v`
 /// tokens built by the core and the legs (free text is sanitised at its source).
 [[nodiscard]] inline std::string log_line(std::string_view action, const Outcome& o) {
     if (o.status == "degraded" && o.reason == "exception")

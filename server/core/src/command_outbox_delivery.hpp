@@ -101,6 +101,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <optional>
 #include <string>
@@ -142,9 +143,11 @@ public:
 
     /// Re-verify the principal's CURRENT authority to fire one plugin.action at
     /// send time. Fail-closed: an unset callback denies every delivery.
-    using ArmingCheckFn = std::function<bool(const std::string& principal,
+    using ArmingCheckFn = std::function<std::expected<bool, std::string>(const std::string& principal,
                                              const std::string& plugin,
-                                             const std::string& action)>;
+                                             const std::string& action,
+                                             const std::unordered_map<std::string, std::string>&
+                                                 parameters)>;
 
     /// #3678 (R4): the dispatch counters (`dispatch_position.hpp`), `nullopt` when they cannot be
     /// read. server.cpp binds this to `ExecutionTracker::current_dispatch_position`.
@@ -218,8 +221,9 @@ private:
                            ///< unknown) by the time of the check — a benign race with some
                            ///< other terminal writer, not a failure. Never counted/logged as one
                            ///< (governance Gate 8 re-review, Doomgoose PR #5226 round 2).
-        kCancelFailed,      ///< no prior response existed; mark_cancelled_checked itself failed
-                           ///< (already counted/logged by this method).
+        kCancelFailed,      ///< no prior response existed; mark_cancelled_checked reported
+                           ///< failure (already counted/logged by this method). Not
+                           ///< confirmed: the cancel may have been stored (#3844).
         kDeclinedHasResponse, ///< a real agent_exec_status response already exists —
                               ///< the execution row is left 'running', untouched.
         kDeclinedDegraded,    ///< the agent_exec_status check itself degraded — declines
@@ -247,6 +251,8 @@ private:
     Deps d_;
     /// Set by `hold_row(systemic)` and read by `tick()`; both run on the one delivery thread.
     bool hold_remaining_{false};
+    // UNAVAILABLE arming answers this tick (see kMaxArmingUnavailablePerTick); reset per tick.
+    int arming_unavailable_this_tick_{0};
 };
 
 } // namespace yuzu::server

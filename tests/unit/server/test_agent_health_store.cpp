@@ -34,6 +34,7 @@
 #include "plugin_init_failed_labels.hpp" // SHIPPED catalogue bound + rejected-gauge names
 #include "spark_fleet_tags.hpp"   // SHIPPED spark helpers (no parallel repro)
 #include "echo_corruption_audit.hpp" // #1567 SHIPPED audit gate + tag keys
+#include "echo_storage_offline_tag.hpp" // #7290 SHIPPED storage-offline tag + parser
 
 #include <yuzu/metrics.hpp>
 
@@ -42,10 +43,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -853,7 +856,7 @@ TEST_CASE("REAL AgentHealthStore: a garbage spark_disabled value pages on neithe
     // Governance Gate-4 UP-3. spark_running parses NotRunning (strict "0"), but the DISABLED
     // vs FAILED discriminator used to be a bare `spark_disabled == "1" ? disabled : failed`,
     // so an opted-out agent whose forked build emits `spark_disabled="01"`/`"true"` was bucketed
-    // FAILED — the ONE gauge with an active alert. parse_spark_disabled now treats any non-
+    // FAILED, the gauge YuzuSparkBootFailed alerts on. parse_spark_disabled now treats any non-
     // conforming discriminator as Unknown → NEITHER bucket. Driven through the SHIPPED store.
     yuzu::server::detail::AgentHealthStore store;
     yuzu::MetricsRegistry metrics;
@@ -1626,6 +1629,271 @@ TEST_CASE("REAL AgentHealthStore: a torn arm-gauge pair (one key present, its "
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_arm_tag_rejected") == 0.0);
 }
 
+// ── Guardian baseline-persistence rollup (#5605) ───────────────────────────────────
+// Three SUM gauges (unpersisted / rebaselined_at_boot / persist_failures), each absent-not-zero,
+// plus _reporting (keyed on the unpersisted tag ONLY) and _tag_rejected, both published every
+// sweep including 0.
+
+TEST_CASE("REAL AgentHealthStore: guardian baseline tags sum into unlabelled fleet gauges and "
+          "_reporting counts only agents that carried the unpersisted tag",
+          "[guardian][baseline][fleet][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    auto beat = [&](const std::string& id,
+                    const std::vector<std::pair<std::string, std::string>>& kv) {
+        google::protobuf::Map<std::string, std::string> tags;
+        tags["yuzu.os"] = "linux";
+        for (const auto& [k, v] : kv)
+            tags[k] = v;
+        store.upsert(id, tags);
+    };
+
+    beat("s1", {{"yuzu.guardian_baseline_unpersisted", "2"}});
+    beat("s2", {{"yuzu.guardian_baseline_unpersisted", "3"},
+                {"yuzu.guardian_baseline_rebaselined_at_boot", "1"}});
+    // A legacy agent (prefer_spark off) emits only the cumulative counter: it feeds that gauge
+    // but must NOT count toward _reporting, the denominator of the unpersisted gauge.
+    beat("legacy", {{"yuzu.guardian_baseline_persist_failures", "4"}});
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unpersisted") == 5.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot") == 1.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_persist_failures") == 4.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 2.0); // not 3
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 0.0);
+    // No agent-controlled label anywhere in this family.
+    CHECK(out.find("yuzu_fleet_guardian_baseline_unpersisted{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: a malformed baseline tag is counted as rejected and excluded "
+          "from its sum",
+          "[guardian][baseline][fleet][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> honest;
+    honest["yuzu.os"] = "linux";
+    honest["yuzu.guardian_baseline_unpersisted"] = "4";
+    store.upsert("honest", honest);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "linux";
+    rogue["yuzu.guardian_baseline_unpersisted"] = "abc";
+    store.upsert("rogue", rogue);
+
+    google::protobuf::Map<std::string, std::string> huge;
+    huge["yuzu.os"] = "linux";
+    huge["yuzu.guardian_baseline_persist_failures"] = "1000000001"; // above the 1e9 ceiling
+    store.upsert("huge", huge);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+
+    // Rejected, not clamped: the honest agent's 4 survives; the rogue is not in _reporting.
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unpersisted") == 4.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 2.0);
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_persist_failures"));
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian baseline gauges go absent (not zero) when nobody "
+          "reports, and a stale reporter ages out; the meta gauges still publish 0",
+          "[guardian][baseline][fleet][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> tags;
+    tags["yuzu.os"] = "linux";
+    tags["yuzu.guardian_baseline_unpersisted"] = "6";
+    tags["yuzu.guardian_baseline_rebaselined_at_boot"] = "2";
+    tags["yuzu.guardian_baseline_persist_failures"] = "3";
+    store.upsert("a1", tags);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    REQUIRE(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unpersisted") == 6.0);
+    REQUIRE(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0);
+
+    // The reporter is now beyond the staleness window: all three SUM gauges must vanish (the
+    // clear at the top of the sweep), never linger or turn into a fabricated 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_unpersisted"));
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot"));
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_persist_failures"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 0.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: an explicit baseline unpersisted 0 publishes as zero, not "
+          "absent",
+          "[guardian][baseline][fleet][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> tags;
+    tags["yuzu.os"] = "linux";
+    tags["yuzu.guardian_baseline_unpersisted"] = "0";
+    store.upsert("clean", tags);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+
+    const std::string out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unpersisted") == 0.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0);
+    // The sparse rows were not reported, so they stay absent.
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot"));
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_persist_failures"));
+}
+
+// #8019: the fourth baseline row, malformed_at_boot: sparse like rebaselined_at_boot, so it is a
+// SUM that is absent (not zero) when nobody reports, and it never counts toward _reporting.
+TEST_CASE("REAL AgentHealthStore: guardian baseline malformed_at_boot sums sparse per-agent counts "
+          "and does not count toward _reporting",
+          "[guardian][baseline][fleet][rollup][real][8019]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    auto beat = [&](const std::string& id,
+                    const std::vector<std::pair<std::string, std::string>>& kv) {
+        google::protobuf::Map<std::string, std::string> tags;
+        tags["yuzu.os"] = "windows";
+        for (const auto& [k, v] : kv)
+            tags[k] = v;
+        store.upsert(id, tags);
+    };
+
+    beat("m1", {{"yuzu.guardian_baseline_malformed_at_boot", "2"}});
+    beat("m2", {{"yuzu.guardian_baseline_malformed_at_boot", "5"},
+                {"yuzu.guardian_baseline_rebaselined_at_boot", "1"}});
+    beat("clean", {{"yuzu.guardian_baseline_unpersisted", "0"}}); // the tag is omitted at 0
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot") == 7.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot") == 1.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0); // only "clean"
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 0.0);
+    CHECK(out.find("yuzu_fleet_guardian_baseline_malformed_at_boot{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian baseline malformed_at_boot is absent (not zero) when no "
+          "agent reports it, and a malformed value is rejected, not summed",
+          "[guardian][baseline][fleet][rollup][real][8019]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> quiet;
+    quiet["yuzu.os"] = "windows";
+    quiet["yuzu.guardian_baseline_unpersisted"] = "0";
+    quiet["yuzu.guardian_baseline_rebaselined_at_boot"] = "3";
+    store.upsert("quiet", quiet);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot") == 3.0);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "windows";
+    rogue["yuzu.guardian_baseline_malformed_at_boot"] = "-1";
+    store.upsert("rogue", rogue);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 1.0);
+
+    // A reporter that ages out takes the gauge with it (cleared at the top of the sweep).
+    google::protobuf::Map<std::string, std::string> real;
+    real["yuzu.os"] = "windows";
+    real["yuzu.guardian_baseline_malformed_at_boot"] = "9";
+    store.upsert("real", real);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    REQUIRE(unlabelled_series(metrics.serialize(),
+                              "yuzu_fleet_guardian_baseline_malformed_at_boot") == 9.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK_FALSE(has_unlabelled_series(metrics.serialize(),
+                                      "yuzu_fleet_guardian_baseline_malformed_at_boot"));
+}
+
+// #5718: the fifth baseline row, unreadable_at_boot: the same sparse-SUM shape as malformed_at_boot,
+// and its sum never mixes into the malformed or Absent gauges.
+TEST_CASE("REAL AgentHealthStore: guardian baseline unreadable_at_boot sums sparse per-agent counts, "
+          "stays separate from malformed_at_boot and does not count toward _reporting",
+          "[guardian][baseline][fleet][rollup][real][5718]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    auto beat = [&](const std::string& id,
+                    const std::vector<std::pair<std::string, std::string>>& kv) {
+        google::protobuf::Map<std::string, std::string> tags;
+        tags["yuzu.os"] = "windows";
+        for (const auto& [k, v] : kv)
+            tags[k] = v;
+        store.upsert(id, tags);
+    };
+
+    beat("u1", {{"yuzu.guardian_baseline_unreadable_at_boot", "3"}});
+    beat("u2", {{"yuzu.guardian_baseline_unreadable_at_boot", "4"},
+                {"yuzu.guardian_baseline_malformed_at_boot", "1"}});
+    beat("clean", {{"yuzu.guardian_baseline_unpersisted", "0"}}); // the tag is omitted at 0
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot") == 7.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot") == 1.0);
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0); // only "clean"
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 0.0);
+    CHECK(out.find("yuzu_fleet_guardian_baseline_unreadable_at_boot{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian baseline unreadable_at_boot is absent (not zero) when no "
+          "agent reports it, and a malformed value is rejected, not summed",
+          "[guardian][baseline][fleet][rollup][real][5718]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> quiet;
+    quiet["yuzu.os"] = "windows";
+    quiet["yuzu.guardian_baseline_unpersisted"] = "0";
+    quiet["yuzu.guardian_baseline_malformed_at_boot"] = "3";
+    store.upsert("quiet", quiet);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot") == 3.0);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "windows";
+    rogue["yuzu.guardian_baseline_unreadable_at_boot"] = "-1";
+    store.upsert("rogue", rogue);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 1.0);
+
+    // A reporter that ages out takes the gauge with it (cleared at the top of the sweep).
+    google::protobuf::Map<std::string, std::string> real;
+    real["yuzu.os"] = "windows";
+    real["yuzu.guardian_baseline_unreadable_at_boot"] = "9";
+    store.upsert("real", real);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    REQUIRE(unlabelled_series(metrics.serialize(),
+                              "yuzu_fleet_guardian_baseline_unreadable_at_boot") == 9.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK_FALSE(has_unlabelled_series(metrics.serialize(),
+                                      "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+}
+
 // ── Guardian M1 health-stream rollup (#2298 gate 3, item 6d) ──────────────────────
 // Same coverage set as the journal family above, scoped to the 3-counter table.
 
@@ -1901,6 +2169,80 @@ TEST_CASE("REAL AgentHealthStore: yuzu_fleet_echo_db_corruption_agents counts va
     beat_tags(store, "e", {{k, "-1"}});
     store.recompute_metrics(metrics, std::chrono::seconds{300});
     CHECK(series_val(metrics.serialize(), "yuzu_fleet_echo_db_corruption_agents ") == 1.0);
+}
+
+// #7290: Echo loaded offline (a failed or space-starved v10 migration, retried by the agent). The
+// agent's heartbeat tag maps to a CLOSED label set; the strings below are pinned literally and
+// mirror agents/plugins/echo/src/echo_status_format.hpp's offline_reason_token().
+TEST_CASE("REAL AgentHealthStore: yuzu_fleet_echo_storage_offline counts agents by reason, 0 included",
+          "[health_store][echo][storage_offline][real]") {
+    AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    const char* const k = "yuzu.plugin.echo.storage_offline";
+    const auto gauge = [&](const char* reason) {
+        return series_val(metrics.serialize(),
+                          std::string{"yuzu_fleet_echo_storage_offline{reason=\""} + reason + "\"} ");
+    };
+    beat_tags(store, "a", {{k, "free_space"}});
+    beat_tags(store, "b", {{k, "migration_failed"}});
+    beat_tags(store, "c", {{k, "migration_failed"}});
+    beat_tags(store, "d", {{k, "open_failed"}});
+    beat_tags(store, "e", {});
+    beat_tags(store, "f", {{k, ""}});
+    beat_tags(store, "g", {{k, "rollback_wedged"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    CHECK(gauge("free_space") == 1.0);
+    CHECK(gauge("migration_failed") == 2.0);
+    CHECK(gauge("open_failed") == 1.0);
+    CHECK(gauge("rollback_wedged") == 1.0);
+    CHECK(gauge("unknown") == 0.0);
+
+    // An agent that recovers (its next heartbeat drops the tag) leaves the count.
+    beat_tags(store, "b", {});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    CHECK(gauge("migration_failed") == 1.0);
+
+    // Every snapshot pruned: all five series are still PUBLISHED, at 0 (server-owned counts).
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK(gauge("free_space") == 0.0);
+    CHECK(gauge("migration_failed") == 0.0);
+    CHECK(gauge("open_failed") == 0.0);
+    CHECK(gauge("rollback_wedged") == 0.0);
+    CHECK(gauge("unknown") == 0.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: an unrecognised storage-offline value counts under unknown, never as a new label",
+          "[health_store][echo][storage_offline][real]") {
+    AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    const char* const k = "yuzu.plugin.echo.storage_offline";
+    beat_tags(store, "a", {{k, "disk_on_fire"}});
+    beat_tags(store, "b", {{k, std::string(4096, 'x')}});
+    beat_tags(store, "c", {{k, "migration_failed\nINJECTED"}});
+    beat_tags(store, "d", {{k, "Free_Space"}}); // the match is exact and case sensitive
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const auto text = metrics.serialize();
+    CHECK(series_val(text, "yuzu_fleet_echo_storage_offline{reason=\"unknown\"} ") == 4.0);
+    CHECK(series_val(text, "yuzu_fleet_echo_storage_offline{reason=\"free_space\"} ") == 0.0);
+    CHECK(series_val(text, "yuzu_fleet_echo_storage_offline{reason=\"migration_failed\"} ") == 0.0);
+    CHECK(text.find("disk_on_fire") == std::string::npos);
+    CHECK(text.find("INJECTED") == std::string::npos);
+}
+
+TEST_CASE("parse_echo_storage_offline: the tag and the four tokens are pinned, anything else is unknown",
+          "[health_store][echo][storage_offline]") {
+    using namespace yuzu::server::detail;
+    CHECK(std::string_view{kEchoTagStorageOffline} == "yuzu.plugin.echo.storage_offline");
+    CHECK(parse_echo_storage_offline("free_space") == std::optional<std::size_t>{0});
+    CHECK(parse_echo_storage_offline("migration_failed") == std::optional<std::size_t>{1});
+    CHECK(parse_echo_storage_offline("open_failed") == std::optional<std::size_t>{2});
+    // rollback_wedged has its own index, not the last (unknown) one
+    CHECK(parse_echo_storage_offline("rollback_wedged") == std::optional<std::size_t>{3});
+    CHECK(parse_echo_storage_offline("") == std::nullopt);
+    CHECK(parse_echo_storage_offline("garbage") == std::optional<std::size_t>{4});
+    CHECK(kEchoStorageOfflineReasons.size() == 5);
+    CHECK(kEchoStorageOfflineReasons[3] == "rollback_wedged");
+    CHECK(kEchoStorageOfflineReasons[4] == "unknown");
 }
 
 // The corruption gate and the fleet gauge read the `yuzu.plugin.echo.` tag keys only: the retired
@@ -2355,6 +2697,19 @@ TEST_CASE("REAL AgentHealthStore: corruption candidates are surfaced, not dedupe
     CHECK(calls.size() == 4);
 }
 
+namespace {
+// The message of the std::exception `fn` throws, or "<none>" (Catch2's *_THROWS_WITH needs the
+// matchers header, which this file does not otherwise pull in).
+std::string what_of(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "<none>";
+}
+} // namespace
+
 TEST_CASE("EchoCorruptionAuditGate: durable dedup against the audit store's newest row",
           "[health_store][echo][corruption][gate]") {
     using yuzu::server::detail::EchoCorruptionAuditGate;
@@ -2422,8 +2777,8 @@ TEST_CASE("EchoCorruptionAuditGate: a failed audit write is retried, a durable o
     // Degraded store: no write, not marked.
     CHECK_FALSE(gate.should_log("a", "1:f"));
     clock += yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
-    // Healthy, no row -> log; the caller's log() fails -> mark_failed opens the
-    // degraded window: no lookup inside it, admitted again after it.
+    // Healthy, no row -> log; the caller's log() fails -> mark_failed. "a" failed on its last
+    // try too, so only "a" waits: no lookup for it inside its wait, admitted again after it.
     answer = std::optional<std::string>{};
     REQUIRE(gate.should_log("a", "1:f"));
     const int before_fail = lookups;
@@ -2545,7 +2900,85 @@ TEST_CASE("EchoCorruptionAuditGate: a degraded store is probed once per admitted
     CHECK(lookups == 3);
 }
 
-TEST_CASE("EchoCorruptionAuditGate: the in-flight set refuses at the bound, never evicts",
+TEST_CASE("EchoCorruptionAuditGate::Reservation: logged() and failed() complete once; a second "
+          "completion is a no-op (#7476)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            return std::optional<std::string>{}; // no prior row
+        },
+        [&] { return clock; });
+    const std::string a = "a";
+    const std::string b = "b";
+
+    SECTION("logged() after failed(): the failure stands, nothing is remembered") {
+        REQUIRE(gate.should_log(a, "1:f"));
+        {
+            EchoCorruptionAuditGate::Reservation r(gate, a);
+            r.failed();
+            r.logged("1:f"); // no-op: must not record a row that was never written
+        }
+        clock += kEchoCorruptionAuditDegradedRetry;
+        CHECK(gate.should_log(a, "1:f")); // not remembered, so a retry is admitted
+    }
+    SECTION("failed() after logged(): no degraded window opens") {
+        REQUIRE(gate.should_log(a, "1:f"));
+        {
+            EchoCorruptionAuditGate::Reservation r(gate, a);
+            r.logged("1:f");
+            r.failed(); // no-op: must not open a window for a durable row
+        }
+        CHECK(gate.should_log(b, "2:g")); // admitted at once, same clock
+        CHECK_FALSE(gate.should_log(a, "1:f")); // and a stays durable
+    }
+    SECTION("a second logged() or failed() does not release a slot the agent re-took") {
+        REQUIRE(gate.should_log(a, "1:f"));
+        {
+            EchoCorruptionAuditGate::Reservation r(gate, a);
+            r.logged("1:f");
+            clock += yuzu::server::detail::kEchoCorruptionAuditMinRowInterval;
+            REQUIRE(gate.should_log(a, "2:g")); // a re-takes its slot for a new identity
+            r.logged("1:f");                    // stale token: no-op, a's new slot stays held
+            r.failed();
+        }
+        CHECK_FALSE(gate.should_log(a, "3:h")); // still held (not freed by the stale token)
+        gate.mark_logged(a, "2:g");
+    }
+}
+
+TEST_CASE("EchoCorruptionAuditGate::Reservation: a clock that throws inside logged() propagates, "
+          "opens no window and still releases the slot (#7476)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    int64_t clock = 1000;
+    bool clock_throws = false;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            return std::optional<std::string>{};
+        },
+        [&]() -> int64_t {
+            if (clock_throws)
+                throw std::runtime_error("clock failed");
+            return clock;
+        });
+    const std::string a = "a";
+    REQUIRE(gate.should_log(a, "1:f"));
+    {
+        EchoCorruptionAuditGate::Reservation r(gate, a);
+        clock_throws = true;
+        CHECK_THROWS_AS(r.logged("1:f"), std::runtime_error);
+        // The throw already consumed the completion: the destructor must not call mark_failed
+        // (which would throw again from a destructor and terminate).
+    }
+    clock_throws = false;
+    CHECK(gate.should_log("b", "2:g")); // no degraded window
+    CHECK(gate.should_log(a, "1:f"));   // slot released, identity not remembered
+}
+
+TEST_CASE("EchoCorruptionAuditGate: the in-flight set refuses at kMaxInFlight, never evicts",
           "[health_store][echo][corruption][gate]") {
     using yuzu::server::detail::EchoCorruptionAuditGate;
     int lookups = 0;
@@ -2555,7 +2988,10 @@ TEST_CASE("EchoCorruptionAuditGate: the in-flight set refuses at the bound, neve
             return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
         },
         [] { return int64_t{1000}; });
-    constexpr int kBound = 65536;
+    // #7474: the lookup and the write each hold a lease of the shared PG pool, so the gate
+    // admits at most four agents at once, not one per entry the map can hold.
+    constexpr int kBound = static_cast<int>(EchoCorruptionAuditGate::kMaxInFlight);
+    static_assert(kBound == 4);
     for (int i = 0; i < kBound; ++i)
         REQUIRE(gate.should_log("agent-" + std::to_string(i), "1:f"));
     CHECK(lookups == kBound);
@@ -2567,6 +3003,27 @@ TEST_CASE("EchoCorruptionAuditGate: the in-flight set refuses at the bound, neve
     gate.mark_logged("agent-0", "1:f");
     CHECK(gate.should_log("extra", "1:f"));
     CHECK(lookups == kBound + 1);
+    CHECK_FALSE(gate.should_log("extra-2", "1:f"));
+    CHECK(lookups == kBound + 1);
+}
+
+TEST_CASE("EchoCorruptionAuditGate: a mass quarantine of distinct agents is admitted four at a time",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    int lookups = 0;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) {
+            ++lookups;
+            return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
+        },
+        [] { return int64_t{1000}; });
+    // Sixteen agents arrive while each admitted write is still pending: only four get a lease.
+    int admitted = 0;
+    for (int i = 0; i < 16; ++i)
+        if (gate.should_log("agent-" + std::to_string(i), "1:f"))
+            ++admitted;
+    CHECK(admitted == static_cast<int>(EchoCorruptionAuditGate::kMaxInFlight));
+    CHECK(lookups == admitted);
 }
 
 TEST_CASE("EchoCorruptionAuditGate::Reservation: a throw between reservation and "
@@ -2605,9 +3062,10 @@ TEST_CASE("EchoCorruptionAuditGate::Reservation: a throw between reservation and
 }
 
 TEST_CASE("EchoCorruptionAuditGate: a throwing lookup releases only its own agent's slot and "
-          "opens no degraded window",
+          "opens the degraded window (#7475)",
           "[health_store][echo][corruption][gate]") {
     using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
     int64_t clock = 1000;
     EchoCorruptionAuditGate* gp = nullptr;
     bool throw_in_a = true;
@@ -2627,15 +3085,339 @@ TEST_CASE("EchoCorruptionAuditGate: a throwing lookup releases only its own agen
     REQUIRE(gate.should_log("b", "2:g")); // b holds its slot across a's failing lookup
     REQUIRE_THROWS_AS(gate.should_log("a", "1:f"), std::runtime_error);
     CHECK_FALSE(inner_b);
-    CHECK_FALSE(gate.should_log("b", "2:g")); // b's slot is untouched by a's throw
-    // a's slot was released and a throw opens no degraded window: with the clock unchanged a is
-    // admitted again.
+    CHECK_FALSE(gate.should_log("b", "2:g")); // refused by the window a's throw opened
+    // A throwing store opens the degraded window like a degraded answer, so it is not retried
+    // on every heartbeat: with the clock unchanged a is refused ...
+    CHECK_FALSE(gate.should_log("a", "1:f"));
+    clock += kEchoCorruptionAuditDegradedRetry;
+    // ... once the window ends only b's held slot can refuse b: a's throw released a's slot
+    // alone ...
+    CHECK_FALSE(gate.should_log("b", "2:g"));
+    // ... and a's slot was released, not stranded.
     CHECK(gate.should_log("a", "1:f"));
     gate.mark_logged("a", "1:f");
     gate.mark_logged("b", "2:g");
 }
 
-TEST_CASE("EchoCorruptionAuditGate: per-agent map is bounded by fleet, never wiped",
+TEST_CASE("EchoCorruptionAuditGate: the window is dated from the throw, not from admission (#7475)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            clock += 61; // the lookup blocks for longer than a whole window, then throws
+            throw std::runtime_error("lookup failed");
+        },
+        [&] { return clock; });
+    REQUIRE_THROWS_AS(gate.should_log("a", "1:f"), std::runtime_error);
+    REQUIRE(clock == 1061);
+    // A window dated from admission (1000) would already be over at 1061.
+    CHECK_FALSE(gate.should_log("b", "2:g"));
+    clock = 1061 + kEchoCorruptionAuditDegradedRetry - 1;
+    CHECK_FALSE(gate.should_log("b", "2:g"));
+}
+
+TEST_CASE("EchoCorruptionAuditGate: the degraded window only extends (#7475)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    int lookups = 0;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            ++lookups;
+            return std::optional<std::string>{};
+        },
+        [&] { return clock; });
+    REQUIRE(gate.should_log("a", "1:f"));
+    REQUIRE(gate.should_log("b", "2:g"));
+    gate.mark_failed("a"); // window until 1000 + retry
+    clock = 900;           // a later failure stamped earlier (a stepped-back injected clock)
+    gate.mark_failed("b"); // would date the window to 900 + retry: it must not shorten it
+    const int before = lookups;
+    clock = 1000 + kEchoCorruptionAuditDegradedRetry - 1;
+    CHECK_FALSE(gate.should_log("c", "3:h"));
+    CHECK(lookups == before);
+    clock = 1000 + kEchoCorruptionAuditDegradedRetry;
+    CHECK(gate.should_log("c", "3:h"));
+}
+
+TEST_CASE("EchoCorruptionAuditGate: a clock that throws in the lookup's catch path still releases "
+          "the slot, opens the window from entry time, and the lookup's exception propagates "
+          "(#7475)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    int64_t clock = 1000;
+    bool clock_throws = false;
+    bool first = true;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            if (first) {
+                first = false;
+                clock_throws = true; // the clock fails exactly when the failure handler reads it
+                throw std::runtime_error("lookup failed");
+            }
+            return std::optional<std::string>{}; // no prior row
+        },
+        [&]() -> int64_t {
+            if (clock_throws)
+                throw std::runtime_error("clock failed");
+            return clock;
+        });
+    CHECK(what_of([&] { (void)gate.should_log("a", "1:f"); }) == "lookup failed");
+    clock_throws = false;
+    CHECK_FALSE(gate.should_log("b", "2:g")); // window opened from the entry time (1000)
+    clock = 1000 + kEchoCorruptionAuditDegradedRetry;
+    CHECK(gate.should_log("a", "1:f")); // a's slot was released, not stranded
+    gate.mark_logged("a", "1:f");
+}
+
+namespace {
+// A gate with a scripted lookup and write per agent, an injected clock and a recording observer,
+// shared by the repeat-failure cases below. No threads, no sleeps.
+struct RepeatFailureGate {
+    enum class Answer { no_row, degraded, throws, durable };
+    int64_t clock = 1000;
+    int lookups = 0;
+    std::unordered_map<std::string, Answer> answer; // an agent not listed answers no_row
+    std::string write_fails_for;                    // the one agent whose audit write fails
+    std::vector<yuzu::server::detail::DegradedCause> seen;
+    yuzu::server::detail::EchoCorruptionAuditGate gate{
+        [this](const std::string& agent) -> std::optional<std::optional<std::string>> {
+            ++lookups;
+            switch (answer[agent]) {
+            case Answer::degraded:
+                return std::nullopt;
+            case Answer::throws:
+                throw std::runtime_error("lookup failed");
+            case Answer::durable:
+                return std::optional<std::string>{"1:f"};
+            case Answer::no_row:
+                break;
+            }
+            return std::optional<std::string>{};
+        },
+        [this] { return clock; },
+        [this](yuzu::server::detail::DegradedCause cause) { seen.push_back(cause); }};
+
+    // One heartbeat's audit step for `agent`: true iff a row was written (a throwing lookup is
+    // swallowed and counts as not written).
+    bool beat(const std::string& agent, const std::string& quarantine = "1:f") {
+        try {
+            return yuzu::server::detail::log_echo_corruption_once(
+                gate, agent, quarantine, [&] { return agent != write_fails_for; });
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    }
+};
+} // namespace
+
+TEST_CASE("EchoCorruptionAuditGate: one agent whose lookup or write keeps failing never holds the "
+          "gate shut for healthy agents",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::DegradedCause;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    RepeatFailureGate f;
+    const std::string bad = "bad";
+    DegradedCause cause = DegradedCause::lookup_degraded;
+    SECTION("the audit store answers degraded for it") {
+        f.answer[bad] = RepeatFailureGate::Answer::degraded;
+    }
+    SECTION("its lookup throws") {
+        f.answer[bad] = RepeatFailureGate::Answer::throws;
+        cause = DegradedCause::lookup_threw;
+    }
+    SECTION("its audit write fails") {
+        f.write_fails_for = bad;
+        cause = DegradedCause::write_failed;
+    }
+
+    // The first failure cannot be told from a store fault, so it pauses every agent once.
+    CHECK_FALSE(f.beat(bad));
+    CHECK_FALSE(f.beat("healthy-0"));
+    for (int round = 1; round <= 5; ++round) {
+        // Just inside its own wait the bad agent is refused with no lookup at all.
+        f.clock += kEchoCorruptionAuditDegradedRetry - 1;
+        int before = f.lookups;
+        CHECK_FALSE(f.beat(bad));
+        CHECK(f.lookups == before);
+        // The wait is over: it is tried again and fails again, and in the same second a new
+        // healthy agent is audited (its row is written, so a counter on the row moves).
+        f.clock += 1;
+        CHECK_FALSE(f.beat(bad));
+        CHECK(f.lookups == before + 1);
+        CHECK(f.beat("healthy-" + std::to_string(round)));
+    }
+    // Every failure was reported, a contained repeat included.
+    REQUIRE(f.seen.size() == 6);
+    for (const auto c : f.seen)
+        CHECK(c == cause);
+}
+
+TEST_CASE("EchoCorruptionAuditGate: agents that fail in turn each pause every agent once, after "
+          "which all of them are contained",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    RepeatFailureGate f;
+    f.answer["bad"] = RepeatFailureGate::Answer::degraded;
+    f.answer["other"] = RepeatFailureGate::Answer::degraded;
+
+    CHECK_FALSE(f.beat("bad")); // its first failure opens the window at 1000
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_FALSE(f.beat("bad")); // it is remembered: contained, so a healthy agent is audited
+    CHECK(f.beat("healthy-1"));
+
+    // A first failure by another agent is a store signal as far as the gate can tell: the window
+    // opens once more, and that agent is remembered beside the first.
+    CHECK_FALSE(f.beat("other"));
+    CHECK_FALSE(f.beat("healthy-2"));
+
+    // From here neither re-opens the window, in whichever order they fail: each is tried once a
+    // retry period, and a healthy agent is audited in the same second as each failure.
+    for (int round = 0; round < 6; ++round) {
+        f.clock += kEchoCorruptionAuditDegradedRetry;
+        const std::string first = round % 2 ? "bad" : "other";
+        const std::string second = round % 2 ? "other" : "bad";
+        const int before = f.lookups;
+        CHECK_FALSE(f.beat(first));
+        CHECK(f.beat("healthy-a" + std::to_string(round)));
+        CHECK_FALSE(f.beat(second));
+        CHECK(f.beat("healthy-b" + std::to_string(round)));
+        CHECK(f.lookups == before + 4);
+        CHECK_FALSE(f.beat(first)); // inside its own wait: no lookup
+        CHECK_FALSE(f.beat(second));
+        CHECK(f.lookups == before + 4);
+    }
+}
+
+TEST_CASE("EchoCorruptionAuditGate: kMaxFailing failing agents are contained; one more re-opens "
+          "the window and the agent whose wait ends earliest is forgotten",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    constexpr int kCap = static_cast<int>(EchoCorruptionAuditGate::kMaxFailing);
+    RepeatFailureGate f;
+    const auto bad = [](int i) { return "bad-" + std::to_string(i); };
+    for (int i = 0; i <= kCap; ++i)
+        f.answer[bad(i)] = RepeatFailureGate::Answer::degraded;
+
+    // Each agent's first failure pauses every agent once.
+    for (int i = 0; i < kCap; ++i) {
+        CHECK_FALSE(f.beat(bad(i)));
+        CHECK_FALSE(f.beat("healthy-w" + std::to_string(i)));
+        f.clock += kEchoCorruptionAuditDegradedRetry + 1;
+    }
+    // All are remembered: a whole round of failures (1 s apart, so their waits end in order)
+    // opens no window, and a healthy agent is audited straight after.
+    for (int i = 0; i < kCap; ++i) {
+        CHECK_FALSE(f.beat(bad(i)));
+        f.clock += 1;
+    }
+    CHECK(f.beat("healthy-all"));
+
+    // One more failing agent than the table holds: its first failure opens the window, and the
+    // table forgets the agent whose wait ends earliest (bad-0).
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_FALSE(f.beat(bad(kCap)));
+    CHECK_FALSE(f.beat("healthy-x"));
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_FALSE(f.beat(bad(1))); // still remembered: contained
+    CHECK(f.beat("healthy-y"));
+    CHECK_FALSE(f.beat(bad(0))); // forgotten: a first failure again, so the window re-opens
+    CHECK_FALSE(f.beat("healthy-z"));
+}
+
+TEST_CASE("EchoCorruptionAuditGate: a success forgets only the agent that succeeded",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    using yuzu::server::detail::kEchoCorruptionAuditMinRowInterval;
+    RepeatFailureGate f;
+    f.answer["bad"] = RepeatFailureGate::Answer::degraded;
+    f.answer["other"] = RepeatFailureGate::Answer::degraded;
+    CHECK_FALSE(f.beat("bad"));
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_FALSE(f.beat("other")); // both remembered now
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+
+    f.answer["other"] = RepeatFailureGate::Answer::no_row;
+    CHECK(f.beat("other"));     // its row is written: forgotten
+    CHECK_FALSE(f.beat("bad")); // still remembered: contained
+    CHECK(f.beat("healthy-1"));
+
+    f.clock += kEchoCorruptionAuditMinRowInterval;
+    f.answer["other"] = RepeatFailureGate::Answer::degraded;
+    CHECK_FALSE(f.beat("other", "2:g")); // a first failure again: the window opens
+    CHECK_FALSE(f.beat("healthy-2"));
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_FALSE(f.beat("bad")); // and "bad" was never forgotten
+    CHECK(f.beat("healthy-3"));
+}
+
+TEST_CASE("EchoCorruptionAuditGate: a success forgets a failing agent, so its next failure opens "
+          "the window again",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    using yuzu::server::detail::kEchoCorruptionAuditMinRowInterval;
+    RepeatFailureGate f;
+    const std::string bad = "bad";
+    f.answer[bad] = RepeatFailureGate::Answer::degraded;
+    CHECK_FALSE(f.beat(bad)); // opens the window, remembers "bad"
+    f.clock += kEchoCorruptionAuditDegradedRetry;
+
+    SECTION("after its row is written") {
+        f.answer[bad] = RepeatFailureGate::Answer::no_row;
+        CHECK(f.beat(bad)); // mark_logged forgets it
+        f.clock += kEchoCorruptionAuditMinRowInterval;
+        f.answer[bad] = RepeatFailureGate::Answer::degraded;
+        CHECK_FALSE(f.beat(bad, "2:g")); // a first failure again, not a repeat
+        CHECK_FALSE(f.beat("healthy-1"));
+    }
+    SECTION("after a durable lookup hit") {
+        f.answer[bad] = RepeatFailureGate::Answer::durable; // the audit store holds "1:f"
+        CHECK_FALSE(f.beat(bad));                           // remember_locked forgets it, no write
+        f.answer[bad] = RepeatFailureGate::Answer::degraded;
+        CHECK_FALSE(f.beat(bad, "2:g"));
+        CHECK_FALSE(f.beat("healthy-1"));
+    }
+}
+
+TEST_CASE("EchoCorruptionAuditGate: a repeating agent's own wait is dated from its failure and a "
+          "failure stamped earlier never shortens it",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    RepeatFailureGate f;
+    auto& gate = f.gate;
+    const std::string bad = "bad";
+
+    REQUIRE(gate.should_log(bad, "1:f"));
+    gate.mark_failed(bad); // first failure at 1000: the window opens and "bad" is remembered
+    f.clock = 1060;
+    REQUIRE(gate.should_log(bad, "1:f"));
+    f.clock = 1100; // the write took 40 s, then failed
+    gate.mark_failed(bad); // a repeat: its own wait runs to 1160, no gate-wide window
+    CHECK(gate.should_log("healthy", "1:f"));
+    gate.mark_logged("healthy", "1:f");
+    const int before = f.lookups;
+    f.clock = 1160 - 1;
+    CHECK_FALSE(gate.should_log(bad, "1:f")); // dated from the failure (1100), not admission (1060)
+    CHECK(f.lookups == before);
+    f.clock = 1160;
+    REQUIRE(gate.should_log(bad, "1:f"));
+
+    // A repeat failure stamped earlier (a stepped-back injected clock) keeps the later deadline.
+    f.clock = 1000;
+    gate.mark_failed(bad); // would date the wait to 1060
+    f.clock = 1160 - kEchoCorruptionAuditDegradedRetry + 1; // 1101: past 1060, before 1160
+    CHECK_FALSE(gate.should_log(bad, "1:f"));
+    f.clock = 1160;
+    CHECK(gate.should_log(bad, "1:f"));
+}
+
+TEST_CASE("EchoCorruptionAuditGate: per-agent map is bounded by fleet, never wiped; when every "
+          "entry is inside its window one is still evicted (#5034)",
           "[health_store][echo][corruption][gate]") {
     using yuzu::server::detail::EchoCorruptionAuditGate;
     int lookups = 0;
@@ -2646,8 +3428,10 @@ TEST_CASE("EchoCorruptionAuditGate: per-agent map is bounded by fleet, never wip
             return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
         },
         [&] { return clock; });
-    // One past the 65,536 cap: exactly one entry is evicted, never a wholesale clear.
-    constexpr int kAgents = 65537;
+    // One past the 65,536 cap: exactly one entry is evicted, never a wholesale clear. Every
+    // entry here was just written (all inside the rate-limit window), so this is the fallback
+    // arm: no entry is evictable by age, one is still evicted and the map never exceeds the cap.
+    constexpr int kAgents = static_cast<int>(EchoCorruptionAuditGate::kMaxAgents) + 1;
     for (int i = 0; i < kAgents; ++i)
         gate.mark_logged("agent-" + std::to_string(i), "1:f");
     // The single evicted entry is admitted (order-independent). Release the
@@ -2667,6 +3451,135 @@ TEST_CASE("EchoCorruptionAuditGate: per-agent map is bounded by fleet, never wip
     }
     CHECK(admitted == 1);
     CHECK(lookups == 1);
+}
+
+TEST_CASE("EchoCorruptionAuditGate: the eviction search at the cap is a bounded prefix, however "
+          "many identities arrive (heartbeat path holds the gate mutex)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) {
+            return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
+        },
+        [&] { return clock; });
+    constexpr int kFill = static_cast<int>(EchoCorruptionAuditGate::kMaxAgents);
+    // The earlier guarantee that an agent still inside its rate-limit window is never the victim
+    // (#5034) is now best effort: only the first kVictimScan entries are searched, and which
+    // entries those are depends on the standard library's iteration order, so it is not asserted.
+    // Sustained all-fresh at the cap: every entry is inside its rate-limit window, so no
+    // eviction finds an elapsed victim; each one must stop at the prefix bound and fall back to
+    // the oldest examined entry. A whole-map scan per new identity (about 10 ms each at this
+    // size) would have examined 65,536 entries here.
+    for (int i = 0; i < kFill; ++i)
+        gate.mark_logged("fresh-" + std::to_string(i), "1:f");
+    CHECK(gate.max_victim_probe() == 0); // exactly at the cap, nothing evicted yet
+    constexpr int kFlood = 2000;
+    for (int i = 0; i < kFlood; ++i)
+        gate.mark_logged("flood-" + std::to_string(i), "1:f");
+    CHECK(gate.max_victim_probe() == EchoCorruptionAuditGate::kVictimScan);
+}
+
+TEST_CASE("EchoCorruptionAuditGate: agents writing at the cap do not evict each other's live "
+          "window",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) {
+            return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
+        },
+        [&] { return clock; });
+    constexpr int kFill = static_cast<int>(EchoCorruptionAuditGate::kMaxAgents);
+    for (int i = 0; i < kFill; ++i)
+        gate.mark_logged("fresh-" + std::to_string(i), "1:f"); // every window opened at 1000
+    // New agents write one second later, so each is the NEWEST entry in the map. When the
+    // examined prefix has no elapsed window the victim must be the oldest entry, never the one
+    // just inserted: evicting the newest node let two agents erase each other's window, so each
+    // wrote a row on every call.
+    constexpr int kRounds = 8;
+    // Two new entries per round against a 32-entry examined prefix: old entries stay in view.
+    static_assert(2 * kRounds < static_cast<int>(EchoCorruptionAuditGate::kVictimScan));
+    for (int r = 1; r <= kRounds; ++r) {
+        clock = 1000 + r;
+        const std::string a = "a-" + std::to_string(r);
+        const std::string b = "b-" + std::to_string(r);
+        REQUIRE(gate.should_log(a, "1:f"));
+        gate.mark_logged(a, "1:f");
+        REQUIRE(gate.should_log(b, "1:f"));
+        gate.mark_logged(b, "1:f");
+    }
+    for (int r = 1; r <= kRounds; ++r) {
+        // Each new agent's window is still live: a rotated identity is refused, not admitted.
+        CHECK_FALSE(gate.should_log("a-" + std::to_string(r), "2:g"));
+        CHECK_FALSE(gate.should_log("b-" + std::to_string(r), "2:g"));
+    }
+}
+
+TEST_CASE("EchoCorruptionAuditGate: at the cap an agent with a live window survives a table of "
+          "elapsed and never-windowed entries",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditMinRowInterval;
+    int64_t clock = 1000;
+    // Ids starting "dur-" are already durable (found by the lookup only: no row of ours, so no
+    // window at all); every other id has no audit row yet.
+    EchoCorruptionAuditGate gate(
+        [&](const std::string& id) {
+            return std::optional<std::optional<std::string>>{
+                id.starts_with("dur-") ? std::optional<std::string>{"1:f"}
+                                       : std::optional<std::string>{}};
+        },
+        [&] { return clock; });
+    constexpr int kFill = static_cast<int>(EchoCorruptionAuditGate::kMaxAgents);
+    for (int i = 0; i < kFill; ++i) {
+        if (i % 2 == 0) {
+            gate.mark_logged("old-" + std::to_string(i), "1:f"); // window opened at 1000
+        } else {
+            REQUIRE_FALSE(gate.should_log("dur-" + std::to_string(i), "1:f")); // no window
+        }
+    }
+    clock += kEchoCorruptionAuditMinRowInterval; // every old window has elapsed
+    // "limited" opens a live window at the cap. The examined prefix of each later insert holds at
+    // most 9 of the new entries, so it always holds an elapsed or never-windowed entry, and the
+    // search stops at the first of those: "limited" is never the victim.
+    REQUIRE(gate.should_log("limited", "1:f"));
+    gate.mark_logged("limited", "1:f");
+    for (int i = 0; i < 8; ++i)
+        gate.mark_logged("newcomer-" + std::to_string(i), "1:f");
+    CHECK_FALSE(gate.should_log("limited", "2:g")); // still inside its window: refused
+}
+
+TEST_CASE("EchoCorruptionAuditGate: agents written in the same second at the cap keep their window",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) {
+            return std::optional<std::optional<std::string>>{std::optional<std::string>{}};
+        },
+        [&] { return clock; });
+    constexpr int kFill = static_cast<int>(EchoCorruptionAuditGate::kMaxAgents);
+    for (int i = 0; i < kFill; ++i)
+        gate.mark_logged("fresh-" + std::to_string(i), "1:f");
+    // The clock does not move: whole-second stamps tie, and the first examined entry (often a
+    // just-inserted node) must not win a tie against an older-or-equal one.
+    // Enough pairs that a strict comparison (first examined wins ties) loses a window on
+    // libstdc++ as well as libc++; two new entries per round stay inside the examined prefix.
+    constexpr int kRounds = 15;
+    static_assert(2 * kRounds < static_cast<int>(EchoCorruptionAuditGate::kVictimScan));
+    for (int r = 0; r < kRounds; ++r) {
+        const std::string a = "pa-" + std::to_string(r);
+        const std::string b = "pb-" + std::to_string(r);
+        REQUIRE(gate.should_log(a, "1:f"));
+        gate.mark_logged(a, "1:f");
+        REQUIRE(gate.should_log(b, "1:f"));
+        gate.mark_logged(b, "1:f");
+    }
+    for (int r = 0; r < kRounds; ++r) {
+        CHECK_FALSE(gate.should_log("pa-" + std::to_string(r), "2:g"));
+        CHECK_FALSE(gate.should_log("pb-" + std::to_string(r), "2:g"));
+    }
 }
 
 TEST_CASE("EchoCorruptionAuditGate: a rotating identity is rate-limited per agent",
@@ -2698,6 +3611,234 @@ TEST_CASE("EchoCorruptionAuditGate: a rotating identity is rate-limited per agen
     CHECK(lookups == before + 2);
 }
 
+TEST_CASE("EchoCorruptionAuditGate: the degraded observer fires on every failure, outside the "
+          "lock, and a throwing observer is swallowed (#5066)",
+          "[health_store][echo][corruption][gate]") {
+    using namespace yuzu::server::detail;
+    int64_t clock = 1000;
+    enum class Mode { degraded, throws, ok } mode = Mode::degraded;
+    bool observer_throws = false;
+    std::vector<DegradedCause> seen;
+    EchoCorruptionAuditGate* gp = nullptr;
+    bool reentered = true;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            if (mode == Mode::degraded)
+                return std::nullopt;
+            if (mode == Mode::throws)
+                throw std::runtime_error("lookup failed");
+            return std::optional<std::string>{};
+        },
+        [&] { return clock; },
+        [&](DegradedCause cause) {
+            seen.push_back(cause);
+            // Re-entering the gate from the callback would self-deadlock if the observer ran
+            // under the gate's lock; the window is already open, so this answers false.
+            reentered = gp->should_log("reenter", "9:z");
+            if (observer_throws)
+                throw std::runtime_error("observer failed");
+        });
+    gp = &gate;
+
+    CHECK_FALSE(gate.should_log("a", "1:f"));
+    REQUIRE(seen.size() == 1);
+    CHECK(seen.back() == DegradedCause::lookup_degraded);
+    CHECK_FALSE(reentered);
+
+    clock += kEchoCorruptionAuditDegradedRetry;
+    mode = Mode::throws;
+    reentered = true;
+    CHECK_THROWS_AS(gate.should_log("b", "2:g"), std::runtime_error);
+    REQUIRE(seen.size() == 2);
+    CHECK(seen.back() == DegradedCause::lookup_threw);
+    CHECK_FALSE(reentered);
+
+    clock += kEchoCorruptionAuditDegradedRetry;
+    mode = Mode::ok;
+    REQUIRE(gate.should_log("c", "3:h"));
+    const std::string c = "c";
+    reentered = true;
+    {
+        EchoCorruptionAuditGate::Reservation r(gate, c);
+        r.failed();
+    }
+    REQUIRE(seen.size() == 3);
+    CHECK(seen.back() == DegradedCause::write_failed);
+    CHECK_FALSE(reentered);
+
+    // A committed write opens no window and reports nothing.
+    clock += kEchoCorruptionAuditDegradedRetry;
+    REQUIRE(gate.should_log("d", "4:i"));
+    gate.mark_logged("d", "4:i");
+    CHECK(seen.size() == 3);
+
+    // A throwing observer neither loses the lookup's own exception nor breaks completion.
+    observer_throws = true;
+    mode = Mode::throws;
+    clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK(what_of([&] { (void)gate.should_log("e", "5:j"); }) == "lookup failed");
+    mode = Mode::ok;
+    clock += kEchoCorruptionAuditDegradedRetry;
+    REQUIRE(gate.should_log("f", "6:k"));
+    CHECK_NOTHROW(gate.mark_failed("f"));
+    CHECK(seen.size() == 5);
+
+    CHECK(std::string(echo_corruption_degraded_cause_token(DegradedCause::lookup_degraded)) ==
+          "lookup_degraded");
+    CHECK(std::string(echo_corruption_degraded_cause_token(DegradedCause::lookup_threw)) ==
+          "lookup_threw");
+    CHECK(std::string(echo_corruption_degraded_cause_token(DegradedCause::write_failed)) ==
+          "write_failed");
+}
+
+TEST_CASE("EchoCorruptionAuditGate: completing one agent's slot never frees another's (#7478)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    int lookups = 0;
+    int64_t clock = 1000;
+    bool degraded = false;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            ++lookups;
+            if (degraded)
+                return std::nullopt;
+            return std::optional<std::string>{};
+        },
+        [&] { return clock; });
+
+    SECTION("mark_logged(a) leaves b's slot held") {
+        REQUIRE(gate.should_log("a", "1:f"));
+        REQUIRE(gate.should_log("b", "2:g"));
+        gate.mark_logged("a", "1:f");
+        const int before = lookups;
+        CHECK_FALSE(gate.should_log("b", "2:g")); // b still holds its slot: no lookup
+        CHECK(lookups == before);
+    }
+    SECTION("a's degraded lookup leaves b's slot held") {
+        REQUIRE(gate.should_log("b", "2:g"));
+        degraded = true;
+        CHECK_FALSE(gate.should_log("a", "1:f")); // a's lookup answers degraded, releasing a
+        degraded = false;
+        clock += kEchoCorruptionAuditDegradedRetry;
+        const int before = lookups;
+        CHECK_FALSE(gate.should_log("b", "2:g")); // window over; b is refused only by its slot
+        CHECK(lookups == before);
+        CHECK(gate.should_log("a", "1:f")); // a's own slot was released
+    }
+}
+
+TEST_CASE("EchoCorruptionAuditGate: concurrent ingest threads never exceed kMaxInFlight and "
+          "strand no slot (#7478)",
+          "[health_store][echo][corruption][gate]") {
+    using yuzu::server::detail::EchoCorruptionAuditGate;
+    using yuzu::server::detail::kEchoCorruptionAuditDegradedRetry;
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 200;
+    constexpr int kBound = static_cast<int>(EchoCorruptionAuditGate::kMaxInFlight);
+    // Each clock read advances past the degraded window, so a failure never blocks the next
+    // admission for long and every outcome below is exercised without any sleeping.
+    std::atomic<int64_t> clock{1000};
+    std::atomic<int> in_lookup{0}, peak_lookup{0}, admitted{0};
+    const auto raise = [](std::atomic<int>& peak, int v) {
+        int p = peak.load();
+        while (v > p && !peak.compare_exchange_weak(p, v)) {
+        }
+    };
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) -> std::optional<std::optional<std::string>> {
+            raise(peak_lookup, ++in_lookup);
+            std::this_thread::yield(); // widens the overlap; correctness never depends on it
+            --in_lookup;
+            return std::optional<std::string>{};
+        },
+        [&] { return clock.fetch_add(kEchoCorruptionAuditDegradedRetry); });
+
+    std::latch start(kThreads);
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                start.arrive_and_wait();
+                for (int k = 0; k < kPerThread; ++k) {
+                    const std::string agent = "t" + std::to_string(t) + "-" + std::to_string(k);
+                    if (!gate.should_log(agent, "1:f"))
+                        continue;
+                    ++admitted;
+                    EchoCorruptionAuditGate::Reservation r(gate, agent);
+                    switch ((t + k) % 3) {
+                    case 0:
+                        r.logged("1:f");
+                        break;
+                    case 1:
+                        r.failed();
+                        break;
+                    default:
+                        break; // the destructor completes it as failed
+                    }
+                }
+            });
+        }
+    } // jthreads join here
+    CHECK(admitted.load() > 0);
+    CHECK(peak_lookup.load() <= kBound);
+
+    // No slot leaked: after the storm a full set of fresh agents is admitted, and one more is
+    // refused. A stranded slot would admit fewer.
+    clock.fetch_add(10 * kEchoCorruptionAuditDegradedRetry);
+    for (int i = 0; i < kBound; ++i)
+        REQUIRE(gate.should_log("fresh-" + std::to_string(i), "1:f"));
+    CHECK_FALSE(gate.should_log("fresh-extra", "1:f"));
+}
+
+TEST_CASE("log_echo_corruption_once: returns true once per identity, never for a durable or "
+          "failed write (#7486)",
+          "[health_store][echo][corruption][gate]") {
+    using namespace yuzu::server::detail;
+    std::optional<std::optional<std::string>> answer = std::optional<std::string>{}; // no row
+    int64_t clock = 1000;
+    EchoCorruptionAuditGate gate(
+        [&](const std::string&) { return answer; }, [&] { return clock; });
+    int writes = 0;
+    bool write_ok = true;
+    const auto write = [&] {
+        ++writes;
+        return write_ok;
+    };
+    const std::string a = "a";
+
+    // A new identity is written and counted once; the same identity again is not.
+    CHECK(log_echo_corruption_once(gate, a, "1:f", write));
+    CHECK_FALSE(log_echo_corruption_once(gate, a, "1:f", write));
+    CHECK(writes == 1);
+
+    // The lookup already holds the identity (failover, or an agent returning from offline):
+    // no write, no count.
+    answer = std::optional<std::string>{"2:g"};
+    CHECK_FALSE(log_echo_corruption_once(gate, "b", "2:g", write));
+    CHECK(writes == 1);
+
+    // A failed write is not counted; the retry after the degraded window is.
+    answer = std::optional<std::string>{};
+    write_ok = false;
+    CHECK_FALSE(log_echo_corruption_once(gate, "c", "3:h", write));
+    CHECK(writes == 2);
+    write_ok = true;
+    CHECK_FALSE(log_echo_corruption_once(gate, "c", "3:h", write)); // inside the window
+    CHECK(writes == 2);
+    clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK(log_echo_corruption_once(gate, "c", "3:h", write));
+    CHECK(writes == 3);
+
+    // A throwing write completes the reservation as failed and propagates, uncounted.
+    clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK_THROWS_AS(log_echo_corruption_once(gate, "d", "4:i",
+                                             []() -> bool { throw std::runtime_error("log"); }),
+                    std::runtime_error);
+    clock += kEchoCorruptionAuditDegradedRetry;
+    CHECK(log_echo_corruption_once(gate, "d", "4:i", write)); // slot was released
+}
+
 TEST_CASE("echo corruption audit detail: encode/decode round-trip and sink composition",
           "[health_store][echo][corruption][gate]") {
     using namespace yuzu::server::detail;
@@ -2721,16 +3862,13 @@ TEST_CASE("echo corruption audit detail: encode/decode round-trip and sink compo
     }, [&] { return clock; });
     AgentHealthStore store;
     store.set_corruption_sink([&](const std::string& a, int64_t t, const std::string& q) {
-        if (!gate.should_log(a, q))
-            return;
-        // Mirrors server.cpp's sink shape: a Reservation, not raw mark_logged/mark_failed.
-        EchoCorruptionAuditGate::Reservation res(gate, a);
-        if (log_ok) {
+        // The same helper server.cpp's sink calls: admit, write, complete the reservation.
+        (void)log_echo_corruption_once(gate, a, q, [&] {
+            if (!log_ok)
+                return false;
             rows.push_back(encode_echo_corruption_detail(t, q));
-            res.logged(q);
-        } else {
-            res.failed();
-        }
+            return true;
+        });
     });
     const auto beat = [&] {
         beat_tags(store, "a", {{kEchoTagCorruptionTotal, "1"}, {kEchoTagQuarantineLast, "5:f"}});

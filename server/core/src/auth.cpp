@@ -9,6 +9,7 @@
 #include "session_store.hpp"  // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "rbac_store.hpp"                // #4966: the last-Administrator guard (deactivate_account / set_local_role)
 #include "credential_change_owner.hpp" // #5342 — the one-transaction credential change
+#include "mfa_disable_owner.hpp"        // #6079 PR 2c: the one-transaction MFA factor clear
 
 #include <spdlog/spdlog.h>
 
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
@@ -34,7 +36,8 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <sys/stat.h> // umask()
-#include <unistd.h>   // geteuid()
+#include <unistd.h>   // geteuid(), isatty()
+#include <termios.h>  // F44: disable echo on the first-run password prompt
 #endif
 
 namespace yuzu::server::auth {
@@ -390,22 +393,36 @@ static std::string prompt(const std::string& msg, const std::string& default_val
     return input;
 }
 
-static std::string prompt_password(const std::string& msg) {
+// F44: returns nullopt (caller refuses) when echo cannot be disabled on POSIX.
+static std::optional<std::string> prompt_password(const std::string& msg) {
     std::cout << msg << ": ";
     std::cout.flush();
 
-    // Disable echo
 #ifdef _WIN32
     HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD mode;
+    DWORD mode = 0;
     GetConsoleMode(hStdin, &mode);
     SetConsoleMode(hStdin, mode & ~ENABLE_ECHO_INPUT);
 #else
-    // POSIX: use termios to disable echo
-    struct termios_guard {
-        // Simple approach: just read without echo toggle for now.
-        // Full implementation would use tcgetattr/tcsetattr.
-    };
+    // POSIX: refuse unless stdin is a TTY whose echo we can clear. The RAII
+    // guard restores the saved attributes on every exit path (early return,
+    // exception from getline).
+    struct termios saved{};
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &saved) != 0) {
+        std::cerr << "\nstdin is not a terminal; refusing to read a password without echo "
+                     "control.\n";
+        return std::nullopt;
+    }
+    struct termios noecho = saved;
+    noecho.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &noecho) != 0) {
+        std::cerr << "\nCould not disable terminal echo; refusing to read a password.\n";
+        return std::nullopt;
+    }
+    struct EchoRestore {
+        struct termios saved;
+        ~EchoRestore() { tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved); }
+    } restore{saved};
 #endif
 
     std::string pw;
@@ -437,7 +454,10 @@ bool AuthManager::first_run_setup(const std::filesystem::path& cfg_path) {
         std::cerr << "Account name cannot be empty.\n";
         return false;
     }
-    auto admin_pw = prompt_password("Admin password");
+    auto admin_pw_opt = prompt_password("Admin password");
+    if (!admin_pw_opt)
+        return false;
+    auto admin_pw = std::move(*admin_pw_opt);
     if (const auto verdict = check_password_policy(admin_pw);
         verdict != PasswordPolicyVerdict::kOk) {
         if (verdict == PasswordPolicyVerdict::kTooShort)
@@ -448,7 +468,9 @@ bool AuthManager::first_run_setup(const std::filesystem::path& cfg_path) {
         return false;
     }
     auto admin_pw2 = prompt_password("Confirm admin password");
-    if (admin_pw != admin_pw2) {
+    if (!admin_pw2)
+        return false;
+    if (admin_pw != *admin_pw2) {
         std::cerr << "Passwords do not match.\n";
         return false;
     }
@@ -503,7 +525,7 @@ bool AuthManager::derive_session_deadlines(Session& s, std::int64_t created_ms,
 
     // Fail-closed sentinels FIRST, so an early return below leaves EVERY steady
     // field in the defined {} state — even when re-deriving a LIVE cached session
-    // (mark_mfa / elevate re-derive `it->second` in place), where a partially-set
+    // (`post_stamp_factor_recheck` re-derives `it->second` in place), where a partially-set
     // false path would otherwise leave a stale steady_elevated_until/mfa live
     // (adversarial-review K2). A false return means "do not honor / do not cache".
     s.steady_expires = {};
@@ -602,7 +624,7 @@ bool AuthManager::wipe_user_sessions_durable(const std::string& username) {
     if (auto r = session_store_->invalidate_user(username); !r) {
         spdlog::error("durable session wipe for user '{}' failed ({}) - session wipe did not "
                       "persist, retry (invalidate_user is idempotent)",
-                      username, r.error().message);
+                      ::yuzu::log_key_token(username), r.error().message);
         note_session_store_degrade("invalidate_user"); // parity with the other degrade sites
         return false; // fail closed — caller must not report success (authdb-BLOCKING)
     }
@@ -1178,6 +1200,11 @@ AuthManager::StampRecheck AuthManager::post_stamp_factor_recheck(const std::stri
     } else if (cleared->has_value()) {
         const auto& a = cleared->value();
         std::unique_lock lock(mu_);
+        // The in-place re-derive below edits a cached entry's MFA proof, so it moves the
+        // cache epoch in this same critical section (even when the entry is absent): a
+        // cold validation that read the row before the clear holds a pre-clear copy and
+        // must not cache it. See the tail of validate_session_durable (#8010).
+        ++session_cache_epoch_;
         if (auto it = sessions_.find(token_hash); it != sessions_.end())
             (void)derive_session_deadlines(it->second, a.created_at_ms, a.expires_at_ms,
                                            a.last_activity_ms, a.mfa_verified_ms,
@@ -1190,6 +1217,11 @@ AuthManager::StampRecheck AuthManager::post_stamp_factor_recheck(const std::stri
 
 void AuthManager::drop_cached_mfa_proof(const std::string& key) {
     std::unique_lock lock(mu_);
+    // The epoch moves whenever this critical section runs, whether or not `key` is cached:
+    // a cold validation in flight holds a copy read before this proof change and must not
+    // cache it (the entry is edited in place, not erased, so the erase paths' bump does
+    // not cover it; #8010).
+    ++session_cache_epoch_;
     if (auto it = sessions_.find(key); it != sessions_.end()) {
         it->second.steady_mfa_verified = {};
         it->second.mfa_verified_at = tp_from_ms(0);
@@ -1233,7 +1265,7 @@ std::optional<std::string> AuthManager::authenticate(const std::string& username
     // one) — reject without the DB read or PBKDF2, which bounds the hash input.
     // Never log the length.
     if (password_exceeds_max(password)) {
-        spdlog::warn("Auth failed: over-length password for '{}'", username);
+        spdlog::warn("Auth failed: over-length password for '{}'", ::yuzu::log_key_token(username));
         return std::nullopt;
     }
 
@@ -1243,7 +1275,10 @@ std::optional<std::string> AuthManager::authenticate(const std::string& username
         if (entry.error() == UserLookupMiss::DbError)
             return std::nullopt; // AuthDB unreachable: fail closed, already logged, not a
                                  // bad-username signal (no unknown_user histogram sample)
-        spdlog::warn("Auth failed: unknown user '{}'", username);
+        spdlog::warn("Auth failed: unknown user '{}'", ::yuzu::log_key_token(username));
+        // F38: equalise cost with the known-user path (fixed dummy salt, result
+        // discarded) so latency does not enumerate usernames.
+        (void)pbkdf2_sha256(password, std::vector<uint8_t>(16, 0x5a), kPbkdf2Iterations);
         if (metrics_) {
             const auto elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -1259,7 +1294,7 @@ std::optional<std::string> AuthManager::authenticate(const std::string& username
     auto hash = pbkdf2_sha256(password, salt, kPbkdf2Iterations);
 
     if (!constant_time_compare(hash, entry->hash_hex)) {
-        spdlog::warn("Auth failed: bad password for '{}'", username);
+        spdlog::warn("Auth failed: bad password for '{}'", ::yuzu::log_key_token(username));
         if (metrics_) {
             const auto elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -1328,7 +1363,7 @@ AuthManager::verify_password(const std::string& username, const std::string& pas
     // AuthRoutes::verify_password_with_lockout already rejects before calling).
     // An over-max password can never match, so it is a credential verdict.
     if (password_exceeds_max(password)) {
-        spdlog::warn("verify_password failed: over-length password for '{}'", username);
+        spdlog::warn("verify_password failed: over-length password for '{}'", ::yuzu::log_key_token(username));
         return std::unexpected(VerifyFailure::kBadCredential);
     }
     auto entry = find_user_or_hydrate(username); // AuthDB-first (#4020/#5274), a COPY
@@ -1338,7 +1373,10 @@ AuthManager::verify_password(const std::string& username, const std::string& pas
         // as a failed guess. Logged by the helper; no unknown_user sample.
         if (entry.error() == UserLookupMiss::DbError)
             return std::unexpected(VerifyFailure::kStoreUnavailable);
-        spdlog::warn("verify_password failed: unknown user '{}'", username);
+        spdlog::warn("verify_password failed: unknown user '{}'", ::yuzu::log_key_token(username));
+        // F38: equalise cost with the known-user path (fixed dummy salt, result
+        // discarded) so latency does not enumerate usernames.
+        (void)pbkdf2_sha256(password, std::vector<uint8_t>(16, 0x5a), kPbkdf2Iterations);
         if (metrics_) {
             const auto elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -1352,7 +1390,7 @@ AuthManager::verify_password(const std::string& username, const std::string& pas
     auto salt = hex_to_bytes(entry->salt_hex);
     auto hash = pbkdf2_sha256(password, salt, kPbkdf2Iterations);
     if (!constant_time_compare(hash, entry->hash_hex)) {
-        spdlog::warn("verify_password failed: bad password for '{}'", username);
+        spdlog::warn("verify_password failed: bad password for '{}'", ::yuzu::log_key_token(username));
         if (metrics_) {
             const auto elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -1501,8 +1539,9 @@ AuthManager::stamp_session_mfa_proof(const std::string& token,
         const std::string key = hash_token(token);
         // Durable write FIRST (bumps the generation → every replica's cache drops the
         // stale copy on its next refresh); the store writes the CARRIED instant and
-        // generation (never its own now()) and RETURNs every time field, so the cache
-        // re-derives exactly.
+        // generation (never its own now()) and RETURNs the row's time fields; the future-dated
+        // check below reads `mfa_verified_ms`, and the cached copy is then dropped rather than
+        // re-derived (see the drop after the recheck).
         auto r = session_store_->mark_mfa(key, proof);
         if (!r) {
             spdlog::error("mark_session_mfa_verified: durable write failed ({})",
@@ -1542,11 +1581,17 @@ AuthManager::stamp_session_mfa_proof(const std::string& token,
             if (verdict == StampRecheck::kUnverifiable)
                 return MfaStampOutcome::kStoreError;
         }
+        // TEST-ONLY seam: no lock is held here (it may block to straddle a revocation).
+        if (post_durable_write_hook_for_test_)
+            post_durable_write_hook_for_test_("mfa_stamp");
+        // Drop the cached copy instead of re-deriving it from `a`. `a` was read inside the
+        // durable write, so by now it can predate a revocation that cleared the elevation and
+        // evicted this entry, after which a validator repopulated the cache from the cleared
+        // row; re-deriving the stale `a` into that fresh entry would resurrect the elevation
+        // with no later generation poll to undo it. The drop advances the cache epoch, so the
+        // next validate re-reads durable state under the epoch-guarded populate path.
         std::unique_lock lock(mu_);
-        if (auto it = sessions_.find(key); it != sessions_.end())
-            (void)derive_session_deadlines(it->second, a.created_at_ms, a.expires_at_ms,
-                                           a.last_activity_ms, a.mfa_verified_ms,
-                                           a.elevated_until_ms, a.elevation_issued_ms, a.db_now_ms);
+        drop_cached_session_locked(key);
         return MfaStampOutcome::kStamped;
     }
     // Legacy no-store path: this host's clock is the authority, the same rule as the
@@ -1593,13 +1638,18 @@ AuthManager::elevate_session(const std::string& token, std::chrono::seconds dura
         if (!r->has_value())
             return std::nullopt;
         const auto& a = r->value();
-        // Re-derive the cached session (best-effort — it may live only on another
-        // replica, which picks up the grant on its next generation refresh).
+        // TEST-ONLY seam: no lock is held here (it may block to straddle a revocation).
+        if (post_durable_write_hook_for_test_)
+            post_durable_write_hook_for_test_("elevate");
+        // Drop the cached copy instead of re-deriving it from `a` (another replica picks the
+        // grant up on its next generation refresh). `a` was read inside the durable write, so
+        // by now it can predate a revocation that cleared the elevation and evicted this
+        // entry, after which a validator repopulated the cache from the cleared row;
+        // re-deriving the stale `a` into that fresh entry would resurrect the elevation with
+        // no later generation poll to undo it. The drop advances the cache epoch, so the next
+        // validate re-reads durable state under the epoch-guarded populate path.
         std::unique_lock lock(mu_);
-        if (auto it = sessions_.find(key); it != sessions_.end())
-            derive_session_deadlines(it->second, a.created_at_ms, a.expires_at_ms,
-                                     a.last_activity_ms, a.mfa_verified_ms, a.elevated_until_ms,
-                                     a.elevation_issued_ms, a.db_now_ms);
+        drop_cached_session_locked(key);
         return tp_from_ms(a.elevated_until_ms);
     }
     std::unique_lock lock(mu_);
@@ -1638,50 +1688,68 @@ AuthManager::elevate_session(const std::string& token, std::chrono::seconds dura
     return until;
 }
 
-std::expected<bool, std::string> AuthManager::revoke_elevation(const std::string& token) {
+std::expected<bool, std::string> AuthManager::revoke_elevation(const std::string& token,
+                                                               bool* lookup_degraded) {
+    if (lookup_degraded)
+        *lookup_degraded = false;
     if (token.size() > auth::kMaxSessionTokenLength)
         return false;
     if (session_store_) {
         const std::string key = hash_token(token);
         // Determine "was elevated" from authoritative state (cache-first), then
         // clear durably. was_elevated distinguishes a real step-down from a
-        // no-op for the route's audit.
+        // no-op for the route's audit. The CLEAR is the fail-closed action and
+        // does not depend on the read: elevate_session drops the cached entry
+        // after its durable write, so this read is usually cache-cold, and a
+        // degraded find must not stop the clear (the /elevate audit-failure
+        // rollback would otherwise leave a live, unrecorded elevation).
         std::optional<Session> s;
         {
             std::shared_lock lock(mu_);
             if (auto it = sessions_.find(key); it != sessions_.end())
                 s = it->second;
         }
+        std::optional<std::string> find_error; // set when the authoritative read degraded
         if (!s) {
             auto found = session_store_->find(key);
             if (!found) {
-                // Degraded authoritative read — cannot tell if an elevation is
-                // live. Fail closed: do NOT report a successful no-op over a
-                // possibly-live durable elevation (adversarial C2).
                 note_session_store_degrade("validate");
-                return std::unexpected(std::string("session lookup degraded: ") +
-                                       found.error().message);
-            }
-            if (!found->has_value())
+                find_error = found.error().message;
+            } else if (!found->has_value()) {
                 return false; // definitively no such session → genuine no-op
-            s = session_from_row(found->value().row, found->value().db_now_ms);
+            } else {
+                s = session_from_row(found->value().row, found->value().db_now_ms);
+            }
         }
-        const bool was_elevated = is_elevated(*s);
+        const bool was_elevated = s && is_elevated(*s);
         auto r = session_store_->clear_elevation(key);
         if (!r) {
             spdlog::error("revoke_elevation: durable clear failed ({})", r.error().message);
             note_session_store_degrade("invalidate_user");
-            // The durable elevation is STILL LIVE — surface the failure so the
-            // route fails closed instead of auditing a false revocation.
+            // The durable elevation is STILL LIVE (or, with a degraded read too, cannot be
+            // ruled out) - surface the failure so the route fails closed instead of auditing
+            // a false revocation.
+            if (find_error)
+                return std::unexpected("session lookup degraded: " + *find_error +
+                                       "; durable clear also failed: " + r.error().message);
             return std::unexpected(std::string("durable clear failed: ") + r.error().message);
         }
-        std::unique_lock lock(mu_);
-        if (auto it = sessions_.find(key); it != sessions_.end()) {
-            it->second.elevated_until = {};
-            it->second.elevation_issued_at = {};
-            it->second.steady_elevated_until = {}; // the field is_elevated reads
+        // Drop the cached entry (advancing the cache epoch) rather than zeroing it in place: a
+        // validator that read the still-elevated durable row before the clear and is parked
+        // before its cache insert re-inserts only while the epoch is unchanged
+        // (validate_session_durable), so an in-place zero would let it put an elevated copy
+        // back. The next validate re-reads the cleared durable row.
+        {
+            std::unique_lock lock(mu_);
+            drop_cached_session_locked(key);
         }
-        return was_elevated;
+        // With a degraded read was_elevated is UNKNOWN: the clear succeeded, so any elevation
+        // is definitively gone. The returned value is then only whether a session ROW existed
+        // (clear_elevation's RETURNING), NOT whether it was elevated, and `*lookup_degraded` is
+        // set so the caller can say "unknown" rather than claim an elevation was ended.
+        if (find_error && lookup_degraded)
+            *lookup_degraded = true;
+        return find_error ? *r : was_elevated;
     }
     std::unique_lock lock(mu_);
     auto it = sessions_.find(token);
@@ -1720,6 +1788,9 @@ std::optional<std::string> AuthManager::reap_expired_elevation(const std::string
                 is_elevated(it->second))
                 return std::nullopt; // TOCTOU recheck (single-replica exactly-once)
             username = it->second.username;
+            // No epoch bump: this only clears an elevation that has already lapsed (not
+            // is_elevated), so a stale cold copy that still carries it is not elevated
+            // either and grants nothing more than the cleared entry.
             it->second.elevated_until = {};
             it->second.elevation_issued_at = {};
             it->second.steady_elevated_until = {};
@@ -1821,6 +1892,11 @@ void AuthManager::expire_session_generation_poll_for_test() {
     last_session_gen_refresh_ms_ = steady_now_ms() - kSessionGenRefreshMs - 1;
 }
 
+void AuthManager::suppress_session_generation_poll_for_test() {
+    std::lock_guard<std::mutex> g(session_gen_mtx_);
+    last_session_gen_refresh_ms_ = steady_now_ms() + 3'600'000;
+}
+
 void AuthManager::age_session_generation_refresh_for_test(std::chrono::milliseconds age) {
     std::lock_guard<std::mutex> g(session_gen_mtx_);
     last_successful_session_gen_refresh_ms_ -= age.count();
@@ -1828,6 +1904,11 @@ void AuthManager::age_session_generation_refresh_for_test(std::chrono::milliseco
 
 void AuthManager::set_validate_pre_cache_hook_for_test(std::function<void()> hook) {
     validate_pre_cache_hook_for_test_ = std::move(hook);
+}
+
+void AuthManager::set_post_durable_write_hook_for_test(
+    std::function<void(std::string_view op)> hook) {
+    post_durable_write_hook_for_test_ = std::move(hook);
 }
 
 void AuthManager::set_between_local_erase_and_wipe_hook_for_test(std::function<void()> hook) {
@@ -1871,23 +1952,21 @@ std::expected<int, std::string> AuthManager::revoke_user_elevations(const std::s
     if (session_store_) {
         // Durable clear FIRST (bumps the generation → every replica drops the
         // stale elevations on refresh); the store's count is authoritative
-        // (sessions may live only on other replicas). Then clear local cache.
+        // (sessions may live only on other replicas). Then drop this replica's cached copies,
+        // advancing the cache epoch: a validator that read the still-elevated durable row
+        // before the clear (a cold miss, or a cache HIT whose copy is written back) and is
+        // parked before its insert must not re-cache an elevated copy, so an in-place zero
+        // would not do. The next validate re-reads the cleared durable row.
         auto r = session_store_->clear_user_elevations(username);
         if (!r) {
             spdlog::error("revoke_user_elevations: durable clear failed ({})", r.error().message);
             note_session_store_degrade("invalidate_user");
-            // Elevations may still be live durably — surface so the caller fails
+            // Elevations may still be live durably - surface so the caller fails
             // closed rather than reporting a successful "0 cleared" (C2).
             return std::unexpected(std::string("durable clear failed: ") + r.error().message);
         }
         std::unique_lock lock(mu_);
-        for (auto& [key, s] : sessions_) {
-            if (s.username == username) {
-                s.elevated_until = {};
-                s.elevation_issued_at = {};
-                s.steady_elevated_until = {}; // the field is_elevated reads
-            }
-        }
+        drop_cached_user_sessions_locked(username);
         return *r;
     }
     std::unique_lock lock(mu_);
@@ -1901,6 +1980,29 @@ std::expected<int, std::string> AuthManager::revoke_user_elevations(const std::s
         }
     }
     return cleared;
+}
+
+void AuthManager::drop_local_sessions_of_user(const std::string& username) noexcept {
+    try {
+        std::unique_lock lock(mu_);
+        if (session_store_) {
+            // Durable mode: the clear already committed; evict this replica's cache and advance
+            // the epoch so a racing validator cannot re-insert the pre-clear copy.
+            drop_cached_user_sessions_locked(username);
+            return;
+        }
+        for (auto& [key, s] : sessions_) {
+            if (s.username == username) {
+                s.elevated_until = {};
+                s.elevation_issued_at = {};
+                s.steady_elevated_until = {}; // the field is_elevated reads
+            }
+        }
+    } catch (const std::exception& e) {
+        spdlog::error("drop_local_sessions_of_user failed ({})", e.what());
+    } catch (...) {
+        spdlog::error("drop_local_sessions_of_user failed (unknown exception)");
+    }
 }
 
 std::optional<Session> AuthManager::validate_session(const std::string& token) const {
@@ -2249,9 +2351,16 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
         std::unique_lock wlock(mu_);
         // Insert only if no cache invalidation ran since this validation started
         // (ADR-0012 section 4, rule 2). The epoch moves with every clear of the cache
-        // (the generation poll) and every targeted erase (drop_cached_session_locked,
-        // drop_cached_user_sessions_locked), so a revoke, wipe, account removal or refusal on
-        // THIS replica also drops a validation held across it. On a mismatch the session is
+        // (the generation poll), every targeted erase (drop_cached_session_locked,
+        // drop_cached_user_sessions_locked) and every in-place edit of a cached entry that
+        // removes a proof or privilege (drop_cached_mfa_proof, the re-derives after a stamp or
+        // a post-stamp clear, and the elevation clears in revoke_elevation and
+        // revoke_user_elevations), so a revoke, wipe, account removal or refusal on THIS
+        // replica, a proof stamp or clear, or an elevation revoke, also drops a validation
+        // held across it. It does not move for an elevation GRANT (elevate_session: a stale
+        // pre-grant copy under-grants and self-heals at the next generation poll), for
+        // reap_expired_elevation (clears an already-lapsed elevation only), for this
+        // function's own expiry and idle evictions, or for the legacy no-store paths. On a mismatch the session is
         // still returned to THIS caller, whose request is concurrent with the invalidation
         // and linearises before it, but it is not cached: a refusal here would reject an
         // unrelated in-flight request whenever any session anywhere is created or revoked,
@@ -2749,6 +2858,44 @@ AuthManager::commit_password_change(const yuzu::server::CredentialChangeRequest&
     return outcome;
 }
 
+// ── MFA factor clear (#6079 PR 2c) ──────────────────────────────────────────
+
+yuzu::server::MfaDisableOutcome
+AuthManager::commit_mfa_disable(const yuzu::server::MfaDisableRequest& request) {
+    // No owner (cfg-file-only mode, or a server wired without Postgres): there is
+    // no durable factor to clear. Fail closed, never pretend; nothing is written.
+    // (A default outcome is kStoreUnavailable.)
+    if (!mfa_disable_owner_)
+        return yuzu::server::MfaDisableOutcome{};
+    // The ONE transaction (mfa_disable_owner.hpp). No mu_ is held across it, same
+    // discipline as commit_password_change.
+    auto outcome = mfa_disable_owner_->commit(request);
+    if (outcome.result == yuzu::server::MfaDisableResult::kStoreUnavailable) {
+        // The connection can be lost exactly at COMMIT after everything landed, so the
+        // factor clear and the durable session delete may have committed even though the
+        // owner cannot say so. Drop this replica's cached sessions of the account anyway:
+        // the over-invalidation is idempotent (a session that is still valid re-reads its
+        // durable row on its next request). The other non-kOk results wrote nothing and
+        // keep the cache untouched.
+        std::unique_lock lock(mu_);
+        drop_cached_user_sessions_locked(request.username);
+        return outcome;
+    }
+    if (outcome.result != yuzu::server::MfaDisableResult::kOk)
+        return outcome;
+    // Post-commit cache work only: the durable session rows were already deleted
+    // (and the write-generation bumped) inside the transaction, so this is NOT a
+    // second durable wipe. Drop this replica's in-memory sessions of the account
+    // unless the owner skipped the session delete (an un-enrolled account under
+    // `end_sessions_if_not_enrolled = false`), where those sessions stay valid.
+    // users_ carries no MFA state, so nothing else is cached here.
+    if (outcome.was_enrolled || request.end_sessions_if_not_enrolled) {
+        std::unique_lock lock(mu_);
+        drop_cached_user_sessions_locked(request.username);
+    }
+    return outcome;
+}
+
 std::size_t AuthManager::report_stale_cfg_credentials() {
     // #5274 boot signal: with AuthDB wired the cfg file is seed-only — the
     // stored credential always wins (find_user_or_hydrate is DB-first). A cfg
@@ -2784,7 +2931,7 @@ std::size_t AuthManager::report_stale_cfg_credentials() {
             } else if (row.error() != yuzu::server::AuthDBError::InvalidUsername) {
                 spdlog::warn("#5274 boot check: could not read auth.users row for cfg user '{}' "
                              "(store error) - stale-credential check skipped for it",
-                             name);
+                             ::yuzu::log_key_token(name));
             }
             continue; // no row: the cfg entry is not shadowing anything
         }
@@ -2901,7 +3048,7 @@ UpdateRoleOutcome AuthManager::update_role_checked(const std::string& username, 
         if (lifecycle_guard_unwired(true, rbac_store_ != nullptr)) {
             spdlog::error("AuthManager::update_role_checked('{}'): the last-Administrator guard "
                           "is not wired (no RbacStore) - refusing to change the role without it",
-                          username);
+                          ::yuzu::log_key_token(username));
             note_lifecycle_store_failure("set_role");
             return UpdateRoleOutcome::StoreFailure; // nothing was attempted: no eviction
         }
@@ -2910,16 +3057,16 @@ UpdateRoleOutcome AuthManager::update_role_checked(const std::string& username, 
         using Kind = LocalRoleChangeResult::Kind;
         switch (res.kind) {
         case Kind::kNotFound:
-            spdlog::warn("update_role: user not found: '{}'", username);
+            spdlog::warn("update_role: user not found: '{}'", ::yuzu::log_key_token(username));
             return UpdateRoleOutcome::NotFound;
         case Kind::kLastAdministratorRefused:
             return UpdateRoleOutcome::LastAdministratorRefused; // nothing changed
         case Kind::kInactivePromotionRefused:
-            spdlog::warn("update_role: refusing to promote inactive account '{}'", username);
+            spdlog::warn("update_role: refusing to promote inactive account '{}'", ::yuzu::log_key_token(username));
             return UpdateRoleOutcome::InactivePromotionRefused;
         case Kind::kStoreFailure:
             spdlog::error("AuthManager::update_role_checked: guarded role write for '{}' failed: {}",
-                          username, res.err);
+                          ::yuzu::log_key_token(username), ::yuzu::log_key_token(res.err));
             note_lifecycle_store_failure("set_role");
             // The write MAY have committed (a lost COMMIT ack): do not keep serving the cached
             // role or a session minted at the old one. Fail toward re-authentication.
@@ -2960,7 +3107,7 @@ UpdateRoleOutcome AuthManager::update_role_checked(const std::string& username, 
         if (!wipe_user_sessions_then_drop_cache(username)) {
             spdlog::error("AuthManager::update_role_checked: durable session wipe for '{}' failed "
                           "(the role IS changed)",
-                          username);
+                          ::yuzu::log_key_token(username));
             return UpdateRoleOutcome::UpdatedSessionWipeFailed;
         }
         return UpdateRoleOutcome::Updated;
@@ -3143,12 +3290,14 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     params.session_lifetime_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(kSessionDuration).count();
     if (!persist_new_session(token, params)) {
-        spdlog::error("create_saml_session: durable persist failed for '{}'", stable_username);
+        spdlog::error("create_saml_session: durable persist failed for '{}'", ::yuzu::log_key_token(stable_username));
         return {}; // fail-safe empty token (ADR-0007)
     }
 
-    spdlog::info("SAML session created for '{}' (display={}, email={}, role={})", stable_username,
-                 resolved_display, saml_email, role_to_string(role));
+    // NameID, display name and email are IdP-controlled: fold the LOG copies only.
+    spdlog::info("SAML session created for '{}' (display={}, email={}, role={})",
+                 ::yuzu::log_key_token(stable_username), ::yuzu::log_key_token(resolved_display),
+                 ::yuzu::log_key_token(saml_email), role_to_string(role));
     return token;
 }
 
@@ -3246,11 +3395,11 @@ std::expected<ConsumeEnrollResult, StoreError>
 AuthManager::consume_and_enroll(std::string_view raw_token, const std::string& agent_id,
                                 const std::string& hostname, const std::string& os,
                                 const std::string& arch, const std::string& agent_version,
-                                bool enforce_new_id_charset) {
+                                bool enforce_new_id_charset, bool require_single_use) {
     return enrollment_store_call<ConsumeEnrollResult>(
         "consume", [&](yuzu::server::AuthDB& db) {
             return db.consume_and_enroll(raw_token, agent_id, hostname, os, arch, agent_version,
-                                         enforce_new_id_charset);
+                                         enforce_new_id_charset, require_single_use);
         });
 }
 

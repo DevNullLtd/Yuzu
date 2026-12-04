@@ -169,6 +169,10 @@ confined_projection(const std::vector<AgentExecStatus>& statuses, const authz::V
         } else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected") {
             ++c.agents_responded;
             ++c.agents_failure;
+        } else if (a.status == "timed_out" || a.status == "unknown") {
+            // #2673: decided by the server (see `overlay_server_outcomes`): final and not a
+            // success, but not an answer.
+            ++c.agents_failure;
         }
         if (!a.error_detail.empty() && a.completed_at >= newest_error_at) {
             newest_error_at = a.completed_at;
@@ -196,10 +200,10 @@ confined_projection(const std::vector<AgentExecStatus>& statuses, const authz::V
 /// yet reported and its identity — and scope membership — is unknown) AND
 /// every existing row's agent must be in scope. Dispatcher ownership is
 /// NOT a bypass once rows exist — full visibility is required regardless
-/// of who dispatched (user decision, #3789): rerun re-dispatches the full
-/// parent cohort and cancel halts pending dispatches, so a partially
-/// visible execution must not let a confined caller affect an
-/// out-of-scope agent.
+/// of who dispatched (user decision, #3789): a rerun record copies the parent's
+/// whole targeting and a cancel marks the whole record, so a partially visible
+/// execution must not let a confined caller affect an out-of-scope agent. Neither
+/// sends anything to a device.
 ///
 /// Keyed on an `ExecutionOwnerKey`: the zero-status-row dispatcher window admits
 /// `owner.owns(exec)` only, and an empty key (a service-scoped session) never satisfies it.

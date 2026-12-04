@@ -57,6 +57,7 @@ inline constexpr std::uint64_t kStampThrewLogEvery = 100;
 struct Config;
 class RbacStore;
 class AccessReviewStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 class DirectorySync;
 class ScimStore;
 
@@ -162,16 +163,34 @@ public:
     /// other route reads it.
     void set_read_perm_fn(PermFn fn) { read_perm_fn_ = std::move(fn); }
 
-    /// Audit writer for a session the handler already resolved (#6079): `mfa.disable` ends the
-    /// actor's own session before it writes its row, so the request-resolving `AuditFn` would
-    /// stamp an empty principal. Same `std::function` type as `AuthRoutes::AuditAsSessionFn`;
-    /// server.cpp binds `AuthRoutes::audit_as_session_fn()`. Left unset (tests, other callers)
-    /// the handler falls back to `AuditFn`.
+    /// Audit writer for a session the handler already resolved (#6079): the Settings MFA
+    /// disable route writes its intent, denied and error rows through it (its success row is
+    /// written by `MfaDisableOwner` inside the clear's transaction, through the
+    /// `AuditEventForSessionFn` seam below), and the enrol-confirm refusal rows
+    /// (`session_not_durable`, `session_store_unavailable`) use it too, because the cookie may
+    /// be missing or stale and the request-resolving `AuditFn` would stamp an empty
+    /// principal. Same `std::function` type as `AuthRoutes::AuditAsSessionFn`; server.cpp binds
+    /// `AuthRoutes::audit_as_session_fn()`. Left unset (tests, other callers) the handler
+    /// falls back to `AuditFn`.
     using AuditAsSessionFn = std::function<bool(
         const httplib::Request&, const auth::Session&, const std::string& principal_role,
         const std::string& action, const std::string& result, const std::string& target_type,
         const std::string& target_id, const std::string& detail)>;
     void set_audit_as_session_fn(AuditAsSessionFn fn) { audit_as_session_fn_ = std::move(fn); }
+
+    /// The identity half of an audit row for a session the handler already resolved, built
+    /// WITHOUT writing it (#6079 PR 2c): `mfa.disable` hands it to `MfaDisableOwner` as the
+    /// outcome-row template, which the owner persists inside its own transaction. Same
+    /// `std::function` type as `AuthRoutes::AuditEventForSessionFn`; server.cpp binds
+    /// `AuthRoutes::audit_event_for_session_fn()`. Left unset the disable route answers 503 and
+    /// changes nothing (the outcome row could not be built, so the clear cannot run).
+    using AuditEventForSessionFn = std::function<AuditEvent(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id)>;
+    void set_audit_event_for_session_fn(AuditEventForSessionFn fn) {
+        audit_event_for_session_fn_ = std::move(fn);
+    }
 
     /// The gate for POST /api/settings/mfa/recovery-codes and POST /api/settings/mfa/disable
     /// (#6079): they call it INSTEAD of `step_up_fn`, because they need the admitted factor
@@ -219,6 +238,14 @@ public:
     /// ctor param to keep the stacked-PR wiring in server.cpp low-risk.
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+
+    /// #6969 - the cross-store grant owner the Access Reviews grants fragment reads the grant
+    /// population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; must outlive this object. Unset (nullptr) = the fragment renders its
+    /// "data unavailable" row, never a fleet-grants-only table.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
     }
 
     /// Inject the RBAC store (nullable — same deferred-wiring pattern as
@@ -441,7 +468,19 @@ private:
     /// `httplib::Response`, mirroring `dex_routes.cpp`'s `can_execute`
     /// pattern — never gates the whole route on Attest, since a read-only
     /// auditor must still see the table). `req` is needed for that probe.
-    std::string render_access_review_fragment(const httplib::Request& req);
+    ///
+    /// `audit`, when non-null, receives what the read owes the audit trail, set ONLY for a read
+    /// that succeeded (a refused or failed read writes no row, as on the Access page and the REST
+    /// export); the route writes the rows.
+    struct AccessReviewReadAudit {
+        /// The `detail` of the `access_review.exported` row for the grants table; empty = none owed.
+        std::string exported_detail;
+        /// The campaign whose evidentiary state the response carries (a validated id); empty =
+        /// none was served, so no `access_review.get` row is owed.
+        std::string served_campaign_id;
+    };
+    std::string render_access_review_fragment(const httplib::Request& req,
+                                              AccessReviewReadAudit* audit);
 
     /// Render one review campaign's evidentiary state (metadata + frozen
     /// attestation rows) as a sub-fragment — used both for the initial
@@ -451,8 +490,10 @@ private:
     /// buttons and the Close-campaign button are additionally probed against
     /// `AccessReview:Attest` inside this function, same pattern as the top-level
     /// fragment above. Empty `campaign_id` renders an empty container.
+    /// `audit`, when non-null, receives `served_campaign_id` once the campaign was read.
     std::string render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id);
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit = nullptr);
 
     // -- Dependency pointers (stored by register_routes) -----------------------
 
@@ -470,6 +511,7 @@ private:
     }
     AuditFn audit_fn_;
     AuditAsSessionFn audit_as_session_fn_;
+    AuditEventForSessionFn audit_event_for_session_fn_;
     AuditReadFn audit_read_fn_; // #4028 — fail-closed REST audit hook, see AuditReadFn doc comment
     std::function<void()> dex_alert_apply_fn_; // F1 live-apply hook (may be empty)
     std::optional<DexScorePolicyWriteDeps> dex_score_policy_writer_; // Scoring tab; see setter
@@ -505,6 +547,7 @@ private:
     // Nullable — see set_engine_principal_store(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     // Nullable — see set_rbac_store() / set_access_review_store() /
     // set_access_review_directory_sync(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.

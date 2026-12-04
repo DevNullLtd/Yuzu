@@ -453,6 +453,23 @@ FAMILIES = {
             # own presentation surface, just a second TU.
             "server/core/src/device_lens_routes.cpp",
             "server/core/src/device_lens_routes.hpp",
+            # live_model.{hpp,cpp} — the pure live-read kind table, typed row
+            # models and plugin-output parsers hoisted out of device_routes.cpp
+            # (#2146); shared with the REST v1 live route.
+            "server/core/src/live_model.cpp",
+            "server/core/src/live_model.hpp",
+            # live_result_json.{hpp,cpp} + live_outcome.hpp: the shared REST+MCP `data` JSON
+            # builder and the closed live-read outcome vocabulary (both pure). live_read_poll is
+            # deliberately NOT enrolled: it reads the response store.
+            "server/core/src/live_result_json.cpp",
+            "server/core/src/live_result_json.hpp",
+            "server/core/src/live_outcome.hpp",
+            # live_admission.hpp + utf8_clamp.hpp + live_zero_reach_outcome.hpp: the shared
+            # held-open admission step, the UTF-8 boundary clamp and the zero-reach/gate to
+            # outcome mapping (all pure decision code; none reaches a store).
+            "server/core/src/live_admission.hpp",
+            "server/core/src/utf8_clamp.hpp",
+            "server/core/src/live_zero_reach_outcome.hpp",
         ],
     },
     "network": {
@@ -808,6 +825,7 @@ MCP_REGISTRY_HEADERS = [
     MCP_REGISTRY_REGISTRY_HEADER,
 ]
 MCP_REGISTRY_TYPES_HEADERS = [
+    "server/core/src/collation_gate_types.hpp",
     "server/core/src/device_inventory_types.hpp",
     "server/core/src/discover_catalog_types.hpp",
     "server/core/src/inventory_types.hpp",

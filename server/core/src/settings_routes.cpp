@@ -40,6 +40,7 @@
 #include "session_store.hpp" // LocalMfaProof: the enrolment's verified {generation, instant} (#6079)
 #include "step_up_gate.hpp" // StepUpVerdict / render_step_up_refusal: the unwired factor-credential gate (#6079)
 #include "tag_store.hpp" // F2a PR3: TagStore::validate_key for the cohort export key
+#include "mfa_disable_owner.hpp" // #6079 PR 2c: MfaDisableRequest/Result (the Settings disable)
 #include "mfa_qr.hpp"
 #include "password_policy.hpp" // #5342 — the ONE local password length policy
 #include "plugin_signing_helpers.hpp"
@@ -1576,6 +1577,17 @@ std::string ar_fmt_epoch_ms(int64_t epoch_ms) {
     return enrolment::utc_stamp_epoch_secs(epoch_ms / 1000);
 }
 
+/// The Scope cell of a frozen grant (#6969): "Fleet-wide", "Group: <name>" with the id as the
+/// tooltip, or "Group: name unavailable (<id>)". Built from the attestation row alone (the name is
+/// read from the frozen snapshot); nothing here dereferences a live management group.
+std::string ar_scope_cell(const AccessReviewAttestationRow& a) {
+    const auto cell = scope_cell(a.scope_group_id, snapshot_scope_group_name(a.grant_snapshot));
+    std::string out = "<td";
+    if (!cell.title.empty())
+        out += " title=\"" + html_escape(cell.title) + "\"";
+    return out + ">" + html_escape(cell.text) + "</td>";
+}
+
 /// The self-contained JS helper block for the Access Reviews fragment's
 /// write actions. Emitted ONCE, inside the top-level fragment
 /// (render_access_review_fragment) — the campaign sub-fragment is always
@@ -1648,9 +1660,12 @@ function arOpenCampaign(form) {
 }
 function arAttest(btn) {
   var d = btn.dataset;
+  var scopeText = d.scope === 'management_group' ? 'on management group "' + d.scopeGroupId + '"'
+                                                 : 'fleet-wide';
   if (d.decision === 'flagged_revoke' &&
       !window.confirm('Flag ' + d.principalType + ' "' + d.principalId + '" role "' + d.roleName +
-                       '" for revocation? This records evidence only — it does NOT revoke the grant.')) {
+                       '" (' + scopeText + ') for revocation? ' +
+                       'This records evidence only. It does NOT revoke the grant.')) {
     return;
   }
   var row = btn.closest('tr');
@@ -1665,6 +1680,8 @@ function arAttest(btn) {
     principal_type: d.principalType,
     principal_id: d.principalId,
     role_name: d.roleName,
+    scope: d.scope,
+    scope_group_id: d.scopeGroupId,
     decision: d.decision,
     justification: justEl ? justEl.value : ''
   }, function (data) {
@@ -1689,7 +1706,8 @@ function arCloseCampaign(btn) {
 
 } // namespace
 
-std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req) {
+std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req,
+                                                           AccessReviewReadAudit* audit) {
     // Periodic Access Reviews (SOC 2 CC6.2). This dashboard fragment is a
     // CONVENIENCE surface only — GET /api/v1/access-reviews/export and the
     // full /api/v1/access-reviews* campaign lifecycle (rest_api_v1.cpp) plus
@@ -1712,10 +1730,11 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
 
     auto* auth_db = auth_mgr_ ? auth_mgr_->auth_db_ptr() : nullptr;
     auto rows_res = build_access_review(auth_db, rbac_store_, engine_principal_store_,
-                                        api_token_store_, directory_sync_);
+                                        api_token_store_, directory_sync_,
+                                        access_review_grant_owner_);
 
     html += "<table class=\"user-table\">"
-            "<thead><tr><th>Principal</th><th>Roles</th><th>Perms</th>"
+            "<thead><tr><th>Principal</th><th>Scope</th><th>Roles</th><th>Perms</th>"
             "<th>Last activity</th><th>Classification</th><th>Lifecycle</th><th>Source</th>"
             "</tr></thead><tbody>";
 
@@ -1724,14 +1743,25 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         // §1): surface the failure rather than render an empty table that
         // could be misread as "zero grants exist" — a false negative in
         // exactly the evidence this feature exists to produce.
-        html += "<tr><td colspan=\"7\" class=\"feedback-error\">Access review data unavailable (" +
+        html += "<tr><td colspan=\"8\" class=\"feedback-error\">Access review data unavailable (" +
                 html_escape(rows_res.error()) + ") — please retry.</td></tr></tbody></table>";
         return html;
     }
 
     const auto& rows = *rows_res;
+    // The table is a read of the same population as the grant export, so it owes the same row
+    // (the route writes it, after the response is composed). Same `detail` shape as the Access
+    // page's current-grants panel (`format=view`), plus ` surface=settings` so the two panels can
+    // be told apart (the Settings panel loads with the Settings page; the Access panel on a click).
+    if (audit) {
+        audit->exported_detail =
+            "format=view rows=" + std::to_string(rows.size()) +
+            " rbac_enforcement=" + access_review_rbac_enforcement(rbac_store_) +
+            " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows)) +
+            " surface=settings";
+    }
     if (rows.empty()) {
-        html += "<tr><td colspan=\"7\" class=\"muted\">No principals found</td></tr>";
+        html += "<tr><td colspan=\"8\" class=\"muted\">No grants found</td></tr>";
     } else {
         // Render-capped so a large RBAC population can't emit an unbounded
         // HTML fragment (mirrors inventory_ui.cpp's kDeviceRenderCap
@@ -1761,7 +1791,12 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
                 html += "<br><span class=\"hint\">" +
                         html_escape(r.owner_or_email) + "</span>";
             }
-            html += "</td>"
+            const auto scope = scope_cell(r.scope_group_id, r.scope_group_name);
+            html += "</td><td";
+            if (!scope.title.empty())
+                html += " title=\"" + html_escape(scope.title) + "\"";
+            html += ">" + html_escape(scope.text) +
+                    "</td>"
                     "<td>" +
                     html_escape(roles_joined) +
                     "</td>"
@@ -1785,7 +1820,7 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         if (total > kAccessReviewRenderCap) {
             html += "<div class=\"hint\" style=\"margin-top:0.3rem\">Showing " +
                     std::to_string(shown) + " of " + std::to_string(total) +
-                    " principals — the CSV export above has the complete evidence set.</div>";
+                    " grant rows — the CSV export above has the complete evidence set.</div>";
         }
     }
     if (rows.empty())
@@ -1812,14 +1847,15 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     }
 
     std::string campaign_id = req.has_param("campaign_id") ? req.get_param_value("campaign_id") : "";
-    html += render_access_review_campaign_fragment(req, campaign_id);
+    html += render_access_review_campaign_fragment(req, campaign_id, audit);
 
     return html;
 }
 
 std::string
 SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id) {
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit) {
     std::string html = "<div id=\"ar-campaign\">";
     if (campaign_id.empty()) {
         html += "</div>";
@@ -1855,6 +1891,10 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
         return html;
     }
     const auto& view = *view_res;
+    // The campaign's frozen population and every decision are about to be served: owed a row.
+    // The id passed `valid_campaign_id`, so it is safe as an audit target.
+    if (audit)
+        audit->served_campaign_id = campaign_id;
 
     httplib::Response probe;
     bool can_attest = perm_fn_(req, probe, "AccessReview", "Attest");
@@ -1888,13 +1928,13 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
     }
 
     html += "<table class=\"user-table\"><thead><tr><th>Principal</th><th>Role</th>"
-            "<th>Decision</th><th>Reviewer</th><th>Decided</th>";
+            "<th>Scope</th><th>Decision</th><th>Reviewer</th><th>Decided</th>";
     if (can_attest)
         html += "<th>Justification</th><th></th>";
     html += "</tr></thead><tbody>";
 
     if (view.attestations.empty()) {
-        html += "<tr><td colspan=\"" + std::to_string(can_attest ? 7 : 5) +
+        html += "<tr><td colspan=\"" + std::to_string(can_attest ? 8 : 6) +
                 "\" class=\"muted\">No frozen grants in this campaign</td></tr>";
     } else {
         for (const auto& a : view.attestations) {
@@ -1909,8 +1949,7 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                     "</span> " + html_escape(a.principal_id) +
                     "</td>"
                     "<td>" +
-                    html_escape(a.role_name) +
-                    "</td>"
+                    html_escape(a.role_name) + "</td>" + ar_scope_cell(a) +
                     "<td><span class=\"role-badge " +
                     decision_cls + "\">" + html_escape(a.decision) +
                     "</span></td>"
@@ -1936,7 +1975,9 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                             html_escape(campaign_id) + "\" data-principal-type=\"" +
                             html_escape(a.principal_type) + "\" data-principal-id=\"" +
                             html_escape(a.principal_id) + "\" data-role-name=\"" +
-                            html_escape(a.role_name) +
+                            html_escape(a.role_name) + "\" data-scope=\"" +
+                            html_escape(std::string(scope_kind(a.scope_group_id))) +
+                            "\" data-scope-group-id=\"" + html_escape(a.scope_group_id) +
                             "\" data-decision=\"attested\" "
                             "onclick=\"arAttest(this)\">Attest</button> "
                             "<button class=\"btn btn-danger\" "
@@ -1944,7 +1985,9 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                             html_escape(campaign_id) + "\" data-principal-type=\"" +
                             html_escape(a.principal_type) + "\" data-principal-id=\"" +
                             html_escape(a.principal_id) + "\" data-role-name=\"" +
-                            html_escape(a.role_name) +
+                            html_escape(a.role_name) + "\" data-scope=\"" +
+                            html_escape(std::string(scope_kind(a.scope_group_id))) +
+                            "\" data-scope-group-id=\"" + html_escape(a.scope_group_id) +
                             "\" data-decision=\"flagged_revoke\" "
                             "onclick=\"arAttest(this)\">Flag for revocation (records evidence; "
                             "does not revoke)</button>";
@@ -3749,7 +3792,20 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_fragment(req), "text/html; charset=utf-8");
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_fragment(req, &owed),
+                                 "text/html; charset=utf-8");
+                 // Set-and-proceed, as the Access page: a refused or failed read leaves each
+                 // owed field empty and writes no row.
+                 if (!owed.exported_detail.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.exported", "success",
+                                                         "AccessReview", "", owed.exported_detail);
+                 // The `?campaign_id=` deep link serves a campaign too.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     // Campaign-view sub-fragment — used both for the `?campaign_id=` deep
@@ -3771,8 +3827,15 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_campaign_fragment(req, id),
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_campaign_fragment(req, id, &owed),
                                  "text/html; charset=utf-8");
+                 // As the Access page and the REST twin: one `access_review.get` row, target the
+                 // campaign, for a campaign that was read; none for an unknown or malformed id.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     sink.Get("/fragments/settings/management-groups",
@@ -5296,7 +5359,7 @@ void SettingsRoutes::register_routes(
         if (is_reserved_identity_prefix(username)) {
             spdlog::warn("POST /api/settings/users: username '{}' uses a reserved SSO-principal "
                         "prefix — rejected",
-                        username);
+                        ::yuzu::log_key_token(username));
             audit_fn_(req, "user.create", "denied", "User", username, "reserved_prefix");
             res.status = 400;
             res.set_header(
@@ -6627,14 +6690,18 @@ void SettingsRoutes::register_routes(
 
     // A pending-agent id that is empty, `.` or `..` can never be addressed by a
     // browser-built URL (dot segments collapse), so an API call carrying one is
-    // refused outright rather than matched against the store.
+    // refused outright rather than matched against the store. An id over 256 bytes or with
+    // a byte below 0x20 (the shared audit floor) is refused the same way, and leaves no row:
+    // the denial row below would carry it as target_id.
     auto refuse_unaddressable_agent_id = [this](const httplib::Request& req,
                                                 httplib::Response& res, const char* verb,
                                                 const std::string& agent_id,
                                                 const std::string& by) -> bool {
-        if (path_segment_ok(agent_id))
+        const bool audit_safe = auth::agent_id_is_audit_safe(agent_id);
+        if (audit_safe && path_segment_ok(agent_id))
             return false;
-        audit_fn_(req, verb, "denied", "Agent", agent_id, "invalid_agent_id by=" + by);
+        if (audit_safe)
+            audit_fn_(req, verb, "denied", "Agent", agent_id, "invalid_agent_id by=" + by);
         res.status = 400;
         res.set_header("HX-Trigger",
                        R"({"showToast":{"message":"Invalid agent id","level":"error"}})");
@@ -8107,6 +8174,72 @@ void SettingsRoutes::register_routes(
                                       "text/html; charset=utf-8");
                       return;
                   }
+                  // #6079: the confirming code commits the factor, so the caller's session must be
+                  // a durable, valid row BEFORE it does; otherwise the enrolment could commit on
+                  // a session that ended, was wiped or never had a row, leaving the account
+                  // enrolled with no usable proof on that session. Only when a session store is
+                  // wired: the store-less (legacy and config-file-user) wiring has no durable
+                  // row to require, and its behaviour is unchanged. The read is the raw
+                  // `read_durable_mfa_proof` (row existence and ownership only; the rebind
+                  // guard concerns a stored generation, which is not judged here). It runs
+                  // BEFORE and OUTSIDE the `auth.users` row lock that `mfa_verify_enrollment`
+                  // takes: AuthDB must never read the session store. Residual, stated plainly:
+                  // a session that ends between this read and the commit still ends in the
+                  // best-effort stamp's `not_stamped` outcome below, and the enrolment stands.
+                  // The provisional secret is untouched on either refusal, so the same code
+                  // can be confirmed from a valid session. An API-token (bearer) caller has no
+                  // session cookie and so no durable row: it is refused here by design, and
+                  // told so (no cookie at all) rather than that a session ended.
+                  if (auth_mgr_->has_session_store()) {
+                      using Source = auth::DurableMfaProof::Source;
+                      const std::string session_cookie = AuthRoutes::extract_session_cookie(req);
+                      const auto durable =
+                          auth_mgr_->read_durable_mfa_proof(session_cookie, session->username);
+                      if (durable.source != Source::kRow) {
+                          const bool unavailable = durable.source == Source::kUnavailable;
+                          const std::string msg =
+                              unavailable
+                                  ? "Session store is temporarily unavailable. Nothing was "
+                                    "enrolled; retry shortly."
+                              : session_cookie.empty()
+                                  ? "This action needs a signed-in browser session. Nothing was "
+                                    "enrolled."
+                                  : "Your session is no longer valid. Nothing was enrolled; "
+                                    "sign in again.";
+                          // The session-bound writer (as the disable route's rows): the row is
+                          // attributed to the session this handler already resolved, not
+                          // re-resolved from the cookie, which is the very thing that may be
+                          // missing or stale here. Unwired (tests), `audit_fn_` is the fallback.
+                          const std::string refusal_detail = unavailable
+                                                                 ? "session_store_unavailable"
+                                                                 : "session_not_durable";
+                          if (audit_as_session_fn_)
+                              (void)audit_as_session_fn_(
+                                  req, *session,
+                                  auth::role_to_string(auth::effective_role(*session)),
+                                  "mfa.enroll.failed", "error", "User", session->username,
+                                  refusal_detail);
+                          else
+                              audit_fn_(req, "mfa.enroll.failed", "error", "User",
+                                        session->username, refusal_detail);
+                          res.status = unavailable ? 503 : 401;
+                          if (unavailable)
+                              res.set_header("Retry-After", "5");
+                          // htmx swaps no 4xx/5xx body, so the toast is what tells the operator.
+                          const nlohmann::json toast = {
+                              {"showToast", {{"message", msg}, {"level", "error"}}}};
+                          res.set_header("HX-Trigger", toast.dump());
+                          set_no_store(res);
+                          // A transient outage keeps the provisional form so the same code can be
+                          // confirmed on retry; a dead session shows the not-enrolled panel.
+                          res.set_content(render_mfa_fragment(*session, {}, {}, {},
+                                                              unavailable ? session->username
+                                                                          : std::string{},
+                                                              msg),
+                                          "text/html; charset=utf-8");
+                          return;
+                      }
+                  }
                   auto codes_res = db->mfa_verify_enrollment(session->username, code,
                                                              /*expected_password_hash_hex=*/std::nullopt);
                   if (!codes_res && codes_res.error() == AuthDBError::CredentialChanged) {
@@ -8453,11 +8586,16 @@ void SettingsRoutes::register_routes(
                       return;
                   }
                   // Two rows per disable: an INTENT row ("attempted") written BEFORE the factor is
-                  // touched, and an OUTCOME row after. The outcome row is written AFTER the actor's
-                  // own session is deleted, so both are attributed to the session already
-                  // resolved, not re-resolved from the cookie. Order them by the audit `id`.
+                  // touched, and an OUTCOME row after (written by `MfaDisableOwner` inside the
+                  // clear's own transaction on success, by this handler for denied/error). The
+                  // outcome row is written AFTER the actor's own session is deleted, so both are
+                  // attributed to the session already resolved, not re-resolved from the cookie.
+                  // Order them by the audit `id`.
                   // Returns whether the row persisted; the unwired fallback (tests, other callers)
                   // is a void writer and reports true, so only the production binding can refuse.
+                  // This writer serves the intent, denied and error rows only: the success row is
+                  // written by the owner inside the clear's transaction, through the
+                  // AuditEventForSessionFn seam below.
                   const auto audit = [&](const char* result, const std::string& detail) -> bool {
                       if (audit_as_session_fn_)
                           return audit_as_session_fn_(
@@ -8466,12 +8604,9 @@ void SettingsRoutes::register_routes(
                       audit_fn_(req, "mfa.disabled", result, "User", session->username, detail);
                       return true;
                   };
-                  // Fail closed on the intent row: an MFA clear that cannot be recorded does not
-                  // happen. Nothing has been cleared and no session has been ended.
-                  if (!audit("attempted", "MFA clear requested via Settings")) {
-                      spdlog::error("mfa.disabled: the audit store did not accept the intent row "
-                                    "for '{}'; MFA was NOT changed",
-                                    log_safe(session->username));
+                  // The audit-unavailable answer, shared by the intent row below and the owner's
+                  // outcome row: 503 + `Sec-Audit-Failed`, MFA untouched.
+                  const auto refuse_audit_unavailable = [&] {
                       res.status = 503;
                       res.set_header("Retry-After", "5");
                       res.set_header("Sec-Audit-Failed", "true");
@@ -8484,15 +8619,16 @@ void SettingsRoutes::register_routes(
                           render_mfa_fragment(*session, {}, {}, {}, {},
                                               "Audit store unavailable; MFA was not changed."),
                           "text/html; charset=utf-8");
+                  };
+                  // Fail closed on the intent row: an MFA clear that cannot be recorded does not
+                  // happen. Nothing has been cleared and no session has been ended.
+                  if (!audit("attempted", "MFA clear requested via Settings")) {
+                      spdlog::error("mfa.disabled: the audit store did not accept the intent row "
+                                    "for '{}'; MFA was NOT changed",
+                                    log_safe(session->username));
+                      refuse_audit_unavailable();
                       return;
                   }
-                  // The clear has no undo, so a lost OUTCOME row cannot stop it; it is logged.
-                  const auto audit_outcome = [&](const char* result, const std::string& detail) {
-                      if (!audit(result, detail))
-                          spdlog::error("mfa.disabled: MFA cleared for '{}' but the outcome audit "
-                                        "row failed to persist",
-                                        log_safe(session->username));
-                  };
                   // Same exit as logout: drop the cookie and send the browser to the landing page.
                   const auto sign_out = [&] {
                       res.set_header("Set-Cookie",
@@ -8500,68 +8636,93 @@ void SettingsRoutes::register_routes(
                       res.set_header("HX-Redirect", "/home");
                       res.set_content("", "text/plain");
                   };
-                  // The pre-image comes from the clear's own row lock, so it cannot miss an
-                  // enrolment verified in between. A failed clear leaves it unknown, which counts
-                  // as enrolled: the fail-safe is to end sessions.
+                  // #6079 PR 2c: the factor clear, the end of EVERY durable session of the account
+                  // (the caller's included: any of them may hold an MFA proof made under the factor
+                  // just cleared, so the user signs in again) and the OUTCOME audit row commit or
+                  // abort TOGETHER in `MfaDisableOwner`'s one transaction. The `attempted` row above
+                  // stays the caller's: it is written first and stops the clear if it cannot be
+                  // stored. There is no `partial` outcome any more (a clear whose sessions could
+                  // not be ended rolls back whole), and a lost outcome row now fails the clear
+                  // closed instead of being logged after the fact.
+                  if (!audit_event_for_session_fn_) {
+                      // The outcome row cannot be built, so the clear cannot run.
+                      spdlog::error("mfa.disabled: no outcome-row builder wired for '{}'; MFA was "
+                                    "NOT changed",
+                                    log_safe(session->username));
+                      refuse_audit_unavailable();
+                      return;
+                  }
+                  yuzu::server::MfaDisableRequest clear;
+                  clear.username = session->username;
+                  clear.expected_factor_gen = admission->factor_gen;
+                  // action, result and identity are the caller's; the owner completes only the
+                  // detail (empty template: `sessions_ended=<n>`, the text the success row has
+                  // always carried).
+                  clear.audit_template = audit_event_for_session_fn_(
+                      req, *session, auth::role_to_string(auth::effective_role(*session)),
+                      "mfa.disabled", "ok", "User", session->username);
+                  // Cancelling an enrolment that never completed clears no usable factor, so no
+                  // proof can predate one: nothing to end, and the row says so.
+                  clear.end_sessions_if_not_enrolled = false;
+                  clear.detail_if_not_enrolled = "no verified factor to clear";
                   if (factor_credential_barrier_)
                       factor_credential_barrier_("disable");
-                  auto r = db->mfa_disable_report(session->username, admission->factor_gen);
-                  if (!r && r.error() == AuthDBError::FactorChanged) {
+                  const auto outcome = auth_mgr_->commit_mfa_disable(clear);
+                  switch (outcome.result) {
+                  case yuzu::server::MfaDisableResult::kOk:
+                      // The outcome row is already committed with the clear.
+                      if (!outcome.was_enrolled) {
+                          res.set_content(render_mfa_fragment(*session),
+                                          "text/html; charset=utf-8");
+                          return;
+                      }
+                      sign_out();
+                      return;
+                  case yuzu::server::MfaDisableResult::kFactorChanged:
                       // The factor changed after the gate admitted this request (an enrolled
                       // account rotated, or an un-enrolled one finished enrolling): nothing was
                       // cleared and no session ends. The session may be legitimate after a
-                      // re-prove.
+                      // re-prove. The transaction wrote nothing, so the row is the caller's.
                       audit("denied", std::format("reason=factor_changed expected_gen={}",
                                                   admission->factor_gen));
                       respond_mfa_factor_changed(res, *session, "disable");
                       return;
-                  }
-                  if (!r) {
-                      // The clear may have committed with its acknowledgement lost, so the
-                      // sessions end anyway (#6079).
-                      const auto ended = auth_mgr_->invalidate_user_sessions(session->username);
-                      audit_outcome("error", "disable failed (sessions_ended=" +
-                                                 (ended.db_persisted ? std::to_string(ended.count)
-                                                                     : std::string("failed")) +
-                                                 ")");
-                      if (ended.db_persisted) {
-                          sign_out();
-                          return;
-                      }
-                      // Neither the clear nor the delete is confirmed: say the state is unknown.
-                      res.set_content(
-                          render_mfa_fragment(
-                              *session, {}, {}, {}, {},
-                              "Could not confirm MFA was disabled, and the account's sessions "
-                              "could not be ended. Its state is unknown: ask an administrator "
-                              "to check it and end the sessions."),
-                          "text/html; charset=utf-8");
+                  case yuzu::server::MfaDisableResult::kAuditUnavailable:
+                      // The outcome row could not be written, so the whole clear rolled back.
+                      spdlog::error("mfa.disabled: the audit store did not accept the outcome row "
+                                    "for '{}'; MFA was NOT changed",
+                                    log_safe(session->username));
+                      refuse_audit_unavailable();
                       return;
+                  case yuzu::server::MfaDisableResult::kNotFound:
+                  case yuzu::server::MfaDisableResult::kStoreUnavailable:
+                      break;
                   }
-                  const bool had_factor = *r;
-                  // Cancelling an enrolment that never completed clears no usable factor, so no
-                  // proof can predate one: nothing to end.
-                  if (!had_factor) {
-                      audit_outcome("ok", "no verified factor to clear");
-                      res.set_content(render_mfa_fragment(*session), "text/html; charset=utf-8");
-                      return;
+                  // No active row (the account went away mid-request) or a store fault: the
+                  // transaction normally rolled back, so the factor and the sessions are
+                  // unchanged, but a connection lost exactly at COMMIT may have committed all of
+                  // it, so the answer says the factor may not have changed and to check its state
+                  // (and AuthManager::commit_mfa_disable has already dropped this replica's cached
+                  // sessions of the account for that case). The `error` row is the caller's: the
+                  // transaction wrote none.
+                  if (!audit("error", "disable failed")) {
+                      spdlog::error("mfa.disabled: MFA was not changed for '{}' and the error "
+                                    "audit row failed to persist",
+                                    log_safe(session->username));
                   }
-                  // End EVERY session of the account, the caller's included (#6079): any of them
-                  // may hold an MFA proof made under the factor just cleared. The user signs in
-                  // again; a kept session would be a surviving proof we could not tell apart.
-                  const auto ended = auth_mgr_->invalidate_user_sessions(session->username);
-                  if (!ended.db_persisted) {
-                      audit_outcome("partial", "sessions_ended=failed");
-                      res.set_content(
-                          render_mfa_fragment(
-                              *session, {}, {}, {}, {},
-                              "MFA was disabled, but the account's sessions could not be ended. "
-                              "Ask an administrator to end them."),
-                          "text/html; charset=utf-8");
-                      return;
-                  }
-                  audit_outcome("ok", std::format("sessions_ended={}", ended.count));
-                  sign_out();
+                  res.status = 503;
+                  res.set_header("Retry-After", "5");
+                  // /settings swaps no 5xx body, so the toast tells the operator on the main page.
+                  res.set_header("HX-Trigger",
+                                 R"({"showToast":{"message":"Could not confirm MFA was )"
+                                 R"(disabled; it may not have been changed. Check its )"
+                                 R"(state.","level":"error"}})");
+                  res.set_content(
+                      render_mfa_fragment(*session, {}, {}, {}, {},
+                                          "Could not disable MFA. It may not have been changed; "
+                                          "check its state and try again. If you were signed out, "
+                                          "sign in and check its state."),
+                      "text/html; charset=utf-8");
               });
 }
 

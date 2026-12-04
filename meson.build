@@ -6,7 +6,7 @@ project(
   # once generated `int kVersionPatch = 1-dev;` and red-lined the whole C++
   # matrix (fca69e34). The suffix-tolerant split below (search
   # PROJECT_VERSION_PATCH) stays as defense-in-depth, not as licence.
-  version: '0.16.0',
+  version: '0.17.0',
   license: 'AGPL-3.0-or-later',
   meson_version: '>=1.3.0',
   default_options: [
@@ -544,10 +544,20 @@ subdir('proto')
 subdir('sdk')
 
 # ── Agent ─────────────────────────────────────────────────────────────────────
+# Every agents/plugins/<dir>/meson.build appends its library here, so the
+# Windows deploy_dlls target below runs only after all of them are linked
+# (#8926). tests/test_deploy_dlls_plugin_depends_lint.py checks each plugin
+# appends.
+yuzu_plugin_libs = []
 if build_agent
   subdir('agents/core')
-  # build_examples gates ONLY the four genuinely decorative demo plugins
-  # below -- every other plugin is a real, shipped capability (several are
+  # build_examples gates ONLY the four plugins below: the three demo plugins
+  # (example, chargen, procfetch) and netprobe, which is NOT a demo -- it is
+  # active network measurement (ICMP/TCP round-trip, DNS timing) and the
+  # Windows installer installs it with the Network component. build_examples
+  # defaults to true and the release does not turn it off, so all four ship
+  # (tests/test_agent_installer_plugin_coverage_lint.py pins that). Every
+  # other plugin is a real, shipped capability (several are
   # unconditional link_depends of tests/meson.build's yuzu_agent_tests
   # target) and must build regardless of this flag (#4262). Verified via
   # a grep sweep of every subdir name against the rest of the tree before
@@ -591,7 +601,6 @@ if build_agent
   subdir('agents/plugins/vuln_scan')
   subdir('agents/plugins/tags')
   subdir('agents/plugins/asset_tags')
-  subdir('agents/plugins/quarantine')
   subdir('agents/plugins/certificates')
   subdir('agents/plugins/ioc')
   subdir('agents/plugins/storage')
@@ -623,8 +632,10 @@ if build_agent
   subdir('agents/plugins/mgmt_posture')  # management-plane posture (Linux + macOS legs; Windows planned)
   subdir('agents/plugins/shares')  # configured SMB/NFS shares (Linux, macOS and Windows legs)
   subdir('agents/plugins/remote_access_audit')  # SSH inbound-access audit (Linux + macOS legs; Windows planned)
+  subdir('agents/plugins/process_introspect')  # per-process introspection of one pid (Linux, macOS and Windows legs)
   subdir('agents/plugins/runtimes')  # Wave 10 PR10.1-b
-  subdir('agents/plugins/component_inventory')  # SAM-16: Java components found in application trees (Linux + macOS legs; Windows planned)
+  subdir('agents/plugins/component_inventory')  # SAM-16: Java, Python and Node components found in application trees (Linux, macOS; Windows: Java and native libraries, Python and Node planned)
+  subdir('agents/plugins/file_search')  # on-demand resumable file-name search of the local disks (Linux, macOS and Windows legs)
   subdir('agents/plugins/virtualization')  # PR12.1-a: VM / hypervisor / container facts (Linux, macOS and Windows legs)
   subdir('agents/plugins/middleware')  # SAM.2: table-driven middleware inventory (Linux leg; Windows + macOS planned)
   subdir('agents/plugins/browser_inventory')  # Wave 10 P2a
@@ -907,13 +918,26 @@ if host_machine.system() == 'windows'
     _deploy_args += ['--debug']
   endif
 
-  # Run at configure time so a fresh setup has all DLLs immediately
-  run_command(_python3, _deploy_script, _deploy_args, check: false)
+  # Run at configure time so a fresh setup has all DLLs immediately. Not
+  # fatal here (plugins are not built yet, and the build-time target below
+  # runs again), but a copy that failed is reported instead of dropped.
+  _deploy_run = run_command(_python3, _deploy_script, _deploy_args, check: false)
+  if _deploy_run.returncode() != 0
+    warning('deploy_build_dlls.py failed at configure time; the build-time '
+            + 'deploy_dlls target will retry and fail the build if it still '
+            + 'cannot copy:\n' + _deploy_run.stderr())
+  elif _deploy_run.stderr().strip() != ''
+    message(_deploy_run.stderr().strip())
+  endif
 
-  # Run at build time so rebuilt plugins are always copied to plugins/
+  # Run at build time so rebuilt plugins are always copied to plugins/.
+  # depends: makes ninja finish linking every plugin first. Without it the
+  # copy could run while the linker still held a plugin DLL open, and the
+  # build failed with WinError 32 on whichever DLLs were still linking (#8926).
   custom_target('deploy_dlls',
     command: [_python3, _deploy_script] + _deploy_args,
     output: '.dlls_deployed',
+    depends: yuzu_plugin_libs,
     build_always_stale: true,
     build_by_default: true,
   )

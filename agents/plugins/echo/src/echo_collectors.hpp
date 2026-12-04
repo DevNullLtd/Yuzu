@@ -84,6 +84,13 @@ inline constexpr std::string_view kCollectStatusCursorLost = "cursor_lost";
 /// operator actually looks; spdlog is not that place.
 inline constexpr std::string_view kCollectStatusCaptureIncomplete = "capture_incomplete";
 
+/// A cursor source was NOT attempted this tick: its earlier ticks kept failing and it is
+/// backed off (CursorRetry, echo_cursor.hpp). Written to the collect stream so the skip is
+/// visible. It is never recorded in the health ledger -- `last_status`,
+/// `last_status_at` and `consecutive_failures` keep describing the last real attempt, and
+/// `config|<src>_next_retry_at|<epoch>` says when the next one is due.
+inline constexpr std::string_view kCollectStatusRetryBackoff = "retry_backoff";
+
 // ── Collector data types ─────────────────────────────────────────────────────
 
 struct NetConnection {
@@ -323,7 +330,12 @@ std::vector<ServiceInfo> enumerate_services_impl(
         const std::vector<std::string>&, const yuzu::agent::SubprocessOptions&)>& run);
 #endif
 
-/** Enumerate active user sessions on the current host. */
+/**
+ * Enumerate active user sessions on the current host.
+ * Completeness contract (Windows): THROWS yuzu::echo::IncompleteCaptureError rather than
+ * returning a partial vector when the session read did not answer, failed or hit the session cap
+ * (echo_wts_sessions.hpp) -- callers MUST NOT diff or persist a caught tick.
+ */
 std::vector<UserSession> enumerate_users();
 
 /**

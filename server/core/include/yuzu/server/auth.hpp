@@ -59,6 +59,9 @@ class CredentialChangeOwner;    // credential_change_owner.hpp — #5342 one-tra
 class RbacStore;                // rbac_store.hpp, #4966 last-Administrator guard for account lifecycle
 struct CredentialChangeRequest; // credential_change_owner.hpp
 struct CredentialChangeOutcome; // credential_change_owner.hpp
+class MfaDisableOwner;          // mfa_disable_owner.hpp: #6079 PR 2c one-transaction MFA factor clear
+struct MfaDisableRequest;       // mfa_disable_owner.hpp
+struct MfaDisableOutcome;       // mfa_disable_owner.hpp
 } // namespace yuzu::server
 
 namespace yuzu::server::auth {
@@ -549,6 +552,9 @@ struct ConsumeEnrollResult {
     EnrollmentClaim claim{};                                        ///< enrolled only
     EnrollmentTokenError token_error{EnrollmentTokenError::not_found}; ///< token_rejected only
     std::string already_consumed_by;                                ///< token_rejected only
+    /// token_rejected only: the token is valid but NOT single-use and the caller asked for
+    /// `require_single_use` (WP01 re-enrolment). Nothing was consumed (the predicate refused it).
+    bool not_single_use{false};
 };
 
 /// Maximum raw enrollment token length accepted at handler entry. Raw
@@ -571,6 +577,42 @@ inline constexpr std::size_t kMaxEnrollmentTokenLength = 256;
 /// 256 chars matches `kMaxEnrollmentTokenLength` for parity — any legitimate
 /// hostname-derived or UUID-derived agent_id fits in well under 100 chars.
 inline constexpr std::size_t kMaxAgentIdLength = 256;
+
+/// The byte rule both audit-trail floors below share: at most `max_len` bytes and no byte below
+/// 0x20. Handlers call a floor, never this.
+[[nodiscard]] inline bool is_audit_safe_bytes(std::string_view s, std::size_t max_len) noexcept {
+    if (s.size() > max_len)
+        return false;
+    for (const char ch : s) {
+        if (static_cast<unsigned char>(ch) < 0x20)
+            return false;
+    }
+    return true;
+}
+
+/// The one audit-trail floor for an agent/device id taken raw from a URL, form field, JSON
+/// body or tool argument. An id reaches `target_id` on every audit row a surface writes and on
+/// the permission-denial audit, and the audit store scrubs NUL and invalid UTF-8 but keeps CR,
+/// LF and TAB, so a handler refuses an id that is over `kMaxAgentIdLength` bytes or carries a
+/// byte below 0x20 BEFORE any permission check or audit write. An empty id passes (each caller
+/// decides whether empty is a refusal of its own). Never copy this predicate into a route:
+/// call it.
+[[nodiscard]] inline bool agent_id_is_audit_safe(std::string_view id) noexcept {
+    return is_audit_safe_bytes(id, kMaxAgentIdLength);
+}
+
+/// The longest tag key `TagStore::validate_key` admits (a test pins the two together).
+inline constexpr std::size_t kMaxTagKeyLength = 64;
+
+/// The audit-trail floor for a tag KEY taken raw from a URL path, JSON body or tool argument:
+/// the key reaches `target_id` (`agent_id:key`) on every tag audit row, so a handler refuses a
+/// key that is over `kMaxTagKeyLength` bytes or carries a byte below 0x20 BEFORE any guard,
+/// permission check or audit write. A size and control-byte check ONLY, never the key charset:
+/// the delete paths must still reach a stored key that `TagStore::validate_key` would refuse.
+/// An empty key passes (each caller answers its own "key required").
+[[nodiscard]] inline bool tag_key_is_audit_safe(std::string_view key) noexcept {
+    return is_audit_safe_bytes(key, kMaxTagKeyLength);
+}
 
 /// Charset a NEW agent_id must use at first registration: `[A-Za-z0-9._:-]`,
 /// not made only of dots. The agent daemon generates a UUID v4
@@ -882,7 +924,13 @@ public:
     /// session's own absolute lifetime — an elevation can never outlive the
     /// cookie session that carries it (residual-risk follow-up B, security
     /// review 2026-06-30). The CALLER is responsible for the eligibility +
-    /// MFA-step-up gates; this only mutates the in-memory session. Returns the
+    /// MFA-step-up gates. With a `SessionStore` the grant is a durable write (authored in
+    /// the DB clock domain), after which THIS replica's cached copy of the session is
+    /// DROPPED, not re-derived from the row the write returned, so the next validate
+    /// re-reads durable state (a re-derive could resurrect an elevation that an
+    /// Administrator unassign cleared in between); other replicas pick the grant up on
+    /// their next generation refresh. Store-less (unit-test) mode mutates the in-memory
+    /// session instead. Returns the
     /// absolute (possibly-clamped) expiry `system_clock::time_point` on success
     /// (so the route can report it), nullopt if the session does not exist OR
     /// is already at/past its own `expires_at` (a dead-window guard, governance
@@ -903,19 +951,43 @@ public:
     /// no-op). Returns `unexpected` ONLY when a durable `SessionStore` clear
     /// FAILED — the route MUST fail closed there (the elevation is still live
     /// durably; reporting success would falsely tell an incident responder the
-    /// admin was revoked, governance-missed / adversarial C2). Store-less
-    /// (legacy) mode never errors.
-    [[nodiscard]] std::expected<bool, std::string> revoke_elevation(const std::string& token);
+    /// admin was revoked, governance-missed / adversarial C2). The clear is
+    /// attempted even when the pre-clear session read is degraded; if that clear
+    /// succeeds the value is true when a session row existed (was_elevated is
+    /// then UNKNOWN: an elevation, if there was one, has been ended) and, when
+    /// `lookup_degraded` is non-null, `*lookup_degraded` is set true so the caller
+    /// can report "unknown" instead of asserting an elevation was ended (it is
+    /// false on every other path). On a success the cached session is dropped
+    /// (advancing the cache epoch), not zeroed in place. Store-less (legacy) mode
+    /// never errors.
+    [[nodiscard]] std::expected<bool, std::string> revoke_elevation(const std::string& token,
+                                                                    bool* lookup_degraded = nullptr);
 
     /// Clear any active JIT elevation on EVERY session of `username` (all
     /// devices). Called when an admin removes a user's elevation eligibility so
-    /// an in-flight elevation is terminated immediately — symmetric with the
-    /// session wipe on demote/delete (governance UP-1). On success the value is
+    /// an in-flight elevation is terminated (at once on this replica, and on the others at
+    /// their next session-generation poll: about 1 s, up to about 30 s while that read is
+    /// failing or slow; neither bound holds after a database restore or a failover to a
+    /// lagging standby, which can bring a cleared elevation back: restart every replica),
+    /// symmetric with the session wipe on demote/delete (governance UP-1). On success the value is
     /// the number of sessions whose elevation was cleared. Returns `unexpected`
     /// ONLY when the durable `SessionStore` clear FAILED — the route MUST fail
     /// closed (an in-flight elevation may still be live durably; the eligibility
-    /// flip alone does not drop it). Store-less (legacy) mode never errors.
+    /// flip alone does not drop it). After a successful durable clear the user's cached
+    /// sessions are dropped (advancing the cache epoch), not zeroed in place, so a validator
+    /// that read an elevated row before the clear cannot re-cache it. Store-less (legacy) mode
+    /// never errors.
     [[nodiscard]] std::expected<int, std::string> revoke_user_elevations(const std::string& username);
+
+    /// Drop THIS replica's cached copies of `username`'s sessions, in memory only, so the next
+    /// `validate_session` re-reads the durable row. The `RbacStore` local-drop callback (wired in
+    /// server.cpp) calls this after an Administrator unassign has cleared the durable elevations
+    /// inside its own transaction; it repeats no durable work. With a `SessionStore` it goes
+    /// through `drop_cached_user_sessions_locked`, which also advances the cache epoch so a
+    /// validator that read the row before the clear cannot re-insert it. Store-less (unit-test)
+    /// mode zeroes the elevation fields of the user's cached sessions instead. Takes `mu_` only;
+    /// never throws.
+    void drop_local_sessions_of_user(const std::string& username) noexcept;
 
     /// Lazily reap a PASSIVELY-lapsed JIT elevation (residual-risk follow-up A,
     /// security review 2026-06-30): if `token`'s session holds an elevation
@@ -969,6 +1041,13 @@ public:
     /// anchor. Production code MUST NOT call this.
     void expire_session_generation_poll_for_test();
 
+    /// TEST-ONLY: the opposite of `expire_session_generation_poll_for_test`: suppress the
+    /// session generation poll (for an hour of steady time) so a test can assert that a cached
+    /// entry is still served without a slow runner's real ~1 s poll falsifying the assertion.
+    /// `expire_session_generation_poll_for_test` (or `poll_and_validate`) lifts it. Does not
+    /// touch the cached generation or the stale-serve anchor. Production code MUST NOT call this.
+    void suppress_session_generation_poll_for_test();
+
     /// TEST-ONLY: age the last SUCCESSFUL session-generation refresh by `age`, so the
     /// stale-serve bound (`kSessionGenStaleServeBoundMs`) can be crossed without waiting it
     /// out. Does not touch the cached generation or the poll gate. Production code MUST NOT
@@ -985,6 +1064,16 @@ public:
     /// call this - no caller in `server/core/src/**` references it. A no-op
     /// (nullptr) by default; install it before any concurrent validation starts.
     void set_validate_pre_cache_hook_for_test(std::function<void()> hook);
+
+    /// TEST-ONLY: installs a callback fired by `elevate_session` (op "elevate") and
+    /// `stamp_session_mfa_proof` (op "mfa_stamp") on the durable path, AFTER the durable write
+    /// succeeded and BEFORE the cache drop, with NO lock held. It lets a test hold a writer
+    /// open while another manager revokes the elevation and a validator repopulates the cache,
+    /// to prove the late writer cannot resurrect stale state. A hook shared by several threads
+    /// must select its own thread. Production code MUST NOT call this - no caller in
+    /// `server/core/src/**` references it. A no-op (empty) by default; install it before any
+    /// concurrent writer starts.
+    void set_post_durable_write_hook_for_test(std::function<void(std::string_view op)> hook);
 
     /// TEST-ONLY: installs a callback fired in `reactivate_user` and `update_role_checked`
     /// BETWEEN the local cache erase and the durable session wipe, with NO lock held. It lets a
@@ -1203,6 +1292,30 @@ public:
     [[nodiscard]] CredentialChangeOutcome
     commit_password_change(const CredentialChangeRequest& request);
 
+    /// Wire the #6079 PR 2c MFA-disable query owner (server.cpp, built beside the
+    /// credential-change owner on the same pool and audit store). Null (the
+    /// default, and cfg-file-only mode) ⇒ `commit_mfa_disable` answers
+    /// `kStoreUnavailable` and writes nothing. The owner must outlive every call;
+    /// server.cpp nulls this at teardown before the owner destructs. Set during
+    /// single-threaded startup only.
+    void set_mfa_disable_owner(MfaDisableOwner* owner) noexcept { mfa_disable_owner_ = owner; }
+
+    /// The ONE local-account factor clear for the Settings disable route (#6079
+    /// PR 2c). Delegates to `MfaDisableOwner::commit`: the factor clear, every
+    /// durable session of the account and the OUTCOME audit row commit or abort
+    /// together in one transaction under the `auth.users` row lock (see
+    /// mfa_disable_owner.hpp). On `kOk` only, AFTER the commit and outside every
+    /// lock it took, drops this process's in-memory `sessions_` entries of the
+    /// account (the durable rows were already deleted in the transaction and the
+    /// bumped write-generation makes every OTHER replica drop its cached copies;
+    /// this is NOT a second durable wipe). The same drop also runs on `kStoreUnavailable`:
+    /// the connection can be lost exactly at COMMIT after everything landed, so this
+    /// replica's cached sessions are over-invalidated (idempotent; a still-valid session
+    /// re-reads its durable row). It does NOT run for `kNotFound`, `kAuditUnavailable` or
+    /// `kFactorChanged`, where nothing was written. Caller must NOT hold `mu_` or any
+    /// database lock.
+    [[nodiscard]] MfaDisableOutcome commit_mfa_disable(const MfaDisableRequest& request);
+
     /// #5274 boot signal (#5342 Gate 7): with AuthDB wired, `yuzu-server.cfg`
     /// is seed-only and the stored credential always wins. Compares every
     /// cfg-seeded `users_` entry against its `auth.users` row and, for each
@@ -1330,6 +1443,13 @@ public:
     /// the same optional-backing pattern as `set_auth_db`. Wired at startup
     /// before any request is served.
     void set_session_store(yuzu::server::SessionStore* s) { session_store_ = s; }
+
+    /// True iff a durable SessionStore is attached. Lets a caller tell the store-less legacy
+    /// wiring (no durable row exists to require) from a degraded read of an attached store:
+    /// `read_durable_mfa_proof` reports both as `kUnavailable`. Read-only. A test and
+    /// legacy-wiring concession: production always wires a store, so no production branch
+    /// should depend on this returning false.
+    [[nodiscard]] bool has_session_store() const noexcept { return session_store_ != nullptr; }
 
     /// True iff a durable SessionStore is set AND reports open. Wired into
     /// /readyz alongside `is_auth_db_ok()`: with sessions durable, a
@@ -1491,7 +1611,7 @@ public:
     consume_and_enroll(std::string_view raw_token, const std::string& agent_id,
                        const std::string& hostname, const std::string& os,
                        const std::string& arch, const std::string& agent_version,
-                       bool enforce_new_id_charset = false);
+                       bool enforce_new_id_charset = false, bool require_single_use = false);
 
     /// All enrollment tokens, newest first (admin UI).
     [[nodiscard]] std::expected<std::vector<EnrollmentToken>, StoreError>
@@ -1777,7 +1897,7 @@ private:
     /// recheck the stored proof stays bound to the verifier's generation, which a binding gate
     /// would admit unless a change raced; that is benign (the proof was earned with a valid
     /// code) and the withdrawal is best-effort. This replica's cached proof is blanked or
-    /// re-derived in place, not erased. Returns `kHolds` when the generation still matches.
+    /// re-derived in place, not erased (the cache epoch advances with that edit). Returns `kHolds` when the generation still matches.
     [[nodiscard]] StampRecheck post_stamp_factor_recheck(const std::string& username,
                                                          const std::string& token_hash,
                                                          std::int64_t stamped_gen);
@@ -1792,7 +1912,13 @@ private:
     [[nodiscard]] std::optional<LiveMfaState>
     read_live_mfa_state(const std::string& username) const;
 
-    /// Drop the proof from this replica's cached copy of `key` (no durable write).
+    /// Drop the proof from this replica's cached copy of `key` (no durable write). Advances
+    /// `session_cache_epoch_` in the same critical section, whether or not `key` is cached,
+    /// so a validation held across the drop does not cache its pre-drop copy (#8010). It is
+    /// one of the in-place edits that move the epoch; the others are the proof re-derives
+    /// after a stamp or a post-stamp clear and the elevation clears in `revoke_elevation` and
+    /// `revoke_user_elevations`. `elevate_session`'s re-derive (a grant) and the legacy
+    /// no-store stamp tail do not.
     void drop_cached_mfa_proof(const std::string& key);
 
     /// The username of the session behind `key`: the cache first, else the durable row.
@@ -1831,6 +1957,11 @@ private:
     /// lifetime/production-reachability as `role_recheck_race_hook_for_test_` above.
     std::function<void()> validate_pre_cache_hook_for_test_;
 
+    /// Backing field for `set_post_durable_write_hook_for_test` - see that method's doc.
+    /// Invoked (if set) from `elevate_session` and `stamp_session_mfa_proof` only, with no lock
+    /// held. Same shape/lifetime/production-reachability as `validate_pre_cache_hook_for_test_`.
+    std::function<void(std::string_view)> post_durable_write_hook_for_test_;
+
     /// Backing field for `set_between_local_erase_and_wipe_hook_for_test` - see that method's
     /// doc. Invoked (if set) from `reactivate_user` and `update_role_checked` only, with no lock
     /// held. Same shape/lifetime/production-reachability as the hooks above.
@@ -1839,6 +1970,10 @@ private:
     /// #5342: the credential-change query owner (`set_credential_change_owner`).
     /// Borrowed, never owned; null ⇒ no credential writes.
     CredentialChangeOwner* credential_change_owner_{nullptr};
+
+    /// #6079 PR 2c: the MFA-disable query owner (`set_mfa_disable_owner`).
+    /// Borrowed, never owned; null ⇒ no factor clears.
+    MfaDisableOwner* mfa_disable_owner_{nullptr};
 
     /// #4966: the last-Administrator guard (`set_rbac_store`). Borrowed, never owned.
     yuzu::server::RbacStore* rbac_store_{nullptr};
@@ -1938,7 +2073,8 @@ private:
     void evict_target_after_indeterminate_write(const std::string& username);
 
     /// #4966: `yuzu_server_rbac_lifecycle_store_failure_total{op}` (deactivate | set_role |
-    /// would_strand | grant_read). No-op without a MetricsRegistry.
+    /// would_strand | grant_read; the fifth op, `unassign`, is counted by `RbacStore`, not here).
+    /// No-op without a MetricsRegistry.
     void note_lifecycle_store_failure(const char* op) const;
 
     /// Poll the durable write-generation on an interval; when it has changed
@@ -1981,9 +2117,16 @@ private:
     // Serves as the generation-gated validate cache when `session_store_` is set.
     mutable std::unordered_map<std::string, Session> sessions_;
     // Cache epoch (guarded by `mu_`): incremented in the same unique-lock critical
-    // section as every `sessions_.clear()` (the generation poll) and every targeted
+    // section as every `sessions_.clear()` (the generation poll), every targeted
     // erase that revokes a session (`drop_cached_session_locked`,
-    // `drop_cached_user_sessions_locked`). Expiry and idle hygiene drops do not move it.
+    // `drop_cached_user_sessions_locked`) and every in-place edit of a cached entry that
+    // REMOVES a proof or privilege (`drop_cached_mfa_proof`, the re-derives in
+    // `stamp_session_mfa_proof` and `post_stamp_factor_recheck`, and the elevation clears in
+    // `revoke_elevation` and `revoke_user_elevations`; bumped whether or not the entry is
+    // cached, #8010). It does NOT move for: expiry and idle hygiene drops; `elevate_session`'s
+    // re-derive (a grant: a stale pre-elevation copy under-grants and self-heals at the next
+    // generation poll); `reap_expired_elevation` (clears an already-lapsed elevation only);
+    // and the legacy no-store stamp tail and test helpers (no durable cache to race).
     // `validate_session_durable` captures it under its step-1 shared lock and inserts
     // its session at the tail only if it is unchanged, so a validation that straddles
     // a clear or a revoke cannot put the session back (ADR-0012 section 4, rule 2). The

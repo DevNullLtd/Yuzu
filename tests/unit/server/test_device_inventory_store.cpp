@@ -15,8 +15,10 @@
 #include "device_ci_kinds.hpp"
 #include "device_ci_section_digest.hpp"
 #include "device_inventory_store.hpp"
+#include "hardware_ci_page_model.hpp"
 #include "hardware_list_model.hpp"
 #include "pg/pg_exec.hpp"
+#include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "sha256_hex.hpp"
 
@@ -35,8 +37,11 @@
 #include <iterator>
 #include <map>
 #include <latch>
+#include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <regex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,6 +54,7 @@ using yuzu::server::DeviceInventoryStore;
 using yuzu::server::InventoryIngestOutcome;
 using yuzu::server::parse_device_ci_blob;
 using yuzu::server::pg::PgPool;
+namespace hcp = yuzu::server::hardware_ci_page;
 namespace agentpb = yuzu::agent::v1;
 
 namespace {
@@ -1102,12 +1108,20 @@ TEST_CASE("device_ci schema created by the frozen migrations matches the section
                                    "reason:text:NO", "row_count:integer:YES",
                                    "content_digest:text:YES"});
 
+    // v7: the removal feed's tombstone table (agent_id and removed_at only) and the retention state.
+    CHECK(live_columns(pool, "device_removal") ==
+          std::vector<std::string>{"seq:bigint:NO", "agent_id:text:NO", "removed_at:bigint:NO"});
+    CHECK(live_columns(pool, "retention_meta") ==
+          std::vector<std::string>{"key:text:NO", "value:text:NO"});
+
     // The 11 scalars appended to device_ci at wire positions 22-32, after the 26 v1 columns
-    // (v1 ends at last_seen) and blob_version.
+    // (v1 ends at last_seen) and blob_version; v5's changed_at is the last column.
     const auto dev = live_columns(pool, "device_ci");
-    // 26 v1 columns, blob_version, then the appended scalars: tied to the wire constant, so a new
-    // scalar (kDeviceCiScalarFields grows) fails here until a migration adds its column.
-    REQUIRE(dev.size() == 26 + 1 + (yuzu::server::kDeviceCiScalarFields - 22));
+    // 26 v1 columns, blob_version, then the appended scalars, then changed_at (v5): tied to the wire
+    // constant, so a new scalar (kDeviceCiScalarFields grows) fails here until a migration adds its
+    // column.
+    REQUIRE(dev.size() == 26 + 1 + (yuzu::server::kDeviceCiScalarFields - 22) + 1);
+    CHECK(dev.back() == "changed_at:bigint:NO");
     CHECK(dev[26] == "blob_version:smallint:NO");
     const std::vector<std::string> scalars{
         "chassis_type",    "chassis_serial",      "chassis_asset_tag", "chassis_source",
@@ -1166,6 +1180,18 @@ TEST_CASE("DeviceInventoryStore refuses at construction when the schema lacks a 
         {"the content_hash column absent",
          "ALTER TABLE device_inventory_store.device_ci DROP COLUMN content_hash", "device_ci",
          "ALTER TABLE device_inventory_store.device_ci ADD COLUMN content_hash TEXT NOT NULL "
+         "DEFAULT ''"},
+        {"the v5 changed_at column absent (a v4 schema under a binary that reads it)",
+         "ALTER TABLE device_inventory_store.device_ci DROP COLUMN changed_at", "device_ci",
+         "ALTER TABLE device_inventory_store.device_ci ADD COLUMN changed_at BIGINT NOT NULL "
+         "DEFAULT 0"},
+        {"the v7 removal tombstone table absent",
+         "DROP TABLE device_inventory_store.device_removal", "device_removal",
+         "CREATE TABLE device_inventory_store.device_removal (seq BIGINT GENERATED ALWAYS AS "
+         "IDENTITY PRIMARY KEY, agent_id TEXT NOT NULL, removed_at BIGINT NOT NULL)"},
+        {"the v7 retention_meta value column absent",
+         "ALTER TABLE device_inventory_store.retention_meta DROP COLUMN value", "retention_meta",
+         "ALTER TABLE device_inventory_store.retention_meta ADD COLUMN value TEXT NOT NULL "
          "DEFAULT ''"},
         {"a missing appended scalar on device_ci",
          "ALTER TABLE device_inventory_store.device_ci DROP COLUMN machine_id_source",
@@ -3032,5 +3058,3437 @@ TEST_CASE("DeviceInventoryStore::list_device_ci_for is all-or-nothing: a spent b
         auto again = store.list_device_ci_for(ids, {.chunk = 2});
         REQUIRE(again.has_value());
         CHECK(again->size() == ids.size());
+    }
+}
+
+// ── list_device_ci_after: the keyset read behind GET /api/v1/hardware-ci ──────────────────────
+
+TEST_CASE("list_device_ci_after pages the stored rows by agent_id and narrows in SQL",
+          "[pg][device_ci][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // Five agents stored out of key order; agent-c is a v1 record, the rest are v2. Every id
+    // carries its own content hash so a row can be told from its neighbour by it.
+    std::map<std::string, std::string> hash_of;
+    for (const char* id : {"agent-d", "agent-b", "agent-e", "agent-a", "agent-c"}) {
+        DeviceCiRecord r = std::string(id) == "agent-c" ? parse_device_ci_blob(sample_blob())
+                                                        : distinct_v2_record("A");
+        r.hostname = std::string("host-") + id;
+        if (r.blob_version >= 2)
+            r.content_hash = std::string("hash-") + id;
+        hash_of[id] = DeviceInventoryStore::canonical_hash(r);
+        REQUIRE(store.apply_device_ci(id, hash_of[id], std::optional<DeviceCiRecord>{r}, 1) ==
+                InventoryIngestOutcome::kStored);
+    }
+    const auto ids_of = [](const std::vector<DeviceCiRecord>& rows) {
+        std::vector<std::string> out;
+        for (const auto& r : rows)
+            out.push_back(r.agent_id);
+        return out;
+    };
+
+    SECTION("walking with after = the last id visits every row once, in agent_id order") {
+        std::vector<std::string> seen;
+        std::string after;
+        int pages = 0;
+        for (;;) {
+            yuzu::server::DeviceCiKeysetQuery q;
+            q.after = after;
+            q.limit = 2;
+            const auto page = store.list_device_ci_after(q);
+            REQUIRE(page.has_value());
+            REQUIRE(++pages < 10);
+            if (page->empty())
+                break;
+            for (const auto& r : *page)
+                seen.push_back(r.agent_id);
+            after = page->back().agent_id;
+        }
+        CHECK(seen == std::vector<std::string>{"agent-a", "agent-b", "agent-c", "agent-d", "agent-e"});
+        CHECK(pages == 4); // 2 + 2 + 1, then the empty read that ends the walk
+    }
+
+    SECTION("a row carries its scalar fields, the stored hash and its blob version") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.limit = 10;
+        const auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        REQUIRE(page->size() == 5);
+        for (const auto& r : *page) {
+            INFO(r.agent_id);
+            CHECK(r.content_hash == hash_of[r.agent_id]);
+            CHECK(r.hostname == "host-" + r.agent_id);
+            CHECK(r.serial == "ABC123");
+            CHECK(r.sections.empty()); // scalars only: the sections stay on the per-id read
+        }
+        const auto& v1 = (*page)[2];
+        REQUIRE(v1.agent_id == "agent-c");
+        CHECK(v1.blob_version == 1);
+        CHECK(v1.chassis_type.empty());
+        CHECK(v1.machine_id_hash.empty());
+        const auto& v2 = (*page)[0];
+        CHECK(v2.blob_version == 2);
+        CHECK(v2.chassis_type == "chassis-type-A");
+        // the keyset read and the per-id read agree on the scalars
+        const auto one = store.get_device_ci("agent-a");
+        REQUIRE(one.has_value());
+        REQUIRE(one->has_value());
+        CHECK((**one).serial == v2.serial);
+        CHECK((**one).last_seen == v2.last_seen);
+    }
+
+    SECTION("after is exclusive, and a limit bounds the page") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.after = "agent-b";
+        q.limit = 2;
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-c", "agent-d"});
+        q.after = "agent-e"; // the last key: nothing follows
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+        q.after = "agent-bz"; // between two keys: the next key above it
+        q.limit = 1;
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-c"});
+    }
+
+    // Kills: dropping `agent_id > after` when an agent_id filter is also set (the combined WHERE
+    // is built from independent clauses, so each must survive the other).
+    SECTION("agent_id and after combine: the named device is served only beyond the bound") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.limit = 10;
+        q.agent_id = "agent-d";
+        q.after = "agent-c";
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-d"});
+        q.after = "agent-d";
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+
+    SECTION("agent_id and agent_ids narrow the read") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.limit = 10;
+        q.agent_id = "agent-d";
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-d"});
+
+        q.agent_id = "no-such-agent";
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+
+        q.agent_id.reset();
+        q.agent_ids = std::vector<std::string>{"agent-e", "agent-a", "ghost"};
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-a", "agent-e"});
+
+        q.after = "agent-a"; // the keyset bound and the id set compose
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(ids_of(*page) == std::vector<std::string>{"agent-e"});
+
+        // agent_id inside agent_ids is an intersection
+        q.after.clear();
+        q.agent_id = "agent-b";
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+
+    SECTION("a present-empty agent_ids is an empty page") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.agent_ids = std::vector<std::string>{};
+        const auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+
+    // The ceiling itself (100000) is proved by its own test below; with five rows this only shows
+    // that a non-positive limit is not read as "zero rows".
+    SECTION("a limit of zero or below is not zero rows") {
+        for (const int bad : {0, -1}) {
+            yuzu::server::DeviceCiKeysetQuery q;
+            q.limit = bad;
+            const auto page = store.list_device_ci_after(q);
+            REQUIRE(page.has_value());
+            CHECK(page->size() == 5);
+        }
+    }
+
+    SECTION("ids with quote, backslash, comma and brace characters travel as data") {
+        const std::string odd = "we\"ird,\\id{}";
+        DeviceCiRecord r = distinct_v2_record("A");
+        r.hostname = "odd-host";
+        r.content_hash = "hash-odd";
+        REQUIRE(store.apply_device_ci(odd, DeviceInventoryStore::canonical_hash(r),
+                                      std::optional<DeviceCiRecord>{r}, 1) ==
+                InventoryIngestOutcome::kStored);
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.limit = 10;
+        q.agent_ids = std::vector<std::string>{odd, "agent-a"};
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->size() == 2);
+        q.agent_ids.reset();
+        q.agent_id = odd;
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        REQUIRE(page->size() == 1);
+        CHECK((*page)[0].agent_id == odd);
+        q.agent_id.reset();
+        q.after = odd;
+        page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value()); // a bound parameter, not SQL text
+    }
+}
+
+namespace {
+
+std::vector<std::string> keyset_ids(const std::expected<std::vector<DeviceCiRecord>, CiReadError>& page) {
+    std::vector<std::string> out;
+    if (page)
+        for (const auto& r : *page)
+            out.push_back(r.agent_id);
+    return out;
+}
+
+// Stores one v2 record under `id` with the given hostname.
+void store_ci(DeviceInventoryStore& store, const std::string& id, const std::string& hostname) {
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.hostname = hostname;
+    r.content_hash = "hash-" + id;
+    REQUIRE(store.apply_device_ci(id, DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+}
+
+// A limit-1 walk by `after`, the harshest page size for a keyset (every row is a boundary).
+std::vector<std::string> keyset_walk(DeviceInventoryStore& store, int limit) {
+    std::vector<std::string> seen;
+    std::string after;
+    for (int guard = 0; guard < 1000; ++guard) {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.after = after;
+        q.limit = limit;
+        const auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        if (page->empty())
+            break;
+        for (const auto& r : *page)
+            seen.push_back(r.agent_id);
+        after = page->back().agent_id;
+    }
+    return seen;
+}
+
+} // namespace
+
+// Kills: dropping `COLLATE "C"` from the `>` bound or from the ORDER BY. The test database is
+// created from template1 and takes the server's default collation; on the runners checked that is
+// en_US.UTF-8, under which `Agent-1`, `agent_1`, `a b`, `a-b`, `a_b` and the digit strings sort in
+// an order that is not their byte order, so a keyset compared bytewise by the client's cursor
+// skips or repeats rows. Each id is served exactly once, in byte order, at every page size. Under
+// a database whose default collation is C or C.UTF-8 this test cannot tell (it SKIPs, visibly, when
+// the two orders of its own ids agree); the drift measurement (24% of 50,030 ids skipped at limit
+// 1 after a collation change under the primary key) is the evidence for the fix itself. The
+// `= ANY` comparison is an equality, which a deterministic collation decides bytewise, so no test
+// here can tell its `COLLATE "C"` from its absence; it is spelled for the v4 index.
+TEST_CASE("list_device_ci_after walks ids a locale would reorder exactly once each, in byte order",
+          "[pg][device_ci][keyset][order]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const std::vector<std::string> ids = {
+        "Agent-1", "agent_1", "agent-1", "agent1", "PC-1",   "pc-0042", "Zeta",
+        "zeta",    "AB",      "ab",      "a b",    "a-b",    "a_b",     "-x",
+        "_x",      "10",      "2",       "\xC3\xA9t\xC3\xA9", "Z\xC3\xA9", "agent-10", "agent-2"};
+    for (const auto& id : ids)
+        store_ci(store, id, "host-" + id);
+    std::vector<std::string> expected = ids;
+    std::sort(expected.begin(), expected.end()); // unsigned byte order
+
+    // Is the database's default collation distinguishable from byte order over THESE ids? If the
+    // two orders agree the assertions below would pass vacuously, so say so and skip.
+    {
+        const auto ordered = [&](const char* order_by) {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(),
+                (std::string("SELECT agent_id FROM device_inventory_store.device_ci ORDER BY ") +
+                 order_by).c_str(),
+                std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_TUPLES_OK);
+            std::vector<std::string> out;
+            for (int i = 0; i < PQntuples(res.get()); ++i)
+                out.emplace_back(PQgetvalue(res.get(), i, 0));
+            return out;
+        };
+        if (ordered("agent_id") == ordered("agent_id COLLATE \"C\""))
+            SKIP("this database's default collation orders the test ids as bytes (C or C.UTF-8), "
+                 "so the byte-order walk cannot tell the fix from the old query here");
+    }
+
+    for (const int limit : {1, 2, 7, 1000}) {
+        INFO("limit " << limit);
+        CHECK(keyset_walk(store, limit) == expected);
+    }
+    // the one-page read agrees, and the bound is compared bytewise too: after `Zeta` come the
+    // lower-case ids and `_x`, never `Agent-1` (which a case-insensitive locale puts before it)
+    yuzu::server::DeviceCiKeysetQuery q;
+    q.after = "Zeta";
+    q.limit = 1000;
+    const auto tail = keyset_ids(store.list_device_ci_after(q));
+    REQUIRE_FALSE(tail.empty());
+    CHECK(std::ranges::find(tail, "Agent-1") == tail.end());
+    CHECK(std::ranges::find(tail, "AB") == tail.end());
+    CHECK(tail.front() == "Z\xC3\xA9"); // 'Z' then 0xC3: the next byte string after "Zeta"
+    // and an agent_ids set matches whole ids (an id differing only by case is a different id)
+    q.after.clear();
+    q.agent_ids = std::vector<std::string>{"agent-1", "AGENT-1", "Zeta"};
+    CHECK(keyset_ids(store.list_device_ci_after(q)) == std::vector<std::string>{"Zeta", "agent-1"});
+}
+
+// Kills: dropping `COLLATE "C"` from the ORDER BY or from the named read's equality of the keyset
+// statement (each mutation checked: the walk and the named read fail). It does NOT kill dropping it
+// from the `>` bound alone: under the default plan, with the ORDER BY on the C index, the bound is
+// a row filter, decided bytewise once the database collation is C (a plan that pushes the bound
+// into the stale primary key as an index condition would see it), so only the byte-order walk
+// above can see that one, and only under a collation that is not C. This reproduces the drift the
+// evidence note measures: the primary key index is built under the database's collation, the
+// database's collation is then changed under it
+// with no REINDEX, and a NEW connection (the old one keeps the old rules) reads through a stale
+// index. Control first, so the test cannot pass vacuously: the naive default-collation keyset,
+// forced onto the stale primary key, must skip ids on this server; if it does not, the emulation
+// did not take effect here and the test SKIPs. Then the production keyset must serve every id once,
+// in byte order, and the named read must find every id.
+// The throwaway database is the fixture's own (dropped by the fixture); only its pg_database row is
+// changed, by the admin connection, and only when that connection may do so (else SKIP).
+TEST_CASE("list_device_ci_after and the named read survive a collation change under the primary key",
+          "[pg][device_ci][keyset][drift]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+
+    std::vector<std::string> ids = {"Agent-1", "agent_1", "agent-1", "agent1", "PC-1", "pc-0042",
+                                    "Zeta",    "zeta",    "AB",      "ab",     "a b",  "a-b",
+                                    "a_b",     "-x",      "_x",      "10",     "2",    "B-1",
+                                    "b-1",     "b_1",     "Z-9",     "z-9",    "A1",   "a1"};
+    for (int g = 1; g <= 400; ++g) {
+        std::string id;
+        switch (g % 4) {
+            case 0: id = "agent-" + std::to_string(g); break;
+            case 1: id = "PC-" + std::to_string(g); break;
+            case 2: id = "Host_" + std::to_string(g); break;
+            default: id = "a-B" + std::to_string(g) + "-z"; break;
+        }
+        if (std::ranges::find(ids, id) == ids.end()) // the fixed ids above include "PC-1"
+            ids.push_back(std::move(id));
+    }
+    std::vector<std::string> expected = ids;
+    std::sort(expected.begin(), expected.end()); // unsigned byte order
+    REQUIRE(std::ranges::adjacent_find(expected) == expected.end()); // ids are distinct
+
+    {
+        // Load through the real write path under the ORIGINAL collation, so the primary key index
+        // is built under it. This pool is closed before the flip.
+        PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+        REQUIRE(pool.valid());
+        DeviceInventoryStore store{pool};
+        REQUIRE(store.is_open());
+        for (const auto& id : ids)
+            store_ci(store, id, "host-" + id);
+
+        // Is the database's default collation distinguishable from byte order over these ids?
+        const auto ordered = [&](const char* order_by) {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(),
+                (std::string("SELECT agent_id FROM device_inventory_store.device_ci ORDER BY ") +
+                 order_by).c_str(),
+                std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_TUPLES_OK);
+            std::vector<std::string> out;
+            for (int i = 0; i < PQntuples(res.get()); ++i)
+                out.emplace_back(PQgetvalue(res.get(), i, 0));
+            return out;
+        };
+        if (ordered("agent_id") == ordered("agent_id COLLATE \"C\""))
+            SKIP("this database's default collation orders the test ids as bytes (C or C.UTF-8), "
+                 "so a collation change under the primary key cannot be emulated here");
+    }
+
+    // Flip THIS database's collation under the existing primary key index, no REINDEX.
+    {
+        yuzu::server::pg::PgConn admin{PQconnectdb(yuzu::test::pg_admin_dsn_env())};
+        if (PQstatus(admin.get()) != CONNECTION_OK)
+            SKIP("admin connection failed, cannot flip the collation: " << PQerrorMessage(admin.get()));
+        const std::string flip =
+            "UPDATE pg_database SET datcollate = 'C', datctype = 'C' WHERE datname = '" +
+            db.db_name() + "'";
+        yuzu::server::pg::PgResult res{PQexec(admin.get(), flip.c_str())};
+        if (res.status() != PGRES_COMMAND_OK || std::string(PQcmdTuples(res.get())) != "1")
+            SKIP("the admin connection may not update pg_database (not a superuser?), so the "
+                 "collation drift cannot be emulated: "
+                 << PQerrorMessage(admin.get()));
+    }
+
+    // CONTROL: the naive keyset a default-collation implementation would run, forced onto the stale
+    // primary key (a table this small would otherwise be read by a sequential scan), on a NEW
+    // connection (it takes the new collation).
+    std::size_t control_served = 0;
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        for (const char* set : {"SET enable_seqscan = off", "SET enable_bitmapscan = off",
+                                "SET enable_sort = off"}) {
+            yuzu::server::pg::PgResult r{PQexec(c.get(), set)};
+            REQUIRE(r.status() == PGRES_COMMAND_OK);
+        }
+        std::string after;
+        for (std::size_t guard = 0; guard < ids.size() + 10; ++guard) {
+            const char* vals[1] = {after.c_str()};
+            yuzu::server::pg::PgResult r{PQexecParams(
+                c.get(),
+                "SELECT agent_id FROM device_inventory_store.device_ci WHERE agent_id > $1 "
+                "ORDER BY agent_id LIMIT 1",
+                1, nullptr, vals, nullptr, nullptr, 0)};
+            REQUIRE(r.status() == PGRES_TUPLES_OK);
+            if (PQntuples(r.get()) == 0)
+                break;
+            ++control_served;
+            after = PQgetvalue(r.get(), 0, 0);
+        }
+    }
+    INFO("the default-collation keyset served " << control_served << " of " << ids.size());
+    if (control_served >= ids.size())
+        SKIP("the emulated collation drift did not make the default-collation keyset skip any id on "
+             "this server, so this test cannot tell the fix from the old query here");
+
+    // A fresh pool and store: every connection opened from here has the new collation.
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    for (const int limit : {1, 7, 1000}) {
+        INFO("limit " << limit);
+        CHECK(keyset_walk(store, limit) == expected);
+    }
+    // the named read: every stored id is found by `agent_id` (a plain `=` through the stale primary
+    // key would miss many of them)
+    std::size_t named_missed = 0;
+    for (const auto& id : ids) {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.agent_id = id;
+        q.limit = 10;
+        const auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        if (page->size() != 1 || (*page)[0].agent_id != id)
+            ++named_missed;
+    }
+    CHECK(named_missed == 0);
+}
+
+// Kills: an `ORDER BY hostname, agent_id` (or any order that is not the keyset key): here the
+// hostnames sort AGAINST the agent_id order, so only a walk ordered by agent_id serves the rows in
+// agent_id order and a cursor made of the last agent_id never skips one.
+TEST_CASE("list_device_ci_after orders by agent_id even when the hostnames sort the other way",
+          "[pg][device_ci][keyset][order]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    // agent-a has the LAST hostname, agent-e the first
+    const std::vector<std::pair<std::string, std::string>> rows = {
+        {"agent-a", "zz-host"}, {"agent-b", "yy-host"}, {"agent-c", "xx-host"},
+        {"agent-d", "ww-host"}, {"agent-e", "vv-host"}};
+    for (const auto& [id, host] : rows)
+        store_ci(store, id, host);
+    const std::vector<std::string> by_id = {"agent-a", "agent-b", "agent-c", "agent-d", "agent-e"};
+    for (const int limit : {1, 2, 5})
+        CHECK(keyset_walk(store, limit) == by_id);
+    yuzu::server::DeviceCiKeysetQuery q;
+    q.limit = 10;
+    CHECK(keyset_ids(store.list_device_ci_after(q)) == by_id);
+}
+
+// Kills: a keyset that repeats, skips or reorders when a row appears ahead of the cursor or the
+// cursor's own row goes away between two reads. The second page is compared exactly.
+TEST_CASE("list_device_ci_after's second page is exact when a row is inserted or the cursor row deleted",
+          "[pg][device_ci][keyset][walk]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    for (const char* id : {"d1", "d2", "d3", "d4", "d5", "d6"})
+        store_ci(store, id, std::string("h-") + id);
+    const auto second_page = [&](const std::string& cursor) {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.after = cursor;
+        q.limit = 2;
+        return keyset_ids(store.list_device_ci_after(q));
+    };
+    REQUIRE(second_page("") == std::vector<std::string>{"d1", "d2"});
+
+    SECTION("a row inserted ahead of the cursor is served where it sorts") {
+        store_ci(store, "d25", "h-d25");
+        CHECK(second_page("d2") == std::vector<std::string>{"d25", "d3"});
+    }
+    SECTION("a row inserted behind the cursor is not served on this walk, and nothing repeats") {
+        store_ci(store, "d15", "h-d15");
+        CHECK(second_page("d2") == std::vector<std::string>{"d3", "d4"});
+    }
+    SECTION("the cursor row deleted: the walk continues after its key") {
+        REQUIRE(store.delete_agent("d2"));
+        CHECK(second_page("d2") == std::vector<std::string>{"d3", "d4"});
+    }
+    SECTION("every later row deleted: an empty page") {
+        for (const char* id : {"d3", "d4", "d5", "d6"})
+            REQUIRE(store.delete_agent(id));
+        CHECK(second_page("d2").empty());
+    }
+}
+
+// Kills: dropping or renaming migration v6 (the keyset index behind the bulk read), or leaving v4's
+// index behind. That the keyset statement really plans on this index is the EXPLAIN test below;
+// this one pins the definition and what v6 replaced. v4 built `device_ci_agent_id_c_idx`; v6 builds
+// `(agent_id COLLATE "C", changed_at)` and drops it, so a plan can test `changed_at` inside the index.
+TEST_CASE("device_inventory_store has the composite C-collated keyset index behind the bulk read",
+          "[pg][device_ci][keyset][migration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+        "AND tablename = 'device_ci' AND indexname = 'device_ci_agent_id_c_changed_idx'",
+        std::vector<std::string>{});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(res.get()) == 1);
+    const std::string def = PQgetvalue(res.get(), 0, 0);
+    CHECK(def.find("(agent_id COLLATE \"C\", changed_at)") != std::string::npos);
+    CHECK(def.find("CONCURRENTLY") == std::string::npos);
+    // the primary key, the hostname index and the v5 changed_at index are still there beside it, and
+    // v4's index is gone (the composite serves every query it served)
+    auto all = yuzu::server::pg::exec_params(
+        lease.get(),
+        "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes "
+        "WHERE schemaname = 'device_inventory_store' AND tablename = 'device_ci'",
+        std::vector<std::string>{});
+    REQUIRE(all.status() == PGRES_TUPLES_OK);
+    CHECK(std::string(PQgetvalue(all.get(), 0, 0)) ==
+          "device_ci_agent_id_c_changed_idx,device_ci_changed_at_idx,device_ci_hostname_idx,"
+          "device_ci_pkey");
+}
+
+namespace {
+
+// The plan of the REAL keyset statement for `q` (the store's own builder, not a copy of its text),
+// as one string. `ANALYZE` has run by the time a caller asks, so the planner has row counts.
+std::string keyset_plan(PgPool& pool, const yuzu::server::DeviceCiKeysetQuery& q) {
+    const auto st = yuzu::server::device_ci_keyset_statement(q);
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(lease.get(), ("EXPLAIN " + st.sql).c_str(), st.params);
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    std::string plan;
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        plan += std::string(PQgetvalue(res.get(), i, 0)) + "\n";
+    return plan;
+}
+
+} // namespace
+
+// Kills: spelling the single-device filter `agent_id = $n` again. That equality is served by the
+// PRIMARY KEY, whose index follows the database collation: after a collation change under an
+// existing volume it missed 32,764 existing ids (measured on PG 18.4), while `agent_id COLLATE "C"
+// = $n` missed none, and the docs tell a CMDB to confirm a device with `?agent_id=` before
+// retiring it. A test cannot make a fresh database drift, so the assertion is the PLAN: the named
+// read must use the C-collated index and not the primary key. Reverting the clause makes the plan
+// use device_ci_pkey and this fails. The results are checked too, over ids a case-folding or
+// punctuation-skipping comparison would confuse.
+TEST_CASE("list_device_ci_after's single-device read is byte-exact and plans on the C-collated index",
+          "[pg][device_ci][keyset][named]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const std::vector<std::string> ids = {"Agent-1", "agent-1", "AGENT-1", "agent_1", "agent1",
+                                          "a b",     "a-b",     "-x",      "_x"};
+    for (const auto& id : ids)
+        store_ci(store, id, "host-" + id);
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_ci (agent_id, hostname, first_seen, "
+                    "last_seen) SELECT 'g-' || lpad(i::text, 6, '0'), 'h' || i, 1, 1 "
+                    "FROM generate_series(1, 50000) AS i");
+    exec_stmt(pool, "ANALYZE device_inventory_store.device_ci");
+
+    SECTION("each stored id is found by exactly itself") {
+        for (const auto& id : ids) {
+            INFO(id);
+            yuzu::server::DeviceCiKeysetQuery q;
+            q.agent_id = id;
+            CHECK(keyset_ids(store.list_device_ci_after(q)) == std::vector<std::string>{id});
+        }
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.agent_id = "agent-2";
+        CHECK(keyset_ids(store.list_device_ci_after(q)).empty());
+    }
+    SECTION("the named read plans on the C-collated index, not the primary key") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.agent_id = "agent-1";
+        q.limit = 2;
+        const std::string plan = keyset_plan(pool, q);
+        INFO(plan);
+        CHECK(plan.find("device_ci_agent_id_c_changed_idx") != std::string::npos);
+        CHECK(plan.find("device_ci_pkey") == std::string::npos);
+    }
+    SECTION("a page by bound and a scope-membership page plan on the same index") {
+        yuzu::server::DeviceCiKeysetQuery after;
+        after.after = "g-025000";
+        after.limit = 101;
+        const std::string after_plan = keyset_plan(pool, after);
+        INFO(after_plan);
+        CHECK(after_plan.find("device_ci_agent_id_c_changed_idx") != std::string::npos);
+        CHECK(after_plan.find("device_ci_pkey") == std::string::npos);
+        yuzu::server::DeviceCiKeysetQuery scoped;
+        scoped.agent_ids = std::vector<std::string>{"g-000010", "g-000020", "agent-1"};
+        scoped.limit = 101;
+        const std::string scoped_plan = keyset_plan(pool, scoped);
+        INFO(scoped_plan);
+        CHECK(scoped_plan.find("device_ci_agent_id_c_changed_idx") != std::string::npos);
+        CHECK(scoped_plan.find("device_ci_pkey") == std::string::npos);
+    }
+}
+
+// Kills: a v4 without its transaction-local settings. The migration runner applies a migration in
+// a transaction on a pooled connection that carries a 30 s statement_timeout and a 10 s
+// lock_timeout; a lock wait or a build past those fails the migration, the server then refuses to
+// start, and it repeats on every restart. The text carries `SET LOCAL` (it ends with the
+// transaction, so nothing leaks onto the pooled connection) for both, before the build, and still
+// creates the index idempotently and without CONCURRENTLY (the runner's transaction refuses it).
+TEST_CASE("migration v4 lifts the statement timeout and allows a longer lock wait for its index build",
+          "[device_ci][migration][v4]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 6); // v7+ (the removals feed) append; indices below stay valid
+    REQUIRE(all[3].version == 4);
+    const std::string& sql = all[3].sql;
+    const auto at = [&](const char* needle) { return sql.find(needle); };
+    REQUIRE(at("SET LOCAL lock_timeout = '30s'") != std::string::npos);
+    REQUIRE(at("SET LOCAL statement_timeout = 0") != std::string::npos);
+    REQUIRE(at("CREATE INDEX IF NOT EXISTS device_ci_agent_id_c_idx") != std::string::npos);
+    CHECK(at("SET LOCAL lock_timeout") < at("CREATE INDEX"));
+    CHECK(at("SET LOCAL statement_timeout") < at("CREATE INDEX"));
+    CHECK(sql.find("CONCURRENTLY") == std::string::npos);
+    CHECK(sql.find("COLLATE \"C\"") != std::string::npos);
+}
+
+// Kills: a v4 that does not tolerate a lock wait longer than the pool's lock_timeout. The pool here
+// allows 1 s; another session holds a lock that conflicts with the index build's SHARE lock (a
+// long ingest transaction) for 2.5 s. The migration must wait it out under its own SET LOCAL
+// lock_timeout, build the index over the EXISTING rows (a v3 database being upgraded) and open.
+// Without the setting the 1 s pool timeout fails the migration and the store does not open.
+TEST_CASE("a v3 database upgrades through v6 behind a lock held longer than the pool's lock timeout",
+          "[pg][device_ci][migration][v4]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    {
+        DeviceInventoryStore seed{pool};
+        REQUIRE(seed.is_open());
+        store_ci(seed, "agent-up-1", "h1");
+        store_ci(seed, "Agent-up-2", "h2");
+    }
+    // a database as v3 left it: no keyset index and no changed_at column (dropping the column drops
+    // the two indexes that use it), recorded version 3. The open then runs v4, v5 and v6 in turn.
+    exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci DROP COLUMN changed_at");
+    exec_stmt(pool, "UPDATE public.schema_meta SET version = 3 WHERE store = 'device_inventory_store'");
+
+    PgPool short_lock_pool{{.conninfo = db.dsn(), .size = 2, .lock_timeout_ms = 1000}};
+    REQUIRE(short_lock_pool.valid());
+
+    // No Catch macro runs off the main thread: the holder records a failure into an atomic flag and
+    // a message, ALWAYS counts the latch down (also on failure, so the main thread never hangs on
+    // it) and swallows every exception (so nothing reaches std::terminate). The jthread joins when
+    // this scope unwinds, so a REQUIRE that throws on the main thread cannot leave it joinable.
+    std::latch holding{1};
+    std::atomic<bool> holder_failed{false};
+    std::string holder_error; // written by the holder before it exits, read after the join
+    const auto exec_holder = [&](PGconn* conn, const char* sql) {
+        auto r = yuzu::server::pg::exec_params(conn, sql, std::vector<std::string>{});
+        if (r.status() != PGRES_COMMAND_OK) {
+            holder_failed.store(true);
+            holder_error += std::string(sql) + ": " + PQerrorMessage(conn) + "; ";
+            return false;
+        }
+        return true;
+    };
+    std::jthread holder([&] {
+        try {
+            auto lease = pool.acquire();
+            if (!lease) {
+                holder_failed.store(true);
+                holder_error += "acquire failed; ";
+                holding.count_down();
+                return;
+            }
+            const bool locked =
+                exec_holder(lease.get(), "BEGIN") &&
+                exec_holder(lease.get(), "LOCK TABLE device_inventory_store.device_ci IN ROW EXCLUSIVE MODE");
+            holding.count_down();
+            if (!locked) {
+                (void)yuzu::server::pg::exec_params(lease.get(), "ROLLBACK", std::vector<std::string>{});
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            (void)exec_holder(lease.get(), "COMMIT");
+        } catch (...) {
+            holder_failed.store(true);
+            holder_error += "exception; ";
+            if (!holding.try_wait()) // only this thread counts down, so this cannot race
+                holding.count_down();
+        }
+    });
+    holding.wait();
+    const auto t0 = std::chrono::steady_clock::now();
+    DeviceInventoryStore store{short_lock_pool}; // runs v4 over the existing rows, waiting for the lock
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    holder.join();
+    INFO("holder: " << holder_error);
+    REQUIRE_FALSE(holder_failed.load());
+
+    REQUIRE(store.is_open());
+    CHECK(waited > std::chrono::milliseconds(1500)); // it really did wait past the pool's 1 s
+    // v4 built its index over the existing rows and v6 then replaced it with the composite keyset
+    // index, so the open ends with the composite and without v4's; the pre-existing rows are served
+    // in byte order
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes "
+        "WHERE schemaname = 'device_inventory_store' AND tablename = 'device_ci' "
+        "AND indexname LIKE 'device_ci_%_idx' AND indexname <> 'device_ci_hostname_idx'",
+        std::vector<std::string>{});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    CHECK(std::string(PQgetvalue(res.get(), 0, 0)) ==
+          "device_ci_agent_id_c_changed_idx,device_ci_changed_at_idx");
+    yuzu::server::DeviceCiKeysetQuery q;
+    CHECK(keyset_ids(store.list_device_ci_after(q)) ==
+          std::vector<std::string>{"Agent-up-2", "agent-up-1"});
+}
+
+// Kills: a v6 that trusts a same-named composite left by a cancelled hand build and then drops v4's
+// index, which would leave NO usable keyset index (every page a scan plus a sort) behind a WARN. The
+// fixture is a database stamped v5 that still has v4's index and a same-named composite that is
+// misdefined or invalid; opening must end with a valid composite of the migration's definition, no
+// v4 index and no WARN.
+TEST_CASE("migration v6 replaces a misdefined or invalid same-named composite instead of trusting it",
+          "[pg][device_ci][migration][v6][index_check]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    {
+        DeviceInventoryStore seed{pool};
+        REQUIRE(seed.is_open());
+        store_ci(seed, "b-2", "h2");
+        store_ci(seed, "A-1", "h1");
+    }
+    // a database as v5 left it: v4's index present, no composite, recorded version 5
+    exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_agent_id_c_changed_idx");
+    exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_idx ON device_inventory_store.device_ci "
+                    "((agent_id COLLATE \"C\"))");
+    exec_stmt(pool, "UPDATE public.schema_meta SET version = 5 WHERE store = 'device_inventory_store'");
+    const auto composite_def = [&] {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(
+            lease.get(),
+            "SELECT pg_get_indexdef(i.indexrelid) || '|' || i.indisvalid::text FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'device_inventory_store' AND c.relname = 'device_ci_agent_id_c_changed_idx'",
+            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(res.get()) == 1);
+        return std::string(PQgetvalue(res.get(), 0, 0));
+    };
+    const auto open_and_check = [&] {
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        DeviceInventoryStore store{pool};
+        cap.stop();
+        REQUIRE(store.is_open());
+        CHECK(cap.text().find("DeviceInventoryStore:") == std::string::npos); // no index WARN, and no "could not check"
+        const std::string def = composite_def();
+        INFO(def);
+        CHECK(def.find("USING btree (agent_id COLLATE \"C\", changed_at)|true") != std::string::npos);
+        CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                               "AND indexname = 'device_ci_agent_id_c_idx'") == 0);
+        yuzu::server::DeviceCiKeysetQuery q;
+        CHECK(keyset_ids(store.list_device_ci_after(q)) == std::vector<std::string>{"A-1", "b-2"});
+    };
+
+    SECTION("a same-named composite on the plain column") {
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(agent_id, changed_at)");
+        open_and_check();
+    }
+    SECTION("a same-named composite with the columns the other way round") {
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(changed_at, agent_id COLLATE \"C\")");
+        open_and_check();
+    }
+    SECTION("an invalid same-named composite (a cancelled build)") {
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(agent_id COLLATE \"C\", changed_at)");
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(),
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = "
+                "'device_inventory_store.device_ci_agent_id_c_changed_idx'::regclass",
+                std::vector<std::string>{});
+            if (res.status() != PGRES_COMMAND_OK)
+                SKIP("the test role cannot update pg_index (not a superuser): "
+                     << PQresultErrorMessage(res.get()));
+        }
+        open_and_check();
+    }
+    SECTION("control: a correct pre-existing composite is rebuilt to the same definition") {
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(agent_id COLLATE \"C\", changed_at)");
+        open_and_check();
+    }
+    // Kills: v6 re-run state "composite present, v4's index already absent, stamped v5" (a restore, or
+    // a partial hand drop): it must still open clean and end with ONE valid composite.
+    SECTION("re-run: the composite is already there and v4's index is already gone") {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_agent_id_c_idx");
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(agent_id COLLATE \"C\", changed_at)");
+        // with v4's index already gone from the store schema, an UNQUALIFIED second drop would fall
+        // through to `public`: a foreign index of v4's name there must survive too
+        exec_stmt(pool, "CREATE TABLE public.yuzu_test_v6_foreign2 (agent_id text)");
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_idx ON public.yuzu_test_v6_foreign2 (agent_id)");
+        open_and_check();
+        CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = "
+                               "'yuzu_test_v6_foreign2' AND indexname = 'device_ci_agent_id_c_idx'") == 1);
+        exec_stmt(pool, "DROP TABLE public.yuzu_test_v6_foreign2");
+    }
+    // Kills: an UNQUALIFIED `DROP INDEX IF EXISTS` in v6. The runner's search_path is
+    // "<store>", public, so a name that does not exist in the store schema falls through to `public`
+    // and a same-named index there is dropped (verified on PostgreSQL 18.4). Same-named indexes on
+    // a table in `public` must survive v6; the store's own pair is still handled.
+    SECTION("same-named indexes in the public schema are not touched") {
+        exec_stmt(pool, "CREATE TABLE public.yuzu_test_v6_foreign (agent_id text, changed_at bigint)");
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_idx ON public.yuzu_test_v6_foreign (agent_id)");
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_changed_idx ON public.yuzu_test_v6_foreign "
+                        "(agent_id, changed_at)");
+        open_and_check();
+        CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = "
+                               "'yuzu_test_v6_foreign' AND indexname IN ('device_ci_agent_id_c_idx', "
+                               "'device_ci_agent_id_c_changed_idx')") == 2);
+        exec_stmt(pool, "DROP TABLE public.yuzu_test_v6_foreign");
+    }
+}
+
+// Kills: no runtime check of the v6 keyset index and the v5 changed_at index. `schema_meta` saying v6
+// is not proof the indexes exist (a restore, a hand-run DROP INDEX, a same-named index of another
+// definition that IF NOT EXISTS accepted). Each case below leaves the store OPEN (the read is still
+// correct) and logs one WARN that names the index, the cost and the statement to run; a healthy open
+// logs none. The walk is checked after each, so "stays correct" is observed and not just claimed.
+TEST_CASE("opening the store warns when a read index is missing, invalid or defined differently",
+          "[pg][device_ci][migration][v6][index_check]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    {
+        DeviceInventoryStore seed{pool};
+        REQUIRE(seed.is_open());
+        store_ci(seed, "b-2", "h2");
+        store_ci(seed, "A-1", "h1");
+    }
+    const auto open_and_capture = [&](std::string& warn_text) {
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        DeviceInventoryStore reopened{pool};
+        cap.stop();
+        warn_text = cap.text();
+        REQUIRE(reopened.is_open());
+        yuzu::server::DeviceCiKeysetQuery q;
+        CHECK(keyset_ids(reopened.list_device_ci_after(q)) == std::vector<std::string>{"A-1", "b-2"});
+    };
+    const auto replace_keyset = [&](const char* ddl_tail) {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_agent_id_c_changed_idx");
+        exec_stmt(pool, std::string("CREATE INDEX device_ci_agent_id_c_changed_idx ON "
+                                    "device_inventory_store.device_ci ") +
+                            ddl_tail);
+    };
+    const auto replace_changed_at = [&](const char* ddl_tail) {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+        exec_stmt(pool, std::string("CREATE INDEX device_ci_changed_at_idx ON "
+                                    "device_inventory_store.device_ci ") +
+                            ddl_tail);
+    };
+    std::string warn;
+
+    SECTION("healthy indexes: no warning for either") {
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx") == std::string::npos);
+        CHECK(warn.find("device_ci_changed_at_idx") == std::string::npos);
+    }
+    SECTION("a dropped keyset index") {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_agent_id_c_changed_idx");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx is missing") != std::string::npos);
+        CHECK(warn.find("scan plus a sort") != std::string::npos);
+        CHECK(warn.find("CREATE INDEX IF NOT EXISTS device_ci_agent_id_c_changed_idx ON "
+                        "device_inventory_store.device_ci (agent_id COLLATE \"C\", changed_at)") !=
+              std::string::npos);
+        CHECK(warn.find("device_ci_changed_at_idx") == std::string::npos); // the other one is fine
+        // a missing index has nothing to drop, and the line points at the manual
+        CHECK(warn.find("must be dropped first") == std::string::npos);
+        CHECK(warn.find("DROP INDEX") == std::string::npos);
+        CHECK(warn.find("CREATE INDEX IF NOT EXISTS device_ci_agent_id_c_changed_idx ON "
+                        "device_inventory_store.device_ci (agent_id COLLATE \"C\", changed_at); See ") !=
+              std::string::npos); // the statement is terminated, so it pastes as written
+        CHECK(warn.find("docs/user-manual/upgrading.md") != std::string::npos);
+    }
+    SECTION("v4's old index left beside a healthy composite is not a problem") {
+        exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_idx ON device_inventory_store.device_ci "
+                        "((agent_id COLLATE \"C\"))");
+        open_and_capture(warn);
+        CHECK(warn.find("DeviceInventoryStore:") == std::string::npos);
+    }
+    // The index NAME contains "agent_id", so a check that looks for that word in the definition
+    // text accepts these; the check compares the printed key list whole.
+    SECTION("a same-named index on the plain column") {
+        replace_keyset("(agent_id, changed_at)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+        // an index that exists but differs must be dropped before `IF NOT EXISTS` can build it
+        CHECK(warn.find("the existing index must be dropped first") != std::string::npos);
+        CHECK(warn.find("DROP INDEX device_inventory_store.device_ci_agent_id_c_changed_idx; CREATE INDEX IF "
+                        "NOT EXISTS device_ci_agent_id_c_changed_idx ON device_inventory_store.device_ci "
+                        "(agent_id COLLATE \"C\", changed_at);") != std::string::npos);
+    }
+    SECTION("a same-named index without changed_at (v4's definition under the new name)") {
+        replace_keyset("((agent_id COLLATE \"C\"))");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a same-named index with another second column") {
+        replace_keyset("(agent_id COLLATE \"C\", hostname)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a same-named index with the columns the other way round") {
+        replace_keyset("(changed_at, agent_id COLLATE \"C\")");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a same-named index with an INCLUDE column") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at) INCLUDE (hostname)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a same-named index on lower(agent_id) in C collation") {
+        replace_keyset("((lower(agent_id) COLLATE \"C\"), changed_at)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a descending second column") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at DESC)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("the operator's own statement from the warning is the same index and stays silent") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at)");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx") == std::string::npos);
+    }
+    SECTION("an operator-tuned storage parameter does not read as a different definition") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at) WITH (fillfactor = 70)");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx") == std::string::npos);
+    }
+    SECTION("a storage parameter does not hide an INCLUDE list") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at) INCLUDE (hostname) WITH (fillfactor = 70)");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("a partial index of the right columns") {
+        replace_keyset("(agent_id COLLATE \"C\", changed_at) WHERE blob_version >= 2");
+        open_and_capture(warn);
+        CHECK(warn.find("is defined differently") != std::string::npos);
+    }
+    SECTION("an invalid keyset index (an interrupted build)") {
+        // Writing pg_index needs a superuser. Skip on any other role, as the pg_index and
+        // pg_database writes in test_pg_collation_check.cpp do: a least-privilege test role
+        // (scripts/setup-rhel9.sh grants CREATEDB and pg_signal_backend only) is a supported setup.
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(),
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = "
+                "'device_inventory_store.device_ci_agent_id_c_changed_idx'::regclass",
+                std::vector<std::string>{});
+            if (res.status() != PGRES_COMMAND_OK)
+                SKIP("the test role cannot update pg_index (not a superuser): "
+                     << PQresultErrorMessage(res.get()));
+        }
+        open_and_capture(warn);
+        CHECK(warn.find("is invalid") != std::string::npos);
+        CHECK(warn.find("or a concurrent build still running") != std::string::npos);
+    }
+
+    // The v5 index: nothing warned about it before. A delta is correct without it, so the line says
+    // what is lost (a sparse delta is served from the keyset index) and how to build it.
+    SECTION("a dropped changed_at index") {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_changed_at_idx is missing") != std::string::npos);
+        CHECK(warn.find("sparse delta") != std::string::npos);
+        CHECK(warn.find("scan plus a sort") == std::string::npos); // that is the keyset index's cost
+        CHECK(warn.find("CREATE INDEX IF NOT EXISTS device_ci_changed_at_idx ON "
+                        "device_inventory_store.device_ci (changed_at)") != std::string::npos);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx") == std::string::npos); // that one is fine
+    }
+    SECTION("a same-named changed_at index on another column") {
+        replace_changed_at("(last_seen)");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_changed_at_idx is defined differently") != std::string::npos);
+    }
+    SECTION("a descending changed_at index is defined differently") {
+        replace_changed_at("(changed_at DESC)");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_changed_at_idx is defined differently") != std::string::npos);
+    }
+    SECTION("a partial changed_at index") {
+        replace_changed_at("(changed_at) WHERE blob_version >= 2");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_changed_at_idx is defined differently") != std::string::npos);
+    }
+    SECTION("both indexes dropped: one warning for each") {
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_agent_id_c_changed_idx");
+        exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+        open_and_capture(warn);
+        CHECK(warn.find("device_ci_agent_id_c_changed_idx is missing") != std::string::npos);
+        CHECK(warn.find("device_ci_changed_at_idx is missing") != std::string::npos);
+    }
+}
+
+// Kills: reading a non-positive or oversized limit as anything but the store's row ceiling
+// (100000), and the title of an earlier section that claimed to prove the ceiling with five rows.
+// 100001 rows are inserted in one statement, so the test reads exactly the ceiling.
+TEST_CASE("list_device_ci_after reads the 100000-row ceiling for a limit of zero, below zero or above it",
+          "[pg][device_ci][keyset][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    exec_stmt(pool,
+              "INSERT INTO device_inventory_store.device_ci (agent_id, first_seen, last_seen) "
+              "SELECT 'g-' || lpad(i::text, 6, '0'), 1, 1 FROM generate_series(1, 100001) AS i");
+    for (const int limit : {0, -1, 100000 + 1, std::numeric_limits<int>::max()}) {
+        INFO("limit " << limit);
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.limit = limit;
+        const auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->size() == 100000);
+        CHECK(page->front().agent_id == "g-000001");
+        CHECK(page->back().agent_id == "g-100000");
+    }
+    // a limit below the ceiling is honoured
+    yuzu::server::DeviceCiKeysetQuery q;
+    q.limit = 3;
+    CHECK(keyset_ids(store.list_device_ci_after(q)) ==
+          std::vector<std::string>{"g-000001", "g-000002", "g-000003"});
+}
+
+// Kills: a deny-all scope that runs SQL (it would be a degrade here, where the only connection is
+// held elsewhere) instead of answering empty with no lease at all.
+TEST_CASE("list_device_ci_after answers a deny-all scope without taking a connection",
+          "[pg][device_ci][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    auto held = pool.acquire(); // the pool's only connection
+    REQUIRE(held);
+    yuzu::server::DeviceCiKeysetQuery deny_all;
+    deny_all.agent_ids = std::vector<std::string>{};
+    const auto page = store.list_device_ci_after(deny_all);
+    REQUIRE(page.has_value()); // not a degrade: no lease was needed
+    CHECK(page->empty());
+    // the same pool with the same held lease DOES degrade a read that needs SQL
+    CHECK_FALSE(store.list_device_ci_after({}).has_value());
+}
+
+// Kills: setting the timeout with a session-level SET (it would leak onto the pooled connection
+// every other store shares).
+TEST_CASE("list_device_ci_after's statement timeout is transaction-local",
+          "[pg][device_ci][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const auto show_timeout = [&]() -> std::string {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(lease.get(), "SHOW statement_timeout",
+                                                 std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        return PQgetvalue(res.get(), 0, 0);
+    };
+    const std::string before = show_timeout();
+    REQUIRE(store.list_device_ci_after({}).has_value()); // the one connection runs the read
+    CHECK(show_timeout() == before);
+}
+
+// Kills: removing the SET LOCAL statement_timeout, which would let a stalled read hold one of the
+// shared pool's connections for the pool's own (longer) default. The stall is a table lock held by
+// another connection; the read gives up at the store's cap (5 s), which costs this test about 5 s.
+TEST_CASE("list_device_ci_after gives up at its statement timeout and reads again afterwards",
+          "[pg][device_ci][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    // The pool's own lock_timeout (10 s by default) is switched off so only a statement timeout can
+    // end the stall: with it on, the lock wait would end the read at 10 s whatever the store sets.
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.content_hash = "hash-t";
+    REQUIRE(store.apply_device_ci("agent-t", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    const auto run = [&](const char* sql) {
+        auto res = yuzu::server::pg::exec_params(holder.get(), sql, std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    run("BEGIN");
+    run("LOCK TABLE device_inventory_store.device_ci IN ACCESS EXCLUSIVE MODE");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto stalled = store.list_device_ci_after({});
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    REQUIRE_FALSE(stalled.has_value()); // a timeout is a failure, never an empty page
+    CHECK(stalled.error() == CiReadError::kStatementTimeout); // SQLSTATE 57014, not a generic degrade
+    CHECK(waited >= std::chrono::seconds(4));
+    CHECK(waited < std::chrono::seconds(15)); // the pool's own statement timeout is 30 s
+
+    run("ROLLBACK");
+    const auto after = store.list_device_ci_after({});
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 1);
+}
+
+// Kills: classifying a timeout as the generic degrade (which advises a retry), and classifying by
+// message text. The stall is a table lock held by another connection; the store's timeout is the
+// test seam's 300 ms so the test does not wait for the production 5 s.
+TEST_CASE("list_device_ci_after reports a statement timeout as kStatementTimeout and succeeds once the lock is gone",
+          "[pg][device_ci][keyset][statement_timeout]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_keyset_statement_timeout_for_test("300ms");
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.content_hash = "hash-t2";
+    REQUIRE(store.apply_device_ci("agent-t2", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    const auto run = [&](const char* sql) {
+        auto res = yuzu::server::pg::exec_params(holder.get(), sql, std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    run("BEGIN");
+    run("LOCK TABLE device_inventory_store.device_ci IN ACCESS EXCLUSIVE MODE");
+
+    const auto stalled = store.list_device_ci_after({});
+    REQUIRE_FALSE(stalled.has_value());
+    CHECK(stalled.error() == CiReadError::kStatementTimeout);
+
+    run("ROLLBACK");
+    const auto after = store.list_device_ci_after({});
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 1);
+}
+
+// The classifier reads the SQLSTATE and nothing else.
+TEST_CASE("ci_read_error_from_sqlstate maps only 57014 to a statement timeout",
+          "[device_ci][keyset][statement_timeout]") {
+    using yuzu::server::ci_read_error_from_sqlstate;
+    CHECK(ci_read_error_from_sqlstate("57014") == CiReadError::kStatementTimeout);
+    CHECK(ci_read_error_from_sqlstate("55P03") == CiReadError::kDegraded); // lock_not_available
+    CHECK(ci_read_error_from_sqlstate("40001") == CiReadError::kDegraded); // serialization_failure
+    CHECK(ci_read_error_from_sqlstate("42P01") == CiReadError::kDegraded); // undefined_table
+    CHECK(ci_read_error_from_sqlstate("57014 ") == CiReadError::kDegraded); // exact match only
+    CHECK(ci_read_error_from_sqlstate("") == CiReadError::kDegraded);
+    CHECK(ci_read_error_from_sqlstate(nullptr) == CiReadError::kDegraded);
+}
+
+TEST_CASE("list_device_ci_after degrades (not empty) on a closed store", "[device_ci][keyset]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
+    DeviceInventoryStore store{pool};
+    REQUIRE(!store.is_open());
+    const auto closed = store.list_device_ci_after({});
+    REQUIRE_FALSE(closed.has_value());
+    CHECK(closed.error() == CiReadError::kDegraded);
+    yuzu::server::DeviceCiKeysetQuery deny_all;
+    deny_all.agent_ids = std::vector<std::string>{};
+    // a closed store is a degrade even for a deny-all read
+    CHECK_FALSE(store.list_device_ci_after(deny_all).has_value());
+}
+
+namespace {
+
+double ci_read_degrades(yuzu::MetricsRegistry& m, const char* reason) {
+    return m.counter("yuzu_inventory_read_degrade_total", {{"reason", reason}, {"source", "device_ci"}})
+        .value();
+}
+
+} // namespace
+
+// The keyset read's three degrade causes are counted under three different reason labels, which is
+// what lets an operator tell a closed store from a saturated pool from a failing query.
+TEST_CASE("list_device_ci_after counts a closed store as store_not_open", "[device_ci][keyset]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
+    DeviceInventoryStore store{pool};
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    REQUIRE(!store.is_open());
+    CHECK_FALSE(store.list_device_ci_after({}).has_value());
+    CHECK(ci_read_degrades(metrics, "store_not_open") == 1.0);
+    CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 0.0);
+    CHECK(ci_read_degrades(metrics, "query_error") == 0.0);
+}
+
+TEST_CASE("list_device_ci_after counts a saturated pool as pool_acquire_timeout and a failing query as query_error",
+          "[pg][device_ci][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    SECTION("the only connection is held elsewhere") {
+        auto held = pool.acquire();
+        REQUIRE(held);
+        CHECK_FALSE(store.list_device_ci_after({}).has_value());
+        CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 1.0);
+        CHECK(ci_read_degrades(metrics, "query_error") == 0.0);
+        CHECK(ci_read_degrades(metrics, "store_not_open") == 0.0);
+    }
+    SECTION("the SELECT itself fails") {
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(),
+                "ALTER TABLE device_inventory_store.device_ci RENAME TO device_ci_renamed_away",
+                std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+        }
+        const auto failed = store.list_device_ci_after({});
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error() == CiReadError::kDegraded); // a missing table is not a timeout
+        CHECK(ci_read_degrades(metrics, "query_error") == 1.0);
+        CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 0.0);
+        CHECK(ci_read_degrades(metrics, "store_not_open") == 0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// changed_at / the `changed_since` delta filter (migration v5)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// The PostgreSQL clock in epoch seconds, spelled as the store spells it.
+long long db_now_secs(PgPool& pool) {
+    return count_rows(pool, "SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint");
+}
+
+// One bigint column of one row; -1 when the row is absent or the read fails.
+long long ci_column(PgPool& pool, const std::string& id, const std::string& column) {
+    return count_rows(pool, "SELECT " + column + " FROM device_inventory_store.device_ci WHERE agent_id = '" +
+                                id + "'");
+}
+
+// Stores one v2 record under `id` whose pinned content hash is `hash`.
+InventoryIngestOutcome put_ci(DeviceInventoryStore& store, const std::string& id, const std::string& hash) {
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.content_hash = hash;
+    return store.apply_device_ci(id, DeviceInventoryStore::canonical_hash(r), std::optional<DeviceCiRecord>{r}, 1);
+}
+
+// The ids of a changed_since page, in served order.
+std::vector<std::string> since_ids(DeviceInventoryStore& store, yuzu::server::DeviceCiKeysetQuery q) {
+    return keyset_ids(store.list_device_ci_after(q));
+}
+
+} // namespace
+
+// Kills: changed_at stamped from the replica clock, stamped on every upsert, not stamped on insert,
+// or moved by a hash-skip touch (the defect that makes last_seen useless as a change marker).
+// Backdating both columns to 1000 makes "left alone" and "moved to now" unmistakable on a fast box.
+TEST_CASE("changed_at is stamped from the database clock on insert and moves only when the content hash changes",
+          "[pg][device_ci][changed_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const long long before = db_now_secs(pool);
+    REQUIRE(put_ci(store, "agent-1", "hash-1") == InventoryIngestOutcome::kStored);
+    const long long after = db_now_secs(pool);
+    REQUIRE(before > 0);
+
+    SECTION("a first store is stamped inside the database clock's window and the record carries it") {
+        const long long at = ci_column(pool, "agent-1", "changed_at");
+        CHECK(at >= before);
+        CHECK(at <= after);
+        auto got = store.get_device_ci("agent-1");
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        CHECK((**got).changed_at == at);
+    }
+
+    // From here every section starts with both timestamps in the past.
+    exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = 1000, last_seen = 1000");
+
+    SECTION("a full re-send of unchanged content leaves changed_at alone and still moves last_seen") {
+        REQUIRE(put_ci(store, "agent-1", "hash-1") == InventoryIngestOutcome::kStored);
+        CHECK(ci_column(pool, "agent-1", "changed_at") == 1000);
+        CHECK(ci_column(pool, "agent-1", "last_seen") > 1000);
+    }
+    SECTION("a full replace with a different content hash moves changed_at forward to the database clock") {
+        const long long b = db_now_secs(pool);
+        REQUIRE(put_ci(store, "agent-1", "hash-2") == InventoryIngestOutcome::kStored);
+        const long long a = db_now_secs(pool);
+        const long long at = ci_column(pool, "agent-1", "changed_at");
+        CHECK(at >= b);
+        CHECK(at <= a);
+        // and the new hash is the baseline: re-sending it does not move the marker again
+        exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = 1000");
+        REQUIRE(put_ci(store, "agent-1", "hash-2") == InventoryIngestOutcome::kStored);
+        CHECK(ci_column(pool, "agent-1", "changed_at") == 1000);
+    }
+    SECTION("a hash-skip touch moves last_seen and leaves changed_at alone") {
+        REQUIRE(store.apply_device_ci("agent-1", "hash-1", std::nullopt, 1) == InventoryIngestOutcome::kTouched);
+        CHECK(ci_column(pool, "agent-1", "changed_at") == 1000);
+        CHECK(ci_column(pool, "agent-1", "last_seen") > 1000);
+    }
+    SECTION("changed_at is not part of the content hash") {
+        DeviceCiRecord r = distinct_v2_record("A");
+        r.changed_at = 12345; // a record field a caller might set must not reach the stored marker
+        r.content_hash = "hash-1";
+        REQUIRE(store.apply_device_ci("agent-1", DeviceInventoryStore::canonical_hash(r),
+                                      std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+        CHECK(ci_column(pool, "agent-1", "changed_at") == 1000);
+        DeviceCiRecord v1 = parse_device_ci_blob(sample_blob());
+        DeviceCiRecord v1b = v1;
+        v1b.changed_at = 99;
+        CHECK(DeviceInventoryStore::canonical_hash(v1) == DeviceInventoryStore::canonical_hash(v1b));
+    }
+}
+
+// Kills: a filter that is `>`, that is ignored when combined with another narrowing, or that does
+// not compose with the cursor. The seeded stamps are 100, 200, 300, 400 on ids a..d in byte order.
+TEST_CASE("changed_since returns exactly the rows with changed_at >= since, alone and combined",
+          "[pg][device_ci][changed_since][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    for (const char* id : {"a", "b", "c", "d"})
+        REQUIRE(put_ci(store, id, std::string("hash-") + id) == InventoryIngestOutcome::kStored);
+    exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = "
+                    "CASE agent_id WHEN 'a' THEN 100 WHEN 'b' THEN 200 WHEN 'c' THEN 300 ELSE 400 END");
+    using Ids = std::vector<std::string>;
+    yuzu::server::DeviceCiKeysetQuery q;
+
+    q.changed_since = 300;
+    CHECK(since_ids(store, q) == Ids{"c", "d"}); // inclusive at the boundary
+    q.changed_since = 301;
+    CHECK(since_ids(store, q) == Ids{"d"});
+    q.changed_since = 401;
+    auto none = store.list_device_ci_after(q);
+    REQUIRE(none.has_value()); // an answered empty page, not a degrade
+    CHECK(none->empty());
+    q.changed_since = 0;
+    CHECK(since_ids(store, q) == Ids{"a", "b", "c", "d"});
+    q.changed_since = std::numeric_limits<std::int64_t>::min() + 1;
+    CHECK(since_ids(store, q).size() == 4);
+
+    SECTION("with the cursor, the limit and the byte order") {
+        q.changed_since = 200;
+        q.after = "b";
+        CHECK(since_ids(store, q) == Ids{"c", "d"});
+        q.after = "";
+        q.limit = 2;
+        CHECK(since_ids(store, q) == Ids{"b", "c"});
+        q.after = "c";
+        CHECK(since_ids(store, q) == Ids{"d"});
+    }
+    SECTION("with a single-device read") {
+        q.changed_since = 300;
+        q.agent_id = "d";
+        CHECK(since_ids(store, q) == Ids{"d"});
+        q.agent_id = "a"; // exists but is older than the filter: absent, and answered
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+    SECTION("with a scope-membership list") {
+        q.changed_since = 200;
+        q.agent_ids = Ids{"a", "c", "zzz"};
+        CHECK(since_ids(store, q) == Ids{"c"});
+        q.agent_ids = Ids{}; // deny-all stays deny-all: no SQL, an empty answered page
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+    SECTION("every served row carries its own changed_at") {
+        q.changed_since = 300;
+        auto page = store.list_device_ci_after(q);
+        REQUIRE(page.has_value());
+        REQUIRE(page->size() == 2);
+        CHECK((*page)[0].changed_at == 300);
+        CHECK((*page)[1].changed_at == 400);
+    }
+    SECTION("the keyed read carries it too") {
+        auto keyed = store.list_device_ci_for({"b"});
+        REQUIRE(keyed.has_value());
+        REQUIRE(keyed->size() == 1);
+        CHECK((*keyed)[0].changed_at == 200);
+    }
+}
+
+// Kills: a no-filter statement that changed (text or parameters), a filter bound by interpolation
+// instead of a parameter, or a placeholder renumbering that shifts the LIMIT. The unfiltered tail is
+// pinned literally; the select list differs from before ONLY by the appended `changed_at` column.
+TEST_CASE("the keyset statement without changed_since is the unfiltered statement, and with it adds one bound clause",
+          "[device_ci][changed_since][keyset]") {
+    using yuzu::server::device_ci_keyset_statement;
+    yuzu::server::DeviceCiKeysetQuery plain;
+    const auto base = device_ci_keyset_statement(plain);
+    // The unfiltered text from FROM onward and its parameters, exactly as before this change.
+    constexpr const char* kTail =
+        " FROM device_inventory_store.device_ci WHERE true ORDER BY agent_id COLLATE \"C\" ASC LIMIT $1::bigint";
+    CHECK(base.sql.ends_with(std::string(", content_hash") + kTail));
+    CHECK(base.sql.find("machine_id_source, changed_at, content_hash FROM") != std::string::npos);
+    CHECK(base.sql.find("changed_since") == std::string::npos);
+    CHECK(base.sql.find("changed_at >=") == std::string::npos);
+    CHECK(base.params == std::vector<std::string>{"100"});
+
+    SECTION("alone: one clause, one bound parameter, before the LIMIT") {
+        auto q = plain;
+        q.changed_since = 1234567890123LL;
+        const auto st = device_ci_keyset_statement(q);
+        std::string expected = base.sql;
+        const auto at = expected.find(" ORDER BY");
+        REQUIRE(at != std::string::npos);
+        expected.insert(at, " AND changed_at >= $1::bigint");
+        expected.replace(expected.find("LIMIT $1::bigint"), 16, "LIMIT $2::bigint");
+        CHECK(st.sql == expected);
+        CHECK(st.params == std::vector<std::string>{"1234567890123", "100"});
+        CHECK(st.sql.find("1234567890123") == std::string::npos); // never interpolated
+    }
+    SECTION("with the cursor and both narrowings the placeholders stay in order") {
+        auto q = plain;
+        q.after = "m";
+        q.agent_id = "x";
+        q.agent_ids = std::vector<std::string>{"y"};
+        const auto without = device_ci_keyset_statement(q);
+        q.changed_since = 7;
+        const auto with = device_ci_keyset_statement(q);
+        REQUIRE(without.params.size() == 4); // after, agent_id, agent_ids, limit
+        REQUIRE(with.params.size() == 5);
+        CHECK(with.params[3] == "7");
+        CHECK(with.params[4] == "100");
+        CHECK(with.params[0] == without.params[0]);
+        CHECK(with.params[1] == without.params[1]);
+        CHECK(with.params[2] == without.params[2]);
+        CHECK(with.sql.find(" AND changed_at >= $4::bigint ORDER BY") != std::string::npos);
+        CHECK(with.sql.find("LIMIT $5::bigint") != std::string::npos);
+    }
+    SECTION("a negative or zero filter is still a bound parameter") {
+        auto q = plain;
+        q.changed_since = -5;
+        CHECK(device_ci_keyset_statement(q).params == std::vector<std::string>{"-5", "100"});
+    }
+}
+
+// Kills: a v5 that rewrites the table (a volatile default), builds its index without v4's
+// transaction-local settings, is not idempotent, or uses CONCURRENTLY (the runner's transaction
+// refuses it). The default must be the STABLE `now()`, never `clock_timestamp()` (volatile).
+TEST_CASE("migration v5 adds changed_at with a stable default and builds its index under transaction-local timeouts",
+          "[device_ci][migration][v5][changed_since]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 6); // v7+ (the removals feed) append; indices below stay valid
+    REQUIRE(all[4].version == 5);
+    const std::string& sql = all[4].sql;
+    const auto at = [&](const char* needle) { return sql.find(needle); };
+    REQUIRE(at("SET LOCAL lock_timeout = '30s'") != std::string::npos);
+    REQUIRE(at("SET LOCAL statement_timeout = 0") != std::string::npos);
+    REQUIRE(at("ALTER TABLE device_ci ADD COLUMN IF NOT EXISTS changed_at BIGINT NOT NULL "
+               "DEFAULT (EXTRACT(EPOCH FROM now()))::bigint") != std::string::npos);
+    REQUIRE(at("CREATE INDEX IF NOT EXISTS device_ci_changed_at_idx ON device_ci (changed_at)") !=
+            std::string::npos);
+    CHECK(at("SET LOCAL lock_timeout") < at("ALTER TABLE"));
+    CHECK(at("SET LOCAL statement_timeout") < at("ALTER TABLE"));
+    CHECK(at("ALTER TABLE") < at("CREATE INDEX"));
+    // the type guard sits between the two: after the ADD COLUMN it inspects, before the index
+    REQUIRE(at("DO $v5guard$") != std::string::npos);
+    CHECK(at("ALTER TABLE") < at("DO $v5guard$"));
+    CHECK(at("DO $v5guard$") < at("CREATE INDEX"));
+    CHECK(sql.find("RAISE EXCEPTION 'device_inventory_store.device_ci.changed_at must be bigint NOT NULL") !=
+          std::string::npos);
+    CHECK(sql.find("CONCURRENTLY") == std::string::npos);
+    CHECK(sql.find("clock_timestamp") == std::string::npos);
+    CHECK(sql.find("DROP") == std::string::npos);
+    CHECK(yuzu::server::kChangedSinceMarginSecs == 300);
+}
+
+// Kills: a v6 that can drop v4's index while the composite is absent or unusable, loses the
+// transaction-local settings (the runner's pooled connection carries a 30 s statement_timeout and a
+// 10 s lock_timeout, and a failed migration refuses to start the server on every restart), is not
+// idempotent, or uses CONCURRENTLY (the runner's transaction refuses it). The statement ORDER is the
+// point: drop any pre-existing composite, create it, then drop v4's, so a same-named index left by a
+// cancelled hand build is replaced and not trusted. The whole texts of v4, v5 and v6 are pinned by
+// SHA-256 because their hashes are recorded in every database that ran them (v4's is on dev; v5 and
+// v6 are unshipped and pinned to freeze them); changing one is a deliberate act that needs a drift
+// recipe, and these pins make it fail here first. (Within one
+// transaction the order does not change what a concurrent reader sees; it changes only the locks taken.)
+TEST_CASE("migration v6 locks first, rebuilds the composite keyset index under transaction-local timeouts, then drops v4's",
+          "[device_ci][migration][v6][changed_since]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 6); // v7+ (the removals feed) append; indices below stay valid
+    REQUIRE(all[5].version == 6);
+    const std::string& sql = all[5].sql;
+    const auto at = [&](const char* needle) { return sql.find(needle); };
+    REQUIRE(at("SET LOCAL lock_timeout = '30s'") != std::string::npos);
+    REQUIRE(at("SET LOCAL statement_timeout = 0") != std::string::npos);
+    // the strongest lock FIRST: a build that took SHARE and upgraded to ACCESS EXCLUSIVE at the drop
+    // can deadlock against a session that has read the table and then writes it
+    REQUIRE(at("LOCK TABLE device_ci IN ACCESS EXCLUSIVE MODE") != std::string::npos);
+    // the drops are schema-qualified: the runner's search_path is "<store>", public, so an
+    // unqualified DROP INDEX IF EXISTS would fall through to `public`
+    REQUIRE(at("DROP INDEX IF EXISTS device_inventory_store.device_ci_agent_id_c_changed_idx") !=
+            std::string::npos);
+    REQUIRE(at("CREATE INDEX IF NOT EXISTS device_ci_agent_id_c_changed_idx ON device_ci "
+               "(agent_id COLLATE \"C\", changed_at)") != std::string::npos);
+    REQUIRE(at("DROP INDEX IF EXISTS device_inventory_store.device_ci_agent_id_c_idx") != std::string::npos);
+    CHECK(sql.find("DROP INDEX IF EXISTS device_ci_") == std::string::npos); // no unqualified drop
+    CHECK(at("SET LOCAL lock_timeout") < at("LOCK TABLE"));
+    CHECK(at("SET LOCAL statement_timeout") < at("LOCK TABLE"));
+    CHECK(at("LOCK TABLE") < at("DROP INDEX"));
+    // the composite is dropped, then built, and only then is v4's dropped
+    CHECK(at("DROP INDEX IF EXISTS device_inventory_store.device_ci_agent_id_c_changed_idx") <
+          at("CREATE INDEX"));
+    CHECK(at("CREATE INDEX") < at("DROP INDEX IF EXISTS device_inventory_store.device_ci_agent_id_c_idx"));
+    CHECK(sql.find("CONCURRENTLY") == std::string::npos);
+    // nothing else: the changed_at index and the column are v5's
+    CHECK(sql.find("device_ci_changed_at_idx") == std::string::npos);
+    CHECK(sql.find("ALTER") == std::string::npos);
+
+    // whole-text pins: v4 shipped (it is on dev and its hash is recorded in every database that ran
+    // it); v5 and v6 are not shipped yet and are pinned to freeze them, so a later edit is deliberate
+    const auto sha = [](const std::string& t) {
+        const auto d = yuzu::server::sha256_hex(t);
+        REQUIRE(d.has_value());
+        return *d;
+    };
+    CHECK(sha(all[3].sql) == "c3278af7579d58415f02d5cedad350bf60df93b17082f10be589355956a37b4e");
+    CHECK(sha(all[4].sql) == "dc82eed9947d2d2e776144f04a59b29c30b0cff8a4e1bc143b35999b541bfccb");
+    CHECK(sha(all[5].sql) == "5fed893100124de59616bcaecb6e82a48115abae862f3b62cb0d924bfc131585");
+}
+
+// Kills: a v5 that fails on a populated v4 database, rewrites the table (the relfilenode changes
+// when it does), loses the rows' content, or leaves the index out. The existing rows read
+// "changed at the migration" (the stable default's evaluation time), not 0 and not their last_seen.
+TEST_CASE("a v4 database upgrades to v5 in place without a table rewrite and backfills the migration time",
+          "[pg][device_ci][migration][v5][changed_since]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    {
+        DeviceInventoryStore seed{pool};
+        REQUIRE(seed.is_open());
+        REQUIRE(put_ci(seed, "agent-v4-1", "h1") == InventoryIngestOutcome::kStored);
+        REQUIRE(put_ci(seed, "agent-v4-2", "h2") == InventoryIngestOutcome::kStored);
+    }
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_ci (agent_id, first_seen, last_seen) "
+                    "SELECT 'bulk-' || i, 5, 5 FROM generate_series(1, 20000) AS i");
+    // a database as v4 left it: no column, no changed_at index, v4's own keyset index, recorded
+    // version 4 (dropping the column also drops the composite index that includes it)
+    exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+    exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci DROP COLUMN changed_at");
+    exec_stmt(pool, "CREATE INDEX device_ci_agent_id_c_idx ON device_inventory_store.device_ci "
+                    "((agent_id COLLATE \"C\"))");
+    exec_stmt(pool, "UPDATE public.schema_meta SET version = 4 WHERE store = 'device_inventory_store'");
+    const long long rows = count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci");
+    REQUIRE(rows == 20002);
+    const long long file_before =
+        count_rows(pool, "SELECT pg_relation_filenode('device_inventory_store.device_ci')::bigint");
+    REQUIRE(file_before > 0);
+
+    const long long t0 = db_now_secs(pool);
+    DeviceInventoryStore store{pool}; // runs v5 and v6 over the populated table
+    const long long t1 = db_now_secs(pool);
+    REQUIRE(store.is_open());
+
+    CHECK(count_rows(pool, "SELECT pg_relation_filenode('device_inventory_store.device_ci')::bigint") ==
+          file_before); // metadata-only: the heap file was not rewritten
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci") == rows);
+    CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                           "AND indexname = 'device_ci_changed_at_idx'") == 1);
+    // v6 then replaced v4's keyset index with the composite one over the populated table
+    CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                           "AND indexname = 'device_ci_agent_id_c_changed_idx'") == 1);
+    CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                           "AND indexname = 'device_ci_agent_id_c_idx'") == 0);
+    // every row reads the migration time (statement-start now(), inside the window around the open)
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci WHERE changed_at < " +
+                               std::to_string(t0 - 1) + " OR changed_at > " + std::to_string(t1 + 1)) == 0);
+    auto got = store.get_device_ci("agent-v4-1");
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    CHECK((**got).changed_at >= t0 - 1);
+    // and a delta pull from before the upgrade sees every pre-existing row (nothing is silently old)
+    yuzu::server::DeviceCiKeysetQuery q;
+    q.changed_since = t0 - 5;
+    q.agent_id = "agent-v4-2";
+    CHECK(since_ids(store, q) == std::vector<std::string>{"agent-v4-2"});
+}
+
+// Kills: a watermark from the replica clock, one that omits the margin, or a nullopt that is
+// really a guess. The window is the database clock read before and after the call.
+TEST_CASE("device_ci_watermark is the database clock minus the margin, and absent when it cannot be read",
+          "[pg][device_ci][changed_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const long long lo = db_now_secs(pool) - yuzu::server::kChangedSinceMarginSecs;
+    const auto w = store.device_ci_watermark();
+    const long long hi = db_now_secs(pool) - yuzu::server::kChangedSinceMarginSecs;
+    REQUIRE(w.has_value());
+    CHECK(*w >= lo);
+    CHECK(*w <= hi);
+
+    SECTION("a saturated pool is nullopt, not a stale or guessed value") {
+        PgPool one{{.conninfo = db.dsn(), .size = 1}};
+        REQUIRE(one.valid());
+        DeviceInventoryStore s2{one};
+        REQUIRE(s2.is_open());
+        auto held = one.acquire();
+        REQUIRE(held);
+        CHECK_FALSE(s2.device_ci_watermark().has_value());
+    }
+}
+
+// Kills: a watermark that set its statement timeout with a plain SET (it would leak onto the pooled
+// connection for every later user). The pool's one connection runs the read, then its own `SHOW
+// statement_timeout` is what it was before. This does NOT prove the cap is applied at all (a read
+// with no cap leaves the setting untouched too): the cap's presence is pinned by the lexical test
+// on the statement text.
+TEST_CASE("device_ci_watermark's statement timeout is transaction-local",
+          "[pg][device_ci][changed_since][watermark]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto show_timeout = [&]() -> std::string {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(lease.get(), "SHOW statement_timeout", std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        return PQgetvalue(res.get(), 0, 0);
+    };
+    const std::string before = show_timeout();
+    REQUIRE(before != std::string(yuzu::server::kDeviceCiWatermarkStatementTimeout)); // the check must be able to fail
+    REQUIRE(store.device_ci_watermark().has_value());
+    CHECK(show_timeout() == before);
+}
+
+TEST_CASE("device_ci_watermark on a closed store is nullopt", "[device_ci][changed_since]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
+    DeviceInventoryStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    CHECK_FALSE(store.device_ci_watermark().has_value());
+}
+
+// Kills: a v5 whose changed_at index the planner cannot use for a sparse delta (a delta pull would
+// then walk the whole agent_id index per page and, on a large fleet, run into the 5 s statement
+// cap), and a filter spelling that defeats the agent_id index for a dense delta. The REAL statement
+// is explained. Measured on PostgreSQL 18.4 at 1,000,000 rows: a 0.1% delta plans on the
+// changed_at index (about 6 ms) and a 90% delta on the agent_id index (about 6 ms a page); the
+// planner's one known bad case (a mid-density delta whose rows cluster at the END of agent_id order)
+// is documented in the security review, not asserted here.
+TEST_CASE("changed_since plans a sparse delta on the changed_at index and a dense one on the agent_id index",
+          "[pg][device_ci][changed_since][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    // 50,000 rows; every 1000th (0.1%) changed after the cutoff, the rest long ago. Ids are
+    // zero-padded so byte order is numeric order.
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_ci (agent_id, hostname, first_seen, last_seen, "
+                    "changed_at) SELECT 'g-' || lpad(i::text, 6, '0'), 'h' || i, 1, 1, "
+                    "CASE WHEN i % 1000 = 0 THEN 2000000000 ELSE 1000 END FROM generate_series(1, 50000) AS i");
+    exec_stmt(pool, "ANALYZE device_inventory_store.device_ci");
+
+    SECTION("a sparse delta, first page and mid-walk page, plans on the changed_at index") {
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.changed_since = 1500000000;
+        q.limit = 1001;
+        const std::string first = keyset_plan(pool, q);
+        INFO(first);
+        CHECK(first.find("device_ci_changed_at_idx") != std::string::npos);
+        q.after = "g-025000";
+        const std::string mid = keyset_plan(pool, q);
+        INFO(mid);
+        CHECK(mid.find("device_ci_changed_at_idx") != std::string::npos);
+        // and it returns exactly the 50 changed rows, in byte order
+        q.after.clear();
+        const auto ids = keyset_ids(store.list_device_ci_after(q));
+        REQUIRE(ids.size() == 50);
+        CHECK(ids.front() == "g-001000");
+        CHECK(ids.back() == "g-050000");
+        CHECK(std::is_sorted(ids.begin(), ids.end()));
+    }
+    SECTION("a dense delta plans on the agent_id index and still pages in byte order") {
+        exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = CASE WHEN i_ok THEN "
+                        "2000000000 ELSE 1000 END FROM (SELECT agent_id AS a, (random() < 0.9) AS i_ok "
+                        "FROM device_inventory_store.device_ci) s WHERE agent_id = s.a");
+        exec_stmt(pool, "ANALYZE device_inventory_store.device_ci");
+        yuzu::server::DeviceCiKeysetQuery q;
+        q.changed_since = 1500000000;
+        q.limit = 101;
+        const std::string plan = keyset_plan(pool, q);
+        INFO(plan);
+        CHECK(plan.find("device_ci_agent_id_c_changed_idx") != std::string::npos);
+        const auto ids = keyset_ids(store.list_device_ci_after(q));
+        REQUIRE(ids.size() == 101);
+        CHECK(std::is_sorted(ids.begin(), ids.end()));
+    }
+}
+
+// Kills: the keyset index losing `changed_at` (v4's `agent_id`-only index) or the delta filter being
+// spelled so the planner cannot test it inside the index. HWCI-DELTA-PLAN-FLIP: with an index on
+// `agent_id` alone, a delta of a few percent of the table that sits at the head of agent_id order
+// made the planner walk that index for the rest of the table and test `changed_at` against each heap
+// row (a `Filter:` line): 3.6 to 3.8 s on the terminal page at 1M rows in one review's measurement,
+// 262 to 268 ms in a later re-measure on a heap ordered like agent_id (a random heap reproduced 2.5 s; the record
+// gives all three).
+// With `(agent_id COLLATE "C", changed_at)` the test is an `Index Cond:` on the index itself. The
+// assertion is on the plan's CONDITION LINE, not on a timing, so it is deterministic: the same
+// statement that planned `Filter: (changed_at >= ...)` on v4's index plans `Index Cond: (... AND
+// (changed_at >= ...))` here. Prototyped on PostgreSQL 18.4 at this table shape.
+TEST_CASE("a clustered delta's terminal page tests changed_at inside the keyset index, not row by row",
+          "[pg][device_ci][changed_since][keyset]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    // 100,000 rows; the first 5,000 (5%, the head of agent_id order) changed after the cutoff
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_ci (agent_id, hostname, first_seen, last_seen, "
+                    "changed_at) SELECT 'g-' || lpad(i::text, 6, '0'), 'h' || i, 1, 1, "
+                    "CASE WHEN i <= 5000 THEN 2000000000 ELSE 1000 END FROM generate_series(1, 100000) AS i");
+    // Without the v5 index the planner has only the keyset index to choose from, so the assertion is
+    // about THAT index carrying `changed_at` as a condition and cannot fail on a cost-model change that
+    // prefers `device_ci_changed_at_idx` plus a sort for this shape.
+    exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+    exec_stmt(pool, "ANALYZE device_inventory_store.device_ci");
+    yuzu::server::DeviceCiKeysetQuery q;
+    q.changed_since = 1500000000;
+    q.after = "g-004000"; // the last page of the delta: 1,000 matching rows, then 95,000 that do not
+    q.limit = 1001;
+    const std::string plan = keyset_plan(pool, q);
+    INFO(plan);
+    CHECK(plan.find("device_ci_agent_id_c_changed_idx") != std::string::npos);
+    // the bound AND the delta test are both index conditions
+    const auto cond = plan.find("Index Cond:");
+    REQUIRE(cond != std::string::npos);
+    const auto cond_end = plan.find('\n', cond);
+    CHECK(plan.substr(cond, cond_end - cond).find("changed_at") != std::string::npos);
+    CHECK(plan.find("Filter:") == std::string::npos);
+    // and the page is right: the 1,000 changed rows after the cursor, in byte order
+    const auto ids = keyset_ids(store.list_device_ci_after(q));
+    REQUIRE(ids.size() == 1000);
+    CHECK(ids.front() == "g-004001");
+    CHECK(ids.back() == "g-005000");
+    CHECK(std::is_sorted(ids.begin(), ids.end()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Governance fix round (hardware-CI changed_since): v5 type guard, watermark error arm, a real-PG
+// multi-page delta walk through read_page, and the v1 hash path.
+// ---------------------------------------------------------------------------------------------
+
+// Kills: a v5 that is stamped as applied over a pre-existing `changed_at` of the wrong type or
+// nullability (ADD COLUMN IF NOT EXISTS skips it silently; every content upsert then fails with
+// `CASE types text and bigint cannot be matched` and every delta 503s). The guard must refuse the
+// open with a reason that names the column and what was found, and leave v5 UNSTAMPED. The positive
+// control (a correct hand-made column) must still open, so the guard is not simply refusing all.
+TEST_CASE("migration v5 refuses a pre-existing changed_at that is not bigint NOT NULL and does not stamp v5",
+          "[pg][device_ci][migration][v5][changed_since]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    {
+        DeviceInventoryStore seed{pool};
+        REQUIRE(seed.is_open());
+        REQUIRE(put_ci(seed, "agent-g-1", "h1") == InventoryIngestOutcome::kStored);
+    }
+    // a database as v4 left it, then a hand-made column of another shape
+    exec_stmt(pool, "DROP INDEX device_inventory_store.device_ci_changed_at_idx");
+    exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci DROP COLUMN changed_at");
+    exec_stmt(pool, "UPDATE public.schema_meta SET version = 4 WHERE store = 'device_inventory_store'");
+    // ... whose runner table (public.yuzu_schema_migrations: one row per applied version, written in
+    // the same transaction as the version stamp) has no v5 row either; the seed above recorded one
+    exec_stmt(pool, "DELETE FROM public.yuzu_schema_migrations WHERE store = 'device_inventory_store' "
+                    "AND version >= 5");
+
+    const auto stored_version = [&] {
+        return count_rows(pool, "SELECT version FROM public.schema_meta WHERE store = 'device_inventory_store'");
+    };
+    const auto v5_hash_rows = [&] {
+        return count_rows(pool, "SELECT count(*) FROM public.yuzu_schema_migrations "
+                                "WHERE store = 'device_inventory_store' AND version = 5");
+    };
+    REQUIRE(v5_hash_rows() == 0); // the fixture is a v4 database
+    const auto try_open = [&](std::string& log_text) {
+        yuzu::test::LogCapture cap(spdlog::level::err);
+        DeviceInventoryStore store{pool};
+        cap.stop();
+        log_text = cap.text();
+        return store.is_open();
+    };
+    std::string log;
+
+    SECTION("a TEXT column") {
+        exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci ADD COLUMN changed_at TEXT NOT NULL "
+                        "DEFAULT ''");
+        CHECK_FALSE(try_open(log));
+        CHECK(log.find("migration v5 failed for device_inventory_store") != std::string::npos);
+        CHECK(log.find("device_inventory_store.device_ci.changed_at must be bigint NOT NULL") != std::string::npos);
+        CHECK(log.find("found type text, not null true") != std::string::npos);
+        CHECK(stored_version() == 4);
+        CHECK(v5_hash_rows() == 0); // the refused v5 recorded no hash either
+        // nothing was built behind the refusal (the transaction rolled back as a whole)
+        CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                               "AND indexname = 'device_ci_changed_at_idx'") == 0);
+        // and a restart repeats the refusal rather than stamping it
+        CHECK_FALSE(try_open(log));
+        CHECK(stored_version() == 4);
+        CHECK(v5_hash_rows() == 0);
+    }
+    SECTION("a nullable BIGINT column") {
+        exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci ADD COLUMN changed_at BIGINT");
+        CHECK_FALSE(try_open(log));
+        CHECK(log.find("changed_at must be bigint NOT NULL") != std::string::npos);
+        CHECK(log.find("found type bigint, not null false") != std::string::npos);
+        CHECK(stored_version() == 4);
+        CHECK(v5_hash_rows() == 0);
+    }
+    SECTION("an INTEGER column") {
+        exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci ADD COLUMN changed_at INTEGER NOT NULL "
+                        "DEFAULT 0");
+        CHECK_FALSE(try_open(log));
+        CHECK(log.find("found type integer, not null true") != std::string::npos);
+        CHECK(stored_version() == 4);
+        CHECK(v5_hash_rows() == 0);
+    }
+    SECTION("control: a hand-made bigint NOT NULL column is accepted and v5 is stamped") {
+        exec_stmt(pool, "ALTER TABLE device_inventory_store.device_ci ADD COLUMN changed_at BIGINT NOT NULL "
+                        "DEFAULT 0");
+        CHECK(try_open(log));
+        CHECK(log.find("migration v5 failed") == std::string::npos);
+        CHECK(stored_version() == 7); // v5 accepted the column, then v6 and v7 ran after it
+        CHECK(v5_hash_rows() == 1); // the control: an accepted v5 DOES record its hash
+        CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                               "AND indexname = 'device_ci_changed_at_idx'") == 1);
+    }
+}
+
+// Kills: a watermark whose query-error arm answers a value (a guess), or answers nullopt without
+// being counted as a query error. The backend of the pool's only idle connection is terminated, so
+// the next statement on it fails on a live pool lease (not a closed store and not a saturated pool).
+TEST_CASE("device_ci_watermark is nullopt and counted as query_error when its statement fails",
+          "[pg][device_ci][changed_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    PgPool admin{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    REQUIRE(admin.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    REQUIRE(store.device_ci_watermark().has_value()); // healthy first
+
+    long long pid = -1;
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(lease.get(), "SELECT pg_backend_pid()", std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        pid = std::atoll(PQgetvalue(res.get(), 0, 0));
+    } // the lease goes back to the pool, idle
+    REQUIRE(pid > 0);
+    REQUIRE(count_rows(admin, "SELECT pg_terminate_backend(" + std::to_string(pid) + ")::int") == 1);
+    // wait until the backend is really gone (the terminate is asynchronous), and REQUIRE it: a
+    // loop that fell through silently would run the statement on a live backend and flake red
+    const auto backend_gone = [&] {
+        return count_rows(admin, "SELECT count(*) FROM pg_stat_activity WHERE pid = " + std::to_string(pid)) == 0;
+    };
+    for (int i = 0; i < 250 && !backend_gone(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    REQUIRE(backend_gone());
+
+    CHECK_FALSE(store.device_ci_watermark().has_value());
+    CHECK(ci_read_degrades(metrics, "query_error") == 1.0);
+    CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 0.0);
+    CHECK(ci_read_degrades(metrics, "store_not_open") == 0.0);
+}
+
+// Kills (QE-F1): a delta walk that skips or doubles a row where `changed_at` stamps are TIED across
+// a page cut (the keyset is agent_id, the filter changed_at; a bug that paged on changed_at would
+// split a tie), a watermark on a cursor page, and none on the first. Runs the REAL page model over
+// the REAL store on PostgreSQL, with the production wiring shape: the store's own list and watermark.
+TEST_CASE("a real-PostgreSQL delta walk through read_page returns every changed row once across tied stamps, "
+          "and only its first page carries next_changed_since",
+          "[pg][device_ci][changed_since][ci_page][hardware_ci_page]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    // d1..d9 by byte order; a TIE of five rows at 300 straddles every limit-2 page cut
+    const std::vector<std::pair<std::string, long long>> stamps = {
+        {"d1", 100}, {"d2", 300}, {"d3", 300}, {"d4", 300}, {"d5", 100},
+        {"d6", 300}, {"d7", 300}, {"d8", 50},  {"d9", 400}};
+    for (const auto& [id, at] : stamps)
+        REQUIRE(put_ci(store, id, "hash-" + id) == InventoryIngestOutcome::kStored);
+    for (const auto& [id, at] : stamps)
+        exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = " + std::to_string(at) +
+                            " WHERE agent_id = '" + id + "'");
+
+    yuzu::server::BulkReadSlots slots(2);
+    int watermark_calls = 0;
+    const hcp::Reader reader = [&](const yuzu::server::DeviceCiKeysetQuery& q) { return store.list_device_ci_after(q); };
+    const hcp::Watermark watermark = [&]() {
+        ++watermark_calls;
+        return store.device_ci_watermark();
+    };
+    const auto walk = [&](hcp::Request rq, std::vector<bool>& had_watermark) {
+        std::vector<std::string> served;
+        for (int guard = 0; guard < 50; ++guard) {
+            auto page = hcp::with_watermark(
+                hcp::read_page(reader, rq, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes), rq, watermark);
+            REQUIRE(page.has_value());
+            had_watermark.push_back(page->next_changed_since.has_value());
+            for (const auto& r : page->rows)
+                served.push_back(r.agent_id);
+            const std::string next = page->next_cursor;
+            page->release_slot();
+            if (next.empty())
+                return served;
+            rq.cursor = next;
+        }
+        FAIL("the walk did not end");
+        return served;
+    };
+
+    SECTION("a delta walk at 300, limit 2") {
+        hcp::Request rq;
+        rq.limit = 2;
+        rq.changed_since = 300;
+        std::vector<bool> marks;
+        const auto served = walk(rq, marks);
+        CHECK(served == std::vector<std::string>{"d2", "d3", "d4", "d6", "d7", "d9"}); // exactly the set, once each
+        CHECK(std::set<std::string>(served.begin(), served.end()).size() == served.size()); // no duplicates
+        REQUIRE(marks.size() == 3);
+        CHECK(marks == std::vector<bool>{true, false, false}); // the first page only
+        CHECK(watermark_calls == 1);
+    }
+    SECTION("a delta walk at 301 (the tie is excluded) and a full walk agree with the table") {
+        hcp::Request rq;
+        rq.limit = 2;
+        rq.changed_since = 301;
+        std::vector<bool> marks;
+        CHECK(walk(rq, marks) == std::vector<std::string>{"d9"});
+        CHECK(marks == std::vector<bool>{true});
+        hcp::Request full;
+        full.limit = 2;
+        std::vector<bool> fmarks;
+        const auto all = walk(full, fmarks);
+        CHECK(all == std::vector<std::string>{"d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"});
+        CHECK(fmarks == std::vector<bool>{true, false, false, false, false});
+        CHECK(watermark_calls == 2);
+    }
+    SECTION("the first page's value is the database clock minus the margin") {
+        hcp::Request rq;
+        rq.changed_since = 300;
+        const long long lo = db_now_secs(pool) - yuzu::server::kChangedSinceMarginSecs;
+        auto page = hcp::with_watermark(
+            hcp::read_page(reader, rq, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes), rq, watermark);
+        const long long hi = db_now_secs(pool) - yuzu::server::kChangedSinceMarginSecs;
+        REQUIRE(page.has_value());
+        REQUIRE(page->next_changed_since.has_value());
+        CHECK(*page->next_changed_since >= lo);
+        CHECK(*page->next_changed_since <= hi);
+    }
+}
+
+// Kills (QE-F2): changed_at moving on every full send of a v1 record (the 22-field blob, hashed by
+// the same canonical_hash), or never moving on a real v1 content change. The v2 path is covered above.
+TEST_CASE("changed_at on the v1 (blob_version 1) hash path moves on a hash change and stays on an equal hash",
+          "[pg][device_ci][changed_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    DeviceCiRecord v1 = parse_device_ci_blob(sample_blob());
+    REQUIRE(v1.blob_version == 1);
+    const auto send = [&](const DeviceCiRecord& r) {
+        DeviceCiRecord copy = r;
+        const std::string hash = DeviceInventoryStore::canonical_hash(copy);
+        REQUIRE_FALSE(hash.empty());
+        copy.content_hash = hash;
+        return store.apply_device_ci("agent-v1", hash, std::optional<DeviceCiRecord>{copy}, 1);
+    };
+    REQUIRE(send(v1) == InventoryIngestOutcome::kStored);
+    REQUIRE(ci_column(pool, "agent-v1", "blob_version") == 1);
+    exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = 1000, last_seen = 1000");
+
+    // the same v1 content again: the marker stays, the receipt time moves
+    REQUIRE(send(v1) == InventoryIngestOutcome::kStored);
+    CHECK(ci_column(pool, "agent-v1", "changed_at") == 1000);
+    CHECK(ci_column(pool, "agent-v1", "last_seen") > 1000);
+
+    // a changed v1 field is a different hash: the marker moves to the database clock
+    DeviceCiRecord changed = v1;
+    changed.model += "-rev2";
+    const long long b = db_now_secs(pool);
+    REQUIRE(send(changed) == InventoryIngestOutcome::kStored);
+    const long long a = db_now_secs(pool);
+    const long long at = ci_column(pool, "agent-v1", "changed_at");
+    CHECK(at >= b);
+    CHECK(at <= a);
+    // and the new content is the baseline
+    exec_stmt(pool, "UPDATE device_inventory_store.device_ci SET changed_at = 1000");
+    REQUIRE(send(changed) == InventoryIngestOutcome::kStored);
+    CHECK(ci_column(pool, "agent-v1", "changed_at") == 1000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The device removal feed (migration v7, `delete_agent`'s tombstone, the keyset read, retention).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Rows of one SELECT as text cells; empty on any failure (callers REQUIRE what they expect).
+std::vector<std::vector<std::string>> removal_query(PgPool& pool, const std::string& sql,
+                                                    std::vector<std::string> params = {}) {
+    std::vector<std::vector<std::string>> out;
+    auto lease = pool.acquire();
+    if (!lease)
+        return out;
+    auto res = yuzu::server::pg::exec_params(lease.get(), sql.c_str(), params);
+    if (res.status() != PGRES_TUPLES_OK)
+        return out;
+    for (int r = 0; r < PQntuples(res.get()); ++r) {
+        std::vector<std::string> row;
+        for (int c = 0; c < PQnfields(res.get()); ++c)
+            row.emplace_back(PQgetvalue(res.get(), r, c));
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+long long tombstone_count(PgPool& pool, const std::string& agent_id) {
+    const auto rows = removal_query(pool,
+                                    "SELECT count(*) FROM device_inventory_store.device_removal "
+                                    "WHERE agent_id = $1",
+                                    {agent_id});
+    return rows.empty() ? -1 : std::stoll(rows[0][0]);
+}
+
+// Hand-seeds one tombstone `secs_ago` seconds before the database clock.
+void seed_tombstone(PgPool& pool, const std::string& agent_id, long long secs_ago) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) "
+        "VALUES ($1, EXTRACT(EPOCH FROM clock_timestamp())::bigint - $2::bigint)",
+        std::vector<std::string>{agent_id, std::to_string(secs_ago)});
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
+// The stored text of a retention_meta key, or nullopt when the row is absent.
+std::optional<std::string> meta_text(PgPool& pool, const std::string& key) {
+    const auto rows = removal_query(
+        pool, "SELECT value FROM device_inventory_store.retention_meta WHERE key = '" + key + "'");
+    if (rows.empty())
+        return std::nullopt;
+    return rows[0][0];
+}
+
+void set_complete_since(PgPool& pool, long long value) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "UPDATE device_inventory_store.retention_meta SET value = $1 WHERE key = 'removals_complete_since'",
+        std::vector<std::string>{std::to_string(value)});
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
+// A valid stored claim far in the past (2001): 10 digits, so the reader returns it as is and the
+// every-pass repair leaves it alone, yet it is below any prune cutoff so an advance is unmistakable.
+constexpr long long kOldClaim = 1'000'000'000;
+
+std::vector<std::string> removal_agents(const std::optional<std::vector<yuzu::server::DeviceRemovalRow>>& page) {
+    REQUIRE(page.has_value());
+    std::vector<std::string> out;
+    for (const auto& r : *page)
+        out.push_back(r.agent_id);
+    return out;
+}
+
+} // namespace
+
+// Kills: a v7 whose text drifts (its hash is recorded in every database that ran it), a tombstone
+// table that carries more than agent_id and removed_at (right to erasure: no serial, MAC or UUID),
+// a seq that a writer can supply (the keyset order must be the database's), or a missing index for
+// the retention probe.
+TEST_CASE("migration v7 creates the removal tombstone table and retention_meta, text pinned by SHA-256",
+          "[device_ci][migration][v7][removals]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 7);
+    REQUIRE(all[6].version == 7);
+    const std::string& sql = all[6].sql;
+    CHECK(sql.find("CREATE TABLE IF NOT EXISTS device_removal") != std::string::npos);
+    CHECK(sql.find("seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY") != std::string::npos);
+    CHECK(sql.find("CREATE INDEX IF NOT EXISTS device_removal_removed_at_idx ON device_removal (removed_at)") !=
+          std::string::npos);
+    CHECK(sql.find("CREATE TABLE IF NOT EXISTS retention_meta") != std::string::npos);
+    CHECK(sql.find("ON CONFLICT (key) DO NOTHING") != std::string::npos);
+    CHECK(sql.find("clock_timestamp())::bigint - 300)::text") != std::string::npos); // seed = creation time - 300 s
+    CHECK(sql.find("CONCURRENTLY") == std::string::npos);
+    CHECK(sql.find("DROP") == std::string::npos);
+    CHECK(sql.find("serial") == std::string::npos);
+    CHECK(sql.find("mac") == std::string::npos);
+    CHECK(sql.find("uuid") == std::string::npos);
+    const auto d = yuzu::server::sha256_hex(sql);
+    REQUIRE(d.has_value());
+    CHECK(*d == "1fd0f230b6dadea9f9547c5e608b814e5cb6ff0252024df2fd74a59ae0e1b815");
+}
+
+TEST_CASE("migration v7 schema: tombstone columns, identity key, removed_at index, seeded complete_since",
+          "[pg][device_ci][migration][v7][removals]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    const long long before = db_now_secs(pool);
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const long long after = db_now_secs(pool);
+
+    // Exactly agent_id and removed_at beside the key: nothing identifying survives a removal.
+    CHECK(live_columns(pool, "device_removal") ==
+          std::vector<std::string>{"seq:bigint:NO", "agent_id:text:NO", "removed_at:bigint:NO"});
+    CHECK(live_constraints(pool, "device_removal") == std::vector<std::string>{"p:seq"});
+    CHECK(live_columns(pool, "retention_meta") ==
+          std::vector<std::string>{"key:text:NO", "value:text:NO"});
+    CHECK(live_constraints(pool, "retention_meta") == std::vector<std::string>{"p:key"});
+    // GENERATED ALWAYS: an INSERT that names seq is refused.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO device_inventory_store.device_removal (seq, agent_id, removed_at) VALUES (5, 'x', 1)",
+            std::vector<std::string>{});
+        CHECK(res.status() != PGRES_COMMAND_OK);
+    }
+    CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
+                           "AND tablename = 'device_removal' AND indexname = 'device_removal_removed_at_idx'") == 1);
+
+    // The claim is seeded with the creation time minus the 300 s watermark margin, so a first page's
+    // watermark (database clock minus 300 s) is never below it and the claim does not slide.
+    const auto stored = removal_query(pool,
+                                      "SELECT value::bigint FROM device_inventory_store.retention_meta "
+                                      "WHERE key = 'removals_complete_since'");
+    REQUIRE(stored.size() == 1);
+    CHECK(std::stoll(stored[0][0]) >= before - yuzu::server::kChangedSinceMarginSecs);
+    CHECK(std::stoll(stored[0][0]) <= after - yuzu::server::kChangedSinceMarginSecs);
+    // The READ returns the stored value as is.
+    const auto since = store.removals_complete_since();
+    REQUIRE(since.has_value());
+    CHECK(*since == std::stoll(stored[0][0]));
+    const auto wm = store.removals_watermark();
+    REQUIRE(wm.has_value());
+    CHECK(*wm >= *since);
+}
+
+TEST_CASE("delete_agent appends exactly one tombstone with the database clock and still deletes the CI row",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(put_ci(store, "agent-gone", "h1") == InventoryIngestOutcome::kStored);
+    REQUIRE(put_ci(store, "agent-kept", "h2") == InventoryIngestOutcome::kStored);
+
+    const long long b = db_now_secs(pool);
+    REQUIRE(store.delete_agent("agent-gone"));
+    const long long a = db_now_secs(pool);
+
+    CHECK(ci_column(pool, "agent-gone", "last_seen") == -1); // the CI row (and its children) are gone
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci_section WHERE "
+                           "agent_id = 'agent-gone'") == 0);
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci WHERE agent_id = "
+                           "'agent-kept'") == 1);
+    REQUIRE(tombstone_count(pool, "agent-gone") == 1);
+    CHECK(tombstone_count(pool, "agent-kept") == 0);
+    const auto rows = removal_query(pool, "SELECT removed_at FROM device_inventory_store.device_removal");
+    REQUIRE(rows.size() == 1);
+    CHECK(std::stoll(rows[0][0]) >= b);
+    CHECK(std::stoll(rows[0][0]) <= a);
+}
+
+TEST_CASE("delete_agent appends a tombstone for a device with no CI row, and again on a retry",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A device that only ever had software rows has no device_ci row: it must still produce a signal.
+    REQUIRE(store.delete_agent("agent-sw-only"));
+    CHECK(tombstone_count(pool, "agent-sw-only") == 1);
+    // A retried cascade appends another row for the same agent_id (consumers erase idempotently).
+    REQUIRE(store.delete_agent("agent-sw-only"));
+    CHECK(tombstone_count(pool, "agent-sw-only") == 2);
+    // seq is distinct and ascending.
+    const auto rows = removal_query(pool, "SELECT seq FROM device_inventory_store.device_removal ORDER BY seq");
+    REQUIRE(rows.size() == 2);
+    CHECK(std::stoll(rows[0][0]) < std::stoll(rows[1][0]));
+
+    // The false-returns write nothing: an empty id appends no tombstone (no row with an empty agent_id).
+    CHECK_FALSE(store.delete_agent(""));
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal") == 2);
+    CHECK(tombstone_count(pool, "") == 0);
+}
+
+TEST_CASE("delete_agent on a closed store returns false and the feed reads degrade, never empty",
+          "[device_ci][removals]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
+    DeviceInventoryStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    CHECK_FALSE(store.delete_agent("a"));
+    CHECK_FALSE(store.list_device_removals({}).has_value());
+    CHECK_FALSE(store.removals_complete_since().has_value());
+    CHECK_FALSE(store.removals_watermark().has_value());
+    CHECK(store.run_retention_prune_removals() == -1);
+    // The same through the page query with every argument set: a closed store never answers empty.
+    yuzu::server::DeviceRemovalQuery q;
+    q.removed_since = 1;
+    q.after_seq = 1;
+    q.limit = 5;
+    CHECK_FALSE(store.list_device_removals(q).has_value());
+}
+
+TEST_CASE("list_device_removals pages by seq, filters removed_since inclusively and after_seq exclusively",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // An empty feed is an answered empty page, not a degrade.
+    {
+        const auto page = store.list_device_removals({});
+        REQUIRE(page.has_value());
+        CHECK(page->empty());
+    }
+
+    // Appended in an order that is neither alphabetical nor by age: the page order is seq.
+    seed_tombstone(pool, "zz-first", 500);
+    seed_tombstone(pool, "aa-second", 400);
+    seed_tombstone(pool, "mm-third", 300);
+    seed_tombstone(pool, "bb-fourth", 200);
+    seed_tombstone(pool, "cc-fifth", 100);
+
+    const long long now = db_now_secs(pool);
+    yuzu::server::DeviceRemovalQuery q;
+    q.removed_since = 0;
+    {
+        const auto page = store.list_device_removals(q);
+        CHECK(removal_agents(page) ==
+              std::vector<std::string>{"zz-first", "aa-second", "mm-third", "bb-fourth", "cc-fifth"});
+        for (std::size_t i = 1; i < page->size(); ++i)
+            CHECK((*page)[i - 1].seq < (*page)[i].seq);
+        CHECK((*page)[0].removed_at <= now - 499);
+    }
+
+    // limit pages exactly, with after_seq exclusive.
+    q.limit = 2;
+    auto p1 = store.list_device_removals(q);
+    CHECK(removal_agents(p1) == std::vector<std::string>{"zz-first", "aa-second"});
+    q.after_seq = p1->back().seq;
+    auto p2 = store.list_device_removals(q);
+    CHECK(removal_agents(p2) == std::vector<std::string>{"mm-third", "bb-fourth"});
+    q.after_seq = p2->back().seq;
+    auto p3 = store.list_device_removals(q);
+    CHECK(removal_agents(p3) == std::vector<std::string>{"cc-fifth"});
+    q.after_seq = p3->back().seq;
+    auto p4 = store.list_device_removals(q);
+    REQUIRE(p4.has_value());
+    CHECK(p4->empty());
+
+    // removed_since is inclusive: the row stamped exactly at the bound is delivered, the older one is not.
+    const auto all = store.list_device_removals({});
+    REQUIRE(all.has_value());
+    REQUIRE(all->size() == 5);
+    yuzu::server::DeviceRemovalQuery since;
+    since.removed_since = (*all)[2].removed_at; // "mm-third"
+    CHECK(removal_agents(store.list_device_removals(since)) ==
+          std::vector<std::string>{"mm-third", "bb-fourth", "cc-fifth"});
+    since.removed_since = (*all)[2].removed_at + 1;
+    CHECK(removal_agents(store.list_device_removals(since)) ==
+          std::vector<std::string>{"bb-fourth", "cc-fifth"});
+    // the two filters combine (AND)
+    since.after_seq = (*all)[3].seq;
+    CHECK(removal_agents(store.list_device_removals(since)) == std::vector<std::string>{"cc-fifth"});
+
+    // removed_since is compared with >= in the real statement: a row stamped at exactly the bound is
+    // returned, one second later excludes it. A fixed stamp keeps the bound independent of any clock.
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) "
+                    "VALUES ('fixed-stamp', 1000000)");
+    yuzu::server::DeviceRemovalQuery exact;
+    exact.removed_since = 1000000;
+    {
+        const auto ids = removal_agents(store.list_device_removals(exact));
+        CHECK(std::find(ids.begin(), ids.end(), "fixed-stamp") != ids.end());
+    }
+    exact.removed_since = 1000001;
+    {
+        const auto ids = removal_agents(store.list_device_removals(exact));
+        CHECK(std::find(ids.begin(), ids.end(), "fixed-stamp") == ids.end());
+    }
+    exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'fixed-stamp'");
+
+    // a limit of zero or below reads the ceiling (never zero rows)
+    yuzu::server::DeviceRemovalQuery zero;
+    zero.limit = 0;
+    CHECK(removal_agents(store.list_device_removals(zero)).size() == 5);
+    zero.limit = -3;
+    CHECK(removal_agents(store.list_device_removals(zero)).size() == 5);
+}
+
+TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_since returns the stored row as is",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const long long b = db_now_secs(pool);
+    const auto w = store.removals_watermark();
+    const long long a = db_now_secs(pool);
+    REQUIRE(w.has_value());
+    CHECK(*w >= b - yuzu::server::kChangedSinceMarginSecs);
+    CHECK(*w <= a - yuzu::server::kChangedSinceMarginSecs);
+    const auto ci = store.device_ci_watermark();
+    REQUIRE(ci.has_value());
+    CHECK(*ci >= *w);
+    CHECK(*ci - *w <= 10); // same expression, same margin; two reads a moment apart
+
+    // The stored claim comes back unchanged, whatever valid value it holds: no read-time adjustment.
+    set_complete_since(pool, 1'234'567'890);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1'234'567'890});
+    const long long b2 = db_now_secs(pool);
+    set_complete_since(pool, b2 + 10 * 86400);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{b2 + 10 * 86400});
+    set_complete_since(pool, b2 - 90 * 86400);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{b2 - 90 * 86400});
+    set_complete_since(pool, 1'234'567'890);
+    // A deleted or garbled row degrades the read (never a guessed bound), without a SQL error: the
+    // statement itself decides a value is not 10 to 18 decimal digits and answers no value.
+    for (const char* garbled : {"not-a-number", "", " 1700000000", "1700000000 ", "-1700000000", "1.7e9",
+                                "123456789", "1234567890123456789", "0x6553f100",
+                                // zero-padded: 10 digits but below 1,000,000,000 (the regex forbids a leading zero)
+                                "0000000000", "0000000001", "0123456789", "000000000000000001"}) {
+        INFO("stored value: '" << garbled << "'");
+        exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + garbled +
+                            "' WHERE key = 'removals_complete_since'");
+        CHECK_FALSE(store.removals_complete_since().has_value());
+    }
+    exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+    CHECK_FALSE(store.removals_complete_since().has_value());
+}
+
+// The claim regex `^[1-9][0-9]{9,17}$` (10 to 18 digits, no leading zero) at its edges: the smallest and
+// largest accepted spellings are served as written, a 19-digit value and every zero-padded value are not.
+TEST_CASE("removals_complete_since: the claim regex accepts 10 to 18 digits with no leading zero and nothing else",
+          "[pg][device_ci][removals][claim-regex]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto put = [&](const char* v) {
+        exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                            "' WHERE key = 'removals_complete_since'");
+    };
+    put("1000000000");
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1'000'000'000LL});
+    put("999999999999999999");
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{999'999'999'999'999'999LL});
+    for (const char* bad : {"0000000000", "0000000001", "0999999999", "1000000000000000000" /* 19 digits */,
+                            "999999999", "9223372036854775807" /* 19 digits */}) {
+        INFO("stored value: '" << bad << "'");
+        put(bad);
+        CHECK_FALSE(store.removals_complete_since().has_value());
+    }
+}
+
+// The database epoch: a token that names the cluster, its WAL timeline and the removal table, so a
+// restore or failover is detectable by a consumer that keeps it. Kills: a token whose shape drifts (the
+// route, the MCP schema and the OpenAPI pattern all say `e1:` and 16 lowercase hex), one that changes on
+// every call (every consumer would be refused on every pull), one that ignores the table's identity (a
+// dump restored into the same cluster would be undetected), and a failure that is answered with a token.
+TEST_CASE("database_epoch is a stable e1: token that changes when the removal table is recreated",
+          "[pg][device_ci][removals][epoch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    const auto first = store.database_epoch();
+    REQUIRE(first.has_value());
+    CHECK(first->size() == 19);
+    CHECK(std::regex_match(*first, std::regex("^e1:[0-9a-f]{16}$")));
+    // Stable across calls, across stores over the same database, and across ordinary writes.
+    CHECK(store.database_epoch() == first);
+    CHECK(store.database_epoch() == first);
+    {
+        DeviceInventoryStore other{pool};
+        REQUIRE(other.is_open());
+        CHECK(other.database_epoch() == first);
+    }
+    REQUIRE(put_ci(store, "agent-a", "h1") == InventoryIngestOutcome::kStored);
+    REQUIRE(store.delete_agent("agent-a"));
+    CHECK(store.database_epoch() == first);
+    CHECK(store.run_retention_prune_removals() >= 0);
+    CHECK(store.database_epoch() == first);
+
+    // A table that is dropped and created again (what restoring a dump into the same cluster does) is
+    // another table: the epoch changes, the token keeps its shape, and it is stable again afterwards.
+    exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
+    CHECK_FALSE(store.database_epoch().has_value()); // no table, no token (a degrade, never a guess)
+    exec_stmt(pool, "CREATE TABLE device_inventory_store.device_removal ("
+                    "seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, agent_id TEXT NOT NULL, "
+                    "removed_at BIGINT NOT NULL)");
+    const auto second = store.database_epoch();
+    REQUIRE(second.has_value());
+    CHECK(std::regex_match(*second, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(*second != *first);
+    CHECK(store.database_epoch() == second);
+}
+
+// The operator epoch bump, through the store method the REST route and the MCP tool call
+// (`bump_removals_epoch`). It returns the new epoch, read in the same transaction as the write, so the
+// token it hands back is the one a following `database_epoch()` reads. Nothing else in the server writes
+// the nonce.
+std::string bump_epoch(DeviceInventoryStore& store) {
+    const auto bumped = store.bump_removals_epoch();
+    REQUIRE(bumped.has_value());
+    CHECK(std::regex_match(bumped->epoch, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(store.database_epoch() == bumped->epoch);
+    return bumped->epoch;
+}
+
+// Kills: a nonce that is not part of the digest (the statement would do nothing and the five restore
+// classes stay undetected), a nonce that is a counter or is reused (a bump after a restore that reverted
+// an earlier bump could repeat a value a consumer already holds), an absent row that is not the empty
+// string (a fresh deployment would need a seed), and an epoch that drifts between bumps.
+TEST_CASE("database_epoch: the operator bump changes the epoch, every run changes it again, and "
+          "an absent nonce reads as the empty string",
+          "[pg][device_ci][removals][epoch][epoch-bump]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A fresh store has no nonce row: that is the normal state, and the epoch is a well-formed token.
+    CHECK_FALSE(meta_text(pool, "removals_epoch_nonce").has_value());
+    const auto base = store.database_epoch();
+    REQUIRE(base.has_value());
+    CHECK(std::regex_match(*base, std::regex("^e1:[0-9a-f]{16}$")));
+
+    // An EXPLICITLY empty nonce is the same input as an absent row: the token does not move.
+    exec_stmt(pool, "INSERT INTO device_inventory_store.retention_meta (key, value) "
+                    "VALUES ('removals_epoch_nonce', '')");
+    CHECK(store.database_epoch() == base);
+    exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_epoch_nonce'");
+    CHECK(store.database_epoch() == base);
+
+    // The bump: a new epoch, the same shape, stable between calls and across stores.
+    (void)bump_epoch(store);
+    const auto nonce1 = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce1.has_value());
+    CHECK(nonce1->size() == 36); // a UUID in text form
+    const auto bumped1 = store.database_epoch();
+    REQUIRE(bumped1.has_value());
+    CHECK(std::regex_match(*bumped1, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(*bumped1 != *base);
+    CHECK(store.database_epoch() == bumped1);
+    CHECK(store.database_epoch() == bumped1);
+    {
+        DeviceInventoryStore other{pool};
+        REQUIRE(other.is_open());
+        CHECK(other.database_epoch() == bumped1);
+    }
+
+    // A second run is another random value, so another epoch, never a repeat of an earlier one.
+    (void)bump_epoch(store);
+    const auto nonce2 = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce2.has_value());
+    CHECK(*nonce2 != *nonce1);
+    const auto bumped2 = store.database_epoch();
+    REQUIRE(bumped2.has_value());
+    CHECK(*bumped2 != *bumped1);
+    CHECK(*bumped2 != *base);
+    CHECK(store.database_epoch() == bumped2);
+    // Exactly one row: the statement upserts, it never accumulates.
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.retention_meta WHERE key = "
+                           "'removals_epoch_nonce'") == 1);
+
+    // A restore that REVERTED the bump (the nonce row back to its earlier value) reverts the epoch too,
+    // and a fresh run of the statement then lands on a value no consumer can have seen.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = '" + *nonce1 +
+                        "' WHERE key = 'removals_epoch_nonce'");
+    CHECK(store.database_epoch() == bumped1);
+    (void)bump_epoch(store);
+    const auto bumped3 = store.database_epoch();
+    REQUIRE(bumped3.has_value());
+    CHECK(*bumped3 != *bumped1);
+    CHECK(*bumped3 != *bumped2);
+    CHECK(*bumped3 != *base);
+}
+
+// Kills: a bump that disturbs the retention anchors (it would shrink or lose `complete_since`), and a
+// prune or repair pass that deletes or rewrites the nonce (an operator bump would silently vanish).
+TEST_CASE("database_epoch: the operator nonce row is untouched by the prune and the repair, and the bump "
+          "leaves the retention claim and anchors alone",
+          "[pg][device_ci][removals][epoch][epoch-bump][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    CHECK(store.run_retention_prune_removals() == 0); // settles the bootstrap marker (part-6 decline)
+    set_complete_since(pool, db_now_secs(pool) - 100 * kDay);
+
+    const auto others_before = removal_query(
+        pool, "SELECT key, value FROM device_inventory_store.retention_meta "
+              "WHERE key <> 'removals_epoch_nonce' ORDER BY key");
+    REQUIRE_FALSE(others_before.empty());
+    (void)bump_epoch(store);
+    CHECK(removal_query(pool, "SELECT key, value FROM device_inventory_store.retention_meta "
+                              "WHERE key <> 'removals_epoch_nonce' ORDER BY key") == others_before);
+    const auto nonce = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce.has_value());
+    const auto epoch = store.database_epoch();
+    REQUIRE(epoch.has_value());
+
+    // A pass that deletes (and raises the claim) leaves the nonce and the epoch alone.
+    CHECK(store.run_retention_prune_removals() >= 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(meta_text(pool, "removals_epoch_nonce") == nonce);
+    CHECK(store.database_epoch() == epoch);
+
+    // So does the every-pass repair of a garbled claim.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                    "WHERE key = 'removals_complete_since'");
+    CHECK(store.run_retention_prune_removals() >= 0);
+    CHECK(store.removals_complete_since().has_value());
+    CHECK(meta_text(pool, "removals_epoch_nonce") == nonce);
+    CHECK(store.database_epoch() == epoch);
+}
+
+TEST_CASE("database_epoch is nullopt on a closed store, never a token",
+          "[device_ci][removals][epoch]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
+    DeviceInventoryStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    CHECK_FALSE(store.database_epoch().has_value());
+}
+
+TEST_CASE("database_epoch is nullopt when the pool cannot lease a connection, counted as a degrade",
+          "[pg][device_ci][removals][epoch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    auto held = pool.acquire();
+    REQUIRE(held);
+    CHECK_FALSE(store.database_epoch().has_value());
+    CHECK(metrics
+              .counter("yuzu_inventory_read_degrade_total",
+                       {{"reason", "pool_acquire_timeout"}, {"source", "device_ci"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, capped per pass, "
+          "complete_since is raised in the delete's own transaction to the delete's cutoff",
+          "[pg][device_ci][removals][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    const auto remaining = [&] {
+        return count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal");
+    };
+
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh-89", 89 * kDay);
+    seed_tombstone(pool, "fresh-1", 1 * kDay);
+    // A baseline far in the past, so an advance is unmistakable (the seed is the creation time).
+    set_complete_since(pool, kOldClaim);
+
+    // Part 6: a tombstone log is the only record that a device left, so a store with data and no
+    // persisted anchor DECLINES its first pass: nothing deleted, and the claim is NOT touched.
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(remaining() == 3);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.retention_meta WHERE key = "
+                           "'removals_prune_anchor'") == 1);
+
+    // A pass held off by another replica's advisory lock is skipped: nothing deleted, claim untouched.
+    {
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(), "SELECT pg_advisory_xact_lock(hashtext('device_inventory_store:removals_prune'))",
+                    std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        CHECK(store.run_retention_prune_removals() == 0);
+        CHECK(remaining() == 3);
+        CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+    }
+
+    // The next pass deletes the 91-day row, keeps the newer ones and raises the claim to EXACTLY the
+    // cutoff the delete used: the persisted anchor (the pass's own reading) minus the window.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(remaining() == 2);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(tombstone_count(pool, "fresh-89") == 1);
+    CHECK(tombstone_count(pool, "fresh-1") == 1);
+    const auto anchor = meta_text(pool, "removals_prune_anchor");
+    REQUIRE(anchor.has_value());
+    const long long cutoff = std::stoll(*anchor) - 90 * kDay;
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{cutoff});
+    CHECK(cutoff >= db_now_secs(pool) - 90 * kDay - 30);
+    CHECK(cutoff <= db_now_secs(pool) - 90 * kDay);
+
+    // Never lowered: a claim already ahead of this pass's cutoff is left alone.
+    const long long ahead = db_now_secs(pool) - 10 * kDay;
+    set_complete_since(pool, ahead);
+    seed_tombstone(pool, "old-2", 95 * kDay);
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{ahead});
+    CHECK(remaining() == 2);
+
+    // A pass with nothing expired does not touch the claim: it only ever follows a delete.
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+
+    // The cap: at most kRemovalsPruneCapPerPass rows go in one pass; the rest drain on the next, and
+    // each pass that deleted raises the claim.
+    exec_stmt(pool, "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) "
+                    "SELECT 'bulk-' || i, EXTRACT(EPOCH FROM clock_timestamp())::bigint - 100 * 86400 "
+                    "FROM generate_series(1, " +
+                        std::to_string(DeviceInventoryStore::kRemovalsPruneCapPerPass + 7) + ") AS i");
+    CHECK(store.run_retention_prune_removals() == DeviceInventoryStore::kRemovalsPruneCapPerPass);
+    CHECK(remaining() == 2 + 7);
+    CHECK(*store.removals_complete_since() > kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 7);
+    CHECK(remaining() == 2);
+}
+
+// Kills: a claim raised in a separate statement or transaction from the delete (a failure between
+// them would leave the claim ahead of or behind the deletes), and a failed raise that leaves the
+// delete committed.
+TEST_CASE("run_retention_prune_removals: a pass whose claim raise fails rolls back the delete AND the claim",
+          "[pg][device_ci][removals][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    const auto remaining = [&] {
+        return count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal");
+    };
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    // The first pass is the part-6 decline that settles the bootstrap marker; the failing pass below
+    // is the first that reaches the delete.
+    CHECK(store.run_retention_prune_removals() == 0);
+    set_complete_since(pool, kOldClaim);
+
+    // A trigger that refuses the claim's UPDATE makes the in-transaction raise (the hook's upsert)
+    // fail AFTER the capped delete ran: the delete must be undone with it. The every-pass repair
+    // leaves a valid row alone, so it does not touch the trigger.
+    exec_stmt(pool, "CREATE FUNCTION device_inventory_store.yuzu_test_refuse_claim() RETURNS trigger "
+                    "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'claim raise refused'; END $$");
+    exec_stmt(pool, "CREATE TRIGGER yuzu_test_refuse_claim BEFORE UPDATE ON "
+                    "device_inventory_store.retention_meta FOR EACH ROW "
+                    "WHEN (NEW.key = 'removals_complete_since') "
+                    "EXECUTE FUNCTION device_inventory_store.yuzu_test_refuse_claim()");
+    const auto anchor_before = meta_text(pool, "removals_prune_anchor");
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(remaining() == 2);
+    CHECK(tombstone_count(pool, "old") == 1);
+    CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{std::to_string(kOldClaim)});
+    CHECK(meta_text(pool, "removals_prune_anchor") == anchor_before); // the whole pass rolled back
+    // The same on a second attempt: nothing sticks.
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(remaining() == 2);
+
+    // Remove the obstacle: the next pass deletes and raises together.
+    exec_stmt(pool, "DROP TRIGGER yuzu_test_refuse_claim ON device_inventory_store.retention_meta");
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(remaining() == 1);
+    CHECK(*store.removals_complete_since() > kOldClaim);
+}
+
+// A garbled stored claim does not fail the pass: the delete commits and the claim is raised to the cutoff.
+// WHAT THIS DOES AND DOES NOT PROVE: the every-pass repair runs FIRST in the same transaction and
+// replaces the garbled value, so this test passes whether or not the hook's own regex CASE exists. That
+// CASE (`kRemovalsRaiseClaimSql`, a garbled stored value counts as 0 in the GREATEST) is DEFENCE IN DEPTH
+// behind the repair and is pinned by the LEXICAL test only (test_hw_ci_detail_wiring_lexical.cpp); it is
+// not behaviourally covered. The final claim here is the larger of the repaired value and the cutoff.
+TEST_CASE("run_retention_prune_removals: with a garbled claim the pass still deletes and raises the claim "
+          "(the repair acts first; the hook CASE is lexically pinned only)",
+          "[pg][device_ci][removals][retention][defensive]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+
+    for (const char* garbled : {"garbled", "", "12345", "-1700000000", "1.7e9", "0000000000", "0000000001",
+                                "1234567890123456789"}) {
+        INFO("stored value: '" << garbled << "'");
+        seed_tombstone(pool, "old-again", 91 * kDay);
+        exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + garbled +
+                            "' WHERE key = 'removals_complete_since'");
+        const long long b = db_now_secs(pool);
+        CHECK(store.run_retention_prune_removals() >= 1); // the delete committed
+        const long long a = db_now_secs(pool);
+        CHECK(tombstone_count(pool, "old-again") == 0);
+        // The claim is a valid number again, and it covers the deletes: at least the cutoff.
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= b - 90 * kDay - 30);
+        // The repair value is now (not now - 300, decision 15(g)): never beyond the clock, and not below
+        // the clock the pass started at.
+        CHECK(*claim >= b - 5);
+        CHECK(*claim <= a + 5);
+    }
+    CHECK(tombstone_count(pool, "fresh") == 1);
+}
+
+// The hand-edit defence, repair half: a missing, garbled or sub-floor claim is restored to the database
+// clock by the first pass that holds the lock and is not declined, EVEN WHEN NOTHING IS
+// EXPIRED, and a valid row is left exactly as it was.
+TEST_CASE("run_retention_prune_removals: the every-pass repair restores a missing, garbled or sub-floor claim "
+          "and leaves a valid one",
+          "[pg][device_ci][removals][retention][defensive][every-pass]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    seed_tombstone(pool, "fresh", 86400); // nothing is expired in this test
+    // The first pass settles the bootstrap marker without declining (no expired data): bring the store to
+    // its steady state first.
+    CHECK(store.run_retention_prune_removals() == 0);
+    const auto repaired = [&](const char* what) {
+        INFO(what);
+        const long long b = db_now_secs(pool);
+        CHECK(store.run_retention_prune_removals() == 0); // nothing deleted
+        const long long a = db_now_secs(pool);
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value()); // reads work again
+        CHECK(*claim >= b - 5);
+        CHECK(*claim <= a + 5);
+    };
+
+    SECTION("a garbled value") {
+        exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                        "WHERE key = 'removals_complete_since'");
+        CHECK_FALSE(store.removals_complete_since().has_value()); // degraded until the pass
+        repaired("garbled");
+    }
+    SECTION("an empty value, a signed value, a fraction and an exponent") {
+        for (const char* v : {"", "-1700000000", "1700000000.5", "1.7e9", " 1700000000"}) {
+            exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                                "' WHERE key = 'removals_complete_since'");
+            repaired(v);
+        }
+    }
+    SECTION("a value below epoch second 1,000,000,000, with and without 10 digits") {
+        for (const char* v : {"0", "1000", "946684799", "5", "999999999"}) {
+            set_complete_since(pool, std::stoll(v));
+            repaired(v);
+        }
+    }
+    SECTION("a zero-padded 10-digit value (below the floor) is garbled") {
+        for (const char* v : {"0000000000", "0000000001", "0999999999", "000000000000000001"}) {
+            exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                                "' WHERE key = 'removals_complete_since'");
+            CHECK_FALSE(store.removals_complete_since().has_value()); // degraded until the pass
+            repaired(v);
+        }
+    }
+    SECTION("a 19-digit value is garbled and repaired") {
+        for (const char* v : {"1234567890123456789", "9223372036854775807"}) {
+            exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                                "' WHERE key = 'removals_complete_since'");
+            CHECK_FALSE(store.removals_complete_since().has_value());
+            repaired(v);
+        }
+    }
+    SECTION("a missing row") {
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        CHECK_FALSE(store.removals_complete_since().has_value());
+        repaired("missing");
+    }
+    SECTION("a valid row is left exactly as it was, whatever its value") {
+        const long long future = db_now_secs(pool) + 400 * 86400;
+        for (const long long v : {kOldClaim, 1'000'000'000LL, 1'000'000'001LL, 999'999'999'999'999'999LL,
+                                  db_now_secs(pool) - 80 * 86400, future}) {
+            set_complete_since(pool, v);
+            CHECK(store.run_retention_prune_removals() == 0);
+            CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{std::to_string(v)});
+        }
+    }
+}
+
+// A declined or lock-skipped pass repairs nothing: a clock-anomaly pass is exactly when the bookkeeping
+// should not be rewritten from a clock that is suspect.
+TEST_CASE("run_retention_prune_removals: a declined or lock-skipped pass does not repair the claim",
+          "[pg][device_ci][removals][retention][defensive][every-pass]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                    "WHERE key = 'removals_complete_since'");
+    // The first pass is the part-6 decline (data, no persisted anchor): the garbled value stays.
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{"garbled"});
+    CHECK(tombstone_count(pool, "old") == 1);
+    // Another replica holds the prune lock: the pass is skipped and repairs nothing.
+    {
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(), "SELECT pg_advisory_xact_lock(hashtext('device_inventory_store:removals_prune'))",
+                    std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        CHECK(store.run_retention_prune_removals() == 0);
+        CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{"garbled"});
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+    }
+    // A pass that proceeds repairs and deletes.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(store.removals_complete_since().has_value());
+}
+
+// Adversarial review 2026-11-28, CDX-P1-01 (blocking): a claim that is LOWERED (the operator repair of
+// DEVREM-CLOCK-STEP, or the automatic repair of a hand-deleted row) must never sit below the
+// `removed_at` of a tombstone a committed pass deleted. After a pass with a future cutoff, a tombstone
+// written seconds before the repair can already be gone, so a repair at `now - 300` would let a consumer
+// whose `removed_since` is in that gap be served a short `200`. The repair value is the clock itself.
+TEST_CASE("a repaired removals claim is never below a tombstone a pass already deleted (CDX-P1-01)",
+          "[pg][device_ci][removals][retention][defensive][every-pass][clock-repair]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    // The statement the design record prescribes (decision 15(g), DEVREM-CLOCK-STEP): keep this text
+    // identical to the one printed there (tests/test_removals_repair_statement_pin.py enforces it).
+    // `clock_timestamp()`, never `now()`: inside a transaction that was open before a tombstone was
+    // stamped, `now()` is the transaction START and lands below that stamp.
+    const std::string kDocumentedRepair =
+        "UPDATE device_inventory_store.retention_meta SET value = "
+        "(EXTRACT(EPOCH FROM clock_timestamp()))::bigint::text WHERE key = 'removals_complete_since'";
+
+    // A tombstone written 60 s ago that a future-cutoff pass has already deleted; the claim is the
+    // future cutoff that pass raised it to (the state after DEVREM-CLOCK-STEP band iii).
+    seed_tombstone(pool, "victim", 60);
+    const long long victim_at =
+        count_rows(pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'victim'");
+    REQUIRE(victim_at > 0);
+    exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'victim'");
+    seed_tombstone(pool, "fresh", kDay); // data, so the guard has something to settle on
+    CHECK(store.run_retention_prune_removals() == 0); // settles the bootstrap marker (nothing expired)
+
+    SECTION("the documented operator repair") {
+        set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
+        exec_stmt(pool, kDocumentedRepair);
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim > victim_at);              // a consumer at victim_at - 60 is refused as too old
+        CHECK(*claim <= db_now_secs(pool) + 5); // and it is not left in the future
+    }
+    SECTION("the documented operator repair run inside a transaction opened before the tombstone") {
+        // The CDX-P1-01 review (UH-1): `now()` is the transaction START, so a repair run in a
+        // transaction that was already open lands below a tombstone stamped later. The statement uses
+        // `clock_timestamp()`, which is the moment it runs.
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
+        // A failed REQUIRE below must not leave the pooled connection inside an open transaction.
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                if (!done)
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+            bool done = false;
+        } guard{lease.get()};
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        // Pin the transaction start, then let the clock move past a whole second.
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "SELECT now(), pg_sleep(1.3)", std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        seed_tombstone(pool, "late-victim", 0); // stamped after the transaction started, committed on its own
+        const long long late_at = count_rows(
+            pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'late-victim'");
+        REQUIRE(late_at > 0);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'late-victim'");
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), kDocumentedRepair.c_str(), std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "COMMIT", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        guard.done = true;
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= late_at); // with `now()` this is late_at - 1 or less
+    }
+    SECTION("the production text of the automatic repair, run inside a transaction opened before the stamp") {
+        // The guard runs `every_pass_sql` INSIDE the pass transaction, the one place `now()` and
+        // `clock_timestamp()` differ: with `now()` the value is the transaction start and lands below a
+        // tombstone stamped later (the autocommit section below cannot tell the two apart).
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                if (!done)
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+            bool done = false;
+        } guard{lease.get()};
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "SELECT now(), pg_sleep(1.3)", std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        seed_tombstone(pool, "txn-victim", 0);
+        const long long stamp = count_rows(
+            pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'txn-victim'");
+        REQUIRE(stamp > 0);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'txn-victim'");
+        const std::string pass_sql = DeviceInventoryStore::removals_repair_claim_sql();
+        // `$1` is the pass's own reading: here a stale one, as a transaction held open would give.
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), pass_sql.c_str(),
+                                              std::vector<std::string>{std::to_string(stamp - 1000)})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "COMMIT", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        guard.done = true;
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= stamp); // with `now()` in the statement this is stamp - 1 or less
+    }
+    SECTION("the production text of the automatic repair never locks a healthy claim row") {
+        // An operator transaction left open on the claim row must not make the repair (and so every
+        // hourly pass) wait: an INSERT .. ON CONFLICT DO UPDATE .. WHERE takes the row lock even
+        // when the WHERE is false; the MERGE acts only on a damaged value.
+        set_complete_since(pool, 1'700'000'000); // a valid value
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+        } guard{holder.get()};
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK); // the operator's open transaction holds the row lock
+        auto other = pool.acquire();
+        REQUIRE(other);
+        REQUIRE(yuzu::server::pg::exec_params(other.get(), "SET lock_timeout = '1500ms'", std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
+        auto res = yuzu::server::pg::exec_params(other.get(), sql.c_str(),
+                                                 std::vector<std::string>{std::to_string(db_now_secs(pool))});
+        // With the old INSERT .. ON CONFLICT .. WHERE this is "canceling statement due to lock timeout".
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+        CHECK(std::string(PQcmdTuples(res.get())) == "0"); // a valid row: nothing changed
+        (void)yuzu::server::pg::exec_params(other.get(), "RESET lock_timeout", std::vector<std::string>{});
+    }
+    SECTION("the production text of the automatic repair writes the clock, floored at the pass reading") {
+        // The guard binds `$1` = the pass's own reading. Run the PRODUCTION statement with a chosen
+        // `$1` in autocommit: a reading far behind the clock must lose to the clock (the old `$1`
+        // text would write the stale reading), a reading ahead of the clock is the floor, and a valid
+        // row is left alone. The transaction section above covers `clock_timestamp()` vs `now()`.
+        const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
+        const auto run = [&](long long reading, const char* changed_rows) {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(lease.get(), sql.c_str(),
+                                                     std::vector<std::string>{std::to_string(reading)});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+            // The guard logs this count as `every_pass_changed` (its repair warning line).
+            CHECK(std::string(PQcmdTuples(res.get())) == changed_rows);
+        };
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        run(db_now_secs(pool) - 1000, "1"); // a missing row is inserted: the command tag counts it
+        auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= db_now_secs(pool) - 5);
+        CHECK(*claim <= db_now_secs(pool) + 5);
+
+        exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                        "WHERE key = 'removals_complete_since'");
+        const long long ahead = db_now_secs(pool) + 1000;
+        run(ahead, "1"); // a damaged row is updated: the command tag counts it
+        claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim == ahead);
+
+        set_complete_since(pool, 1'700'000'000);
+        run(db_now_secs(pool), "0"); // a valid row is left alone
+        claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim == 1'700'000'000);
+    }
+    SECTION("the automatic repair of a deleted claim row") {
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        CHECK_FALSE(store.removals_complete_since().has_value());
+        CHECK(store.run_retention_prune_removals() == 0); // nothing deleted; the repair ran
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim > victim_at);
+        CHECK(*claim <= db_now_secs(pool) + 5);
+    }
+}
+
+// A clock-anomaly decline (a large forward step of the pass reading) leaves the claim exactly as it
+// was, garbled or not.
+// The residual `DEVREM-CLAIM-ROW-LOCK` pinned as designed: the raise of the completeness claim is part
+// of the delete's own transaction and writes the row, so an operator transaction left open on that row
+// makes a pass that deletes tombstones fail WHOLE after the bound (the stricter of the pool's 1.5 s here and
+// the prune's 10 s; delete and claim undone together, nothing lost), and the next pass after the operator's transaction ends deletes.
+TEST_CASE("run_retention_prune_removals: an operator transaction on the claim row fails a deleting pass whole "
+          "and loses nothing",
+          "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 1500}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+
+    {
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+        } guard{holder.get()};
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        // The deleting pass reaches the raise, waits for the lock, times out and is undone whole.
+        CHECK(store.run_retention_prune_removals() == -1);
+        CHECK(tombstone_count(pool, "old") == 1); // the delete was undone with the claim
+        CHECK(tombstone_count(pool, "fresh") == 1);
+        CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim}); // and never moved
+    }
+    // The operator's transaction ended: the next pass deletes the expired row and raises the claim.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
+}
+
+// #9101: the held-claim-row failure above, run past the prune's one-day step floor. The stored anchor is
+// set one second inside the floor, so a rolled-back pass would leave the next pass (a second or two later,
+// after the 1.5 s lock bound) reading a step of a day or more and DECLINING. The guard advances the anchor
+// after a held-lock failure, so the second held pass is the same failure, never a decline, and the pass
+// after the release deletes. NOTE: a hold on the claim row or on the tombstone rows blocks AFTER the
+// anomaly classification (the delete and the claim raise come last), so without the advance the Step
+// decline would fire DURING the hold. A hold on the anchor row itself, or a table-level lock, is not
+// covered (the advance is best effort): the recorded residual DEVREM-CLAIM-ROW-LOCK.
+TEST_CASE("run_retention_prune_removals: a hold past the step floor is a warning and then a normal pass, never a decline",
+          "[pg][device_ci][removals][retention][claim-row-lock][lock-held]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 1500}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+    // A minute inside the floor (wide enough that a loaded runner cannot cross it): the first held pass
+    // reads a plausible continuation, and the check below that the anchor MOVED is what proves the advance.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = "
+                    "(EXTRACT(EPOCH FROM now())::bigint - 86340)::text WHERE key = 'removals_prune_anchor'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto seeded_anchor = meta_text(pool, "removals_prune_anchor");
+    REQUIRE(seeded_anchor.has_value());
+    std::string logs;
+    {
+        yuzu::test::LogCapture capture;
+        {
+            auto holder = pool.acquire();
+            REQUIRE(holder);
+            struct RollbackOnExit {
+                explicit RollbackOnExit(PGconn* c) : conn(c) {}
+                RollbackOnExit(const RollbackOnExit&) = delete;
+                RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+                ~RollbackOnExit() {
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+                }
+                PGconn* conn;
+            } guard{holder.get()};
+            REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                    PGRES_COMMAND_OK);
+            REQUIRE(yuzu::server::pg::exec_params(
+                        holder.get(),
+                        "UPDATE device_inventory_store.retention_meta SET value = value "
+                        "WHERE key = 'removals_complete_since'",
+                        std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+            // Both passes fail on the held claim row (-1). A decline would return 0 on the second.
+            CHECK(store.run_retention_prune_removals() == -1);
+            CHECK(store.run_retention_prune_removals() == -1);
+            // The held-lock failure advanced the anchor in its own transaction (it did not stay at
+            // the seeded value), so the pass after the release reads a small step.
+            const auto advanced_anchor = meta_text(pool, "removals_prune_anchor");
+            REQUIRE(advanced_anchor.has_value());
+            CHECK(std::stoll(*advanced_anchor) > std::stoll(*seeded_anchor));
+            CHECK(tombstone_count(pool, "old") == 1);
+            CHECK(tombstone_count(pool, "fresh") == 1);
+        }
+        capture.stop();
+        logs = capture.text();
+    }
+    CHECK(logs.find("blocked at") != std::string::npos);
+    CHECK(logs.find("pass rolled back, nothing deleted, retries next pass") != std::string::npos);
+    CHECK(logs.find("DECLINED") == std::string::npos);
+    // The next pass after the release is a normal pass: it deletes and raises the claim.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
+}
+
+// The version floor is the server's one shared floor (pg/pg_server_floor.hpp, refused at boot, tested in
+// test_pg_server_floor.cpp), not the store's: the store itself opens against any server that has the MERGE
+// it needs, and the real test server is above the floor.
+TEST_CASE("DeviceInventoryStore: opens against the real test server (the version floor is the boot probe's)",
+          "[pg][device_ci][removals][version-floor]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    CHECK(store.is_open());
+}
+
+// Chaos run 8 (NEW-2): a DSN whose `options` (or PGOPTIONS) name `lock_timeout=0` replace the
+// pool's `lock_timeout` (before the pool merged its timeouts, any `options` did), and the guard transaction used to wait for an operator's lock for as long as the
+// operator held it, parking the pre-flight runner thread (which also runs the other retention
+// prunes) and holding a graceful shutdown. The removals spec now carries its own bound inside the
+// transaction, so the pass fails whole after `kRemovalsPruneLockTimeoutMs` whatever the pool says.
+// Kills: dropping `.lock_timeout_ms` from the removals spec. The guard's own cases (test_pg_retention_guard.cpp,
+// tag [lock-timeout]) cover the placement, the unit, the connection leak and the stricter-bound rule.
+TEST_CASE("run_retention_prune_removals: the claim row wait is bounded even when the pool sets no lock timeout",
+          "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+    REQUIRE(yuzu::server::pg::exec_params(
+                holder.get(),
+                "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+
+    std::atomic<bool> done{false};
+    int rc = 99;
+    std::chrono::steady_clock::duration waited{};
+    std::thread runner([&] {
+        const auto start = std::chrono::steady_clock::now();
+        rc = store.run_retention_prune_removals();
+        waited = std::chrono::steady_clock::now() - start;
+        done = true;
+    });
+    // Watchdog: if the bound regresses, end the operator transaction after 30 s so the thread joins
+    // instead of hanging the shard.
+    for (int i = 0; i < 3000 && !done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool bounded = done.load();
+    if (!bounded)
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+    runner.join();
+    if (bounded)
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+
+    REQUIRE(bounded);
+    CHECK(rc == -1);
+    CHECK(waited >= std::chrono::milliseconds(DeviceInventoryStore::kRemovalsPruneLockTimeoutMs - 1500));
+    CHECK(waited < std::chrono::seconds(25));
+    CHECK(tombstone_count(pool, "old") == 1); // undone with the claim
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+    // The operator's transaction is over: the next pass deletes and raises, and the SET LOCAL did not
+    // leak onto the lease (a later statement on that connection is not bounded by it).
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+}
+
+TEST_CASE("run_retention_prune_removals: a clock-step decline leaves even a damaged claim untouched",
+          "[pg][device_ci][removals][retention][defensive][every-pass]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    seed_tombstone(pool, "old", 91 * 86400); // something is expired, so a clock anomaly can be declared
+    seed_tombstone(pool, "fresh", 86400);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline anchors and settles
+    // The persisted anchor is 3 days behind the database clock: a forward step past the 1 day floor.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = "
+                    "((EXTRACT(EPOCH FROM now())::bigint) - 3 * 86400)::text WHERE key = 'removals_prune_anchor'");
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                    "WHERE key = 'removals_complete_since'");
+    CHECK(store.run_retention_prune_removals() == 0); // the Step decline
+    CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{"garbled"});
+    CHECK(tombstone_count(pool, "old") == 1);
+    // The anchor was re-stamped by the decline, so the next pass is clean: it repairs and deletes.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(store.removals_complete_since().has_value());
+    CHECK(tombstone_count(pool, "old") == 0);
+}
+
+TEST_CASE("run_retention_prune_removals: a delete that fails (table gone) is -1 and leaves the claim as it was",
+          "[pg][device_ci][removals][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    set_complete_since(pool, kOldClaim);
+    exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+}
+
+TEST_CASE("run_retention_prune_removals declines when every row is expired (would wipe the log) and the claim stays",
+          "[pg][device_ci][removals][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old-a", 120 * kDay);
+    seed_tombstone(pool, "old-b", 100 * kDay);
+    set_complete_since(pool, kOldClaim);
+    // First pass: no anchor (declined). Second: the settled marker exists but every datable row is
+    // expired, so the shared guard still treats it as a wipe and declines.
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal") == 2);
+    // Declined: nothing was deleted, so the claim is exactly what it was.
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+}
+
+// Kills: a delete that tombstones in a separate statement or transaction (a failure between them
+// would erase the CI row with no signal), and a SQL error that is reported as success.
+TEST_CASE("delete_agent: a SQL error returns false and the CI row survives (delete and tombstone are one statement)",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(put_ci(store, "agent-gone", "h1") == InventoryIngestOutcome::kStored);
+    exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
+    CHECK_FALSE(store.delete_agent("agent-gone"));
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci WHERE agent_id = "
+                           "'agent-gone'") == 1);
+}
+
+// Kills: a removals read whose failure is not counted under its own reason, or a pool timeout that is
+// served as an empty page.
+TEST_CASE("list_device_removals: a pool timeout and a SQL error are both nullopt with their own degrade reason",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto degrades = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_inventory_read_degrade_total", {{"reason", reason}, {"source", "device_ci"}})
+            .value();
+    };
+    SECTION("the pool's only connection is held: pool_acquire_timeout") {
+        auto held = pool.acquire();
+        REQUIRE(held);
+        CHECK_FALSE(store.list_device_removals({}).has_value());
+        CHECK(degrades("pool_acquire_timeout") == 1.0);
+        CHECK(degrades("query_error") == 0.0);
+    }
+    SECTION("the table is gone: query_error") {
+        exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
+        CHECK_FALSE(store.list_device_removals({}).has_value());
+        CHECK(degrades("query_error") == 1.0);
+        CHECK(degrades("pool_acquire_timeout") == 0.0);
     }
 }

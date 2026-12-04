@@ -337,7 +337,8 @@ static std::unique_ptr<yuzu::agent::Agent> make_agent(yuzu::agent::Config cfg) {
 
 #ifdef __linux__
 // Drop the inheritable and ambient capability sets so exec'd children do not inherit
-// what the packaged unit grants the agent (CAP_DAC_READ_SEARCH, see yuzu-agent.service).
+// what the packaged unit grants the agent (CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, see
+// yuzu-agent.service).
 // The agent keeps its permitted/effective sets for its own in-process reads.
 //
 // Guarantee: after execve of a binary without file capabilities, a non-root child has
@@ -525,6 +526,13 @@ int main(int argc, char* argv[]) {
                    "plugin refuses those and reports why.")
         ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
 
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
@@ -546,6 +554,57 @@ int main(int argc, char* argv[]) {
                  "start. Deploy-time opt-out; the enforcing legacy Guardian path is "
                  "unaffected. Not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_SPARK_DISABLE");
+
+    app.add_option("--spark-file-path-verify-interval", cfg.spark_file_path_verify_interval_s,
+                   "Windows only (accepted and ignored elsewhere; the File spark is not "
+                   "enabled in production): how often, in seconds, the File spark re-opens "
+                   "each idle watched directory by path to confirm it is still the directory "
+                   "the watch follows. Default 5. 0 switches off the periodic check only; the "
+                   "parent-directory watch has no setting, opens each watched directory's "
+                   "parent at any interval including 0 (Security-log audit cost unmeasured), "
+                   "and only --spark-disable removes it; where the parent watch is not armed "
+                   "(more causes than a network share or a parent the agent may not list) "
+                   "nothing but the periodic check (which needs a directory file id) applies, "
+                   "and a shelter has only a 300 s re-confirmation. The setting covers every File watch on this agent. Each "
+                   "check opens every idle watched directory by path, and on a directory with an "
+                   "auditing SACL an open can write a Security-log event. 1..4 is raised to 5; "
+                   "maximum 86400; refused otherwise, also with --spark-disable. Boot-time "
+                   "only; rollback is to set it back or unset it and restart (nothing "
+                   "persists). An empty environment value means the default (on), not off. "
+                   "Env: YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL.")
+        ->default_val(5)
+        // The range is checked after the parse, NOT with ->check(CLI::Range): CLI11 runs
+        // an option's validators on an ENVIRONMENT value and silently drops a value that
+        // fails them, so an out-of-range env setting would be ignored without a word.
+        ->envname("YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL");
+
+    app.add_option("--spark-registry-path-verify-interval",
+                   cfg.spark_registry_path_verify_interval_s,
+                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "Registry spark checks each watched key for a parent that was renamed "
+                   "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
+                   "Each check re-opens the key by path, duplicates the held handle and reads "
+                   "both canonical names; a watch whose target key does not exist yet (it "
+                   "holds the nearest existing ancestor) re-walks its path instead, one open "
+                   "per level. Three checks in a row that cannot decide fault the watch "
+                   "(\"registry watch unverifiable\"; the retry then re-opens the path). On a "
+                   "key with an auditing SACL a check writes Security-log events (measured "
+                   "once, on one key: 1 per check with Registry auditing alone, 6 with Handle "
+                   "Manipulation also on; a walk of an absent target opens once per level, "
+                   "not measured), and an open per key "
+                   "per interval can evict older events. With the check on, every "
+                   "establishment, re-arm and retry of a non-root Target watch whose first "
+                   "name read succeeds also opens the key a second time to confirm its name "
+                   "(derived, not measured: one more event, four with Handle Manipulation "
+                   "on); with it off there is no second open. Leave it at 0 where SACLs "
+                   "audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "only; rollback is to unset it or set 0 and restart (nothing persists). "
+                   "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
+        ->default_val(0)
+        // The range is checked after the parse, NOT with ->check(CLI::Range): CLI11 runs
+        // an option's validators on an ENVIRONMENT value and silently drops a value that
+        // fails them, so an out-of-range env setting would be ignored without a word.
+        ->envname("YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL");
 
     // SLE (ADR-0024 Decision 11): how the software_licensing source records a
     // detected per-user licence's local profile name. hash (default) = a
@@ -579,6 +638,26 @@ int main(int argc, char* argv[]) {
     cfg.tls_allow_system_trust = yuzu::agent::env_truthy(std::getenv("YUZU_TLS_SYSTEM_ROOTS"));
 
     CLI11_PARSE(app, argc, argv);
+
+    // See the File option's comment: refuse an out-of-range value from either source loudly.
+    if (cfg.spark_file_path_verify_interval_s < 0 ||
+        cfg.spark_file_path_verify_interval_s > 86400) {
+        std::cerr << "--spark-file-path-verify-interval (or "
+                     "YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL) must be between 0 and "
+                     "86400 seconds, got "
+                  << cfg.spark_file_path_verify_interval_s << '\n';
+        return EXIT_FAILURE;
+    }
+
+    // See the option's comment: refuse an out-of-range value from either source loudly.
+    if (cfg.spark_registry_path_verify_interval_s < 0 ||
+        cfg.spark_registry_path_verify_interval_s > 86400) {
+        std::cerr << "--spark-registry-path-verify-interval (or "
+                     "YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL) must be between 0 and "
+                     "86400 seconds, got "
+                  << cfg.spark_registry_path_verify_interval_s << '\n';
+        return EXIT_FAILURE;
+    }
 
     if (!plugin_signature_to_verify.empty()) {
         if (cfg.plugin_trust_bundle.empty()) {
@@ -769,6 +848,9 @@ int main(int argc, char* argv[]) {
         .data_dir = cfg.data_dir,
     };
     const auto log_opts = yuzu::agent::make_log_handoff_options(log_cli);
+    // WP06 F55: publish the RESOLVED log path to the plugins (the filesystem plugin refuses it).
+    if (log_opts.log_file)
+        cfg.log_file = *log_opts.log_file;
 
     auto created_log_handoff = yuzu::agent::LogHandoff::create(log_opts);
     if (!created_log_handoff) {
@@ -822,6 +904,10 @@ int main(int argc, char* argv[]) {
     // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

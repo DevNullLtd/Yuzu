@@ -16156,3 +16156,1198 @@ TEST_CASE("#4045 R14: the stop-time sweep runs only AFTER the runtime began stop
     (void)rt->stage_unstaged_baselines();
     CHECK(rt->unstaged_sweep_stopping_for_test() == 1);
 }
+
+// ── #5605: the lock-free mirror of the staging map's size ─────────────────────────────────────
+// staged_baseline_count_ is written only under registry_mu_, by store(size()) at the two sites
+// that change the map's size, and read lock-free by the persister. Every case below requires
+// mirror == staged_baseline_count_for_test() (the map's real size) after each operation.
+namespace {
+void check_mirror_matches(const GuardianSparkRuntime& rt) {
+    CHECK(rt.staged_baseline_count_mirror_for_test() == rt.staged_baseline_count_for_test());
+    CHECK(rt.staged_baseline_count_source()->load() == rt.staged_baseline_count_for_test());
+}
+} // namespace
+
+TEST_CASE("#5605 T1: the staging mirror tracks every insert",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 0);
+    rt->stage_baseline_for_test("r1", "/a", "h1");
+    check_mirror_matches(*rt);
+    rt->stage_baseline_for_test("r2", "/b", "h2");
+    check_mirror_matches(*rt);
+    rt->stage_baseline_for_test("r3", "/c", "h3");
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 3);
+    // First capture wins on one path: a same-path restage is not an insert.
+    rt->stage_baseline_for_test("r1", "/a", "other");
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 3);
+}
+
+TEST_CASE("#5605 T2: a retarget replace is size-neutral and counts a drop, not a mirror change",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    rt->stage_baseline_for_test("r1", "/a", "h1");
+    REQUIRE(rt->staged_baseline_count_mirror_for_test() == 1);
+    REQUIRE(rt->staged_baseline_drops() == 0);
+    rt->stage_baseline_for_test("r1", "/b", "h2"); // the same rule_id, another path
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 1);
+    CHECK(rt->staged_baseline_drops() == 1);
+}
+
+TEST_CASE("#5605 T3: the mirror drops on a matching erase and holds on a stale one",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    rt->stage_baseline_for_test("r1", "/a", "h1");
+    rt->stage_baseline_for_test("r2", "/b", "h2");
+    auto got = rt->snapshot_staged_baselines();
+    REQUIRE(got.size() == 2);
+    check_mirror_matches(*rt);
+
+    // A stale tuple (the staged hash differs) erases nothing.
+    auto stale = got;
+    for (auto& c : stale)
+        c.hash += "-changed";
+    rt->erase_staged_baselines_if_unchanged(stale);
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 2);
+
+    // One matching entry erases exactly one.
+    rt->erase_staged_baselines_if_unchanged(std::span<const CapturedBaseline>{got.data(), 1});
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 1);
+
+    rt->erase_staged_baselines_if_unchanged(got);
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 0);
+}
+
+TEST_CASE("#5605 T4: a failed staging does not move the mirror (the committed-but-unstaged "
+          "residual stays out of the gauge and in the cumulative drop counter)",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    rt->stage_baseline_for_test("r1", "/a", "h1");
+    REQUIRE(rt->staged_baseline_count_mirror_for_test() == 1);
+    rt->fail_next_stage_baseline_for_test();
+    rt->stage_baseline_for_test("r2", "/b", "h2"); // allocation-failure seam: not staged
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 1);
+    CHECK(rt->staged_baseline_drops() == 1);
+}
+
+TEST_CASE("#5605 T5: the mirror equals the map size after concurrent staging, snapshots and "
+          "erases",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 200;
+    std::atomic<bool> stagers_done{false};
+    std::atomic<int> finished{0};
+    std::vector<std::thread> stagers;
+    std::thread drainer;
+    // Declared BEFORE the first thread is created and destroyed AFTER them: a joinable
+    // std::thread destructor is std::terminate(), so if a later thread constructor throws (or a
+    // check unwinds) this must still stop and join the drainer and every stager already started.
+    yuzu::test::ScopeExit join_all{[&] {
+        stagers_done.store(true);
+        for (auto& th : stagers)
+            if (th.joinable())
+                th.join();
+        if (drainer.joinable())
+            drainer.join();
+    }};
+    for (int t = 0; t < kThreads; ++t) {
+        stagers.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i)
+                rt->stage_baseline_for_test("r" + std::to_string(t) + "_" + std::to_string(i), "/p",
+                                            "h");
+            if (finished.fetch_add(1) + 1 == kThreads)
+                stagers_done.store(true);
+        });
+    }
+    // One drainer snapshots and erases in a loop, exactly like the persister's pass. The counted
+    // self-heal inside snapshot/erase checks the mirror on every iteration (asserted at the end).
+    drainer = std::thread([&] {
+        while (!stagers_done.load()) {
+            const auto got = rt->snapshot_staged_baselines();
+            rt->erase_staged_baselines_if_unchanged(got);
+        }
+    });
+    for (auto& th : stagers)
+        th.join();
+    drainer.join();
+    check_mirror_matches(*rt);
+    // Drain whatever is left; the mirror must reach exactly zero.
+    rt->erase_staged_baselines_if_unchanged(rt->snapshot_staged_baselines());
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 0);
+    CHECK(rt->staged_baseline_mirror_resyncs_for_test() == 0); // no write site ever drifted
+}
+
+TEST_CASE("#5605 T6: a mirror that disagrees with the map is repaired and counted, never an abort",
+          "[spark][runtime][baseline][mirror]") {
+    auto rt = make_rt(std::make_shared<FakeReader>(), std::make_shared<FakeBackend>());
+    rt->stage_baseline_for_test("r1", "/a", "h1");
+    rt->stage_baseline_for_test("r2", "/b", "h2");
+    REQUIRE(rt->staged_baseline_mirror_resyncs_for_test() == 0);
+
+    // snapshot_staged_baselines() repairs a skewed mirror (here too high) and counts it once.
+    rt->skew_staged_baseline_mirror_for_test(7);
+    auto got = rt->snapshot_staged_baselines();
+    CHECK(got.size() == 2); // the snapshot is read from the map, not from the mirror
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 2);
+    CHECK(rt->staged_baseline_mirror_resyncs_for_test() == 1);
+
+    // erase_staged_baselines_if_unchanged() repairs a skew in the other direction (too low) and
+    // increments the counter again. The second occurrence is counted; the log line is not
+    // observable from here, so only the counter is asserted.
+    rt->skew_staged_baseline_mirror_for_test(0);
+    rt->erase_staged_baselines_if_unchanged(std::span<const CapturedBaseline>{got.data(), 1});
+    check_mirror_matches(*rt);
+    CHECK(rt->staged_baseline_count_mirror_for_test() == 1);
+    CHECK(rt->staged_baseline_mirror_resyncs_for_test() == 2);
+
+    // A consistent mirror is left alone: no further count.
+    (void)rt->snapshot_staged_baselines();
+    rt->erase_staged_baselines_if_unchanged(std::span<const CapturedBaseline>{});
+    CHECK(rt->staged_baseline_mirror_resyncs_for_test() == 2);
+}
+
+// ── #5718: VerdictResync (a census resync after server-state loss) ─────────────────────────
+// An Armed skip under VerdictResync::Yes marks the committed generation owed a fresh verdict
+// (RuleGeneration::force_verdict); the next pass for its key resets the scratch emit decider, so
+// a healthy unchanged rule emits a new, stamped verdict WITHOUT any backend arm or disarm. Every
+// case here drains the rule's first verdict BEFORE the forced step and then requires a NEW entry
+// (new event_id, nonzero (boot_epoch, emit_seq) pair above the earlier one); a count alone would
+// pass against the stale first edge. The injected clock is a SettableClock, so the drift cases
+// stay inside the debounce window (1000 ms, RuleAssertion::debounce_ms) by construction.
+
+namespace {
+constexpr std::uint64_t k5718Epoch = 1'790'000'718ULL;
+using VResync5718 = GuardianSparkRuntime::VerdictResync;
+
+ReadResult<FileSnapshot> hashed_file_5718(const std::string& hash) {
+    return read_known(FileSnapshot{.exists = true, .size = 4, .hash = hash});
+}
+
+struct ResyncRig5718 {
+    std::shared_ptr<FakeReader> reader = std::make_shared<FakeReader>();
+    std::shared_ptr<FakeBackend> backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    std::shared_ptr<GuardianSparkRuntime> rt;
+    explicit ResyncRig5718(std::size_t outbox_capacity = 4096) {
+        GuardianSparkRuntime::Config cfg;
+        cfg.outbox_capacity = outbox_capacity;
+        cfg.emit_seq_source = std::make_shared<GuardianEmitSeqSource>(k5718Epoch);
+        rt = make_rt_with_clock(reader, backend, clock, cfg);
+    }
+    /// Arm (blocking overload, resync No), run the first Known eval, assert the rule no longer owes
+    /// it, and return what that first eval put on the outbox (the rule's earlier verdict).
+    std::vector<OutboxEntry> arm_and_drain(const std::string& rid, const SparkSpec& spec,
+                                           const RuleAssertion& assertion) {
+        REQUIRE(rt->attach_rule(rid, spec, assertion, true));
+        const auto key = spark_key(spec);
+        rt->evaluate_key(key, EvalReason::Initial);
+        REQUIRE(rt->pending_initial(key).empty());
+        // drain_all also removes the armed lifecycle entry (it returns Sent for every entry and
+        // keeps only the non-lifecycle ones), so the earlier arm leaves nothing behind.
+        return drain_all(*rt);
+    }
+    std::expected<GuardianSparkRuntime::ArmOutcome, GuardianSparkRuntime::ArmError>
+    resync(const std::string& rid, const SparkSpec& spec, const RuleAssertion& assertion,
+           VResync5718 mode = VResync5718::Yes) {
+        return rt->attach_rule(GuardianSparkRuntime::NonWaiting{}, rid, spec, assertion, true, mode);
+    }
+    /// A Yes request that succeeded AND marked the committed generation.
+    bool resync_marks(const std::string& rid, const SparkSpec& spec, const RuleAssertion& assertion) {
+        const auto res = resync(rid, spec, assertion, VResync5718::Yes);
+        return res.has_value() && res->verdict_forced;
+    }
+};
+
+/// A verdict is FRESH when it is not the earlier one: a new event_id, the nonzero wire pair, a
+/// sequence strictly above the earlier entry's, and the expected compliance polarity.
+void check_fresh_verdict_5718(const OutboxEntry& e, const OutboxEntry& earlier, bool compliant) {
+    REQUIRE(earlier.seq > 0);
+    REQUIRE(earlier.boot_epoch == k5718Epoch);
+    CHECK(e.domain == OutboxDomain::Compliance);
+    CHECK(e.drift.compliant == compliant);
+    CHECK_FALSE(e.event_id.empty());
+    CHECK(e.event_id != earlier.event_id);
+    CHECK(e.boot_epoch != 0);
+    CHECK(e.boot_epoch == k5718Epoch);
+    CHECK(e.seq > earlier.seq);
+    const auto ev = guardian_outbox_entry_to_event(e, "linux");
+    CHECK(ev.boot_epoch() == k5718Epoch);
+    CHECK(ev.emit_seq() == e.seq);
+    CHECK(ev.event_type() == (compliant ? "guard.compliant" : "drift.detected"));
+}
+
+/// Pass-through that sweeps exactly as the priority lane does, without starting any thread.
+void sweep_priority_5718(GuardianSparkRuntime& rt) {
+    ConvergenceScheduler sched{rt};
+    sched.sweep_pending_initial();
+}
+} // namespace
+
+TEST_CASE("#5718 case 1: a healthy unchanged rule under VerdictResync::Yes emits one fresh "
+          "compliant verdict and touches no backend",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    REQUIRE(first[0].drift.compliant);
+    REQUIRE(rig.rt->pending_initial(key).empty()); // the initial verdict is drained, not owed
+
+    const int arms = rig.backend->arms.load();
+    const int arm_entries = rig.backend->arm_entries.load();
+    const int disarms = rig.backend->disarms.load();
+    const int disarm_entries = rig.backend->disarm_entries.load();
+
+    const auto res = rig.resync("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(res.has_value());
+    CHECK(res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed);
+    CHECK(res->skipped);
+    CHECK(res->verdict_forced);
+    CHECK(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{key});
+
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+    CHECK(got[0].rule_id == "r1");
+
+    // Nothing was torn down or re-armed, and the bits are spent.
+    CHECK(rig.backend->arms.load() == arms);
+    CHECK(rig.backend->arm_entries.load() == arm_entries);
+    CHECK(rig.backend->disarms.load() == disarms);
+    CHECK(rig.backend->disarm_entries.load() == disarm_entries);
+    CHECK(drain_lifecycle(*rig.rt).empty());
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // The request is satisfied once: a second sweep reads nothing and emits nothing.
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+TEST_CASE("#5718 case 2: a forced drift pass INSIDE the debounce window emits the CURRENT "
+          "values; the same pass without the bit emits nothing",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    rig.reader->file = hashed_file_5718("bad1");
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_hash_rule("r1", "good"));
+    REQUIRE(first.size() == 1);
+    REQUIRE_FALSE(first[0].drift.compliant);
+    REQUIRE(first[0].drift.detected_value == "bad1");
+
+    // 100 ms after the first drift emit: well inside the 1000 ms window, so the identical
+    // observation is debounce-folded. The reader's snapshot has CHANGED since the first edge.
+    rig.clock.advance(100);
+    rig.reader->file = hashed_file_5718("bad2");
+
+    // Control: no bit. The pass is folded (nothing on the wire), so the resync below is the only
+    // reason an event appears. If this emitted, the case would prove nothing about the bit.
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    REQUIRE(drain_all(*rig.rt).empty());
+
+    const auto res = rig.resync("r1", spec, file_hash_rule("r1", "good"));
+    REQUIRE(res.has_value());
+    REQUIRE(res->verdict_forced);
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/false);
+    CHECK(got[0].drift.detected_value == "bad2"); // the CURRENT value, not the first edge's
+    CHECK(got[0].drift.expected_value == "good");
+
+    // The forced pass moved last_emit to the (unchanged) clock, so an unforced pass is folded again.
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+TEST_CASE("#5718 case 2b (characterisation): an UNFORCED drift pass after the debounce window "
+          "re-emits by itself, so a forced drift verdict is not what keeps a drifted row alive",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    rig.reader->file = hashed_file_5718("bad1");
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_hash_rule("r1", "good"));
+    REQUIRE(first.size() == 1);
+
+    rig.clock.advance(1500); // past the 1000 ms window
+    rig.reader->file = hashed_file_5718("bad2");
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    CHECK_FALSE(got[0].drift.compliant);
+    CHECK(got[0].drift.detected_value == "bad2");
+    CHECK(got[0].event_id != first[0].event_id);
+}
+
+TEST_CASE("#5718 case 3: a forced drift inside the window carries the folded suppressed count "
+          "in collapsed_count",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    rig.reader->file = hashed_file_5718("bad1");
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_hash_rule("r1", "good"));
+    REQUIRE(first.size() == 1);
+
+    rig.clock.advance(100);
+    for (int i = 0; i < 3; ++i) // three unforced passes, each debounce-folded into `suppressed`
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+    REQUIRE(drain_all(*rig.rt).empty());
+
+    REQUIRE(rig.resync_marks("r1", spec, file_hash_rule("r1", "good")));
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/false);
+    CHECK(got[0].drift.collapsed_count == 3);
+    const auto ev = guardian_outbox_entry_to_event(got[0], "linux");
+    CHECK(ev.drift_rate() == 3.0);
+}
+
+TEST_CASE("#5718 case 4: VerdictResync::No (and the defaulted overload) marks nothing and "
+          "emits nothing",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+
+    SECTION("explicit No") {
+        const auto res = rig.resync("r1", spec, file_exists_rule("r1", true), VResync5718::No);
+        REQUIRE(res.has_value());
+        CHECK(res->skipped);
+        CHECK_FALSE(res->verdict_forced);
+    }
+    SECTION("the defaulted parameter of the pre-#5718 call shape") {
+        const auto res = rig.rt->attach_rule(GuardianSparkRuntime::NonWaiting{}, "r1", spec,
+                                             file_exists_rule("r1", true), true);
+        REQUIRE(res.has_value());
+        CHECK(res->skipped);
+        CHECK_FALSE(res->verdict_forced);
+    }
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+TEST_CASE("#5718 case 5: a rule armed but never Known emits exactly ONE verdict at its first "
+          "Known eval and both bits clear",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+    REQUIRE(rig.rt->pending_initial(key) == std::vector<std::string>{"r1"}); // still owes its first
+
+    const auto res = rig.resync("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(res.has_value());
+    REQUIRE(res->verdict_forced);
+    // Both worklists name the key; one sweep must evaluate it once.
+    CHECK(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{key});
+    CHECK(rig.rt->keys_with_pending_initial() == std::vector<std::string>{key});
+
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads + 1);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].drift.compliant);
+    CHECK(got[0].boot_epoch == k5718Epoch);
+    CHECK(got[0].seq > 0);
+    CHECK(rig.rt->pending_initial(key).empty());
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads + 1);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+TEST_CASE("#5718 case 6: a Reobserved skip (own arm still in flight) sets no bit; exactly one "
+          "verdict follows when the arm commits",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    rig.backend->hang_next_arm.store(true);
+    struct Cleanup {
+        FakeBackend* backend;
+        ~Cleanup() { backend->release_hang(); }
+    } cleanup{rig.backend.get()};
+
+    const auto first = rig.resync("r1", spec, file_exists_rule("r1", true), VResync5718::No);
+    REQUIRE(first.has_value());
+    REQUIRE(rig.backend->wait_entered_hang(std::chrono::seconds(30)));
+    CHECK(first->kind == GuardianSparkRuntime::ArmOutcomeKind::Accepted);
+
+    // The identical push under Yes while that arm is in flight: a Reobserved skip.
+    const auto again = rig.resync("r1", spec, file_exists_rule("r1", true), VResync5718::Yes);
+    REQUIRE(again.has_value());
+    CHECK(again->skipped);
+    CHECK_FALSE(again->verdict_forced);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+    CHECK_FALSE(rig.rt->force_verdict_state_for_test("r1").has_value()); // nothing committed yet
+
+    rig.backend->release_hang();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->rule_count() == 1; },
+                                   std::chrono::seconds(10)));
+    REQUIRE(yuzu::test::spin_until([&] { return !rig.rt->pending_initial(key).empty(); },
+                                   std::chrono::seconds(10)));
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // The committed arm reseeded pending_initial, so the first Known eval emits by itself, once.
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].drift.compliant);
+    sweep_priority_5718(*rig.rt);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+namespace {
+/// Fill a capacity-2 outbox with two drifting fillers on keys /d and /e (reader reports the file
+/// present, a filler expects it absent). Callers first drain every forced rule's own entry: the
+/// outbox coalesces per (domain, rule_id), and a coalesce always succeeds, so a rejection needs
+/// the forced rule's entry to be absent and the buffer full of OTHER rules' entries.
+void fill_outbox_with_fillers_5718(ResyncRig5718& rig) {
+    REQUIRE(rig.rt->attach_rule("d1", file_spec("/d"), file_exists_rule("d1", false), true));
+    REQUIRE(rig.rt->attach_rule("d2", file_spec("/e"), file_exists_rule("d2", false), true));
+    rig.rt->evaluate_key(spark_key(file_spec("/d")), EvalReason::Initial);
+    rig.rt->evaluate_key(spark_key(file_spec("/e")), EvalReason::Initial);
+    REQUIRE(rig.rt->outbox_size() == 2);
+}
+} // namespace
+
+TEST_CASE("#5718 case 7: outbox full defers the forced pass; three further priority sweeps read "
+          "nothing; a type-lane pass then emits once and clears both bits",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig(/*outbox_capacity=*/2);
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    fill_outbox_with_fillers_5718(rig);
+    const auto drops = rig.rt->outbox_backpressure_drops();
+
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    sweep_priority_5718(*rig.rt); // the one priority attempt: rejected at the outbox
+    CHECK(rig.rt->outbox_backpressure_drops() == drops + 1);
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK(st->forced);   // still owed
+        CHECK(st->deferred); // but off the priority worklist
+    }
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // Count READS at the reader, not sweeps: every other key is idle, so any read here would be
+    // this key's.
+    const int reads = rig.reader->reads.load();
+    for (int i = 0; i < 3; ++i)
+        sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads);
+    CHECK(rig.rt->outbox_backpressure_drops() == drops + 1);
+
+    // Make space, then a pass for another reason (the key's type lane, called directly).
+    const auto fillers = drain_all(*rig.rt);
+    REQUIRE(fillers.size() == 2);
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(rig.reader->reads.load() == reads + 1);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+    CHECK(got[0].rule_id == "r1");
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+}
+
+TEST_CASE("#5718 case 8: a second request after a rejection clears the deferral and earns one "
+          "more priority read",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig(/*outbox_capacity=*/2);
+    const auto spec = file_spec("/a");
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    fill_outbox_with_fillers_5718(rig);
+
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    sweep_priority_5718(*rig.rt); // rejected, deferred
+    REQUIRE(rig.rt->force_verdict_state_for_test("r1")->deferred);
+    REQUIRE(rig.rt->keys_with_forced_verdict().empty());
+
+    const auto again = rig.resync("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(again.has_value());
+    CHECK(again->verdict_forced);
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK(st->forced);
+        CHECK_FALSE(st->deferred); // the deferral is cleared by the new request
+    }
+    CHECK(rig.rt->keys_with_forced_verdict().size() == 1);
+
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt); // exactly one more attempt; the outbox is still full
+    CHECK(rig.reader->reads.load() == reads + 1);
+    CHECK(rig.rt->force_verdict_state_for_test("r1")->deferred);
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads + 1);
+
+    // With space, a third request is served by its priority attempt.
+    REQUIRE(drain_all(*rig.rt).size() == 2);
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+}
+
+TEST_CASE("#5718 case 9 (freshness contract): a request landing during an in-flight pass is "
+          "served by that pass, exactly once",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    REQUIRE(rig.rt->pending_initial(key).empty());
+
+    std::mutex m;
+    std::condition_variable cv;
+    bool entered = false;
+    bool go = false;
+    std::atomic<bool> first_read{true};
+    rig.reader->on_read = [&] {
+        if (!first_read.exchange(false))
+            return;
+        std::unique_lock lk{m};
+        entered = true;
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(30), [&] { return go; });
+    };
+    const auto release = [&] {
+        {
+            std::lock_guard lk{m};
+            go = true;
+        }
+        cv.notify_all();
+    };
+
+    std::thread pass{[&] { rig.rt->evaluate_key(key, EvalReason::Convergence); }};
+    struct Joiner {
+        std::thread& t;
+        decltype(release)& rel;
+        ~Joiner() {
+            rel();
+            if (t.joinable())
+                t.join();
+        }
+    } joiner{pass, release};
+    {
+        std::unique_lock lk{m};
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(30), [&] { return entered; }));
+    }
+
+    // The pass is blocked inside its read, before its commit section. The request lands now.
+    const auto res = rig.resync("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(res.has_value());
+    REQUIRE(res->verdict_forced);
+    REQUIRE(rig.rt->force_verdict_state_for_test("r1")->forced);
+
+    release();
+    pass.join();
+    rig.reader->on_read = nullptr;
+
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1); // the in-flight pass read the bit at its commit
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads);
+    CHECK(drain_all(*rig.rt).empty());
+}
+
+TEST_CASE("#5718 case 10: a rule rebuilt or detached with the bit set is not served by it",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    REQUIRE(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{key});
+
+    SECTION("rebuilt by a content change") {
+        // The blocking overload with changed content replaces the generation (a rebuild).
+        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule_redeployed("r1"), true));
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced); // the bit died with the old generation
+        CHECK_FALSE(st->deferred);
+
+        // The new generation owes its OWN first verdict; that is one entry, not two.
+        sweep_priority_5718(*rig.rt);
+        const auto got = drain_all(*rig.rt);
+        REQUIRE(got.size() == 1);
+        sweep_priority_5718(*rig.rt);
+        CHECK(drain_all(*rig.rt).empty());
+    }
+    SECTION("detached") {
+        rig.rt->detach_rule("r1");
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+        CHECK_FALSE(rig.rt->force_verdict_state_for_test("r1").has_value());
+        const int reads = rig.reader->reads.load();
+        sweep_priority_5718(*rig.rt);
+        CHECK(rig.reader->reads.load() == reads);
+        CHECK(drain_all(*rig.rt).empty());
+    }
+}
+
+TEST_CASE("#5718 case 11: two rules on one key, one forced: one read, one forced verdict, the "
+          "sibling silent",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+    REQUIRE(rig.rt->attach_rule("r2", spec, file_exists_rule("r2", true), true));
+    rig.rt->evaluate_key(spark_key(spec), EvalReason::Initial);
+    const auto firsts = drain_all(*rig.rt);
+    REQUIRE(firsts.size() == 2);
+    const OutboxEntry* first_r1 = firsts[0].rule_id == "r1" ? &firsts[0] : &firsts[1];
+
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    CHECK(rig.rt->keys_with_forced_verdict().size() == 1);
+
+    const int reads = rig.reader->reads.load();
+    sweep_priority_5718(*rig.rt);
+    CHECK(rig.reader->reads.load() == reads + 1);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].rule_id == "r1");
+    check_fresh_verdict_5718(got[0], *first_r1, /*compliant=*/true);
+    const auto sibling = rig.rt->force_verdict_state_for_test("r2");
+    REQUIRE(sibling.has_value());
+    CHECK_FALSE(sibling->forced);
+}
+
+TEST_CASE("#5718 case 12: a capped worklist advances one key per sweep, and a rejected key "
+          "never blocks the others",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig(/*outbox_capacity=*/2);
+    const std::vector<std::string> rules{"r1", "r2", "r3"};
+    const std::vector<std::string> paths{"/a", "/b", "/c"};
+    std::map<std::string, OutboxEntry> firsts;
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const auto got = rig.arm_and_drain(rules[i], file_spec(paths[i]),
+                                           file_exists_rule(rules[i], true));
+        REQUIRE(got.size() == 1);
+        firsts.emplace(rules[i], got[0]);
+    }
+    fill_outbox_with_fillers_5718(rig);
+    for (std::size_t i = 0; i < rules.size(); ++i)
+        REQUIRE(rig.resync_marks(rules[i], file_spec(paths[i]), file_exists_rule(rules[i], true)));
+    REQUIRE(rig.rt->keys_with_forced_verdict().size() == 3);
+
+    // Outbox full: each capped sweep names ONE key, evaluates it (rejected, deferred) and the
+    // next sweep names a DIFFERENT one; after three there is nothing left.
+    std::set<std::string> served;
+    for (int i = 0; i < 3; ++i) {
+        const auto page = rig.rt->keys_with_forced_verdict(1);
+        REQUIRE(page.size() == 1);
+        CHECK(served.insert(page[0]).second); // never a key already tried
+        rig.rt->evaluate_key(page[0], EvalReason::Convergence);
+    }
+    CHECK(served.size() == 3);
+    CHECK(rig.rt->keys_with_forced_verdict(1).empty());
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // With space and a fresh request each, a capped worklist serves one key per sweep.
+    REQUIRE(drain_all(*rig.rt).size() == 2); // the fillers
+    for (std::size_t i = 0; i < rules.size(); ++i)
+        REQUIRE(rig.resync_marks(rules[i], file_spec(paths[i]), file_exists_rule(rules[i], true)));
+    std::set<std::string> served_again;
+    std::vector<OutboxEntry> got; // drained per sweep: the outbox holds only two entries
+    for (int i = 0; i < 3; ++i) {
+        const auto page = rig.rt->keys_with_forced_verdict(1);
+        REQUIRE(page.size() == 1);
+        CHECK(served_again.insert(page[0]).second);
+        rig.rt->evaluate_key(page[0], EvalReason::Convergence);
+        for (auto& e : drain_all(*rig.rt))
+            got.push_back(std::move(e));
+    }
+    CHECK(served_again.size() == 3);
+    CHECK(rig.rt->keys_with_forced_verdict(1).empty());
+    REQUIRE(got.size() == 3);
+    std::set<std::string> verdict_rules;
+    for (const auto& e : got) {
+        verdict_rules.insert(e.rule_id);
+        check_fresh_verdict_5718(e, firsts.at(e.rule_id), /*compliant=*/true);
+    }
+    CHECK(verdict_rules == std::set<std::string>{"r1", "r2", "r3"});
+}
+
+TEST_CASE("#5718 case 13: an Unknown read on the forced pass emits the guard.unhealthy edge and "
+          "clears both bits",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+
+    rig.reader->file = read_unknown<FileSnapshot>("io");
+    sweep_priority_5718(*rig.rt);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].domain == OutboxDomain::Health);
+    CHECK_FALSE(got[0].healthy);
+    CHECK(got[0].event_id != first[0].event_id);
+    CHECK(got[0].boot_epoch == k5718Epoch);
+    CHECK(got[0].seq > first[0].seq);
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+}
+
+namespace {
+/// A waker whose COPY throws while `armed` is set. std::function copies the stored callable, so
+/// the runtime's `waker = pending_initial_waker_` at the Armed skip runs this copy constructor.
+struct ThrowOnCopyWaker5718 {
+    std::shared_ptr<std::atomic<bool>> armed;
+    std::shared_ptr<std::atomic<int>> calls;
+    ThrowOnCopyWaker5718(std::shared_ptr<std::atomic<bool>> a, std::shared_ptr<std::atomic<int>> c)
+        : armed(std::move(a)), calls(std::move(c)) {}
+    ThrowOnCopyWaker5718(const ThrowOnCopyWaker5718& o) : armed(o.armed), calls(o.calls) {
+        if (armed->load())
+            throw std::runtime_error("waker copy boom");
+    }
+    ThrowOnCopyWaker5718(ThrowOnCopyWaker5718&&) noexcept = default;
+    ThrowOnCopyWaker5718& operator=(const ThrowOnCopyWaker5718&) = default;
+    ThrowOnCopyWaker5718& operator=(ThrowOnCopyWaker5718&&) noexcept = default;
+    void operator()() const { calls->fetch_add(1); }
+};
+} // namespace
+
+TEST_CASE("#5718 case 15: a throwing waker copy at the skip propagates and leaves no bit set",
+          "[spark][runtime][5718]") {
+    // The waker is copied BEFORE any mutation at the skip, so the throw leaves nothing behind.
+    // The exception propagates out of attach_rule (it is not swallowed into a plain skip result).
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    rig.rt->set_pending_initial_waker(ThrowOnCopyWaker5718{armed, calls});
+    const int arms = rig.backend->arms.load();
+    const int disarms = rig.backend->disarms.load();
+
+    armed->store(true);
+    CHECK_THROWS_AS(rig.resync("r1", spec, file_exists_rule("r1", true)), std::runtime_error);
+    armed->store(false);
+
+    const auto st = rig.rt->force_verdict_state_for_test("r1");
+    REQUIRE(st.has_value());
+    CHECK_FALSE(st->forced);
+    CHECK_FALSE(st->deferred);
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+    CHECK(calls->load() == 0); // the waker was never invoked
+    CHECK(rig.backend->arms.load() == arms);
+    CHECK(rig.backend->disarms.load() == disarms);
+    CHECK(rig.rt->rule_count() == 1);
+
+    // The rule is intact: the same request now succeeds, sets the bit and invokes the waker once.
+    const auto res = rig.resync("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(res.has_value());
+    CHECK(res->verdict_forced);
+    CHECK(calls->load() == 1);
+    CHECK(rig.rt->force_verdict_state_for_test("r1")->forced);
+    rig.rt->set_pending_initial_waker({});
+}
+
+// ── #5718 governance round: freshness contract, stop and rebuild matrix ────────────────
+namespace {
+/// Holds the FIRST reader call of one evaluate_key pass blocked inside the reader, i.e. before the
+/// pass's commit section, until release_and_join(). Every wait is bounded (30 s) and the
+/// destructor always releases and joins, so a failing REQUIRE cannot wedge the binary. The reader
+/// returns its `file` member only AFTER on_read returns, so a change made to the reader during the
+/// hold is what the held pass reads: the cases below change the target only AFTER
+/// release_and_join() (the read has returned), which is what the freshness contract is about.
+struct HeldRead5718 {
+    ResyncRig5718& rig;
+    std::mutex m;
+    std::condition_variable cv;
+    bool entered{false};
+    bool go{false};
+    std::atomic<bool> first_read{true};
+    std::thread pass;
+
+    explicit HeldRead5718(ResyncRig5718& r) : rig(r) {
+        rig.reader->on_read = [this] {
+            if (!first_read.exchange(false))
+                return;
+            std::unique_lock lk{m};
+            entered = true;
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(30), [this] { return go; });
+        };
+    }
+    void start(const std::string& key, EvalReason reason) {
+        pass = std::thread{[this, key, reason] { rig.rt->evaluate_key(key, reason); }};
+        std::unique_lock lk{m};
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(30), [this] { return entered; }));
+    }
+    void release_and_join() {
+        {
+            std::lock_guard lk{m};
+            go = true;
+        }
+        cv.notify_all();
+        if (pass.joinable())
+            pass.join();
+        rig.reader->on_read = nullptr;
+    }
+    ~HeldRead5718() { release_and_join(); }
+    HeldRead5718(const HeldRead5718&) = delete;
+    HeldRead5718& operator=(const HeldRead5718&) = delete;
+};
+
+// Measures how long `fn` takes. steady_clock is used for MEASURING only (never for path salting).
+// The held-read cases use it to prove that a lifecycle call does not wait for the held pass.
+template <class Fn>
+std::chrono::steady_clock::duration elapsed_5718(Fn&& fn) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::forward<Fn>(fn)();
+    return std::chrono::steady_clock::now() - t0;
+}
+// Well below the 30 s bound on the held read, so a call that waited on the held pass fails.
+constexpr std::chrono::seconds kNoWaitBound5718{10};
+
+ReadResult<FileSnapshot> absent_file_5718() {
+    return read_known(FileSnapshot{.exists = false});
+}
+} // namespace
+
+TEST_CASE("#5718 case 16 (freshness contract): a verdict forced from a read that predates the "
+          "request is stale for at most one read; a change AFTER that read still emits its edge "
+          "and the census ends at the truth",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+
+    SECTION("compliant at the read, the target drifts after it returns") {
+        const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+        REQUIRE(first.size() == 1);
+        std::vector<OutboxEntry> emitted;
+
+        HeldRead5718 held{rig};
+        held.start(key, EvalReason::Convergence);
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true))); // SET mid-read
+        held.release_and_join();
+        for (auto& e : drain_all(*rig.rt))
+            emitted.push_back(std::move(e));
+        REQUIRE(emitted.size() == 1);
+        check_fresh_verdict_5718(emitted[0], first[0], /*compliant=*/true); // the pre-SET read
+
+        // The target changes only now, after the read returned and the forced pass committed.
+        rig.reader->file = absent_file_5718();
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        for (auto& e : drain_all(*rig.rt))
+            emitted.push_back(std::move(e));
+        REQUIRE(emitted.size() == 2);
+        CHECK_FALSE(emitted[1].drift.compliant); // the drift edge was NOT swallowed
+        CHECK(emitted[1].domain == OutboxDomain::Compliance);
+        CHECK(emitted[1].boot_epoch == k5718Epoch);
+        CHECK(emitted[1].seq > emitted[0].seq); // the later edge wins by sequence
+        CHECK(emitted.back().drift.compliant == false); // census = truth (the file is absent)
+
+        // Steady state: the same observation again is silent, and nothing is still owed.
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        CHECK(drain_all(*rig.rt).empty());
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+    }
+    SECTION("drifted at the read, the target is repaired after it returns") {
+        rig.reader->file = hashed_file_5718("bad1");
+        const auto first = rig.arm_and_drain("r1", spec, file_hash_rule("r1", "good"));
+        REQUIRE(first.size() == 1);
+        REQUIRE_FALSE(first[0].drift.compliant);
+        std::vector<OutboxEntry> emitted;
+
+        HeldRead5718 held{rig};
+        held.start(key, EvalReason::Convergence);
+        REQUIRE(rig.resync_marks("r1", spec, file_hash_rule("r1", "good")));
+        held.release_and_join();
+        for (auto& e : drain_all(*rig.rt))
+            emitted.push_back(std::move(e));
+        REQUIRE(emitted.size() == 1);
+        check_fresh_verdict_5718(emitted[0], first[0], /*compliant=*/false);
+
+        rig.reader->file = hashed_file_5718("good");
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        for (auto& e : drain_all(*rig.rt))
+            emitted.push_back(std::move(e));
+        REQUIRE(emitted.size() == 2);
+        CHECK(emitted[1].drift.compliant); // the compliant edge was NOT swallowed
+        CHECK(emitted[1].seq > emitted[0].seq);
+        CHECK(emitted.back().drift.compliant == true); // census = truth (the hash matches)
+
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        CHECK(drain_all(*rig.rt).empty());
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+    }
+}
+
+TEST_CASE("#5718 case 17: a forced bit set before stop is never served after it, and nothing "
+          "hangs",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+
+    SECTION("stop between the request and the next pass") {
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        rig.rt->begin_stop();
+        const int reads = rig.reader->reads.load();
+        CHECK(rig.rt->keys_with_forced_verdict().empty()); // stopped rules leave the worklist
+        sweep_priority_5718(*rig.rt);
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        rig.rt->evaluate_key(key, EvalReason::Event);
+        CHECK(rig.reader->reads.load() == reads); // no pass reads once stopping
+        CHECK(drain_all(*rig.rt).empty());
+    }
+    SECTION("stop lands while the forced pass is blocked in its read") {
+        HeldRead5718 held{rig};
+        held.start(key, EvalReason::Convergence);
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        // begin_stop must not wait for the held pass.
+        CHECK(elapsed_5718([&] { rig.rt->begin_stop(); }) < kNoWaitBound5718);
+        held.release_and_join();
+        // The pass reached its commit section after stop: it returns at the stopping gate, so the
+        // verdict it would have forced is dropped, never emitted late.
+        CHECK(drain_all(*rig.rt).empty());
+        sweep_priority_5718(*rig.rt);
+        CHECK(drain_all(*rig.rt).empty());
+    }
+}
+
+// Case 18 sections: detach_rule, detach_all and a replace while the forced pass is blocked in its
+// read all tear the old generation down before the re-attach. The fourth section covers a changed
+// re-push with NO detach, where attach_core rebuilds the rule in place: the new generation must not
+// inherit the old generation's force bits.
+TEST_CASE("#5718 case 18: a rule detached or rebuilt with the bit set leaves no stale bit that "
+          "double-emits on the new generation",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+
+    // After the teardown, the new generation owes its OWN first verdict and nothing else.
+    const auto expect_exactly_one_fresh = [&] {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+        sweep_priority_5718(*rig.rt);
+        const auto got = drain_all(*rig.rt);
+        REQUIRE(got.size() == 1);
+        check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+        sweep_priority_5718(*rig.rt);
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        CHECK(drain_all(*rig.rt).empty()); // a stale bit would emit a second time here
+    };
+
+    SECTION("detach_rule then an identical re-attach") {
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        rig.rt->detach_rule("r1");
+        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+        expect_exactly_one_fresh();
+    }
+    SECTION("detach_all then an identical re-attach") {
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        rig.rt->detach_all();
+        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+        expect_exactly_one_fresh();
+    }
+    SECTION("rebuilt in place by a changed push (no detach before the re-attach)") {
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", false), true));
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+        sweep_priority_5718(*rig.rt);
+        const auto got = drain_all(*rig.rt);
+        CHECK(got.size() == 1);
+        sweep_priority_5718(*rig.rt);
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        CHECK(drain_all(*rig.rt).empty()); // a carried-over bit would emit a second time here
+    }
+    SECTION("replaced while the forced pass is blocked in its read") {
+        HeldRead5718 held{rig};
+        held.start(key, EvalReason::Convergence);
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        // Neither the detach nor the re-attach may wait for the held pass.
+        CHECK(elapsed_5718([&] { rig.rt->detach_rule("r1"); }) < kNoWaitBound5718);
+        bool attached = false;
+        CHECK(elapsed_5718([&] {
+                  attached = static_cast<bool>(
+                      rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+              }) < kNoWaitBound5718);
+        REQUIRE(attached);
+        held.release_and_join();
+        // The held pass planned the OLD generation; its commit drops it, so it emits nothing.
+        CHECK(drain_all(*rig.rt).empty());
+        expect_exactly_one_fresh();
+    }
+}
+
+TEST_CASE("#5718 case 19: a deferred bit stays owed while the outbox is full and is served "
+          "exactly once by a later pass of another reason",
+          "[spark][runtime][5718]") {
+    ResyncRig5718 rig(/*outbox_capacity=*/2);
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto first = rig.arm_and_drain("r1", spec, file_exists_rule("r1", true));
+    REQUIRE(first.size() == 1);
+    fill_outbox_with_fillers_5718(rig);
+    REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+    sweep_priority_5718(*rig.rt); // the priority attempt is rejected and deferred
+    REQUIRE(rig.rt->force_verdict_state_for_test("r1")->deferred);
+
+    // A pass of another reason while the outbox is STILL full is rejected too: nothing is lost,
+    // the bit stays owed.
+    rig.rt->evaluate_key(key, EvalReason::Event);
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK(st->forced);
+        CHECK(st->deferred);
+    }
+
+    REQUIRE(drain_all(*rig.rt).size() == 2); // make room (the two fillers)
+    rig.rt->evaluate_key(key, EvalReason::Event);
+    const auto got = drain_all(*rig.rt);
+    REQUIRE(got.size() == 1);
+    check_fresh_verdict_5718(got[0], first[0], /*compliant=*/true);
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+    }
+
+    // Exactly once: no further pass of any kind re-emits it.
+    rig.rt->evaluate_key(key, EvalReason::Event);
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    sweep_priority_5718(*rig.rt);
+    CHECK(drain_all(*rig.rt).empty());
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+}
+
+TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never marked for a "
+          "resync, so the request is refused at the set site and never consumed silently",
+          "[spark][runtime][5718]") {
+    // A generation attached with emit_compliant_edge == false cannot produce a compliant
+    // verdict, so a forced pass over a healthy rule would emit nothing and still clear the
+    // bits. The bit must therefore never be set for such a generation.
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto assertion = file_exists_rule("r1", true);
+    REQUIRE(rig.rt->attach_rule("r1", spec, assertion, /*emit_compliant_edge=*/false));
+    rig.rt->evaluate_key(key, EvalReason::Initial);
+    REQUIRE(rig.rt->pending_initial(key).empty());
+    (void)drain_all(*rig.rt); // the armed lifecycle entry; a compliant first read emits no edge
+
+    // The pending-initial waker is installed only now, after the arm and the drain above, so the
+    // count below is the skip's own wake and nothing else (a commit copies the wakers at commit
+    // time). A refused request marked nothing, so the drain worker has nothing new to serve.
+    auto wakes = std::make_shared<std::atomic<int>>(0);
+    rig.rt->set_pending_initial_waker([wakes] { wakes->fetch_add(1); });
+
+    const auto res = rig.rt->attach_rule(GuardianSparkRuntime::NonWaiting{}, "r1", spec, assertion,
+                                         /*emit_compliant_edge=*/false, VResync5718::Yes);
+    REQUIRE(res.has_value());
+    CHECK(res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed);
+    CHECK(res->skipped);
+    CHECK_FALSE(res->verdict_forced); // reported honestly, so the engine's marked count is true
+    CHECK(wakes->load() == 0);        // a skip that marked nothing wakes nothing
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+    }
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // A later sweep and passes of every reason emit nothing extra.
+    sweep_priority_5718(*rig.rt);
+    rig.rt->evaluate_key(key, EvalReason::Event);
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(drain_all(*rig.rt).empty());
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // Positive control: the same sequence on an emit_compliant_edge == true rule is marked. The
+    // ConvergenceScheduler built by sweep_priority_5718 installs its own waker and clears it on
+    // destruction, so ours is gone; reinstall it for the exact-once count.
+    rig.rt->set_pending_initial_waker([wakes] { wakes->fetch_add(1); });
+    const auto spec2 = file_spec("/b");
+    const auto first = rig.arm_and_drain("r2", spec2, file_exists_rule("r2", true));
+    REQUIRE(first.size() == 1);
+    const int wakes_before = wakes->load(); // r2's own arm commit wakes too; only the skip counts
+    REQUIRE(rig.resync_marks("r2", spec2, file_exists_rule("r2", true)));
+    CHECK(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{spark_key(spec2)});
+    // A skip that marked a rule wakes the drain worker exactly once.
+    CHECK(wakes->load() - wakes_before == 1);
+    rig.rt->set_pending_initial_waker({});
+}

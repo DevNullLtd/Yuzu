@@ -14,7 +14,8 @@
 // ToolDeps holds provider closures and no store instance. The closures are not
 // all reads: audit_fn and audit_as_session_fn write audit rows,
 // `crypto_set_dashboard_layout_fn` writes the CALLER'S OWN /crypto dashboard layout,
-// `dex_score_policy_apply_fn` writes the fleet-wide DEX score policy, and the others
+// `dex_score_policy_apply_fn` writes the fleet-wide DEX score policy,
+// `removals_epoch_bump_fn` bumps the removals feed's database epoch (shape (i)), and the others
 // compose read-only views. A
 // write-capable closure is admitted only when it is a pure forward of the very same
 // code the REST twin calls (so the two cannot drift), the gate stays central (the
@@ -43,7 +44,9 @@
 // that denylist is a tripwire for the first reach for a store, not a proof. The
 // transitive include closure of every mcp_tools_*.cpp and of this header is held
 // store-free by scripts/ci/check-seam-closure.py's MCP registry lane (#6558),
-// against that script's store-header patterns.
+// against that script's store-header patterns. The collation gate value that
+// ci_collation_gate points at comes from the store-free collation_gate_types.hpp,
+// which that lane enrols by name, never from a pg/ header.
 //
 // Ownership: McpServer holds one ToolDeps by value (set once via
 // McpServer::set_tool_deps before build_handler) and the tools/call lookup site
@@ -61,7 +64,11 @@
 #include "authz_gates.hpp"        // authz::FleetReadGate
 #include "crypto_api.hpp"         // CryptoApi's query / result types (the abstract seam, no store)
 #include "crypto_widget_catalogue.hpp" // crypto_widgets::Access / WidgetGate
+#include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
+#include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
+#include "device_removals_epoch_bump.hpp" // device_removals_epoch_bump::EpochBumpFn (store-free)
+#include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "quarantine_visible.hpp" // QuarantineListFn
@@ -99,8 +106,43 @@ struct ToolDeps {
     AuditFn audit_fn;
     RosterFn roster_fn;      // build_hw_roster: UNFILTERED, the gate's scope is the sole filter
     CiDetailFn ci_detail_fn; // hw_ci_detail_fn: the full per-device CI record composition
+    hardware_ci_page::Reader ci_page_reader; // hw_ci_page_reader: the keyset read of the stored CI rows
+    // The collation gate the bulk read consults before the store (device_ci_read_gate.hpp);
+    // production wires &collation_gate_, null (tests) serves.
+    const std::atomic<pg::CollationGate>* ci_collation_gate{nullptr};
+    // The bulk-read concurrency cap (bulk_read_slots.hpp, store-free), the SAME instance REST's
+    // `Deps::ci_read_slots` points at; production wires hardware_ci_read_slots_.get(), null
+    // (tests) means no cap. `ci_read_busy_fn` counts one refusal as busy (empty = not counted).
+    BulkReadSlots* ci_read_slots{nullptr};
+    std::function<void(hardware_ci_page::Surface)> ci_read_busy_fn;
+    // The `changed_since` watermark the FIRST response of a walk carries (next_changed_since; a
+    // cursor page or an agent_id point read neither calls it nor carries the key): production binds
+    // DeviceInventoryStore::device_ci_watermark, the SAME closure as REST's `Deps::ci_watermark_fn`.
+    // Empty (unwired) fails a first page closed (hardware_ci_page::with_watermark).
+    hardware_ci_page::Watermark ci_watermark_fn;
+    // The device removals feed's four providers (list_device_removals): the SAME closures as
+    // REST's `Deps::removals_*`. Any empty is unwired and the tool answers unavailable. The tool
+    // shares `ci_read_slots` and `ci_read_busy_fn` above and takes no collation gate.
+    device_removals_page::Reader removals_reader;
+    device_removals_page::CompleteSince removals_complete_since_fn;
+    device_removals_page::Watermark removals_watermark_fn;
+    // `DeviceInventoryStore::database_epoch`, the SAME closure as REST's `Deps::removals_epoch_fn`.
+    // Empty (unwired) answers every page request unavailable (device_removals_page::EpochProvider).
+    device_removals_page::EpochProvider removals_epoch_fn;
+    // `DeviceInventoryStore::bump_removals_epoch`, the SAME closure as REST's
+    // `Deps::removals_epoch_bump_fn`: the operator epoch bump (bump_device_removals_epoch). A write
+    // closure of shape (i) above: the tool is a LEGACY-path tool in mcp_server.cpp (the registry record
+    // cannot reach AuthDB or RbacStore, which the administrator predicate needs), its handler writes
+    // the "attempted" audit row BEFORE calling this and refuses to run without an audit sink, and the
+    // gate (tier, approval ticket, the administrator predicate) stays in the handler. Empty (unwired)
+    // answers unavailable.
+    device_removals_epoch_bump::EpochBumpFn removals_epoch_bump_fn;
     DexScoreFn dex_score_fn; // page rows only, never the whole roster (one query per call)
     QuarantineListFn quarantine_list_fn;
+    // Records ended by force whose device still owes a release (include=release_owed, #7624);
+    // same shape and scope-in-query contract as quarantine_list_fn. Empty = the include option is
+    // refused as unwired, never read as "nothing owed".
+    QuarantineListFn quarantine_owed_list_fn;
 
     // ── /crypto (mcp_tools_crypto.cpp) ──────────────────────────────────────────────────
     // One closure per CryptoApi method the seven /crypto tools call, each a thin forward to
@@ -169,6 +211,18 @@ struct ToolDeps {
         const std::string& target_id, const std::string& detail)>;
     SessionFn session_fn;
     AuditAsSessionFn audit_as_session_fn;
+
+    // ── DEX fleet application usage (mcp_tools_dex.cpp) ─────────────────────────────────
+    // A pure forward of DexApi::apps_usage on the SAME DexApi instance GET
+    // /api/v1/dex/apps/usage calls (server.cpp), so the tool cannot read a different answer.
+    // It applies no permission or audit rule: the handler gates and audits. `visible` is the
+    // Forensics:Read gate's scope. EMPTY when the deployment has no DexApi, and the handler
+    // then answers an internal error. Like SessionFn it has no alias twin to static_assert
+    // against.
+    using DexAppsUsageFn = std::function<std::expected<DexAppsUsageModel, DexUsageRefusal>(
+        const std::string& window, const std::string& platform_scope, const DexUsageSlice& slice,
+        std::int64_t floor, const authz::VisibleSet& visible)>;
+    DexAppsUsageFn dex_apps_usage_fn;
 };
 
 } // namespace yuzu::server::mcp

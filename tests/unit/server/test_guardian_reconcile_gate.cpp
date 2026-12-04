@@ -16,9 +16,11 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -823,4 +825,93 @@ TEST_CASE("GuardianReconcileGate: decide reports which cause shed",
         CHECK(gate.decide("a", kCurrent, kCurrent, &cause) == Decision::Converged);
         CHECK(cause == Cause::None);
     }
+}
+
+TEST_CASE("GuardianReconcileGate: an agent with a push in flight is RateLimited however old its "
+          "claim",
+          "[guardian][reconcile_gate]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn());
+
+    REQUIRE(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+    std::optional<GuardianReconcileGate::Scoped> s;
+    s.emplace(gate.begin_admitted("a"));
+    clk.advance(26s);
+    const auto admitted = budget.admitted_total();
+    CHECK(gate.decide("a", kBehind, kCurrent) == Decision::RateLimited);
+    CHECK(budget.admitted_total() == admitted);
+    CHECK(gate.decide("b", kBehind, kCurrent) == Decision::Admit);
+    s.reset();
+    CHECK(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+}
+
+TEST_CASE("GuardianReconcileGate: the in-flight mark ends with the Scoped on every path",
+          "[guardian][reconcile_gate]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn());
+    REQUIRE(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+
+    SECTION("moved") {
+        auto s = gate.begin_admitted("a");
+        {
+            auto t = std::move(s);
+            clk.advance(26s);
+            CHECK(gate.decide("a", kBehind, kCurrent) == Decision::RateLimited);
+        }  // t is gone; the moved-from s holds no mark
+        CHECK(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+    }
+    SECTION("move-assigned over") {
+        auto s = gate.begin_admitted("a");
+        clk.advance(26s);
+        CHECK(gate.decide("a", kBehind, kCurrent) == Decision::RateLimited);
+        s = gate.begin_admitted();  // ends the mark of the push s held
+        CHECK(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+        s = gate.begin_admitted("a");  // and the assigned push brings its own mark
+        clk.advance(26s);
+        CHECK(gate.decide("a", kBehind, kCurrent) == Decision::RateLimited);
+    }
+    SECTION("unwinding") {
+        try {
+            auto s = gate.begin_admitted("a");
+            clk.advance(26s);
+            throw std::runtime_error("boom");
+        } catch (const std::runtime_error&) {}
+        CHECK(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+    }
+}
+
+TEST_CASE("GuardianReconcileGate: the claim of an agent with a push in flight outlives Converged "
+          "and sweep",
+          "[guardian][reconcile_gate]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn(), 25s, small_table());
+
+    REQUIRE(gate.decide("a", kBehind, kCurrent) == Decision::Admit);
+    std::optional<GuardianReconcileGate::Scoped> s;
+    s.emplace(gate.begin_admitted("a"));
+    clk.advance(100s);
+    CHECK(gate.sweep() == 0);
+    CHECK(gate.claims_size() == 1);
+    CHECK(gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(gate.claims_size() == 1);
+    CHECK(gate.decide("a", kBehind, kCurrent) == Decision::RateLimited);
+    s.reset();
+    CHECK(gate.sweep() == 1);
+}
+
+TEST_CASE("GuardianReconcileGate: begin_admitted without an agent id, or for an agent with no "
+          "claim, marks nothing",
+          "[guardian][reconcile_gate]") {
+    ManualClock clk;
+    GuardianReconcileBudget budget(roomy(), clk.fn());
+    GuardianReconcileGate gate(budget, clk.fn());
+
+    auto s = gate.begin_admitted();
+    auto u = gate.begin_admitted("never-decided");
+    CHECK(gate.claims_size() == 0);
+    CHECK(gate.in_flight() == 2);
+    CHECK(gate.decide("never-decided", kBehind, kCurrent) == Decision::Admit);
 }

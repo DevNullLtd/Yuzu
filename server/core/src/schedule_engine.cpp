@@ -1,5 +1,6 @@
 #include "schedule_engine.hpp"
 
+#include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
@@ -302,6 +303,31 @@ ScheduleEngine::query_schedules_checked(const ScheduleQuery& q) const {
     return out;
 }
 
+std::expected<std::vector<std::string>, std::string>
+ScheduleEngine::schedules_referencing_definitions(const std::vector<std::string>& definition_ids,
+                                                  int limit) const {
+    if (!open_)
+        return std::unexpected(std::string(kDbErrorPrefix) + "schedule engine not open");
+    if (definition_ids.empty())
+        return std::vector<std::string>{};
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(std::string(kDbErrorPrefix) + "pool exhausted");
+    const std::vector<std::string_view> wanted(definition_ids.begin(), definition_ids.end());
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT id FROM schedule_engine.schedules WHERE definition_id = ANY($1::text[]) "
+        "ORDER BY name ASC, id ASC LIMIT $2",
+        std::vector<std::string>{pg::to_text_array(wanted), std::to_string(std::max(limit, 1))});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(std::string(kDbErrorPrefix) + PQresultErrorMessage(res.get()));
+    std::vector<std::string> ids;
+    ids.reserve(static_cast<std::size_t>(PQntuples(res.get())));
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        ids.emplace_back(PQgetvalue(res.get(), i, 0));
+    return ids;
+}
+
 // ---------------------------------------------------------------------------
 // Create
 // ---------------------------------------------------------------------------
@@ -355,6 +381,13 @@ ScheduleEngine::create_schedule(const InstructionSchedule& sched) {
             "parameters contain a secret value (a grant secret or id, or a client secret) that "
             "cannot be stored in a schedule — dispatch the instruction directly with a fresh "
             "value instead");
+    // A resume token (`cursor`) is not a secret, but it is never kept: the server erases it from
+    // the execution record, and a schedule's stored blob is what fires, so it cannot be erased
+    // here either. Refused with its own wording, not the secret one.
+    if (schedule_params_contain_unretained_key(*canon_params))
+        return std::unexpected(
+            "parameters contain a resume token that cannot be stored in a schedule — remove "
+            "it (a schedule starts a fresh run each time)");
 
     auto id = sched.id.empty() ? generate_id() : sched.id;
     auto now = now_epoch();
@@ -487,12 +520,17 @@ bool ScheduleEngine::set_enabled(const std::string& id, bool enabled,
 // ---------------------------------------------------------------------------
 
 std::vector<InstructionSchedule> ScheduleEngine::evaluate_due() const {
+    auto r = evaluate_due_checked();
+    return r ? std::move(*r) : std::vector<InstructionSchedule>{};
+}
+
+std::expected<std::vector<InstructionSchedule>, std::string> ScheduleEngine::evaluate_due_checked() const {
     std::vector<InstructionSchedule> results;
     if (!open_)
-        return results;
+        return std::unexpected(std::string("schedule store not open"));
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return results;
+        return std::unexpected(std::string("schedule store unavailable"));
 
     auto now = now_epoch();
 
@@ -500,14 +538,14 @@ std::vector<InstructionSchedule> ScheduleEngine::evaluate_due() const {
                       " FROM schedule_engine.schedules WHERE enabled = TRUE"
                       " AND next_execution_at > 0"
                       " AND next_execution_at <= $1"
-                      " ORDER BY next_execution_at ASC";
+                      " ORDER BY next_execution_at ASC, id ASC";
 
     pg::PgResult res =
         pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::to_string(now)});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("ScheduleEngine::evaluate_due: query failed: {}",
                       PQresultErrorMessage(res.get()));
-        return results;
+        return std::unexpected(std::string("schedule query failed"));
     }
 
     const int rows = PQntuples(res.get());

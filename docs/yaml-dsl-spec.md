@@ -178,6 +178,7 @@ Shipped definitions under `content/definitions/` and `content/packs/` must meet 
 |---|---|---|---|---|
 | `columns` | list of object | Yes | -- | Result column definitions. |
 | `aggregation` | object | No | -- | Server-side aggregation configuration. |
+| `partialWhenConstrained` | boolean | No | `false` | Behavioural (the server reads only a boolean `true`, and only from the object form of the stored schema): when the plugin reports an answer as `CONSTRAINED` (it did only part of what it was asked) and no row of that answer satisfies a result-set column matcher on one of the instruction's declared columns, the device is counted in the set's `agents_failed`, so the set reads `partial`, instead of being left out as a clean non-member. A constrained answer with a matching row is a member either way. Set by `device.filesystem.search_dir` and pinned there by `tests/test_filesystem_definition.py`; a stored definition that predates the key keeps the old behaviour. Not rendered into the plugin docs. |
 
 Each column object:
 
@@ -202,7 +203,7 @@ Each column object:
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `ttlSeconds` | integer | No | `300` | Maximum time (in seconds) the agent has to respond. After this window, the execution is marked as timed out. |
+| `ttlSeconds` | integer | No | `300` | Response window in seconds. A device that sends nothing is marked `timed_out` after max(`ttlSeconds`, 660) seconds without a signal, and the run then finishes `completed`. Applies to runs of a stored definition (instruction execute and schedules). Software sync runs use 300 plus their `delay_max_s` (floor 660), and dispatches with no definition use 660. A longer window does not help a gateway-routed command, which the gateway forward ends at 300 seconds. |
 
 #### `spec.response`
 
@@ -445,7 +446,7 @@ spec:
         - count
   readablePayload: "Inspect service '${serviceName}'"
   gather:
-    ttlSeconds: 300                      # agent must respond within this window
+    ttlSeconds: 300                      # response window; at least 660 s is applied
   response:
     retentionDays: 90
   approval:
@@ -1702,7 +1703,7 @@ This section enumerates the stable builtin primitives that content authors targe
 | `network.wifi.list` | `wifi` | Y | Y | Y | Verified |
 | `network.wol.wake` | `wol` | Y | Y | Y | Verified |
 | `network.wol.check` | `wol` | Y | Y | Y | Verified |
-| `network.quarantine` | `quarantine` | Y | Y | - | Planned |
+| `network.quarantine` | `firewall` (`quarantine` action) | Y | Y | - | Planned |
 
 ### 14.6 Software and Patching
 

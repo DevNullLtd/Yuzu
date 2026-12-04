@@ -27,7 +27,7 @@ Each capability is rated on two axes:
 | Default | As shipped | Row | Issue |
 |---|---|---|---|
 | RBAC | RBAC ships disabled (`rbac_store.cpp` seeds `rbac_enabled='false'`), so the legacy admin/user model is in force until an administrator enables it. | §18.2 | — |
-| MFA step-up | Step-up is enforced on 41 REST/dashboard routes only (39 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
+| MFA step-up | Step-up is enforced on 42 REST/dashboard routes only (40 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
 | Gateway agent listener | Every gateway release artefact (tarball, .deb/.rpm, both GHCR images) serves `:50051` in plaintext on `0.0.0.0` with no boot guard; TLS is only in `sys.config.prod` and the docker reference config. | §37.5 | #6598 |
 | Plugin signatures | An unsigned plugin loads on a default agent install, because the trust bundle and `--plugin-require-signature` both default off. | §24.1 | #4915 |
 | Gateway management-plane CRL | The CRL check is opt-in: `gateway/config/sys.config.prod` sets no `mgmt_crl_source`, so withdrawal is the serial deny-list plus a restart. | §37.7 | — |
@@ -44,8 +44,8 @@ Each capability is rated on two axes:
 > outside its own domain, and each entry counts once against its `T1`/`T2`/`T3` tier label.
 > Reproduce with:
 > `awk '/^### [0-9]+\.[0-9]+/ { if ($0 ~ /:white_check_mark:/) d++; else if ($0 ~ /:large_orange_diamond:/) p++; else if ($0 ~ /:x:/) n++ } END { print d, p, n, d+p+n }' docs/capability-map.md`
-> → `223 49 51 323`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
-> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 34 28 218`,
+> → `223 50 51 324`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
+> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 35 28 219`,
 > T3 `12 13 21 46`.
 > **v4.1 re-verification (2026-11-14).** A row-by-row audit of this file against the code (taken
 > at dev @ 54c5c2b37, 2026-11-13) was applied here and its claims re-checked against the code at
@@ -67,10 +67,10 @@ Each capability is rated on two axes:
 
 ```
 Foundation   [==============================--]  55/59 done  (93%) (2 partial)
-Advanced     [=======================---------]  156/218 done  (72%) (34 partial)
+Advanced     [=======================---------]  156/219 done  (71%) (35 partial)
 Future       [========------------------------]  12/46 done  (26%) (13 partial)
 ─────────────────────────────────────────────────────────────────
-Overall      [======================----------]  223/323 done  (69%) (49 partial)
+Overall      [======================----------]  223/324 done  (69%) (50 partial)
 ```
 
 | Domain | Total | Done | Partial | Not Started |
@@ -117,8 +117,8 @@ Overall      [======================----------]  223/323 done  (69%) (49 partial
 | **Subtotal (domains 1–39)** | **300** | **217** | **40** | **43** |
 | 40. Reflex — Agent-Local Automated Response | 4 | 0 | 0 | 4 |
 | 41. Cryptographic Asset Inventory | 8 | 2 | 2 | 4 |
-| 42. Endpoint Security Posture | 11 | 4 | 7 | 0 |
-| **TOTAL** | **323** | **223** | **49** | **51** |
+| 42. Endpoint Security Posture | 12 | 4 | 8 | 0 |
+| **TOTAL** | **324** | **223** | **50** | **51** |
 
 > **Scaffolded vs production-quality.** The percentages above measure feature presence, not enterprise hardening. "Done" means "implemented and functional" — not "hardened, observable, and proven at large-fleet scale" on every domain. Known gaps at the §-level (e.g. configurable heartbeat in §1.2, unified diagnostics bundle in §1.3, runtime plugin install in §1.5) remain even where a domain is marked Done. The `docs/capability-agentic-audit-2026-05.md` audit (figures as of 2026-05 — its counts predate this v4.1 tally) is the source for the production-quality dimension; subsequent reviews should keep it current.
 
@@ -435,7 +435,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 7.5 Per-User Application Inventory :white_check_mark: `T2`
 
-`installed_apps` plugin extended with per-user hive enumeration (`list_per_user`): each local profile's `Software\Microsoft\Windows\CurrentVersion\Uninstall` is read from the live `HKEY_USERS\<SID>` hive when the user is logged in, falling back to an offline `NTUSER.DAT` mount otherwise — via the shared ladder in `agents/shared/win_profiles.hpp` (#2771), not a literal `HKCU` read (which under the agent's system-context identity resolves to the service account's own profile, not an end user's — see §12.7). Distinguishes system-wide from user-specific installs in output; on Linux/macOS `list_per_user` reports system-scope packages/apps plus (macOS) the calling account's own Homebrew formulae, not a per-profile walk.
+`installed_apps` plugin extended with per-user hive enumeration (`list_per_user`): each local profile's `Software\Microsoft\Windows\CurrentVersion\Uninstall` is read from the live `HKEY_USERS\<SID>` hive when the user is logged in, falling back to an offline `NTUSER.DAT` mount otherwise — via the shared ladder in `agents/shared/win_profiles.hpp` (#2771), not a literal `HKCU` read (which under the agent's system-context identity resolves to the service account's own profile, not an end user's — see §12.7). Distinguishes system-wide from user-specific installs in output; on Linux/macOS `list_per_user` reports system-scope packages/apps only (it no longer reads Homebrew; a user's own Homebrew is in `pkg_inventory.packages`), not a per-profile walk.
 
 ### 7.6 Software Deployment (Install/Upgrade) :large_orange_diamond: `T2` *(verified 2026-09-07)*
 
@@ -443,7 +443,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 7.7 Package-Manager Inventory :white_check_mark: `T2` *(new row, v4.1)*
 
-`pkg_inventory` plugin: `managers`, `packages` and `store_packages` — machine-scope package-manager inventory on Windows, macOS and Linux (`Inventory:Read`). Per-user package stores are out of scope. *(Evidence: `agents/plugins/pkg_inventory/README.md`.)*
+`pkg_inventory` plugin: `managers`, `packages` and `store_packages` — package-manager inventory on Windows, macOS and Linux (`Inventory:Read`), at machine scope plus, on macOS `packages`, machine-prefix install receipts (tap, install time, requested flag) and user-owned Homebrew prefixes (`~/homebrew`, `~/.homebrew`; directory names only, no receipt fields); other per-user package stores are out of scope. *(Evidence: `agents/plugins/pkg_inventory/README.md`.)*
 
 ### 7.8 Language-Runtime Inventory :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -455,7 +455,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 7.10 Middleware Inventory :large_orange_diamond: `T3` *(new row, v4.1)*
 
-`middleware` plugin: installed middleware from installer metadata, table-driven, with IBM MQ (`ibm_mq`) as the one product so far; no subprocess. **Linux only** — Windows and macOS are planned. Feeds the installed-software daily-sync source (§35.2). *(Evidence: `agents/plugins/middleware/README.md`.)*
+`middleware` plugin: installed middleware from installer metadata, table-driven, with IBM MQ (`ibm_mq`) as the one product so far; no subprocess. **Linux and Windows** (Windows supported: its registry key and value names were confirmed on one real IBM MQ 9.4.5.0 install); macOS is planned. Feeds the installed-software daily-sync source (§35.2). *(Evidence: `agents/plugins/middleware/README.md`.)*
 
 ### 7.11 Browser and Profile Inventory :large_orange_diamond: `T3` *(new row, v4.1)*
 
@@ -566,17 +566,22 @@ this claim describes is real in the source. Claim holds.)*
 Firewall (`socketfilterfw --getglobalstate`) as the primary signal, with the
 pf packet filter demoted to a secondary row; `rules` lists pf rules. Both
 actions also read the unprivileged per-app allow/block list
-(`socketfilterfw --listapps`) on `rules`, and the root-only pf anchor list
-(`pfctl -s Anchors`) and rule count (`pfctl -s rules`) on both actions —
+(`socketfilterfw --listapps`) on `rules`, and the pf anchor list
+(`pfctl -s Anchors`) and rule count (`pfctl -s rules`) on both actions, read
+as root or through the installer's exact sudo grants for the non-root
+account —
 each degrading to no anchor rows / `ruleset|unknown` rather than a false
 answer when the read is refused or incomplete. Windows adds a `ruleset|<n>`
 row on both actions via `INetFwRules::get_Count` — `state`'s is the true
 policy-wide total, `rules`' is the count of rows actually emitted that call
 (capped at 100), a distinct number from `state`'s. Linux probes a fixed
-backend ladder — firewalld (sd-bus) → nftables (netlink, kernel-origin-
-verified via `nl_pid == 0`) → ufw → iptables — stopping at the first that
-answers; a refused or partial read reports `unknown`, never a false-safe
-guess, and each backend emits its own `ruleset|<n>` rule count (or
+backend ladder — firewalld (sd-bus; it answers first only when its read was
+complete, a partly read firewalld is held behind the nftables and snapshot reads) → nftables
+(netlink, kernel-origin-verified via `nl_pid == 0`) → the root snapshot broker
+(a root-owned systemd socket on the packaged unit, ADR-3007; the installer
+helper's `snapshot` word through sudo on an installer-provisioned host) → ufw →
+iptables — stopping at the first that answers; a refused or partial read
+reports `unknown`, never a false-safe guess, and each backend emits its own `ruleset|<n>` rule count (or
 `ruleset|unknown` on an incomplete/refused read).
 
 ### 9.3 Disk Encryption Status :white_check_mark: `T1`
@@ -627,11 +632,11 @@ collisions possible; vendor precision pending ADR-0018). See
 
 ### 9.6 Device Quarantine (Network Isolation) :white_check_mark: `T2`
 
-`quarantine` plugin (cross-platform). `quarantine` action isolates device from network, whitelisting management server and optional IPs via firewall rules (prefixed `YuzuQuarantine_`). `unquarantine` removes rules and restores access. `status` checks active quarantine state. `whitelist` adds/removes IPs from active quarantine. Server side (ADR-0047): the containment gate in the shared dispatch path (`dispatch_confined_arms.hpp`), the `QuarantineContainmentReconciler` and the stored-whitelist re-dispatch (`quarantine_reapply.hpp`) are shipped; a degraded containment read fails closed. *(Evidence: `server/core/src/quarantine_containment_reconciler.{hpp,cpp}`, `quarantine_reapply.{hpp,cpp}`.)*
+The `firewall` plugin's four containment actions (cross-platform). `quarantine` isolates a device from the network, allowing the management server and optional exceptions, through an own rule group, table or anchor. `release` removes the rules and restores access. `quarantine_status` reports whether containment is in force. `quarantine_allow` adds or removes exceptions on an active quarantine. Server side (ADR-0047): the containment gate in the shared dispatch path (`dispatch_confined_arms.hpp`), the `QuarantineContainmentReconciler` and the stored-whitelist re-dispatch (`quarantine_reapply.hpp`) are shipped; a degraded containment read fails closed. *(Evidence: `server/core/src/quarantine_containment_reconciler.{hpp,cpp}`, `quarantine_reapply.{hpp,cpp}`.)*
 
 ### 9.7 Indicator of Compromise (IOC) Checking :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Done → Partial** — the `domains` check is not cross-platform. `ioc` plugin with `check` action. Matches indicators against local endpoint state: `ip_addresses` checked against active TCP/UDP connections, `domains` (Windows: DNS resolver cache via `DnsGetCacheDataTable`; Linux/macOS: a substring search of `/etc/hosts` only — no DNS cache is read, `agents/plugins/ioc/src/ioc_plugin.cpp` `check_domains`), `file_hashes` (SHA-256) against files on disk, `file_paths` for existence, `ports` for listening services. Cross-platform, all in-process (no `lsof`): Windows (iphlpapi/dnsapi: GetExtendedTcpTable, DnsGetCacheDataTable), Linux (procfs), macOS (libproc).
+**Regraded 2026-11-14: Done → Partial** — the `domains` check is not cross-platform. `ioc` plugin with `check` action. Matches indicators against local endpoint state: `ip_addresses` checked against active TCP/UDP connections, `domains` (Windows: DNS resolver cache via `DnsGetCacheDataTable`; Linux/macOS: an exact hostname or alias match against `/etc/hosts` only (comments stripped, ASCII case-insensitive, one trailing dot ignored; the address column is never matched) — no DNS cache is read, `agents/plugins/ioc/src/ioc_plugin.cpp` `check_domains`), `file_hashes` (SHA-256) against files on disk, `file_paths` for existence, `ports` for listening services. Cross-platform, all in-process (no `lsof`): Windows (iphlpapi/dnsapi: GetExtendedTcpTable, DnsGetCacheDataTable), Linux (procfs), macOS (libproc).
 
 ### 9.8 Certificate Inventory (Get/Delete) :white_check_mark: `T2`
 
@@ -666,6 +671,8 @@ Partial — read-only posture only (Wave 8 PR8.6; refs #282, `docs/roadmap.md` I
 ### 10.2 File Search by Name :white_check_mark: `T1`
 
 `filesystem` plugin.
+
+`file_search` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents; a matched file is opened and read only when a `version` or `product` filter is present, and then only its executable header, through one bounded agent-core read that reports the version and product the file declares, signature not checked; no file content is returned or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes; the product filter is Windows only). *(Evidence: `agents/plugins/file_search/README.md`.)*
 
 ### 10.3 File Content Read (by Line) :white_check_mark: `T1`
 
@@ -717,7 +724,7 @@ Not implemented. Integrity verification of directory trees.
 
 ### 10.15 Directory Search by Name :white_check_mark: `T2`
 
-`search_dir` action in `filesystem` plugin. `fs::recursive_directory_iterator` with glob or regex name matching. Parameters: root, pattern, match_type (directories/files/both), max_depth, max_results. Respects base_dir.
+`search_dir` action in `filesystem` plugin. `fs::recursive_directory_iterator` (the plugin's one bounded walker, shared with `find_by_hash`) with glob or regex name matching. Parameters: root, pattern, match_type (directories/files/both), max_depth, max_results. Respects base_dir. Bounded at 20 seconds (checked between entries: a single blocked read or listing is not interrupted), 400,000 entries visited and `max_results` matches; a symlink or junction below the root is never followed or matched, a root on a network mount is refused on its spelling before it is touched, a regex lookahead is refused, and what was skipped or cut short is reported in a `truncated` trailer row and a `CONSTRAINED`/`PARTIAL` status (#6478; residuals in the plugin README, Caveat 2).
 
 ### 10.16 Upload Grants and Server Blob Store :large_orange_diamond: `T2` *(new row, v4.1)*
 
@@ -981,7 +988,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.10 Two-Factor Authentication :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 39 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 41 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 39 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
+Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 40 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 42 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 40 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
 
 ### 18.11 SAML 2.0 SSO :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1009,7 +1016,7 @@ Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToke
 
 ### 18.17 Plugin Configuration, Secrets and Kill Switches :white_check_mark: `T2` *(new row, v4.1)*
 
-`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins (`browser_inventory`, `execution_artifacts`, `privacy_permissions`, `remote_access_audit`) are seeded default-off. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
+`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `file_search` (also Forensics-tier for what it stores) is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
 
 ### 18.18 KEK Rotation and Secrets Rewrap :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1051,7 +1058,7 @@ Recursive-descent `ScopeEngine` parser (`scope_engine.cpp`, 859 lines). 10 binar
 
 ### 19.8 Agent Decommission and Data Erasure :white_check_mark: `T2` *(new row, v4.1)*
 
-`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across nine per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, and the Guardian compliance census) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows. REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
+`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across ten per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
 
 ---
 
@@ -1077,7 +1084,7 @@ SSE-based streaming to dashboard. gRPC streaming for programmatic access.
 
 ### 20.5 CSV / Data Export :white_check_mark: `T2`
 
-CSV and JSON export endpoints for responses, audit, and inventory data. RFC 4180-compliant CSV. The response export is **buffered in memory under a byte cap**, not chunk-streamed: when the cap cuts the result it appends an in-band truncation trailer row and sets `X-Result-Truncated-By-Cap` (`server/core/src/response_routes.cpp`). Generic JSON-to-CSV conversion (`POST /api/export/json-to-csv`).
+CSV and JSON export endpoints for responses, audit, and inventory data. RFC 4180-compliant CSV. The response export is **buffered in memory under a byte cap**, not chunk-streamed: when the cap cuts the result it appends an in-band truncation trailer row and sets `X-Result-Truncated-By-Cap` (`server/core/src/response_routes.cpp`). Generic JSON-to-CSV conversion (`POST /api/export/json-to-csv`). The installed-software inventory has its own export, `GET /api/v1/inventory/software/export?format=jsonl|csv|xlsx` (`server/core/src/software_export_routes.cpp`): JSONL and CSV are chunk-streamed under `--inventory-export-max-rows` and `--inventory-export-max-bytes`, and XLSX is a one-sheet workbook built whole in constant memory before it is sent, refused with a `413` past the sheet's 1,048,575 rows or a size limit, and bounded on disk (at most 3 times its accounted sheet bytes, never leaving the data volume under 1 GiB free); PDF is not offered.
 
 ### 20.6 Response Templates :white_check_mark: `T2`
 
@@ -1093,7 +1100,7 @@ The `command_id → execution_id` map + `ExecutionEventBus` SSE stream unifying 
 
 ### 20.9 Forensics Tier on Stored-Response Reads :white_check_mark: `T2` *(new row, v4.1)*
 
-Rows written by plugins on the `Forensics` securable are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on the new build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
+Rows written by plugins on the `Forensics` securable, and by a plugin whose catalogue row carries the stored-row flag (`file_search`), are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`: both of those groups); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on the new build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
 
 ---
 
@@ -1123,7 +1130,7 @@ Not implemented. Configure which events generate notifications.
 
 ### 21.6 Behavioral-PII Access-Audit Chokepoint :white_check_mark: `T2` *(new row, v4.0)* *(verified 2026-09-07)*
 
-Every behavioural-PII read (device-live-info, process/network drill, DEX perf, etc.) funnels through the single `emit_behavioral_audit` chokepoint (#1647) — with one tracked exception: the REST `device.live.*` incarnation still uses an inline bool-capture (tracked under #1647, open; #1703 was closed unverified in the 2026-07-14 backlog reset — re-confirmed live 2026-11-14 at the `POST /api/v1/dex/devices/{id}/live` handler, `rest_api_v1.cpp:~19381-19490`, which calls `audit_fn` inline; the dashboard's `device.live.*` routes in `device_routes.cpp` do use the chokepoint) — REST fail-closed 503 + `Sec-Audit-Failed` header on an audit-write failure, dashboard/MCP set-and-proceed. Standing invariant: no new PII route may reintroduce an inline bool-capture bypassing the chokepoint. *(Evidence: `server/core/src/rest_audit.hpp` `emit_behavioral_audit`; verified 2026-09-07.)*
+Every behavioural-PII read (device-live-info, process/network drill, DEX perf, etc.) funnels through the single `emit_behavioral_audit` chokepoint (#1647) (the REST `device.live.*` route, `POST /api/v1/dex/devices/{id}/live`, is on it too) — REST fail-closed 503 + `Sec-Audit-Failed` header on an audit-write failure, dashboard/MCP set-and-proceed; `get_device_live` takes the narrower fail-closed form some behavioural-PII MCP twins take (`docs/api-twin-recipe.md` section 4): its `requested` row is fail-closed too, so a lost `requested` row sends nothing while the audit store is on (a probe that hashes executables is usage-class data). Standing invariant: no new PII route may reintroduce an inline bool-capture bypassing the chokepoint. *(Evidence: `server/core/src/rest_audit.hpp` `emit_behavioral_audit`; verified 2026-09-07.)*
 
 ---
 
@@ -1307,7 +1314,7 @@ Partial. `ProductRegistryStore` (`server/core/src/product_registry_store.{hpp,cp
 
 ### 27.2 Software Usage Tracking :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground`; Windows and Linux supported, macOS constrained), which reads Echo's `usage` fold read-only and is **machine-scope** (no pid, command line or user name); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store). **Collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the four plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's actions are `Forensics` Read with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-0024 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)*
+**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground`; Windows and Linux supported, macOS constrained), which reads Echo's `usage` fold read-only and is **machine-scope** (no pid, command line or user name); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store); and the fleet aggregate per Apps application `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view` once parameters validate, fails closed). **Collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the five plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`, `process_introspect`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's actions are `Forensics` Read with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-0024 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)*
 
 ### 27.3 License Entitlements & Compliance :x: `T2`
 
@@ -1349,7 +1356,7 @@ In progress (Phase 15.A retention + 15.D SQL frame; the **15.H process tree view
 
 ### 28.5 Echo Process Tree Viewer :white_check_mark: `T2` *(verified 2026-11-14)*
 
-Shipped 2026-06-18 (Phase 15.H, [#554](https://github.com/DevNullLtd/Yuzu/issues/554)); **rebuilt on the hourly roll-up** after the agent moved to roll-up-only storage (schema v10, #7037), the server to roll-up-only Echo reads (#7318) and the raw-table fallback was removed (#7507). It now reconstructs a **name-level** per-host process tree for one selected hour from that host's local Echo roll-up (`$Process_Hourly`, with `$TCP_Hourly` joined by process name and device-level `$DNS_Hourly`/`$ARP_Hourly` panels, via the read-only `echo.sql` action) — **no seed**, no `/proc`/`CreateToolhelp32Snapshot`/`proc_listallpids` walk, no server-side mirror, no live process probe; an agent without the roll-up store is told to upgrade. A node is a process name per user with that hour's start / stop / abnormal-exit counts; there are **no process ids, command lines, paths or start/exit times**, the parent link is by name (processes sharing a name share one position), and the former Running/Exited states and filters are gone. The tree is built server-side in C++ from flat rows, cycle-safe and capped at 50,000 nodes (`server/core/src/echo_process_tree.{hpp,cpp}`; recursive CTEs are blocked on the agent). Renders as a collapsible tree with a detail panel (name, parent name, user, the hour's counts, the hour's connections, anomaly evidence) plus client-side anomalies-only and text filters. Window presets are Last hour · Last 24 hours · Last 7 days or a custom From/To, resolved to whole hourly buckets with an hour picker (`echo_tree_routes.cpp`). A name-based heuristic and abnormal exits flag anomalies. Viewing the frame needs `Infrastructure:Read`; reconstruction dispatches a live `echo.sql` so it additionally requires `Execution:Execute` + the device's management scope, and the detail cache is keyed by a CSPRNG token bound to the originating operator. This is a deliberate deviation from the original seed-snapshot design. API parity covers the device picker only (`GET /api/v1/echo/process-tree` + MCP `list_echo_process_tree_devices`); the result and detail fragments are deliberately not twinned (`mcp_server.cpp`), so tree parity remains a tracked follow-up ([#1562](https://github.com/DevNullLtd/Yuzu/issues/1562)). Design: `docs/echo-dashboard.md` §5.
+Shipped 2026-06-18 (Phase 15.H, [#554](https://github.com/DevNullLtd/Yuzu/issues/554)); **rebuilt on the hourly roll-up** after the agent moved to roll-up-only storage (schema v10, #7037), the server to roll-up-only Echo reads (#7318) and the raw-table fallback was removed (#7507). It now reconstructs a **name-level** per-host process tree for one selected hour from that host's local Echo roll-up (`$Process_Hourly`, with `$TCP_Hourly` joined by process name and device-level `$DNS_Hourly`/`$ARP_Hourly` panels, via the read-only `echo.sql` action) — **no seed**, no `/proc`/`CreateToolhelp32Snapshot`/`proc_listallpids` walk, no server-side mirror, no live process probe; a device that answers with an error shows the plain error. A node is a process name per user with that hour's start / stop / abnormal-exit counts; there are **no process ids, command lines, paths or start/exit times**, the parent link is by name (processes sharing a name share one position), and the former Running/Exited states and filters are gone. The tree is built server-side in C++ from flat rows, cycle-safe and capped at 50,000 nodes (`server/core/src/echo_process_tree.{hpp,cpp}`; recursive CTEs are blocked on the agent). Renders as a collapsible tree with a detail panel (name, parent name, user, the hour's counts, the hour's connections, anomaly evidence) plus client-side anomalies-only and text filters. Window presets are Last hour · Last 24 hours · Last 7 days or a custom From/To, resolved to whole hourly buckets with an hour picker (`echo_tree_routes.cpp`). A name-based heuristic and abnormal exits flag anomalies. Viewing the frame needs `Infrastructure:Read`; reconstruction dispatches a live `echo.sql` so it additionally requires `Execution:Execute` + the device's management scope, and the detail cache is keyed by a CSPRNG token bound to the originating operator. This is a deliberate deviation from the original seed-snapshot design. API parity covers the device picker only (`GET /api/v1/echo/process-tree` + MCP `list_echo_process_tree_devices`); the result and detail fragments are deliberately not twinned (`mcp_server.cpp`), so tree parity remains a tracked follow-up ([#1562](https://github.com/DevNullLtd/Yuzu/issues/1562)). Design: `docs/echo-dashboard.md` §5.
 
 ### 28.6 Retention Awareness Surface :white_check_mark: `T2`
 
@@ -1480,7 +1487,7 @@ Partial. The Guardian dashboard shipped at `/guardian` (`server/core/src/guardia
 
 ### 31.10 Rule Signing :x: `T2` *(verified 2026-11-14)*
 
-Not implemented (PR 12). HMAC rule signing (HKDF per design §11.2) with per-tenant key stored in `CredWrite`/`CredRead` (Windows), Linux Secret Service / kernel keyring (Linux), Keychain (macOS); agent-side signature validation before activating a rule prevents unauthenticated rule injection. The wire field exists but is unused (`bytes signature = 7; // ... (contract G3, deferred)` in `proto/yuzu/guardian/v1/guaranteed_state.proto`), and `guardian_rule_spec.cpp:394`'s own comment says "full RFC-8785 canonicalisation lands with rule signing"; no HKDF or signed rule-activation code exists in `guardian_rule_spec.*`, `baseline_store.*` or `guardian_engine.*`. **Retitled 2026-11-14** from "Rule Signing and Quarantine Integration": device quarantine shipped outside Guardian — the `quarantine` plugin (`quarantine`/`unquarantine`/`whitelist`/`status`) and the server-side `QuarantineStore`, containment gate and reconciler (§9.6, §9.9, ADR-0047). The original design text for a Guardian-integrated quarantine (WFP block-all at weight 65535, `quarantine.add_exception | remove_exception | lift`, resilience reset on lift) is not what shipped.
+Not implemented (PR 12). HMAC rule signing (HKDF per design §11.2) with per-tenant key stored in `CredWrite`/`CredRead` (Windows), Linux Secret Service / kernel keyring (Linux), Keychain (macOS); agent-side signature validation before activating a rule prevents unauthenticated rule injection. The wire field exists but is unused (`bytes signature = 7; // ... (contract G3, deferred)` in `proto/yuzu/guardian/v1/guaranteed_state.proto`), and `guardian_rule_spec.cpp:394`'s own comment says "full RFC-8785 canonicalisation lands with rule signing"; no HKDF or signed rule-activation code exists in `guardian_rule_spec.*`, `baseline_store.*` or `guardian_engine.*`. **Retitled 2026-11-14** from "Rule Signing and Quarantine Integration": device quarantine shipped outside Guardian — the `firewall` plugin's four containment actions (`quarantine`/`release`/`quarantine_status`/`quarantine_allow`) and the server-side `QuarantineStore`, containment gate and reconciler (§9.6, §9.9, ADR-0047). The original design text for a Guardian-integrated quarantine (WFP block-all at weight 65535, `quarantine.add_exception | remove_exception | lift`, resilience reset on lift) is not what shipped.
 
 ---
 
@@ -1550,21 +1557,21 @@ Deferred — `yuzu.net_degraded` is retired per the routed-concerns table (gauge
 
 ### 34.2 Live Snapshot ("Get live info") :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Dispatch-and-poll card grid with 20+ live kinds — process tree, services, users, netconfig, ARP/DNS on Windows, listening/connections, capture sources, hardware disks/memory/processors/drivers, battery, thermal, SMART, volumes, adapters, WiFi, disk free and uptime — each with its own `device.live.<kind>` audit verb, gated on `Execution:Execute` (`server/core/src/device_routes.cpp`).
+Dispatch-and-poll card grid with 20+ live kinds — process tree, services, users, netconfig, ARP/DNS on Windows, listening/connections, capture sources, hardware disks/memory/processors/drivers, battery, thermal, SMART, volumes, adapters, WiFi, disk free and uptime — each with its own `device.live.<kind>` audit verb, gated on `Execution:Execute` (`server/core/src/device_routes.cpp`). All 22 kinds are also served over REST (`POST /api/v1/dex/devices/{id}/live`) and MCP (`get_device_live`), sharing one limit of 2 reads per principal and 4 in all (the dashboard path is not covered by that limit and keeps its own poll semantics until it moves onto the shared read).
 
 ### 34.3 Agentic REST Parity for Device Surfaces :white_check_mark: `T2` *(verified 2026-09-07)*
 
-REST parity for the live-snapshot surface — though the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports only `kind=uptime|processes`, 2 of the dashboard's 20+ kinds — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6) — except the REST `device.live.*` route itself, still an inline bool-capture (tracked under #1647, open; #1703 was closed unverified in the 2026-07-14 backlog reset — re-confirmed live 2026-11-14 at `rest_api_v1.cpp:~19381-19490`, `POST /api/v1/dex/devices/{id}/live`) — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist. *(Evidence: `server/core/src/rest_audit.hpp`.)*
+REST parity for the live-snapshot surface: the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports all 22 of the dashboard's kinds, each under its own grant and `device.live.<kind>` verb — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6), including the REST `device.live.*` route itself — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist, and an MCP twin, `get_device_live`, over the same 22 kinds. *(Evidence: `server/core/src/rest_audit.hpp`.)*
 
 ---
 
 ## 35. Agent Daily-Sync Inventory (ADR-0016)
 
-*Per-source endpoint state pushed daily over `ReportInventory`, hash-skip on no change. Shipped 2026-06; previously unmapped in this file. Docs: `docs/adr/0016-agent-daily-sync-framework.md`, `docs/user-manual/inventory.md`.*
+*Per-source endpoint state pushed daily over `ReportInventory`, hash-skip on no change. Shipped 2026-06; previously unmapped in this file. Docs: `docs/adr/0016-agent-daily-sync-framework.md`, `docs/user-manual/daily-sync.md`, `docs/user-manual/inventory.md`.*
 
 ### 35.1 Sync Framework :white_check_mark: `T2` *(verified 2026-09-07)*
 
-`SyncScheduler` (`agents/core/src/sync_scheduler.{hpp,cpp}`) + `LocalDispatcher` (`local_dispatcher.cpp`) — stable per-agent phase spread, hash-skip when unchanged, server `need_full` resend. Shared ingestion seam wired identically on the direct and gateway paths. All confirmed compiled in `agents/core/meson.build`.
+`SyncScheduler` (`agents/core/src/sync_scheduler.{hpp,cpp}`) + `LocalDispatcher` (`local_dispatcher.cpp`) — stable per-agent phase spread, hash-skip when unchanged, server `need_full` resend. Shared ingestion seam wired identically on the direct and gateway paths. All confirmed compiled in `agents/core/meson.build`. Saved per-management-group collection settings reach agents through the heartbeat reconcile (`server/core/src/collection_settings_push.{hpp,cpp}`, the `__sync__.settings` command applied by `agents/core/src/collection_settings_agent.hpp`); there is no push on save, and a named time zone is applied in machine-local time. Docs: `docs/user-manual/daily-sync.md`, "How saved settings reach machines".
 
 ### 35.2 Installed-Software Inventory :white_check_mark: `T2` *(verified 2026-09-07)*
 
@@ -1586,7 +1593,7 @@ Other typed sources: the server's one `kTypedInventorySources` list (`server/cor
 
 ### 35.6 App-Usage Inventory Source :white_check_mark: `T2` *(new row, v4.1)*
 
-ADR-0016 source `app_usage`: `agents/core/src/sync_source_app_usage.{hpp,cpp}` reads the `app_usage` plugin's machine-scope fold of Echo's usage data and pushes it daily to the server `AppUsageStore` (`server/core/src/app_usage_store.{hpp,cpp}`). It is a typed source, excluded from generic-store writes and from every generic read. The only read is the Forensics-gated `GET /api/v1/forensics/agents/{id}/app-usage` / MCP `get_agent_app_usage`, with a per-open audit that fails closed (§27.2). *(Evidence: `docs/user-manual/inventory.md`; `docs/adr/0016-agent-daily-sync-framework.md` 2026-09-17 update.)*
+ADR-0016 source `app_usage`: `agents/core/src/sync_source_app_usage.{hpp,cpp}` reads the `app_usage` plugin's machine-scope fold of Echo's usage data and pushes it daily to the server `AppUsageStore` (`server/core/src/app_usage_store.{hpp,cpp}`). It is a typed source, excluded from generic-store writes and from every generic read. The only per-device read is the Forensics-gated `GET /api/v1/forensics/agents/{id}/app-usage` / MCP `get_agent_app_usage`, with a per-open audit that fails closed (§27.2). The fleet aggregate per Apps application is `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view`, fails closed). *(Evidence: `docs/user-manual/inventory.md`; `docs/adr/0016-agent-daily-sync-framework.md` 2026-09-17 update.)*
 
 ---
 
@@ -1632,7 +1639,7 @@ Built-in root subordinated to an enterprise root: CSR export, chain import + val
 
 TLS-by-default images shipped (#1314, merged 2026-06-21). **The agent edge of the gateway release is not TLS by default** *(verified 2026-11-14)*: every gateway release artefact (the tarball, the .deb and .rpm, and both GHCR gateway images) is built with `rebar3 as prod release` from `config/sys.config` (`gateway/rebar.config`), which binds the agent listener `:50051` on `0.0.0.0` with no `tls` block, and no boot guard in `yuzu_gw_app:startup_guards/0` refuses it; the one-way-TLS agent listener exists only in `gateway/config/sys.config.prod` and the docker `reference-gateway-sys.config` (mounted by `docker-compose.reference-gateway.yml` and the HA composes), so a gateway deployed from the release artefacts serves agents in plaintext until #6598 (open) lands. Management-plane SPKI peer-pin + serverAuth EKU + fail-closed boot guard shipped 2026-09-02 (#1422 closed via PR #3905). Management-plane certificate *revocation* has since shipped as an **opt-in** CRL check on the gateway (§37.7): the shipped production `sys.config` sets no `mgmt_crl_source` (only a commented example), so it is off unless an operator configures it. The docker reference configuration (`deploy/docker/reference-gateway-sys.config`, used by the reference-gateway and HA compose files) does set it, and there an unreachable or stale CRL refuses the stream.
 
-**Release supply chain** *(verified 2026-11-14 against `.github/workflows/release.yml` and `pre-release.yml`)*: each build leg (Linux, gateway, Windows, macOS) and each published image gets CycloneDX and SPDX SBOMs from Syft (`anchore/sbom-action`) and SLSA build provenance from `actions/attest-build-provenance`; GHCR images are signed keyless with `cosign sign`, and the `release` job signs `SHA256SUMS` with `cosign sign-blob` (bundle `SHA256SUMS.sigstore`) and verifies it in-job; Windows binaries and installers are Authenticode-signed (`signtool`) and macOS binaries notarized when the signing secrets are configured; without them those steps are skipped and the release is not failed (`release.yml` `HAS_SIGNING_CERT` / `HAS_NOTARIZATION`). **No CVE scan gates a release:** `release.yml` runs none, and `pre-release.yml`'s Trivy scan of the server and gateway images (HIGH/CRITICAL, `ignore-unfixed`) runs with `exit-code: '0'`, so it reports and never fails. Plugins get no detached `.sig` from the release (§24.1, #4915).
+**Release supply chain** *(verified 2026-11-18 against `.github/workflows/release.yml` and `pre-release.yml`)*: each release file (archive, `.deb`, `.rpm`, installer, `.pkg`) gets CycloneDX and SPDX SBOMs of its own contents from `scripts/ci/artifact-sbom.py` (syft v1.57.2 plus the vcpkg ports its binaries are built from; supply-chain S8, 2026-11-18) and each published image gets them from Syft (`anchore/sbom-action`, pinned to the same syft, scanned by the verified digest; the six release images' SBOMs are marked incomplete where the scan cannot see, the agent-bundle image's are not marked) and SLSA build provenance from `actions/attest-build-provenance`; GHCR images are signed keyless with `cosign sign`, and the `release` job signs `SHA256SUMS` with `cosign sign-blob` (bundle `SHA256SUMS.sigstore`) and verifies it in-job; Windows binaries and installers are Authenticode-signed (`signtool`) and macOS binaries notarized when the signing secrets are configured; without them those steps are skipped and the release is not failed (`release.yml` `HAS_SIGNING_CERT` / `HAS_NOTARIZATION`). **A CVE scan gates each image push (WP15/S9, partial coverage):** `release.yml` scans every published image with two pinned scanners, Trivy and grype, before pushing it and refuses a CRITICAL with a fix that either reports and its acceptance file (`.trivyignore.yaml`, `.grypeignore.yaml`) does not accept (an entry counts only when scoped to concrete paths inside the image or versioned packages, and with approval fields that are filled in and not `pending`: checked for format, not verified against GitHub, so the control is review of the change, and the approver may be the change's author because the code-owner review on those paths is at most requested, never required: the code-owner entries added by PR #8243 request it), a DB older than 72 hours, or an image whose OS release the gate cannot show the DB has advisories for (end of life, pre-release, rolling, or an unknown distribution); the push carries no release tag (the agent bundle's carries a `:candidate-<run>-<N>` tag) and the tags move only after the pushed digest is verified, signed and attested, behind a write-ahead publish journal per attempt, and within the workflow only its "Tag the release" step writes a release tag and the workflow deletes no image (controls, enforced by `release.yml`); a wrong or superseded release is fixed by a new patch release, and deleting a version or moving a tag outside the workflow is an owner-decided incident; candidates are left in place (practices, not enforced); a patch release does not move the superseded release's own `:X.Y.Z`, and a patch on an older `X.Y` line moves `:latest` to that line until the next stable release; `scripts/docker-release.sh` and `scripts/build-agent-bundle.sh --push` predate the gate and can push release tags with maintainer credentials, bypassing the gate and journal, and are not used to publish a release; release assets can change after publication, so the signed `SHA256SUMS` is what a verifier relies on; every attempt's report is kept, a re-run never replaces a refusal's, but a refusal that is never followed by a GitHub Release (the tag is cut again instead) is kept only as a 90-day workflow artifact; HIGH and unfixed findings are reported only. It reads the OS packages of `yuzu-server-chisel`, `yuzu-gateway-chisel`, `yuzu-agent-chisel` and `yuzu-agent-bundle-chisel` from per-package `status.d` records (a slice is recorded as its whole package; none is on the not-covered list), and does not cover PostgreSQL itself or statically linked code, and the gateway's Erlang/OTP runtime is seen by grype only (`docs/ci-architecture.md` "Release image vulnerability gate"). `pre-release.yml` rescans the seven published tags afterwards, detective only. Plugins get no detached `.sig` from the release (§24.1, #4915).
 
 ### 37.6 Single CRL Publisher :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1755,7 +1762,7 @@ verbs, SOC 2 evidence rows, REST + MCP CRUD, and an HTMX `/reflex` dashboard rou
 
 ### 41.1 Crypto-Library Presence :white_check_mark: `T2` *(verified 2026-10-17)*
 
-`/crypto` dashboard, `GET /api/v1/crypto/libraries[/devices]` and MCP `get_crypto_libraries` / `list_crypto_library_devices`: which cryptographic libraries (twelve curated families) are installed on which devices, at which versions, derived by deterministic package-name matching over the existing ADR-0016 installed-software inventory (`Inventory:Read`, management-group and service-scope confined, audited as `crypto.libraries.view` / `crypto.libraries.devices`). Concurrent `/crypto` store reads are bounded per process (two in flight; the rest are refused at once as a retryable 503, counted as `yuzu_inventory_read_degrade_total{reason="admission_full"}`). The package NAMES matched come from the hourly catalogue rollup while it is fresh (at most two hours old; `names_source` is `catalogue` and `names_as_of` its refresh time) and are otherwise read live from the inventory (`names_source` is `live`, `names_as_of` null): a name first reported after a catalogue refresh appears after the next one, while counts and versions for listed names are live either way, and an unbuilt catalogue is not an error. Two distinct 503 causes carry `retry_after_ms`: store degraded and capacity in use. Measured on the reference host (about +/-30 percent, host load 3 to 10): on the catalogue path the summary takes about 0.5 to 3.3 s and a drill about 7 ms to 1.9 s from 30,000 to 1.03 million distinct names; on the live path at 15M rows with 30,000 names the summary takes about 1.7 to 2.2 s and a drill about 0.7 to 1.4 s (the skip-scan alone is 0.9 to 1.2 s, about 28 to 36 microseconds per distinct name), which passes its 5 s bound at about 140,000 to 180,000 distinct names, host and load dependent. The per-process cap is two concurrent reads (two concurrent live summaries: p50 about 2.15 s, p95 about 2.42 s, no timeouts); with about 8 replicas against one Postgres (16 concurrent live reads) about half time out, which is a capacity note, not a defect. The refresh's uncapped GROUPING SETS statement takes 219 to 241 s at 3M and 15M rows against its 60 s statement cap (crossed at about 2.7M rows), so on fleets above about 2.7M rows `/crypto` always reads names live until the catalogue rollup is made incremental; a stale catalogue on a fleet with more than about 140,000 to 180,000 distinct names is a bounded 503, never a hang. Package-level evidence only: statically linked, vendored and OS-bundled copies are not visible (Issue 18.7, the agent-side component inventory, ADR-0028, is the planned fix for that invisibility). A separate, earlier measurement of an earlier revision of the query, at 3.0M installed-software rows (2,000 agents x 1,500 packages), is not part of the 2026-10-17 verification: the fleet summary ran in about 0.55 s (about 0.65 s for a 5,000-device confined scope) and a family drill in 0.35 to 0.6 s. *(Evidence: `server/core/src/crypto_library_model.{hpp,cpp}`, `crypto_routes.{hpp,cpp}`, `crypto_ui.cpp`, `crypto_api.cpp`, `SoftwareInventoryStore::software_name_pattern_rollup`; tests `tests/unit/server/test_crypto_*.cpp`.)*
+`/crypto` dashboard, `GET /api/v1/crypto/libraries[/devices]` and MCP `get_crypto_libraries` / `list_crypto_library_devices`: which cryptographic libraries (twelve curated families) are installed on which devices, at which versions, derived by deterministic package-name matching over the existing ADR-0016 installed-software inventory (`Inventory:Read`, management-group and service-scope confined, audited as `crypto.libraries.view` / `crypto.libraries.devices`). Concurrent `/crypto` store reads are bounded per process (two in flight; the rest are refused at once as a retryable 503, counted as `yuzu_inventory_read_degrade_total{reason="admission_full"}`). The package NAMES matched come from the hourly catalogue rollup while it is fresh (at most two hours old; `names_source` is `catalogue` and `names_as_of` its refresh time) and are otherwise read live from the inventory (`names_source` is `live`, `names_as_of` null): a name first reported after a catalogue refresh appears after the next one, while counts and versions for listed names are live either way, and an unbuilt catalogue is not an error. Two distinct 503 causes carry `retry_after_ms`: store degraded and capacity in use. Measured on the reference host (about +/-30 percent, host load 3 to 10): on the catalogue path the summary takes about 0.5 to 3.3 s and a drill about 7 ms to 1.9 s from 30,000 to 1.03 million distinct names; on the live path at 15M rows with 30,000 names the summary takes about 1.7 to 2.2 s and a drill about 0.7 to 1.4 s (the skip-scan alone is 0.9 to 1.2 s, about 28 to 36 microseconds per distinct name), which passes its 5 s bound at about 140,000 to 180,000 distinct names, host and load dependent. The per-process cap is two concurrent reads (two concurrent live summaries: p50 about 2.15 s, p95 about 2.42 s, no timeouts); with about 8 replicas against one Postgres (16 concurrent live reads) about half time out, which is a capacity note, not a defect. The refresh's uncapped GROUPING SETS statement takes 219 to 241 s at 3M and 15M rows against its 60 s statement cap (crossed at about 2.7M rows), so on fleets above about 2.7M rows `/crypto` always reads names live until the catalogue rollup is made incremental; a stale catalogue on a fleet with more than about 140,000 to 180,000 distinct names is a bounded 503, never a hang. Package-level evidence only: statically linked, vendored and OS-bundled copies are not visible (Issue 18.7, the agent-side component inventory, ADR-0028, is the planned fix for that invisibility). The `component_inventory` plugin's `native` action lists shared libraries shipped inside applications; it is on by default and its rows are sent with the daily software sync (`docs/user-manual/daily-sync.md`), but this page does not read them. A separate, earlier measurement of an earlier revision of the query, at 3.0M installed-software rows (2,000 agents x 1,500 packages), is not part of the 2026-10-17 verification: the fleet summary ran in about 0.55 s (about 0.65 s for a 5,000-device confined scope) and a family drill in 0.35 to 0.6 s. *(Evidence: `server/core/src/crypto_library_model.{hpp,cpp}`, `crypto_routes.{hpp,cpp}`, `crypto_ui.cpp`, `crypto_api.cpp`, `SoftwareInventoryStore::software_name_pattern_rollup`; tests `tests/unit/server/test_crypto_*.cpp`.)*
 
 ### 41.2 Certificate Inventory (Fleet, Full X.509 Fields) :x: `T2` *(verified 2026-10-17)*
 
@@ -1797,7 +1804,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.2 Exploit-Mitigation and Kernel-Hardening Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
+`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). `trace_sessions` (Windows only): the host's ETW trace sessions through one bounded `QueryAllTracesW` read, a session named only when it is on a closed allowlist and every other session a count, complete only when the agent runs as LocalSystem or an elevated administrator (any other account reads `CONSTRAINED` `trace_sessions:restricted_view`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1835,6 +1842,10 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 `filesystem_posture` plugin: `mounts`, per-mount `quotas` subsystem state and snapshot-capable volumes (`snapshots`), read-only (`Inventory:Read`). macOS supported; Windows and Linux constrained. *(Evidence: `agents/plugins/filesystem_posture/README.md`.)*
 
+### 42.12 Process Introspection :large_orange_diamond: `T2` *(new row, 2026-11-16)*
+
+`process_introspect` plugin `inspect`: one pid and one facet per request (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom`, `sched`) as numbers, masks and fixed tokens — never file or memory contents, environment values, socket payloads or command-line arguments. Forensics securable, default-off, AdminOrApproval, single-target. Linux, macOS and Windows constrained (macOS reads only the `sched` nice value through libproc, never a task port; Windows reads only the `sched` priority class and CPU list through one limited-rights process handle; on both the other five facets answer a permanent `unsupported`). *(Evidence: `agents/plugins/process_introspect/README.md`.)*
+
 ---
 
 ## Appendix A: Plugin Coverage Matrix
@@ -1867,7 +1878,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | runtimes | Y | Y | Y | Software |
 | msi_packages | Y | - | Y | Software |
 | pkg_inventory | Y | Y | Y | Software |
-| middleware | - | Y | - | Software |
+| middleware | Y | Y | - | Software |
 | component_inventory | - | Y | Y | Software |
 | windows_updates | Y | Y | Y | Patch |
 | software_actions | Y | Y | Y | Software |
@@ -1880,7 +1891,6 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | event_logs | Y | Y | Y | Security |
 | vuln_scan | Y | Y | Y | Security |
 | ioc | Y | Y | Y | Security |
-| quarantine | Y | Y | Y | Security |
 | certificates | Y | Y | Y | Security |
 | rdp_control | Y | - | - | Security |
 | autoruns | Y | Y | Y | Security |
@@ -1895,6 +1905,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | system_hardening | Y | Y | Y | Security |
 | filesystem | Y | Y | Y | File System |
 | filesystem_posture | 🟡 | 🟡 | Y | File System |
+| file_search | 🟡 | 🟡 | 🟡 | File System |
 | registry | Y | - | - | System Config |
 | wmi | Y | - | - | System Config |
 | windows_optional_features | Y | - | - | System Config |
@@ -1909,6 +1920,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | update_source_trust | - | Y | - | Security |
 | mgmt_posture | - | 🟡 | Y | Security |
 | remote_access_audit | - | 🟡 | Y | Security |
+| process_introspect | 🟡 | 🟡 | 🟡 | Security |
 | shares | Y | Y | Y | Network |
 | virtualization | 🟡 | Y | Y | System Info |
 | agent_logging | Y | Y | Y | Agent Mgmt |
@@ -1918,7 +1930,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | chargen | Y | Y | Y | Test/Debug |
 | example | Y | Y | Y | Test/Debug |
 
-**74 plugin directories: 72 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 74 at HEAD, 2026-11-15). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, quarantine, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. Corrections in this pass: `pkg_inventory` Windows is supported (was shown `-`); constrained legs are now shown `🟡` instead of `Y`; and the former `software_usage` "planned" row is removed — usage metering shipped as `app_usage` (§27.2, §35.6). The previous recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
+**75 plugin directories: 73 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 75 at HEAD, 2026-11-21, after the earlier device-containment plugin was removed: containment is now the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. Corrections in this pass: `pkg_inventory` Windows is supported (was shown `-`); constrained legs are now shown `🟡` instead of `Y`; and the former `software_usage` "planned" row is removed — usage metering shipped as `app_usage` (§27.2, §35.6). The previous recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
 ---
 
 ## Appendix B: Foundation Tier Status

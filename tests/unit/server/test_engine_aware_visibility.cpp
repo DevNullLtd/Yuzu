@@ -11,6 +11,12 @@
  */
 
 #include "engine_aware_visibility.hpp"
+#include "pg/pg_pool.hpp" // PgPool: an unreachable store for the degrade-reason case
+
+#include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
+#include "capability_fragments.hpp"    // the SHIPPED composed catalogue
+#include "dispatch_caller.hpp"
+#include "live_model.hpp"              // the twenty-two kinds the live read serves
 
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
@@ -20,11 +26,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <set>
 #include <string>
 
 using namespace yuzu::server;
 namespace vis = yuzu::server::visibility;
+namespace live = yuzu::server::live;
 
 namespace {
 
@@ -297,4 +305,260 @@ TEST_CASE("an engine stays empty when the store's probe disagrees with the heade
     auto infra = vis::infrastructure_visible_set(&r.rbac, &r.mgmt, kEngine);
     REQUIRE(infra.has_value());
     CHECK(infra->empty());
+}
+
+// ── The live device read's dispatch authorisation, through the REAL chokepoint decision ─────────
+//
+// REST `POST /api/v1/dex/devices/{id}/live` and MCP `get_device_live` dispatch the kind's own
+// (plugin, action) pair AS THE CALLER, so the global grant each of the twenty-two pairs needs is
+// decided by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the
+// production binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles.
+// The grant is per kind: Inventory:Read for twelve kinds (process_tree among them: its FIRST pair), Infrastructure:Read for adapters, services,
+// netconfig, arp, dns_cache, listening, connections, capture_sources and wifi, and UserManagement:Read
+// for users. A role that
+// holds Execution:Execute but not the kind's own grant is refused `Forbidden` naming the securable (the
+// REST answer is the 403 "dispatch denied: reason=forbidden"; the MCP answer is -32003); with RBAC off
+// every human is admitted and an engine principal is refused.
+//
+// Seeded roles (rbac_store.cpp seed_defaults): Operator holds Inventory:Read but neither
+// Infrastructure:Read nor UserManagement:Read, so it is refused on the nine Infrastructure kinds
+// (services and capture_sources among them) and on `users`; ITServiceOwner holds Infrastructure but
+// not UserManagement, so it reads the nine Infrastructure kinds and is refused on `users`;
+// Administrator holds all three.
+TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's own grant and refuses a role "
+          "without it, for every served kind",
+          "[pg][live][2146][dispatch]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    // A role that can execute but holds none of the three read grants, and one custom role per grant.
+    REQUIRE(r.rbac.create_role({"ExecNoInventory2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecNoInventory2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.create_role({"ExecInfra2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInfra2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInfra2146", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.create_role({"ExecUsers2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecUsers2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecUsers2146", "UserManagement", "Read", "allow"}).has_value());
+    r.grant_user("op-2146", "Operator");
+    r.grant_user("itso-2146", "ITServiceOwner");
+    r.grant_user("admin-2146", "Administrator");
+    r.grant_user("exec-only-2146", "ExecNoInventory2146");
+    r.grant_user("infra-2146", "ExecInfra2146");
+    r.grant_user("users-2146", "ExecUsers2146");
+
+    const auto decide = [&](const std::string& user, const live::LiveKind& lk) {
+        DispatchCaller caller;
+        caller.principal = user;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, lk.plugin, lk.action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission(&r.rbac, principal, securable, op);
+            });
+    };
+    // The securable each served kind classifies to (pinned against the catalogue by
+    // test_capability_catalogue.cpp; restated here so a kind moved to another securable fails here too).
+    const std::map<std::string, std::string> securable_of = {
+        {"uptime", "Inventory"},       {"processes", "Inventory"},       {"disk", "Inventory"},
+        {"process_tree", "Inventory"},
+        {"hw_disks", "Inventory"},     {"hw_memory", "Inventory"},       {"hw_processors", "Inventory"},
+        {"hw_drivers", "Inventory"},   {"battery", "Inventory"},         {"thermal", "Inventory"},
+        {"smart", "Inventory"},        {"volumes", "Inventory"},         {"adapters", "Infrastructure"},
+        {"netconfig", "Infrastructure"}, {"arp", "Infrastructure"},      {"dns_cache", "Infrastructure"},
+        {"listening", "Infrastructure"}, {"connections", "Infrastructure"}, {"wifi", "Infrastructure"},
+        {"services", "Infrastructure"}, {"capture_sources", "Infrastructure"},
+        {"users", "UserManagement"}};
+    const auto kinds = live::rest_kind_tokens();
+    REQUIRE(kinds.size() == 22);
+    REQUIRE(securable_of.size() == kinds.size());
+    for (const auto& kind : kinds) {
+        DYNAMIC_SECTION(kind) {
+            const auto lk = live::resolve_rest_kind(kind);
+            REQUIRE(lk);
+            const std::string securable = securable_of.at(kind);
+            const bool inventory = securable == "Inventory";
+            const bool infra = securable == "Infrastructure";
+            // Who is admitted: Operator only for Inventory kinds, ITServiceOwner for Inventory and
+            // Infrastructure kinds, Administrator for all, the custom role only for its own grant.
+            const struct {
+                const char* who;
+                bool admitted;
+            } expectations[] = {{"op-2146", inventory},
+                                {"itso-2146", inventory || infra},
+                                {"admin-2146", true},
+                                {"infra-2146", infra},
+                                {"users-2146", securable == "UserManagement"}};
+            for (const auto& e : expectations) {
+                CAPTURE(e.who);
+                const auto d = decide(e.who, *lk);
+                if (e.admitted) {
+                    REQUIRE(d.has_value());
+                    CHECK(d->securable == securable);
+                    CHECK(d->operation == authz::Operation::Read);
+                    CHECK(d->execute_gate == ExecuteGate::None);
+                } else {
+                    REQUIRE_FALSE(d.has_value());
+                    CHECK(d.error().reason == detail::DispatchDenialReason::Forbidden);
+                    CHECK(d.error().securable == securable);
+                    CHECK(d.error().operation == authz::Operation::Read);
+                }
+            }
+            // The caller holds Execution:Execute and the per-device gates would pass, but the pair
+            // itself needs its own grant.
+            const auto refused = decide("exec-only-2146", *lk);
+            REQUIRE_FALSE(refused.has_value());
+            CHECK(refused.error().reason == detail::DispatchDenialReason::Forbidden);
+            CHECK(refused.error().securable == securable);
+            CHECK(refused.error().operation == authz::Operation::Read);
+            // A principal with no role at all is refused the same way.
+            const auto nobody = decide("nobody-2146", *lk);
+            REQUIRE_FALSE(nobody.has_value());
+            CHECK(nobody.error().reason == detail::DispatchDenialReason::Forbidden);
+            // RBAC off (legacy-open): any human is admitted, an engine principal never is.
+            r.rbac_off();
+            CHECK(decide("exec-only-2146", *lk).has_value());
+            CHECK(decide("nobody-2146", *lk).has_value());
+            const auto engine = decide(kEngine, *lk);
+            REQUIRE_FALSE(engine.has_value());
+            CHECK(engine.error().reason == detail::DispatchDenialReason::Forbidden);
+        }
+    }
+}
+
+// process_tree dispatches a SECOND pair, network_diag/connections, as the same caller. Its grant is
+// Infrastructure:Read, decided by the same chokepoint and nowhere else: the Operator role (which holds
+// Inventory:Read for the tree) is refused it, which is what makes the route answer the tree with the
+// connections omitted. The route-level answer is pinned in the REST and MCP live tests; this pins the
+// decision itself against the shipped catalogue and the seeded roles.
+TEST_CASE("live process_tree: the second pair is decided by its own grant, apart from the tree's",
+          "[pg][live][2146][dispatch][tree]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    REQUIRE(r.rbac.create_role({"ExecInventory2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInventory2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInventory2146", "Inventory", "Read", "allow"}).has_value());
+    r.grant_user("op-tree", "Operator");
+    r.grant_user("itso-tree", "ITServiceOwner");
+    r.grant_user("admin-tree", "Administrator");
+    r.grant_user("inv-only-tree", "ExecInventory2146");
+    const auto lk = live::resolve_rest_kind("process_tree");
+    REQUIRE(lk);
+    REQUIRE(lk->plugin2 == "network_diag");
+    REQUIRE(lk->action2 == "connections");
+    const auto decide = [&](const std::string& user, const std::string& plugin, const std::string& action) {
+        DispatchCaller caller;
+        caller.principal = user;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, plugin, action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission(&r.rbac, principal, securable, op);
+            });
+    };
+    // The tree is Inventory:Read; the connections are Infrastructure:Read, no execute gate on either.
+    for (const char* who : {"op-tree", "itso-tree", "admin-tree", "inv-only-tree"}) {
+        CAPTURE(who);
+        const auto tree = decide(who, lk->plugin, lk->action);
+        REQUIRE(tree.has_value());
+        CHECK(tree->securable == "Inventory");
+        CHECK(tree->execute_gate == ExecuteGate::None);
+    }
+    for (const char* who : {"itso-tree", "admin-tree"}) {
+        CAPTURE(who);
+        const auto conns = decide(who, lk->plugin2, lk->action2);
+        REQUIRE(conns.has_value());
+        CHECK(conns->securable == "Infrastructure");
+        CHECK(conns->operation == authz::Operation::Read);
+        CHECK(conns->execute_gate == ExecuteGate::None);
+    }
+    for (const char* who : {"op-tree", "inv-only-tree"}) {
+        CAPTURE(who);
+        const auto conns = decide(who, lk->plugin2, lk->action2);
+        REQUIRE_FALSE(conns.has_value());
+        CHECK(conns.error().reason == detail::DispatchDenialReason::Forbidden);
+        CHECK(conns.error().securable == "Infrastructure");
+    }
+}
+
+// ── #9162: a service-scoped caller is held to the ITServiceOwner ceiling at the chokepoint ──────
+//
+// Bundle steps dispatch caller-chosen pairs on the MINTER's grant, and the chokepoint never saw the
+// token's scope. `DispatchCaller::service_scoped` (stamped by the bundle surfaces) makes the binder
+// require the ceiling too. Decided through the REAL chokepoint decision over the shipped catalogue:
+// an Administrator minter holds every pair, ITServiceOwner holds Infrastructure:Read but not
+// UserManagement:Read, so a service-scoped token minted by that Administrator reads the first and is
+// refused the second, while the same Administrator without the flag reads both.
+TEST_CASE("service-scoped caller: the dispatch binder adds the ITServiceOwner ceiling (#9162)",
+          "[pg][9162][dispatch][service_scope]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    r.grant_user("admin-9162", "Administrator");
+    const auto decide = [&](bool service_scoped, std::string_view plugin, std::string_view action) {
+        DispatchCaller caller;
+        caller.principal = "admin-9162";
+        caller.principal_is_admin = true;
+        caller.service_scoped = service_scoped;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, plugin, action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission_for_caller(&r.rbac, principal, securable, op,
+                                                           caller.service_scoped);
+            });
+    };
+    SECTION("without the flag the minter's grant decides, as before") {
+        CHECK(decide(false, "users", "logged_on").has_value());
+        CHECK(decide(false, "network_diag", "connections").has_value());
+    }
+    SECTION("with the flag a pair outside the ceiling is refused whatever the minter holds") {
+        const auto users = decide(true, "users", "logged_on");
+        REQUIRE_FALSE(users.has_value());
+        CHECK(users.error().reason == detail::DispatchDenialReason::Forbidden);
+        CHECK(users.error().securable == "UserManagement");
+    }
+    SECTION("with the flag a pair inside the ceiling still needs the minter's grant") {
+        CHECK(decide(true, "network_diag", "connections").has_value());
+        // The ceiling is a ceiling, not a grant: a minter without the pair is still refused.
+        REQUIRE(r.rbac.create_role({"ExecOnly9162", "", false, 0}).has_value());
+        REQUIRE(r.rbac.set_permission({"ExecOnly9162", "Execution", "Execute", "allow"}).has_value());
+        r.grant_user("exec-9162", "ExecOnly9162");
+        DispatchCaller caller;
+        caller.principal = "exec-9162";
+        caller.service_scoped = true;
+        const auto refused = detail::classify_and_authorize_dispatch(
+            registry, caller, "network_diag", "connections",
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission_for_caller(&r.rbac, principal, securable, op, true);
+            });
+        CHECK_FALSE(refused.has_value());
+    }
+    SECTION("an unavailable store refuses a service-scoped caller (fail closed)") {
+        CHECK_FALSE(vis::dispatch_permission_for_caller(nullptr, "admin-9162", "Infrastructure",
+                                                        authz::Operation::Read, true));
+    }
+    SECTION("an unreadable ceiling refuses and reports the degrade reason; a denial reports none (#9164 review)") {
+        const char* reason = nullptr;
+        // A definitive deny (UserManagement is outside the ceiling): no degrade reason.
+        CHECK_FALSE(vis::dispatch_permission_for_caller(&r.rbac, "admin-9162", "UserManagement",
+                                                        authz::Operation::Read, true, &reason));
+        CHECK(reason == nullptr);
+        // An admit reports none either.
+        CHECK(vis::dispatch_permission_for_caller(&r.rbac, "admin-9162", "Infrastructure",
+                                                  authz::Operation::Read, true, &reason));
+        CHECK(reason == nullptr);
+        // A store whose database cannot be reached: the ceiling read is Degraded, which refuses
+        // and says why (the caller counts it under yuzu_server_rbac_read_degrade_total).
+        const char* env = yuzu::test::pg_admin_dsn_env();
+        if (env == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set");
+        std::string bad_dsn = env;
+        const auto slash = bad_dsn.rfind('/');
+        REQUIRE(slash != std::string::npos);
+        bad_dsn = bad_dsn.substr(0, slash + 1) + "yuzu_test_definitely_nonexistent_db";
+        yuzu::server::pg::PgPool bad_pool{{.conninfo = bad_dsn, .size = 1}};
+        RbacStore bad_rbac{bad_pool};
+        REQUIRE_FALSE(bad_rbac.is_open());
+        CHECK_FALSE(vis::dispatch_permission_for_caller(&bad_rbac, "admin-9162", "Infrastructure",
+                                                        authz::Operation::Read, true, &reason));
+        REQUIRE(reason != nullptr);
+        CHECK((std::string_view(reason) == "query_error" ||
+               std::string_view(reason) == "pool_acquire_timeout"));
+    }
 }

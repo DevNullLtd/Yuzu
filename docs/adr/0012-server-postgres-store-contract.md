@@ -307,7 +307,7 @@ row, then `session_store.sessions` rows, then the `audit_store.audit_events` INS
 `auth.users`), no audit writer touches `session_store`, the locking post-mint re-read
 (`AuthDB::recheck_role_locked`) takes `auth.users` only after its own session INSERT has committed,
 and `RbacAdminAuthorityOwner` takes `principal_roles` before `auth.users` and never a session or
-audit lock (superseded for `deactivate_account` by Update 2026-11-13 below). Like the RBAC owner, it is correct only because `AuthDB`, `SessionStore` and
+audit lock (superseded for `deactivate_account` by Update 2026-11-13 and for the user `Administrator` unassign by the Update 2026-11-16 titled "the user `Administrator` unassign takes the target's `session_store.sessions` rows", both below). Like the RBAC owner, it is correct only because `AuthDB`, `SessionStore` and
 `AuditStore` share ONE pool/database (ADR-0006); a split onto separate databases fails every
 statement closed, never a silent partial write.
 
@@ -472,3 +472,129 @@ takes an account or RBAC lock, so nothing that holds `session_meta` waits on one
 The wait on that row is bounded per lock by the lifecycle `lock_timeout` the owner installs; session
 create and revoke writers install no timeout of their own and run under the pool defaults.
 A failed bump aborts the deactivation (the account stays active, a store failure to the caller).
+
+## Update (2026-11-16) -- the user `Administrator` unassign takes the target's `session_store.sessions` rows
+
+The 2026-10-04 entry says `RbacAdminAuthorityOwner` "takes `principal_roles` before `auth.users` and
+never a session or audit lock", and the 2026-11-13 entry narrowed that to the `session_meta` row in
+`deactivate_account`. A second session-side lock class now exists. When `RbacAdminAuthorityOwner::unassign_role`
+removes a USER `Administrator` grant (a `principal_type` of `user`, role `Administrator`, and the DELETE
+removed a row) and `RbacStore` is in its default `SessionGenerationMode::kBumpSessionGeneration`, the same
+transaction ends the target's JIT elevation: it takes ALL of the target's `session_store.sessions` rows
+`FOR UPDATE`, ordered by `token_hash`, with no elevation predicate
+(`session_sql::lock_user_session_rows_in_txn`); then zeroes `elevated_until_ms` and `elevation_issued_ms`
+on the rows whose `elevated_until_ms` is nonzero (`session_sql::clear_user_elevations_in_txn`, a separate
+statement so its snapshot sees an elevation a writer committed while the lock was awaited); and, only when
+at least one row changed, takes the `session_store.session_meta` `write_generation` row
+(`session_sql::bump_generation_in_txn`). It is a data write into `session_store` from the owner, not
+only a bump, and it still takes no audit lock.
+
+Lock order of that transaction (the owner header banner is authoritative): the `principal_roles` rows
+(every active-user `Administrator` grant, ordered by `principal_id`), then one `auth.users` row (only
+when the removed grant was not already in the locked set), then the target's `session_store.sessions`
+rows, then the `rbac_meta` `write_generation` row, then the `session_meta` `write_generation` row LAST,
+then COMMIT. Every statement after the first runs under the lifecycle `lock_timeout` (2000 ms) and a
+15 s `idle_in_transaction_session_timeout` that the unassign installs as its first statement for every
+attempt at a USER `Administrator` unassign, whether or not its DELETE then removes a row; every other unassign keeps the pool defaults and touches no `session_store` object. Any
+failure aborts the transaction and the grant removal rolls back (fail closed).
+
+The owner reaches `session_store` SQL only through the `session_sql::` helpers in
+`session_store_sql_helpers.hpp`, never a `session_store.` literal of its own
+(`tests/test_session_account_gate_wiring.py` pins this lexically, as a tripwire and not a proof). The
+statement in `clear_user_elevations_in_txn` is the one exception to that header's "one definition"
+rule: `SessionStore::clear_user_elevations` writes the same statement out for its own transaction, and
+the two must be kept in step.
+
+Acyclicity rests on the same argument as before: no single-row session writer takes an RBAC or account
+lock, so nothing that holds a `sessions` row or `session_meta` waits on `principal_roles` or
+`auth.users`. It is weaker for the new rows. Two multi-row writers on one user's sessions
+(`invalidate_user`, the reaper's DELETE, `delete_user_sessions_in_txn` and
+`SessionStore::clear_user_elevations`, which the eligibility revoke runs) can still deadlock with the
+unassign on row order; Postgres aborts one victim, and when that is the unassign it rolls back as a
+retryable store failure (REST `503`, MCP internal error with a retry hint). The one-pool requirement
+now covers `SessionStore` as well as `AuthDB`: the unassign is correct only because `RbacStore`,
+`AuthDB` and `SessionStore` share ONE pool/database (ADR-0006), and a split, or a missing
+`session_store` schema, fails the statement and rolls the unassign back rather than answering success
+while the elevation survives. There is no per-user cap on session rows, so the row lock and the clear
+touch every row the user holds; that count is bounded only by the 8 h absolute session lifetime, the
+session reaper and the per-IP login rate limit, and was not measured.
+
+## Update (2026-11-16) -- a seventh query owner: DexAppUsageOwner
+
+A seventh query owner: `DexAppUsageOwner` (`dex_app_usage_owner.{hpp,cpp}`), the read behind the
+fleet application usage model of the Digital Employee Experience (DEX) Apps list. It is a READ join
+across `app_usage_store.agent_last_used`, `app_usage_store.usage_state` and
+`guaranteed_state_store.guardian_observations` on one lease (`try_acquire_for`, then `with_txn_on` on that lease, `SET
+LOCAL statement_timeout`, one statement). One statement matters for the same reason as the fifth owner:
+usage collection can be off per device, so crashes and hangs counted on every online device over
+usage from only the reporting devices would overstate the exposure rate. The usage totals, the
+exposed events and the reporting count therefore come from one population. A device counts only when
+the server received its usage state within the last 48 hours (`usage_state.last_seen`, the server's
+receipt time, never the agent's collection time); stale devices are counted separately and add
+nothing else. Events are cut at both ends of the window, so a future-dated observation never enters
+a numerator. The owner returns aggregates per application and cell and never an agent id. A degraded
+read (no connection in the bounded acquire, a statement error or timeout, an index out of range)
+returns `std::nullopt`, distinct from an engaged empty result. Nothing about the rule changes: the
+owner borrows the pool, issues schema-qualified SQL with bound parameters, and no per-store class
+gained a cross-schema method.
+
+Update (2026-11-17): `read` now returns `std::expected<DexUsageRead, DexReadFault>` and no longer
+returns `std::nullopt`; this supersedes the `std::nullopt` sentence above. The fault is one of
+`pool_acquire_timeout` (no connection within the bounded `try_acquire_for`), `query_error` (an index
+out of range, or a failed statement, `BEGIN` or `COMMIT` on the leased connection),
+`statement_timeout` (SQLSTATE 57014) or `concurrency_budget` (an in-flight budget of 4, never wider
+than the Apps stability read's own, refused at once rather than queued behind the pool). The owner
+takes the lease with `try_acquire_for` and runs the transaction on it with `with_txn_on`, so an
+acquire timeout and a transaction failure are told apart. Each fault counts
+`yuzu_server_guardian_read_degrade_total{reason, source="dex_usage"}`. The owner also keeps a
+sustained-timeout state: three or more consecutive statement timeouts whose unbroken run is at
+least two minutes old (any success resets both) are reported to the surface as `fleet_too_large`
+instead of the retryable `statement_timeout`. A stall shorter than two minutes stays retryable; only a
+success resets the run, so a database-wide stall of two minutes or more can reach `fleet_too_large`
+too. The freshness cut is a width (48 hours) applied to the database's own `now()` inside the one
+statement, never an instant taken from a replica clock, so a replica clock that is out of step with
+the database cannot move the fresh and stale counts.
+
+## Update (2026-11-16) -- an eighth query owner: MfaDisableOwner
+
+An eighth query owner: `MfaDisableOwner` (`mfa_disable_owner.{hpp,cpp}`, #6079 PR 2c), the only
+operator-initiated path that clears an ENROLLED factor while leaving the account active (the Settings
+disable and the host break-glass `--mfa-reset`); account deactivation clears it incidentally through
+`soft_delete_user_in_txn` and ends sessions in a separate step. It copies `CredentialChangeOwner`'s shape: one `pool.with_txn_for` on one
+lease, schema-qualified SQL across `auth`, `session_store` and `audit_store`, a txn-scoped
+`lock_timeout`, and no compensating write. In one transaction it clears the factor and deletes the
+recovery codes (`auth_sql::clear_mfa_factor_in_txn` in `auth_db_sql_helpers.hpp`, the ONE copy of
+those statements, which `AuthDB::mfa_disable_report` also runs), deletes every durable session of
+the account (`session_sql::delete_user_sessions_in_txn`), inserts the OUTCOME audit row
+(`AuditStore::log_in_txn`) and LAST bumps the `session_meta` write generation
+(`session_sql::bump_generation_in_txn`). The clear, the session delete and the outcome row therefore
+commit or abort together; the caller's `attempted` intent row is written before, outside the
+transaction, and still fails closed. The one indeterminate case is a connection lost exactly at
+COMMIT. The lock order is `CredentialChangeOwner`'s, with the same acyclicity argument: the
+`auth.users` row, the `session_store.sessions` rows, the `audit_store.audit_events` INSERT, then the
+`session_meta` row last; a clear of an account with no verified factor that leaves its sessions alone
+takes only the first and the audit INSERT. As with the other owners it is correct only because
+`AuthDB`, `SessionStore` and `AuditStore` share ONE pool/database (ADR-0006); a split fails every
+statement closed, never a silent partial write.
+
+## Update (2026-11-27) -- a ninth query owner: AccessReviewGrantOwner
+
+A ninth query owner: `AccessReviewGrantOwner` (`access_review_grant_owner.{hpp,cpp}`, #6969), the read
+behind the Periodic Access Reviews grant spine: every role grant at fleet scope
+(`rbac_store.principal_roles`) and at management-group scope
+(`management_group_store.management_group_roles`, LEFT JOINed to `management_groups` for the name). It
+is ONE statement on one lease (`try_acquire_for`, 2 seconds), so a grant moved between the two tables by
+a concurrent writer is listed exactly once, never twice and never zero times, and a role row and its group
+name cannot disagree. The guarantee covers the grant spine only: the role-permission memo and the roster
+reads `build_access_review` makes are separate statements. A degraded read (a null owner, a pool-acquire
+timeout, a failed statement or a group role row with an empty group id) is an `unexpected` error, never a
+partial or fleet-only list; each failure of the pool or the statement counts
+`yuzu_access_review_grant_read_degrade_total{reason}` (`pool_acquire_timeout` or `query_error`), and a null
+owner is not a read, so it does not move the counter. A group
+role row with no group row is kept with an empty name. The owner also carries one admission counter, an
+in-flight budget (default three) on building the access-review population: a request past it is refused
+(`reason="concurrency_budget"`, built nothing, never queued or shortened). Nothing about the rule changes: the owner borrows
+the pool, issues schema-qualified SQL, and no per-store class gained a cross-schema method. It is correct
+only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the
+statement closed with an undefined-table error, never a half population. It applies no authorization: the
+caller's `AccessReview:Read` gate is the surface's duty.

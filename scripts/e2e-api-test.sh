@@ -303,7 +303,9 @@ assert_status_any "GET /readyz returns 200 or 503" "$HTTP_STATUS" 200 503
 http_get_noauth "$SERVER_URL/health"
 assert_eq "GET /health returns 200" "200" "$HTTP_STATUS"
 
-# GET /metrics
+# GET /metrics (unauthenticated): answers 200 only for a server started with --metrics-no-auth or
+# --metrics-trust-loopback (every shipped UAT launcher passes --metrics-no-auth); /metrics requires
+# authentication from every peer otherwise.
 http_get_noauth "$SERVER_URL/metrics"
 assert_eq "GET /metrics returns 200" "200" "$HTTP_STATUS"
 assert_contains "GET /metrics body contains 'yuzu_'" "yuzu_" "$HTTP_BODY"
@@ -571,11 +573,10 @@ assert_eq "GET /api/v1/audit returns 200" "200" "$HTTP_STATUS"
 # gets a 401, authenticated (the session logged in above) gets 200. A caller
 # with NO session at all never reaches the route's own perm_fn/A4 gate: the
 # pre-routing chokepoint's session-resolution check (server.cpp, "if
-# (!session)") short-circuits every unauthenticated /api/* request with its
-# own pre-existing, non-A4 401 body ({"error":{"code","message"},"meta"} —
-# no correlation_id) BEFORE routing — verified identical on GET /api/v1/me
-# unauthenticated too, so this is a uniform pre-existing gap across every
-# /api/v1/* route, not something #2057 introduced or scoped to fix.
+# (!session)") short-circuits every unauthenticated /api/* request BEFORE
+# routing, identically on every /api/v1/* route, with the A4 401 envelope
+# (a correlation_id, matched by the X-Correlation-Id header) and
+# `WWW-Authenticate: Bearer`.
 http_get_noauth "$SERVER_URL/api/v1/openapi.json"
 assert_eq "GET /api/v1/openapi.json (unauthenticated) returns 401" "401" "$HTTP_STATUS"
 assert_contains "GET /api/v1/openapi.json (unauthenticated) body contains error code 401" \

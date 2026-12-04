@@ -115,10 +115,10 @@
 ///
 /// Routes (7), plus /livez, /readyz, /health and /api/health again on
 /// `deps.plaintext_probe_sink` when set:
-///   GET /metrics                    (unauthenticated from 127.0.0.1/::1 always;
-///                                     remote depends on cfg_.metrics_require_auth
-///                                     — that branch lives in server.cpp's
-///                                     pre-routing middleware, NOT here)
+///   GET /metrics                    (every client authenticates, loopback included,
+///                                     unless --metrics-trust-loopback or
+///                                     --metrics-no-auth is set; the decision lives in
+///                                     server.cpp's pre-routing middleware, NOT here)
 ///   GET /health                     (health_handler — see AUTH POSTURE above)
 ///   GET /api/health                 (SAME `health_handler` instance as /health —
 ///                                     do not split into two lambda bodies; the
@@ -217,6 +217,7 @@ class AccessReviewStore;
 class SoftwareLicensingStore;
 class PluginConfigStore;
 class EnablementStore;
+class FileSearchJobStore;
 class AppUsageStore;
 class CertificateInventoryStore;
 class ProductRegistryStore;
@@ -454,6 +455,7 @@ struct Deps {
     ScheduleEngine* schedule_engine{nullptr};
     ExecutionTracker* execution_tracker{nullptr};
     CommandOutboxStore* command_outbox_store{nullptr}; // WS-3 3.3
+    FileSearchJobStore* file_search_job_store{nullptr}; // fleet file search jobs (born on PG)
 
     // ---- stores checked by /readyz ONLY ----
     ApiTokenStore* api_token_store{nullptr};

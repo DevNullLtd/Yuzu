@@ -4,12 +4,14 @@
 #include "sync_scheduler.hpp" // sanitize_skip_reason
 
 #include <user_profile_model.hpp> // iequals_ascii
+#include <yuzu/install_row_attributes.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <iterator>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace yuzu::agent {
@@ -36,15 +38,15 @@ bool is_sep(char c) {
     return c == '\\' || c == '/';
 }
 
-// Comparator walks the stored fields in wire order, install_location before package_id and
-// source: byte for byte the server's entry_less (software_inventory_store.cpp).
+// Comparator walks the stored fields in wire order, install_location and attributes before
+// package_id and source: byte for byte the server's entry_less (software_inventory_store.cpp).
 bool entry_less(const SwEntry& a, const SwEntry& b) {
     return std::tie(a.name, a.version, a.publisher, a.install_date, a.kind, a.ecosystem, a.epoch,
                     a.release, a.arch, a.signature_status, a.distro_id, a.distro_version,
-                    a.install_location, a.package_id, a.source) <
+                    a.install_location, a.attributes, a.package_id, a.source) <
            std::tie(b.name, b.version, b.publisher, b.install_date, b.kind, b.ecosystem, b.epoch,
                     b.release, b.arch, b.signature_status, b.distro_id, b.distro_version,
-                    b.install_location, b.package_id, b.source);
+                    b.install_location, b.attributes, b.package_id, b.source);
 }
 
 bool entry_equal(const SwEntry& a, const SwEntry& b) {
@@ -57,7 +59,7 @@ std::string record_of(const SwEntry& e) {
                                         e.install_date, e.kind,           e.ecosystem,
                                         e.epoch,      e.release,          e.arch,
                                         e.signature_status, e.distro_id,  e.distro_version,
-                                        e.install_location, std::string_view{}, e.package_id,
+                                        e.install_location, e.attributes,       e.package_id,
                                         e.source};
     std::string out;
     out.reserve(112);
@@ -118,6 +120,16 @@ bool component_less(const SwComponent& a, const SwComponent& b) {
                                              b.size, b.mtime, b.anchor_app);
 }
 
+// Sort in the server's comparator order and drop whole-record duplicates.
+void sort_unique_components(std::vector<SwComponent>& rows) {
+    std::sort(rows.begin(), rows.end(), component_less);
+    rows.erase(std::unique(rows.begin(), rows.end(),
+                           [](const SwComponent& a, const SwComponent& b) {
+                               return !component_less(a, b) && !component_less(b, a);
+                           }),
+               rows.end());
+}
+
 std::vector<SwComponent> normalise_components(std::vector<SwComponent> rows) {
     std::vector<SwComponent> out;
     out.reserve(rows.size());
@@ -126,12 +138,7 @@ std::vector<SwComponent> normalise_components(std::vector<SwComponent> rows) {
         if (!c.kind.empty() && !c.name.empty())
             out.push_back(std::move(c));
     }
-    std::sort(out.begin(), out.end(), component_less);
-    out.erase(std::unique(out.begin(), out.end(),
-                          [](const SwComponent& a, const SwComponent& b) {
-                              return !component_less(a, b) && !component_less(b, a);
-                          }),
-              out.end());
+    sort_unique_components(out);
     return out;
 }
 
@@ -165,11 +172,12 @@ void append_section_header(std::string& out, const SectionPlan& p) {
     out += kRs;
 }
 
-// The planner's rows are written as planned: `adds` is already the normal form the section hash
-// and the row hashes were taken over, so this is a byte copy, not a second normalisation (one
-// would hash one record and transmit another whenever a pass is not a fixed point). Slot 13's
-// allowlist therefore rests on plan_section being the ONE producer of a SectionPlan that reaches
-// the wire: a plan built any other way is written as given.
+// The planners' rows are written as planned: `adds` and `components` are already the normal form
+// the section hash and the row hashes were taken over, so this is a byte copy, not a second
+// normalisation (one would hash one record and transmit another whenever a pass is not a fixed
+// point). The path allowlists (slot 13, the component `path`) therefore rest on plan_section and
+// plan_component_section being the producers of a SectionPlan that reaches the wire: a plan built
+// any other way is written as given.
 std::string serialise_section(const SectionPlan& p) {
     std::string out;
     append_section_header(out, p);
@@ -189,9 +197,23 @@ std::string serialise_section(const SectionPlan& p) {
     for (const auto& c : p.components) {
         out += "comp";
         out += kUs;
-        out += v3_component_record(c);
+        out += component_record_of(c);
     }
     return out;
+}
+
+// The `S` record of a FULL section as measured before its duration and byte counts are known.
+// The probe renders duration_ms and bytes_read as "0", so the written header can be up to 36
+// bytes (two int64 digit runs) longer than measured. Safe: the budget already holds back a
+// 256-byte status reserve for this section's own slot, so a FULL section admitted at the
+// budget still fits the blob alone (write_v3_blob measures the real bytes anyway).
+std::size_t full_header_probe(const std::string& facet) {
+    SectionPlan hdr;
+    hdr.facet = facet;
+    hdr.status = V3Status::full;
+    std::string probe;
+    append_section_header(probe, hdr);
+    return probe.size();
 }
 
 } // namespace
@@ -393,6 +415,10 @@ SwEntry v3_normal_form(const SwEntry& in) {
     e.distro_id = clamp(in.distro_id);
     e.distro_version = clamp(in.distro_version);
     e.install_location = machine_install_location(clamp(in.install_location));
+    // Slot 14: the writer sends only what the shared validator accepts; a value it cannot
+    // validate is dropped and the row hashes as if the slot were empty (never a refused section).
+    e.attributes =
+        yuzu::install_attrs::canonical_attributes(clamp(in.attributes)).value_or(std::string{});
     e.package_id = clamp(in.package_id);
     e.source = clamp(in.source);
     return e;
@@ -466,6 +492,79 @@ std::string v3_component_record(const SwComponent& c) {
     return component_record_of(component_normal_form(c));
 }
 
+namespace {
+
+// The member name of a nested component path (`<archive>!<member>`) is the archive's own text,
+// not a location. It is kept byte for byte, and only when it is plain: it cannot move the row to
+// another folder, whatever the shape of the archive half.
+bool plain_member_name(std::string_view m) {
+    if (m.empty())
+        return false;
+    for (const char ch : m) {
+        const auto b = static_cast<unsigned char>(ch);
+        if (b < 0x20 || b == 0x7f || ch == '\\')
+            return false;
+    }
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= m.size(); ++i) {
+        if (i < m.size() && m[i] != '/')
+            continue;
+        const std::string_view seg = m.substr(start, i - start);
+        if (seg.empty() || seg == "." || seg == "..")
+            return false;
+        start = i + 1;
+    }
+    return true;
+}
+
+// The component path rule on the clamped bytes: the machine-root allowlist of slot 13, applied to
+// the whole path or, for a nested path, to the archive half alone. Empty: the path is refused.
+std::string component_path(std::string_view p) {
+    // The first `!` with a name byte on each side is the archive separator; one that starts or
+    // ends a name (`/opt/!tools`, `Tools!\app`) belongs to that name. A folder name holding `!`
+    // between name bytes is read as an archive boundary, so the stored path keeps its bytes with
+    // mixed separators.
+    for (std::size_t i = 1; i + 1 < p.size(); ++i) {
+        if (p[i] != '!' || is_sep(p[i - 1]) || is_sep(p[i + 1]))
+            continue;
+        const std::string_view member = p.substr(i + 1);
+        if (!plain_member_name(member))
+            return {};
+        std::string out = machine_install_location(p.substr(0, i));
+        if (out.empty())
+            return {};
+        out += '!';
+        out += member;
+        // Read as one location the path must sit under a machine root too (`/opt!x/y.jar` is
+        // beside `/opt`, not under it).
+        if (machine_install_location(out).empty())
+            return {};
+        return out;
+    }
+    return machine_install_location(p);
+}
+
+// v3_component_wire_form; `path_refused` tells a path the rule refused from a nameless row (the
+// planner counts only the first).
+std::optional<SwComponent> component_wire_form(const SwComponent& in, bool& path_refused) {
+    SwComponent c = in;
+    // The field step runs first, as v3_normal_form does for slot 13: the rule sees the bytes that
+    // are stored.
+    c.path = component_path(clamp(in.path));
+    if (c.path.empty()) {
+        path_refused = true;
+        return std::nullopt;
+    }
+    if (c.anchor_app.find_first_of("/\\") != std::string::npos)
+        c.anchor_app.clear(); // one folder name, never a path
+    c = component_normal_form(c);
+    if (c.kind.empty() || c.name.empty())
+        return std::nullopt;
+    return c;
+}
+
+} // namespace
+
 std::string v3_component_row_hash(const SwComponent& c) {
     return sha256_hex(v3_component_record(c));
 }
@@ -478,6 +577,11 @@ std::string v3_component_section_hash(std::vector<SwComponent> rows) {
     return sha256_hex(canon);
 }
 
+std::optional<SwComponent> v3_component_wire_form(const SwComponent& c) {
+    bool refused = false;
+    return component_wire_form(c, refused);
+}
+
 SectionPlan status_section(std::string facet, V3Status status, std::string token) {
     SectionPlan p;
     p.facet = std::move(facet);
@@ -485,6 +589,68 @@ SectionPlan status_section(std::string facet, V3Status status, std::string token
     p.token = std::move(token);
     return p;
 }
+
+namespace {
+
+/// The delta tail both planners share: `full` when there is no acked set, one is forced or the
+/// delta would not fit; `unchanged` when nothing moved; else a `delta` of `cur` rows whose hash is
+/// not acked (into `p.*rows`) and acked hashes no longer current (`p.deletes`). A same-set answer
+/// whose token moved is an empty delta (`token_changed`), so the server learns the token.
+template <class Row>
+void plan_delta(SectionPlan& p, const std::vector<Row>& cur, const std::vector<std::string>& hashes,
+                const std::optional<AckedSet>& acked, bool need_full,
+                std::vector<Row> SectionPlan::*rows, std::size_t max_adds, bool token_changed) {
+    const auto make_full = [&] {
+        p.status = V3Status::full;
+        p.base.clear();
+        p.expect.clear();
+        p.*rows = cur;
+        p.deletes.clear();
+    };
+    if (!acked || need_full) {
+        make_full();
+        return;
+    }
+
+    // A delta against the acked set: both sides are sorted, so the two differences are linear.
+    std::vector<std::string> gone;
+    std::set_difference(acked->row_hashes.begin(), acked->row_hashes.end(), p.row_hashes.begin(),
+                        p.row_hashes.end(), std::back_inserter(gone));
+    std::vector<Row> added;
+    for (std::size_t i = 0; i < cur.size(); ++i) {
+        if (!std::binary_search(acked->row_hashes.begin(), acked->row_hashes.end(), hashes[i]))
+            added.push_back(cur[i]);
+    }
+    if (added.empty() && gone.empty()) {
+        if (acked->section_hash != p.section_hash) {
+            // The same rows under a different hash: the acked pair is not self-consistent. Resync.
+            make_full();
+        } else if (!token_changed) {
+            p.status = V3Status::full; // not sent
+            p.unchanged = true;
+        } else {
+            // Nothing to apply, but the server must learn the token: an empty delta stores it.
+            p.status = V3Status::delta;
+            p.base = p.expect = p.section_hash;
+        }
+        return;
+    }
+    if (added.size() > max_adds || gone.size() > kV3MaxDeletions) {
+        make_full();
+        return;
+    }
+    p.status = V3Status::delta;
+    p.base = acked->section_hash;
+    p.expect = p.section_hash;
+    p.*rows = std::move(added);
+    p.deletes = std::move(gone);
+    // A delta carries the `-` records too, so a near-total replacement can outgrow the full form;
+    // one that no longer fits the blob alone could never ship, so it falls back to the full section.
+    if (serialise_section(p).size() > kV3SectionByteBudget)
+        make_full();
+}
+
+} // namespace
 
 SectionPlan plan_section(std::string facet, std::vector<SwEntry> rows,
                          const std::optional<AckedSet>& acked, bool need_full) {
@@ -513,67 +679,100 @@ SectionPlan plan_section(std::string facet, std::vector<SwEntry> rows,
     p.section_hash = sha256_hex(canon);
     p.row_hashes = hashes;
     std::sort(p.row_hashes.begin(), p.row_hashes.end());
-    SectionPlan hdr;
-    hdr.facet = p.facet;
-    hdr.status = V3Status::full;
-    std::string probe;
-    append_section_header(probe, hdr);
-    // The probe renders duration_ms and bytes_read as "0", so the written header can be up to 36
-    // bytes (two int64 digit runs) longer than measured. Safe: the budget already holds back a
-    // 256-byte status reserve for this section's own slot, so a FULL section admitted at the
-    // budget still fits the blob alone (write_v3_blob measures the real bytes anyway).
-    p.full_bytes = full_bytes + probe.size();
+    p.full_bytes = full_bytes + full_header_probe(p.facet);
     if (p.full_bytes > kV3SectionByteBudget) {
         p.status = V3Status::oversize;
         p.token = "bytes=" + std::to_string(p.full_bytes);
         return p;
     }
 
-    const auto make_full = [&] {
-        p.status = V3Status::full;
-        p.base.clear();
-        p.expect.clear();
-        p.adds = cur;
-        p.deletes.clear();
-    };
-    if (!acked || need_full) {
-        make_full();
-        return p;
+    plan_delta(p, cur, hashes, acked, need_full, &SectionPlan::adds, kV3MaxRows, false);
+    return p;
+}
+
+ComponentPlan plan_component_section(const std::vector<SwComponent>& rows,
+                                     const std::optional<AckedSet>& acked, bool need_full,
+                                     std::string_view caller_token,
+                                     const std::optional<std::string>& acked_token) {
+    ComponentPlan out;
+    SectionPlan& p = out.plan;
+    p.facet = "component_inventory";
+
+    std::vector<SwComponent> sorted;
+    sorted.reserve(rows.size());
+    for (const auto& r : rows) {
+        bool refused = false;
+        if (auto w = component_wire_form(r, refused))
+            sorted.push_back(std::move(*w));
+        else if (refused)
+            ++out.path_refused;
+    }
+    sort_unique_components(sorted);
+
+    // The server answers a repeated (kind, path) `mismatch` for ever: keep the first of each. Two
+    // rows of one kind that share a path cannot both be stored: the first is kept, and the kind is
+    // marked partial (<kind>=part), because its list is then not complete.
+    std::vector<SwComponent> cur;
+    cur.reserve(sorted.size());
+    std::unordered_set<std::string> seen; // kind 0x1F path: neither holds a 0x1F after clamp_field
+    std::vector<std::string> partial_kinds; // sorted order: a kind's rows are contiguous
+    for (auto& c : sorted) {
+        if (seen.insert(c.kind + kUs + c.path).second) {
+            cur.push_back(std::move(c));
+        } else {
+            ++out.duplicate_path;
+            if (partial_kinds.empty() || partial_kinds.back() != c.kind)
+                partial_kinds.push_back(c.kind);
+        }
     }
 
-    // A delta against the acked set: both sides are sorted, so the two differences are linear.
-    std::vector<std::string> gone;
-    std::set_difference(acked->row_hashes.begin(), acked->row_hashes.end(), p.row_hashes.begin(),
-                        p.row_hashes.end(), std::back_inserter(gone));
-    std::vector<SwEntry> added;
+    // Cut the sorted tail: past the row cap, then past the byte budget of the FULL form.
+    if (cur.size() > kV3MaxComponents) {
+        cur.resize(kV3MaxComponents);
+        out.cut = ComponentPlan::Cut::rows;
+    }
+    std::string canon;
+    std::vector<std::string> hashes;
+    hashes.reserve(cur.size());
+    std::size_t full_bytes = full_header_probe(p.facet);
     for (std::size_t i = 0; i < cur.size(); ++i) {
-        if (!std::binary_search(acked->row_hashes.begin(), acked->row_hashes.end(), hashes[i]))
-            added.push_back(cur[i]);
-    }
-    if (added.empty() && gone.empty()) {
-        if (acked->section_hash == p.section_hash) {
-            p.status = V3Status::full; // not sent
-            p.unchanged = true;
-            return p;
+        std::string rec = component_record_of(cur[i]);
+        const std::size_t add = 5 + rec.size(); // "comp" US then the record
+        if (full_bytes + add > kV3SectionByteBudget) {
+            cur.resize(i);
+            out.cut = ComponentPlan::Cut::bytes;
+            break;
         }
-        // The same rows under a different hash: the acked pair is not self-consistent. Resync.
-        make_full();
-        return p;
+        full_bytes += add;
+        hashes.push_back(sha256_hex(rec));
+        canon += rec;
     }
-    if (added.size() > kV3MaxRows || gone.size() > kV3MaxDeletions) {
-        make_full();
-        return p;
+    p.full_bytes = full_bytes;
+    p.section_hash = sha256_hex(canon);
+    p.row_hashes = hashes;
+    std::sort(p.row_hashes.begin(), p.row_hashes.end());
+
+    // The FINAL token, then the comparison: a comparison made before the cut marker is appended
+    // would plan an empty delta on every cycle for an unchanged capped set.
+    p.token = std::string(caller_token);
+    for (const auto& kind : partial_kinds) {
+        const std::string mark = kind + "=part";
+        if ((',' + p.token + ',').find(',' + mark + ',') != std::string::npos)
+            continue;
+        if (!p.token.empty())
+            p.token += ',';
+        p.token += mark;
     }
-    p.status = V3Status::delta;
-    p.base = acked->section_hash;
-    p.expect = p.section_hash;
-    p.adds = std::move(added);
-    p.deletes = std::move(gone);
-    // A delta carries the `-` records too, so a near-total replacement can outgrow the full form;
-    // one that no longer fits the blob alone could never ship, so it falls back to the full section.
-    if (serialise_section(p).size() > kV3SectionByteBudget)
-        make_full();
-    return p;
+    if (out.cut != ComponentPlan::Cut::none) {
+        if (!p.token.empty())
+            p.token += ',';
+        p.token += out.cut == ComponentPlan::Cut::rows ? "cut=rows" : "cut=bytes";
+    }
+    const bool token_changed = !acked_token || p.token != *acked_token;
+
+    plan_delta(p, cur, hashes, acked, need_full, &SectionPlan::components, kV3MaxComponents,
+               token_changed);
+    return out;
 }
 
 V3Blob write_v3_blob(const std::vector<SectionPlan>& plans) {

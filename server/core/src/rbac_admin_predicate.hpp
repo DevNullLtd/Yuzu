@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 
 #include "rbac_admin_hint.hpp"
@@ -51,6 +52,18 @@
 /// `GuaranteedState:Push` (which any pusher holds) must not suffice. Neither call site adds an
 /// exception to any rule in this header; the REST route calls `deny_mcp_token_session` before
 /// the predicate, as A1 does.
+///
+/// SCOPE EXTENSION (device removals feed epoch bump, #9098): `POST
+/// /api/v1/inventory/removals/epoch-bump` (`hardware_routes.cpp`, through `revocation_source::decide_admin`
+/// with `RbacAdminSurface::kRest`) and its MCP twin `bump_device_removals_epoch` (`mcp_server.cpp`,
+/// `kMcp`) gate on this predicate, then `check_caller_authorized_under_current_regime`, INSTEAD OF a
+/// securable. A bump refuses every removals consumer that holds the current epoch or a cursor issued
+/// under it, so it is a standing fleet-wide act and an `Inventory` grant must not suffice. As the
+/// predicate's decision 2 states, a role held only through a group does NOT pass here, so an
+/// administrator who holds `Administrator` only through a group cannot bump the epoch. The REST route
+/// refuses an MCP-tier token through `kRest`, after the service-scoped, engine and MCP-tier refusals
+/// of `rest_admin_session_denials.hpp` (each with its own audit reason, before this predicate); the
+/// MCP tool keeps its supervised tier, approval ticket and empty-tier deny. Neither call site adds an exception to any rule in this header.
 ///
 /// SCOPE EXTENSION (#6034, the Users and roles page hint): `rbac_admin_hint` (below) is the
 /// ONE advisory composition of this predicate (on the caller's `RbacAdminSurface`), then
@@ -174,13 +187,14 @@ namespace yuzu::server {
 /// `kRest`-only tier check (below) exists to close.
 enum class RbacAdminSurface {
     kRest, ///< The REST v1 route pair (A2), the enforcement-toggle route (A1),
-           ///< the admin password reset (#5342), and the Guardian policy-generation
-           ///< raise route. An MCP-tier bearer token
+           ///< the admin password reset (#5342), the Guardian policy-generation
+           ///< raise route and the removals epoch bump (`hardware_routes.cpp`, through
+           ///< `revocation_source::decide_admin`). An MCP-tier bearer token
            ///< of ANY tier is structurally denied here — REST has no
            ///< maker-checker approval flow to fall back on.
     kMcp,  ///< The `assign_rbac_role`/`unassign_rbac_role` MCP tools (A2)
            ///< plus `set_rbac_enforcement` (A1) and
-           ///< `raise_guardian_policy_generation`. NO tier rule is applied
+           ///< `raise_guardian_policy_generation` and `bump_device_removals_epoch`. NO tier rule is applied
            ///< here — the MCP transport's own ladder (`tier_allows`,
            ///< `requires_approval`'s ticket flow, the handler's own #4309
            ///< empty-tier deny) already fully governs tier for this surface.
@@ -415,6 +429,39 @@ inline constexpr std::string_view kRbacAdminGateUnavailableAuditReason =
 /// checks degraded. EXTEND this, never fork a second copy.
 inline constexpr std::string_view kRbacRegimeAuthorityUnavailableAuditReason =
     "RBAC regime-authority check could not confirm authority — store degraded";
+
+/// Removing a user's `Administrator` grant ends that user's JIT elevation inside the
+/// unassign transaction (`RbacStore::unassign_role_detailed`). The REST route and its MCP twin
+/// report it the same two ways, from these shared helpers so the wording cannot drift: a
+/// ` elevations_cleared=N` suffix on the `rbac.role.unassigned` success row, and ONE dedicated
+/// `role.elevation.revoked` row (the verb the self-service `POST /api/v1/elevate/revoke` already
+/// writes; `reason=administrator_unassign` tells the two apart). Both only when N > 0. EXTEND
+/// these, never fork a second copy.
+///
+/// N counts session rows that held a nonzero elevation window, so a window that had already
+/// expired but was not yet reaped is counted: N is not a count of windows still live.
+/// Grammar notes for a consumer of these rows: the suffix is joined with a single space, not the
+/// `"; "` that separates `<role>` from `removed=<bool>`, so the detail reads
+/// `<role>; removed=true elevations_cleared=N` and `removed=` must be matched as a token, never
+/// compared to the whole text after it. The verb `role.elevation.revoked` has two writers: the
+/// self-service step-down (principal the user, `detail=was_elevated=<bool>`, or
+/// `was_elevated=unknown` after a degraded session lookup) and this one
+/// (principal the operator who removed the grant, `target_id` the user,
+/// `reason=administrator_unassign`). Revoking elevation eligibility also ends elevations but
+/// writes only `user.elevation_eligibility.set` (with its own ` elevations_cleared=N` suffix) and
+/// no `role.elevation.revoked` row. A retry after a lost COMMIT acknowledgement finds the grant
+/// already gone, reports `removed=false`, and writes neither addition.
+inline constexpr std::string_view kElevationRevokedAuditAction = "role.elevation.revoked";
+[[nodiscard]] inline std::string unassign_elevations_cleared_suffix(int cleared) {
+    return cleared > 0 ? " elevations_cleared=" + std::to_string(cleared) : std::string{};
+}
+/// `audit_role` is caller-controlled text on the MCP surface and MUST already have been through
+/// `audit_token` (CWE-117); the count is ours.
+[[nodiscard]] inline std::string unassign_elevation_revoked_detail(int cleared,
+                                                                   std::string_view audit_role) {
+    return "reason=administrator_unassign cleared=" + std::to_string(cleared) +
+           " role=" + std::string(audit_role);
+}
 
 /// Shared control-flow chokepoint for the two non-admit `RbacAdminGate`
 /// outcomes. Returns `true` (having already invoked exactly one of

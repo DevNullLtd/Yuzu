@@ -1,7 +1,8 @@
 # macOS device containment through a pf sub-anchor
 
-Status: design note for PRQ.1 (the `firewall` plugin's `quarantine`, `release`,
-`quarantine_status` and `quarantine_allow` on macOS). **The leg is built** in
+Status: design note for the `firewall` plugin's `quarantine`, `release`,
+`quarantine_status` and `quarantine_allow` on macOS, the platform's only
+containment actions (the earlier standalone containment plugin is removed). **The leg is built** in
 `agents/plugins/firewall/src/firewall_quarantine_parsers.hpp` (`PfLeg` and the
 pure pf pieces, unit-tested on every host) and wired in `firewall_plugin.cpp`.
 The security-guardian review of the first draft of this note returned
@@ -12,18 +13,18 @@ live capture on a disposable macOS VM must still answer. Until that capture is i
 the PR body the descriptors say `constrained` for `quarantine` and
 `quarantine_allow`.
 
-Related: `docs/quarantine-windows-firewall-precedence.md` (the Windows rule this
-design mirrors in spirit: default-block, never a Block rule over an Allow),
-`docs/agent-privilege-model.md`, issue #2272 (durable pf-anchor quarantine).
+Related: `docs/agent-privilege-model.md`, issue #2272 (durable pf-anchor quarantine).
+The Windows leg follows the same rule in spirit: default-block, never a Block rule
+over an Allow (see the firewall plugin README).
 
 ## 1. The fault this design starts from
 
 Commit `672896112` (2026-05-06, "fix(quarantine): macOS - set skip on lo0 +
-single-call ruleset load") records a live UAT regression in the legacy
-`quarantine` plugin:
+single-call ruleset load") records a live UAT regression in the earlier,
+now removed, containment plugin:
 
-1. The plugin ran **two** reloads: `pfctl -a yuzu-quarantine -f <tmp>`, then
-   `echo 'anchor "yuzu-quarantine"' | pfctl -f -`.
+1. The plugin ran **two** reloads: a sub-anchor load with `pfctl -a <anchor> -f <tmp>`,
+   then a main-ruleset load of a lone `anchor` reference piped to `pfctl -f -`.
 2. The second reload **replaced the whole main ruleset** with only the anchor
    reference, evicting the system rules macOS loads from `/etc/pf.conf`
    (including whatever the OS relied on for loopback).
@@ -34,8 +35,8 @@ single-call ruleset load") records a live UAT regression in the legacy
 
 The failure was main-ruleset replacement plus loopback state, not anchors as
 such. The fix that shipped is one atomic `pfctl -f` of a main ruleset that starts
-with `set skip on lo0`, and `unquarantine` reloads `/etc/pf.conf`. That fix has a
-cost the catalogue records: release restores the OS default, not what the
+with `set skip on lo0`, and the release reloaded `/etc/pf.conf`. That fix had a
+cost the catalogue recorded: release restores the OS default, not what the
 customer had, so any runtime pf rules the endpoint carried before the quarantine
 are lost, and the action is classed Irreversible.
 
@@ -60,7 +61,7 @@ is final: it ends the evaluation of the other anchors and of the main ruleset.
 Using the wildcard that is already there means nothing in the main ruleset
 changes, so there is no moment at which the system rules are replaced, and
 `release` cannot "restore" anything because nothing was taken. This is the
-correction to the roadmap's flat `yuzu-quarantine` anchor plus an explicit
+correction to the roadmap's flat top-level anchor plus an explicit
 `anchor` line added by a main-ruleset load.
 
 **Name order matters.** `/etc/pf.anchors/com.apple` attaches `200.AirDrop` and
@@ -79,8 +80,8 @@ leads:
   `degraded` and does not flush every pf state again on each retry.
 
 A hard rule for the coder: **never run a bare `pfctl -f`, never write
-`/etc/pf.conf`, never `pfctl -d`.** The sudoers lines below do not grant them
-(the bare grant that does is the retained plugin's, section 5).
+`/etc/pf.conf`, never `pfctl -d`.** The sudoers lines in section 5 do not grant
+them: the anchor load is the helper's `pf load`, which loads the one anchor.
 
 ### 2.2 The anchor ruleset
 
@@ -319,8 +320,9 @@ following equal their pre-quarantine values, and that is the leg's acceptance te
 
 **Not undone: connections.** The state flush at apply time (2.3) is one-way, so
 "Reversible" in the capability catalogue means *rules and enable state*, not every
-connection the host had. That is a change from the legacy row's Irreversible (it
-restored the OS default, not what the customer had) and the catalogue row says so.
+connection the host had. That is a change from the earlier plugin's Irreversible class
+(its release restored the OS default, not what the customer had) and the catalogue row
+says so.
 
 ### 2.7 Residuals, in one place
 
@@ -333,30 +335,22 @@ restored the OS default, not what the customer had) and the catalogue row says s
 - A sibling anchor inserted later that sorts before ours, or a `pass quick` before
   the anchor line in a customer's main ruleset, defeats containment; the first is
   detected by status, the second only by the probe.
-- The reboot gap (section 4) and the legacy clash (section 3).
+- The reboot gap (section 4). Rules left by an earlier build are outside the deployment contract (section 3).
 - Connections cut by the state flush are never restored.
 
-## 3. Coexistence with the legacy plugin
+## 3. Hosts that carry an earlier build's rules
 
-The retained `quarantine` plugin's pf path replaces the main ruleset with its own
-(a block-all plus its whitelist, loaded by `pfctl -f`) and has **no unique marker**
-in `pfctl -s rules` that a second plugin could test for. On Windows and Linux the
-`firewall` actions refuse (`refused|legacy_quarantine_active`) when the legacy
-plugin's own objects are present (rules named `YuzuQuarantine_*`; the iptables
-chain `yuzu-quarantine`). On macOS that check is not possible, so the clash is a
-**stated residual until the legacy plugin is deleted**:
+Earlier builds, earlier hosts and records carried forward from them are outside the
+deployment contract (a fresh deployment, every writer on this build; see "Deployment
+contract (hard cutover)" in `docs/user-manual/upgrading.md`). A host that was contained
+by an earlier build is not brought under this one: it is reprovisioned into a fresh
+same-build deployment.
 
-- if the legacy plugin is quarantined first, the main ruleset is the legacy one,
-  which does not reference `com.apple/*`: the `firewall` apply fails
-  `anchor_not_referenced` before the anchor is loaded (nothing is loaded);
-- if `firewall` is quarantined first and the legacy plugin then quarantines, the
-  legacy single-call load replaces the main ruleset and our anchor goes dangling
-  the same way; the legacy `unquarantine` then reloads `/etc/pf.conf`, which makes
-  the reference live again, and the next status or boot re-apply sees a healthy
-  anchor.
-
-Neither order strands the host (both end in a block-all), but the operator can
-see two quarantines that disagree. Removing the legacy plugin ends it.
+This build neither removes nor detects what an earlier build left on a host. For
+diagnosis only: the earlier plugin's pf path replaced the main ruleset with its own
+(a block-all plus its whitelist, loaded by `pfctl -f`), so on such a host a `firewall`
+apply fails `anchor_not_referenced` before the anchor is loaded (nothing is loaded), and
+`quarantine_status` reports it the same way.
 
 ## 4. Persistence across reboot, and the gap before it
 
@@ -377,20 +371,20 @@ again; only a record that was already `applying` stays `applying`.
 uncontained, and if the agent never starts it stays uncontained. Nothing in this
 design persists containment at OS level; an Apple-owned launchd plist or a change
 to `/etc/pf.conf` would reintroduce exactly the ownership of the main ruleset this
-design avoids, and is not recommended. The same gap exists on the other legs and in
-the legacy plugin. The catalogue row and the README say so.
+design avoids, and is not recommended. The same gap exists on the other legs and
+existed in the earlier plugin. The catalogue row and the README say so.
 
 ## 5. Sudoers, staging, and what actually bounds the privileged call
 
 The agent runs as an unprivileged account and shells out under `sudo -n --`. The
-firewall plugin's macOS block in `scripts/install-agent-user.sh` grants exactly
-the argv the leg uses, **beside** the existing bare `/sbin/pfctl` grant, which
-stays until the legacy plugin is deleted:
+firewall plugin's macOS block in `scripts/install-agent-user.sh` grants one
+root-owned helper and the fixed argv the leg uses. **There is no bare
+`/sbin/pfctl` grant and no `pfctl` grant that takes a file name**:
 
 ```
+/Library/PrivilegedHelperTools/yuzu-fw-helper
 /sbin/pfctl -E
-/sbin/pfctl -X *
-/sbin/pfctl -a com.apple/000.yuzu_quarantine -f *
+/sbin/pfctl -X [0123456789]                       (24 lines: the n-th ends in n classes)
 /sbin/pfctl -a com.apple/000.yuzu_quarantine -F rules
 /sbin/pfctl -a com.apple/000.yuzu_quarantine -F nat
 /sbin/pfctl -a com.apple/000.yuzu_quarantine -s rules
@@ -398,27 +392,60 @@ stays until the legacy plugin is deleted:
 /sbin/pfctl -F states
 /sbin/pfctl -s info
 /sbin/pfctl -s rules
+/sbin/pfctl -s Anchors
 /sbin/pfctl -s References
 ```
 
-**These lines narrow the argv shape. They do not confine pfctl.** A sudoers
-argument glob matches the concatenated argument string, `-X *` and `-f *` accept
-any text, the bare grant beside them accepts anything, and the file named by
-`-a ... -f` is generated by the agent, so what the privileged process executes is
-agent-authored content. The control that actually bounds the privileged call is the
-pure core: every token that reaches an argv or a ruleset line is built from a
-typed, validated value and re-checked against a strict charset (`is_safe_token`,
+The `-s info`, `-s rules` and `-s Anchors` lines are also the three pf reads the firewall `state` and
+`rules` actions make (`-s Anchors` is the top-level anchor list; `-a com.apple -s Anchors` above lists
+only the `com.apple` children and serves the sibling check).
+
+**The anchor load goes through the helper.** The helper is written by the installer
+(`root:wheel` 0755, in place before the sudoers file) and named with no argument
+and no wildcard. Its `pf load <staged file>` action takes a path that is absolute,
+at most 512 characters, in a directory named `firewall-staging` (the packaged one,
+`/Library/Application Support/Yuzu/firewall-staging`, contains a space), with a
+file name `yuzu-fwq-<token>.pf`. It refuses a link or a file that is not a regular
+one, reads the file once, and checks every line against the text `pf_anchor_ruleset`
+emits: `no nat all`, `no rdr all` and `pass quick on lo0 all no state` first, then
+rule lines each of which is one of the seven forms in section 2.2 with its address
+and port validated (an IPv4 or IPv6 literal with an optional prefix, a port of 1 to
+65535), and `block drop quick all` last with nothing after it, at most 512 lines of
+512 characters. Every line is rebuilt from the helper's own literals plus the
+checked tokens and must equal the input line character for character. Only when the
+whole file has passed does it give `pfctl -a com.apple/000.yuzu_quarantine -f
+/dev/stdin` the rebuilt ruleset on standard input, so the file's bytes never reach
+`pfctl`, no temporary file is written, and nothing read from the file is printed.
+The path, link and file-type checks are not atomic with the open and are not the
+boundary; the line grammar is. The helper opens the path the agent names as root, so
+an account that controls the agent can make it read up to the byte cap of another
+file (nothing from it reaches `pfctl` or the output), and can have the helper load
+any ruleset of that form into the yuzu anchor, which is the same effect as a
+`quarantine`. An agent that runs as root has no grant to bound and runs `pfctl`
+itself, so it needs neither the sudoers file nor the helper.
+
+**The enable reference is released with `pfctl -X <token>`**, which is not a helper
+action: the leg takes the reference (`-E`) before the load and gives it back when
+the load fails, so the give-back does not depend on the helper. The token is 1 to 24 digits, and sudoers pins
+that length itself with one bracket class per digit (24 lines, no wildcard).
+
+The core still builds every token that reaches an argv or a ruleset line from a
+typed, validated value and re-checks it against a strict charset (`is_safe_token`,
 `is_safe_ruleset_line`: no whitespace in a token, no `;`, quote, `$`, backtick,
 `|`, `&`, `#`, backslash or newline anywhere; the pf token is digits only, 1-24),
 and the only way into those functions is a server-dispatched, catalogue-gated
-action. The same statement applies to the Linux `nft -f *` grant and is repeated in
-`docs/agent-privilege-model.md`. Anyone who gains arbitrary code execution as the
-agent account can already author any ruleset these grants will load; that is an
-accepted property of the grant, not a reason to widen it.
+action. The helper's grammar and `pf_anchor_ruleset` are twins: the golden text in
+`tests/unit/test_firewall_quarantine_parsers.cpp` (`kGoldenPfRuleset`) is run
+through the helper's own text by
+`tests/test_legacy_quarantine_plugin_removed_lexical.py`, which also pins that no
+sudoers line takes a wildcard and that the 24 `-X` lines are exactly what is shown
+above.
 
-**Obligation when the quarantine plugin is removed: remove the bare `/sbin/pfctl`
-grant.** Until then the narrow lines above are cosmetic next to it, and the real
-boundary is server dispatch plus the integrity of the agent process.
+**A host provisioned without this build's installer has no helper**: `quarantine`
+and `quarantine_allow` fail there with `pf_load_failed` and sudo's own message, and
+the enable reference taken for the attempt is given back. An earlier host is
+unsupported and is reprovisioned into a fresh deployment of this build ("Deployment
+contract (hard cutover)" in `docs/user-manual/upgrading.md`).
 
 **Private staging.** The ruleset is written to `<agent.data_dir>/firewall-staging`,
 a directory the agent creates mode 0700 and verifies (a real directory, owned by
@@ -427,13 +454,14 @@ the agent, no group or other access) before every use, in a file created with
 system temp directory, where another local user could swap the content between the
 write and the privileged read. When `agent.data_dir` is unset or the directory
 cannot be made safe the apply is refused (`refused|staging_unavailable`) before
-anything is touched. The Linux `nft -f` leg shares the same staging.
+anything is touched. The Linux nftables load shares the same staging.
 
-For the Linux leg, sized in the same pass: the unused bare `/usr/sbin/nft` grant
-is replaced by `nft -f *`, `nft delete table inet yuzu_quarantine` and
+For the Linux leg, sized in the same pass: the sudoers file names the same helper
+(which loads the staged ruleset after checking it, and runs iptables and
+ip6tables) and two fixed commands, `nft delete table inet yuzu_quarantine` and
 `nft list table inet yuzu_quarantine` (the status fallback when the netlink dump
-is refused for lack of `CAP_NET_ADMIN`). The iptables and ip6tables grants are
-unchanged.
+is refused for lack of `CAP_NET_ADMIN`). There is no bare `/usr/sbin/nft` grant and
+no `nft` line that takes a file name.
 
 ## 6. Why the leg is allowed to rely on the pure core
 
@@ -511,12 +539,9 @@ Reproduction plan (the leg's acceptance test):
 2. Open a long-lived TCP stream to a reachable test target (the **pre-established
    prohibited stream**).
 3. With the agent connected to a server on the VM, dispatch `firewall.quarantine`
-   under the detached survivor pattern
-   (`scripts/test/instructions-quarantine.sh`, whose ceremony confirms that the
-   agent's reply reaches the server and that loopback TCP is unaffected across 60
-   seconds, where the incident died at 29). That ceremony dispatches
-   `security.quarantine.*` today, so for this leg the same steps are run against
-   `firewall.quarantine` / `firewall.release`. What this step must assert is that
+   under a detached survivor pattern: confirm that the agent's reply reaches the
+   server and that loopback TCP is unaffected across 60 seconds (the earlier
+   incident died at 29). What this step must assert is that
    **the reply arrives on the gRPC stream that was already open before the
    apply**: the server log shows no new Subscribe between the dispatch and the
    reply. That is the property `no state` provides across `pfctl -F states`. The
@@ -563,7 +588,7 @@ condition landed:
 | MEDIUM 4 | Disabled with a stored token is repaired; `-X` failure tolerated | 2.4, `pf_enable_plan`, `apply_and_verify` repair |
 | MEDIUM 5 | honest undo; compare rules, Status line, references; flush is one-way; no `-a -F all` | 2.3, 2.4, 2.6 |
 | MEDIUM 6 | `-F states` failure is a failed apply; record before `-E`, leak as residual | 2.3, 2.4 |
-| MEDIUM 7 | bare grant removal; private 0700 `O_EXCL` staging; digits-only token | 5 (bare grant: when the quarantine plugin is removed) |
+| MEDIUM 7 | bare grant removal; private 0700 `O_EXCL` staging; digits-only token | 5 (bare grant removed) |
 | MEDIUM 8 | reboot gap stated | 4, catalogue row, README |
 | LOW 9 | tighter DHCP and ICMPv6; DNS tunnelling residual | 2.2, 2.7 |
 | LOW 10 | exact anchor-reference match; necessary, not sufficient | 2.5 |

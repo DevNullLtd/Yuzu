@@ -41,7 +41,7 @@ the Windows event log shows one of these, and they mean different things:
 | `SecretCodec::init() failed` … `kek_orphaned: stored secret blobs reference KEK version(s) […] absent from kek_meta` | A stored secret blob (for example one account's TOTP secret) names a key-encryption-key version that is not registered in `secrets.kek_meta` | [Stored secret names an unregistered KEK version](#stored-secret-names-an-unregistered-kek-version) |
 | `AuthDB: the MFA factor-generation trigger (auth.users_mfa_factor_gen) is missing, not ENABLE ALWAYS, or altered - auth store disabled`, followed by `Failed to open the Postgres auth store (migration or MFA trigger check failed; see the preceding AuthDB log line)` | The trigger that binds an MFA proof to the account's factor generation is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
 | `SessionStore: sessions_mfa_rebind_guard is missing, not ENABLE ALWAYS, or altered; refusing to open …`, followed by `[PG] Refusing to start: session store migration/open failed` | The session rebind guard trigger is not in force | [MFA binding enforcement failed](#mfa-binding-enforcement-failed) |
-| `PgMigrationRunner: migration v3 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
+| `PgMigrationRunner: migration v3 failed for auth: …`, `PgMigrationRunner: migration v4 failed for auth: …` or `PgMigrationRunner: migration v3 failed for session_store: …`, ending `canceling statement due to lock timeout` (SQLSTATE `55P03`), followed by the refusal line for that store; or the same line printed by the first `yuzu-server --mfa-reset` | The migration could not get its table lock within 3 seconds because another session holds a lock on `auth.users` or `session_store.sessions`; it rolled back whole and changed nothing | [Migration lock timeout](#migration-lock-timeout) |
 | `[auth] Refusing to start: the 'engine:' namespace …` | An `engine:`-prefixed principal collides with the reserved namespace | `docs/ops-runbooks/engine-principal-store-recovery.md` |
 
 A server that refuses to start serves no `/metrics`, so the two binding gauges below cannot report this
@@ -103,7 +103,10 @@ sudo -u _yuzu psql "$YUZU_POSTGRES_DSN" -c 'SELECT 1'
 Work the usual causes in order: Postgres service down; `pg_hba.conf` rejecting
 the host/user; TLS requirement mismatch; network path (firewall, security
 group, DNS); credential rotation that did not reach Yuzu; connection limit
-exhausted (`FATAL: sorry, too many clients already`).
+exhausted (`FATAL: sorry, too many clients already`). The Yuzu server log names the
+connect-phase cause only as a fixed phrase (for example `no free connection slots ...`,
+`authentication failed ...`, `server not reachable ...`), never libpq's own text; the
+`psql` check above and the PostgreSQL server log carry the detail.
 
 Yuzu restarts cleanly once Postgres is reachable — no Yuzu-side repair is
 needed, and **no auth data is lost by the outage itself**. Sessions are
@@ -152,7 +155,7 @@ opened. Usual causes, in likelihood order:
 
 ### Migration lock timeout
 
-The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3 migration) or
+The `PgMigrationRunner` line above means another session held a lock on `auth.users` (the `auth` v3 or v4 migration) or
 `session_store.sessions` (the `session_store` v3 migration) for longer than the migration's 3 second wait. Nothing
 was applied. Find the holder:
 
@@ -171,7 +174,7 @@ holder finish, or end it with your usual procedure (`pg_terminate_backend(<pid>)
 safe to cut), then start the server again or re-run the `--mfa-reset`. Under the shipped systemd unit three failed
 starts within 60 seconds leave it `failed`: run `systemctl reset-failed yuzu-server` once the holder is gone, then
 `systemctl restart yuzu-server`. For a failed `--mfa-reset`, read its exit status and audit row first: see
-"Finding a clear that ended `error` or `partial`" under [Emergency MFA disable](#emergency-mfa-disable-break-glass).
+"Finding a clear that ended `error`" under [Emergency MFA disable](#emergency-mfa-disable-break-glass).
 
 ### KEK missing or unreadable
 
@@ -361,9 +364,9 @@ until they expire. A failover to a standby that was behind loses the same recent
    `password_hash` (the table holds no password-change time, so a password
    changed since the dump has reverted unless step 3 re-applied it). Where the
    audit store survived, or in the SIEM copy, also look for `mfa.disabled` (an
-   administrator cleared their own factor; each clear writes an `attempted` row first and an outcome row after it,
-   failed attempts write the outcome `result=error`, and `result=partial` means the factor was cleared but its
-   sessions were not ended), `mfa.reset.breakglass` (an operator cleared one with
+   administrator cleared their own factor; each clear writes an `attempted` row first and an outcome row that commits
+   with the clear, so an `ok` row marks a clear that committed and a failed attempt writes `result=error` with nothing
+   changed), `mfa.reset.breakglass` (an operator cleared one with
    the `--mfa-reset` CLI, with the same two rows), `mfa.enroll.verified` and `mfa.recovery_code.used`
    rows after the dump's timestamp. Then clear again or enrol again as
    intended (see "Enrolling a non-admin approver" below). The same restore can
@@ -427,9 +430,23 @@ psql "$YUZU_POSTGRES_DSN" -c "SELECT store, version FROM public.schema_meta WHER
 
 # 3. The KEK resolved — this must be ZERO, or absent entirely. A non-zero
 #    kek_unresolvable count is the signature of a dump restored against the
-#    wrong keys directory. /metrics is on the same web port and is always
-#    unauthenticated over loopback.
-curl -fsS http://127.0.0.1:8080/metrics | grep secret_decrypt_failures_total
+#    wrong keys directory. /metrics requires a bearer token from EVERY peer,
+#    loopback included (docs/user-manual/metrics.md, "Scraping /metrics with
+#    a bearer token"), so a bare curl is answered 401 and its body matches
+#    nothing: that would read as "absent entirely", a false pass. This step
+#    therefore (a) sends the token, (b) requires HTTP 200, and (c) requires a
+#    series that exists on every healthy server (yuzu_server_uptime_seconds)
+#    before the zero check means anything. If any of the three fails, STOP:
+#    the check did not run.
+#    With HTTPS on (the default) /metrics is on the HTTPS port, 8443, not on
+#    8080 (which only redirects); -k is for the self-signed default certificate
+#    (use --cacert with your CA otherwise).
+METRICS=$(curl -sSk -o /tmp/yuzu-metrics.txt -w '%{http_code}' \
+  -H "Authorization: Bearer $YUZU_METRICS_TOKEN" https://127.0.0.1:8443/metrics)
+[ "$METRICS" = "200" ] || { echo "FAIL: /metrics answered $METRICS, not 200; the KEK check did not run"; false; }
+grep -q '^yuzu_server_uptime_seconds' /tmp/yuzu-metrics.txt \
+  || { echo "FAIL: no yuzu_server_uptime_seconds: the scrape is not a real /metrics"; false; }
+grep secret_decrypt_failures_total /tmp/yuzu-metrics.txt   # zero or absent: pass
 
 # 4. Both MFA binding triggers are in force: two rows, both with tgenabled = 'A'.
 #    Any other value means the server will refuse to start, or has already
@@ -439,7 +456,9 @@ psql "$YUZU_POSTGRES_DSN" -c "SELECT tgrelid::regclass AS tbl, tgname, tgenabled
      AND tgname IN ('users_mfa_factor_gen', 'sessions_mfa_rebind_guard');"
 
 # 5. The server's own view of the same fact: both series read 1.
-curl -fsS http://127.0.0.1:8080/metrics | grep yuzu_auth_mfa_binding_enforcement_ok
+#    Same rule as step 3: both series must be PRESENT with value 1; an empty
+#    result (a 401 body, a missing series) is a failure, not a pass.
+grep yuzu_auth_mfa_binding_enforcement_ok /tmp/yuzu-metrics.txt
 
 # 6. A real MFA login works end-to-end (not just "the page loads").
 ```
@@ -448,7 +467,7 @@ Step 3 is the one people skip. It is the only cheap check that distinguishes
 "restored correctly" from "restored, and every MFA user will be locked out the
 moment they try to log in".
 
-**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 41 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 41 are the 39 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 39 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
+**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 42 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 42 are the 40 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 40 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
 
 ## Sessions are durable
 
@@ -566,11 +585,12 @@ exists. This writes no audit row; record it in your change-management system, as
 ```bash
 # Inspect first.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, locked_until FROM auth.users WHERE username = 'alice';"
+  "SELECT username, failed_login_count, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
 
 # Clear one account.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL WHERE username = 'alice';"
+  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = 'alice';"
 ```
 
 Mass-unlock is a threshold-misconfiguration remedy only (e.g. someone deployed
@@ -579,7 +599,8 @@ you will be back:
 
 ```bash
 psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL;"
+  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL;"
 ```
 
 **Bulk unlock after an auth-store blip.** Before #5342 a login whose account
@@ -609,6 +630,42 @@ psql "$YUZU_POSTGRES_DSN" -c \
 Like the single-account fallback, this writes no audit row; record it. The
 locks expire on their own after `--auth-lockout-window-secs`, so waiting is
 still the zero-risk choice.
+
+## Second-factor (MFA) lock, `429` and `503` on sign-in
+
+**Second factor locked.** Wrong TOTP or recovery codes spend a durable per-account budget
+(`auth.users.mfa_failed_count` / `mfa_locked_until` / `mfa_last_attempt_at`, added by schema
+migration **v4**). A locked account answers the uniform `401` at `/login/mfa` and `/login/mfa/stepup`
+until `--auth-lockout-window-secs` passes (audit: `auth.mfa.lockout.applied`, then
+`mfa.login.failed` / `mfa.step_up.failed` with detail `mfa locked`). Remedies, cheapest first:
+
+1. **Wait the window** (default 900 s): zero risk.
+2. **Another administrator**, or an admin API/MCP token **minted beforehand** (you cannot mint one
+   while locked out): `POST /api/v1/users/{name}/unlock` or the MCP `unlock_account` tool (clears the
+   password lock and the MFA lock in one statement).
+3. **Host CLI**: `yuzu-server --break-glass-arm` resets the lock, but ONLY for the configured
+   break-glass user; `yuzu-server --mfa-reset <user>` removes the factor (and the lock) and the user
+   re-enrols.
+4. **Direct SQL** (last resort, writes no audit row; see the fallback above, which clears the
+   three MFA columns too).
+
+**Clock note.** Lock windows are measured by the Postgres clock (`now()`), so a step of the database clock shifts them: a forward step of at least the REMAINING lock time ends a live lock early and starts a fresh failure count (a new set of guesses), and a backward step lengthens it. An operator unlock still clears a lock. Accepted by the owner (2026-11-18) as a documented residual.
+
+**Sole-administrator wedge.** If the only administrator's second factor is locked, they hold no API
+token and no break-glass account is configured, options 2 and `--break-glass-arm` are unavailable:
+use `--mfa-reset <user>` and re-enrol, or wait out the window. A self-service password change does
+**not** clear the lock; an administrative reset does.
+
+**`503` with `Retry-After` and audit detail `mfa attempt could not be counted`.** The attempt could
+not be reserved in the auth store, so the code was deliberately NOT checked (fail closed). Treat it
+as an auth-store outage (see the store sections above), not a wrong code.
+
+**`429` with `Retry-After: 2` at `/login`, `/login/mfa` or the password-change proof.** A concurrency limit refused the request before any password was checked or counted. Read `reason` on `yuzu_auth_pbkdf2_budget_rejected_total{route,class,reason}`: `per_source` / `per_principal` / `class_full` / `global_full` (a hashing lane is full), `stripe_busy` (waited 150 ms for the per-username stripe), or `stripe_cap` (the per-stripe limit of 2 waiters, or the global waiter ceiling, was reached). A sustained rate from many addresses is login load, not a store fault; behind a proxy, raise `--auth-pbkdf2-per-source-cap`. The stripe is per server process (N replicas: about threshold + (N - 1) guesses per window; tracked as #8215).
+
+**Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a stripe or a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_login_stripe_waiters` (an instantaneous 15 s sample: zero does not rule it out), (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
+
+**v4 migration did not apply** ("Migration lock timeout" above): the `ALTER TABLE` uses a 3 s
+`lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
 
 ## Password reset
 
@@ -792,7 +849,8 @@ for the detection query; `--mfa-reset <user>` below is the fix.
 `yuzu-server --mfa-reset <username>` clears the user's MFA enrolment and exits
 **without starting the server**. It also ends the account's sessions, and it
 writes audit rows (`mfa.reset.breakglass`, principal = the OS account that ran
-it): an `attempted` intent row before it clears anything, and an outcome row after.
+it): an `attempted` intent row before it clears anything, and an outcome row that
+commits in the same transaction as the clear.
 
 **It needs the Postgres DSN and the keys directory.** This changed with the
 Postgres migration and is the most common reason the command fails today:
@@ -850,64 +908,61 @@ was changed` and exits `1` without touching the account; a second stderr line po
 case where an operator is locked out and the audit store cannot be restored. The whole point is to replace the unaudited SQL path. A
 `{"status":"ok",…}` line with exit code 0 means both the intent row and the outcome row persisted.
 
-**It ends the account's sessions.** After clearing the factor the one-shot
-deletes the account's durable sessions (`SessionStore::invalidate_user`), which
-bumps the session generation so every replica drops its cached copy on its next
-refresh; the account is signed out everywhere. The number of sessions deleted is
+**It clears the factor and ends the account's sessions in ONE transaction.** The factor clear, the deletion of the
+account's recovery codes, the deletion of the account's durable sessions, the bump of the session write-generation
+(so every replica drops its cached copy on its next refresh, and the account is signed out everywhere) and the
+outcome audit row commit or roll back together (`MfaDisableOwner`, #6079 PR 2c). There is no `partial` outcome:
+a failed session delete or a refused outcome row rolls the whole clear back and leaves the factor as it was.
+The number of sessions deleted is
 recorded as `sessions_ended=<n>` at the end of the outcome row's `detail`
 (`... (os_identity=<account>, sessions_ended=<n>)`, `result=success`); `<n>` counts every durable
 session row deleted for the account, rows that had already expired but were not yet
 reaped included, so it is not a count of sessions that were still usable. The
-command's stdout line is unchanged. If ending the sessions fails, the factor is already cleared: the
-command exits non-zero with `error: MFA cleared but the account's sessions were
-not ended`; the server log carries `--mfa-reset: MFA cleared for '<name>' but ending its
-sessions failed (<cause>). End them now with DELETE /api/v1/sessions?username=<name> and
-record the reset.` The outcome row is still written, with `result=partial` and `sessions_ended=failed`. Treat
-that as an incomplete reset and end the sessions as described under "Ending the
-sessions by hand" below. If the clear itself fails, the command ends no session and exits `1` with
-`error: failed to clear MFA; the state is unknown, check the account's status and re-run`, and the outcome row is
-`result=error` (`MFA clear failed; state unknown, re-run after checking status (os_identity=<account>)`). The commit
-acknowledgement may have been lost, so the clear MAY have landed. Re-run `--mfa-reset`: a re-run clears again
-idempotently, ends the account's sessions and needs no admin session (do it only if the account has not re-enrolled
-since, because a re-run also clears a newly enrolled factor). Alternatively, when an administrator session exists, check the
-account's `mfa_enrolled_at` (null means no enrolled factor): if it is null the clear landed, and because the CLI ends no
-session after a failed clear (the Settings route does), end the account's sessions by hand with
-`DELETE /api/v1/sessions?username=<name>` (see "Ending the sessions by hand" below). Disabling MFA from Settings ends **every** session of the
-account, the caller's included, and sends the browser to the landing page. If the
-durable delete fails there, the audit row is `mfa.disabled` with `result=partial` and
-`sessions_ended=failed`, the page says "MFA was disabled, but the account's sessions
-could not be ended. Ask an administrator to end them.", and there is **no retry
-control**: after the clear the page shows the not-enrolled view, and the Disable form
-exists only in the enrolled view. If the clear itself fails on an account that had a
-verified factor, the sessions are still ended (the clear may have committed with its
-acknowledgement lost) and the audit row is `mfa.disabled` with `result=error` and
-`disable failed (sessions_ended=<n>|failed)`; the user is signed out when the delete
-succeeded, and when the delete failed too the page says "Could not confirm MFA was
-disabled, and the account's sessions could not be ended. Its state is unknown: ask an
-administrator to check it and end the sessions." (check the account's enrolment state
-and end its sessions as below). A factor that changed between the step-up check and the clear is refused with `result=denied` and
+command's stdout line is unchanged. Every failure exits `1`, says that nothing was changed and writes a
+best-effort `result=error` outcome row (the intent row already records that a clear was requested):
+
+| stderr | outcome row `detail` (each ends `(os_identity=<account>)`) | Meaning | Operator step |
+|---|---|---|---|
+| `error: session store unavailable; nothing was changed` | `MFA clear refused; session store did not open, nothing changed` | The session store did not open. | Restore the database and re-run; use the direct SQL fallback only when you cannot restore it. A second stderr line points at it. |
+| `error: no active account '<user>'; nothing was changed` | `MFA clear refused; no active account, nothing changed` | The account was removed or deactivated after the existence check. | None for the factor: the account is gone or inactive (deactivation clears the factor). No fallback pointer is printed. |
+| `error: audit store did not accept the outcome row; nothing was changed` | `MFA clear failed; audit store refused the outcome row, nothing changed` | The clear rolled back with its outcome row (that `error` row is best effort and may fail too). | Restore the audit store and re-run; use the direct SQL fallback only when you cannot. A second stderr line points at it. |
+| `error: failed to clear MFA; nothing was changed (unless the connection was lost at commit): check the account's status and re-run` | `MFA clear failed; rolled back, re-run after checking status` | Lease, lock, statement or COMMIT failure. | Check `auth.users.mfa_enrolled_at` (null means it landed), then re-run only if still needed. A second stderr line points at the direct SQL fallback. |
+
+Each refusal or owner failure above except the no-active-account one prints a second stderr line pointing at "Fallback: direct
+SQL" (below), for an operator who is locked out and cannot restore the database in time. The last row is the one indeterminate case: a database connection lost exactly at COMMIT can leave the transaction
+committed with its acknowledgement lost, and then the clear, the session delete and the `success` outcome row all
+landed together. Check the account's `mfa_enrolled_at` (null means the clear landed) before re-running; if it landed,
+the sessions are already ended. A re-run clears again idempotently and ends the account's sessions, and needs no admin
+session (do it only if the account has not re-enrolled since, because a re-run also clears a newly enrolled factor).
+Disabling MFA from Settings ends **every** session of the
+account, the caller's included, and sends the browser to the landing page, in the same single transaction. If
+that transaction fails the page answers `503` (`Retry-After: 5`) with a toast ("Could not confirm MFA was disabled; it
+may not have been changed. Check its state.") and the message "Could not disable MFA. It may not have been changed; check
+its state and try again. If you were signed out, sign in and check its state."; the audit row is `mfa.disabled` with
+`result=error` and `disable failed`. Nothing was changed apart from the COMMIT-loss exception (a connection lost exactly
+at COMMIT can leave the clear committed, with an `ok` row beside the `error` row; this replica then also drops its cached
+sessions of the account). If the outcome row cannot be stored the whole clear rolls back and the response is `503` with
+`Sec-Audit-Failed: true` and NO `error` row: only the lone `attempted` row remains. A factor
+that changed between the step-up check and the clear is refused with `result=denied` and
 `reason=factor_changed expected_gen=<n>`, clearing nothing. Cancelling an enrolment that was never
 verified ends no session (`result=ok`, `no verified factor to clear`). Settings
-writes the same two rows. The `attempted` intent row (`MFA clear requested via Settings`) is written first and fails
+writes the same two rows. The `attempted` intent row (`MFA clear requested via Settings`) is written first, outside the transaction, and fails
 closed: if the audit store does not accept it, the response is `503` with `Sec-Audit-Failed: true` and `Retry-After: 5`, the
 message "Audit store unavailable; MFA was not changed." is shown as a toast on both Settings pages (an error toast has a close button; on Security and
-sign-in the message also appears in the Two-factor sign-in panel) and nothing is cleared. Retry once the audit store has recovered, or tell the operator that the audit store needs attention. This guarantee on the Settings route relies on the audit store having opened and on the audit writer being wired into the route; server boot requires both (it refuses to start when the audit store cannot open, and binds the writer at boot). The CLI checks the intent write's result directly. The outcome row is written after the changes and cannot undo them: if it cannot be
-written the request still completes and the server logs an error. A failed audit write also increments
-`yuzu_server_audit_emit_failed_total`, which the `YuzuAuditPersistFailures` alert (critical) fires on, so a failed
-outcome write after a clear pages. The factor clear and the session delete are two separate database commits, so a
-process kill between them leaves the factor cleared, the sessions live and an `attempted` row with no outcome
-row. Neither path
+sign-in the message also appears in the Two-factor sign-in panel) and nothing is cleared. Retry once the audit store has recovered, or tell the operator that the audit store needs attention. This guarantee on the Settings route relies on the audit store having opened and on the audit writer being wired into the route; server boot requires both (it refuses to start when the audit store cannot open, and binds the writer at boot). The CLI checks the intent write's result directly. A failed audit write also increments
+`yuzu_server_audit_emit_failed_total`, which the `YuzuAuditPersistFailures` alert (critical) fires on. Because the outcome row commits with the clear, an
+`attempted` row with no outcome row means the clear did not commit and the factor is intact (apart from the COMMIT-loss case above). Neither path
 ends API tokens: an administrator revokes a token with
 `DELETE /api/v1/tokens/{token_id}` (the global administrator role may revoke any
 token; the owner lists token ids with `GET /api/v1/tokens`).
 
 **The one-shots bypass the binding refusal.** `--mfa-reset` and `--break-glass-arm` open their bootstrap
-`AuthDB` without refusing on a missing or altered binding trigger, and `--mfa-reset` opens the `SessionStore` it
-uses to end the sessions the same way. Each prints a loud `WARN` naming the bypass and the trigger state (`AuthDB:
+`AuthDB` without refusing on a missing or altered binding trigger, and `--mfa-reset` opens the `SessionStore`
+(whose migrations the owner's session delete runs against) the same way. Each prints a loud `WARN` naming the bypass and the trigger state (`AuthDB:
 recovery bypass of the MFA factor-generation trigger check (trigger state: <in force | missing, not ENABLE ALWAYS,
 or altered | unreadable>); this one-shot process does not enforce factor binding`, and the `SessionStore:` twin for
 the rebind guard), so they stay usable when the serving process refuses to start. While the factor trigger is
-absent a clear made here does not change the factor generation, so the session delete that follows is the only
+absent a clear made here does not change the factor generation, so the session delete in the same transaction is the only
 barrier: a TOTP sign-in made under the old factor that completes after the delete would pass, because nothing then
 distinguishes the old factor from the cleared one. Repair the trigger first when you can
 ([MFA binding enforcement failed](#mfa-binding-enforcement-failed)); otherwise repair it straight afterwards
@@ -916,11 +971,10 @@ as not enforced for its whole life; it is not an MFA bypass for login (login sti
 Serving mode, and every other mode that opens the bootstrap store (for example `--generate-tokens`), still
 refuses to start on a missing or altered trigger; only these two one-shots bypass.
 
-**Re-running `--mfa-reset`.** Running it again after a `sessions_ended=failed`
-is safe for sessions (the delete is idempotent), but it also clears any factor
-the user has enrolled in the meantime. Re-run it only before the user enrols
-again; once they have, end the sessions with
-`DELETE /api/v1/sessions?username=<name>` instead.
+**Re-running `--mfa-reset`.** Running it again is safe for sessions (the delete is idempotent), but it also
+clears any factor the user has enrolled in the meantime. After a failed run that said nothing was changed, re-run it
+once the cause is fixed; after the COMMIT-loss message, check `mfa_enrolled_at` first. Re-run it only before the user
+enrols again; once they have, end the sessions with `DELETE /api/v1/sessions?username=<name>` instead.
 
 **Ending the sessions by hand.** `DELETE /api/v1/sessions?username=<name>` needs
 `UserManagement:Write`. Calling it on your own username is permitted (the audit row
@@ -958,30 +1012,17 @@ reader answered by nodes holding different counters clears the cache on every
 flip, at most once per replica per second; see
 [Sessions are durable](#sessions-are-durable).
 
-**Finding a partial result.** A failed session delete from Settings increments
-`yuzu_auth_session_store_degrade_total{op="invalidate_user"}`, but a single event
-does not reliably page: `YuzuSessionStoreDegraded` fires on
-`increase(yuzu_auth_session_store_degrade_total[10m]) > 0` held for 10 minutes, so it
-needs the database to keep failing. The `--mfa-reset` command emits no metric at all.
-Look for the audit rows instead. This query lists the last seven days of rows whose
-sessions were not ended:
+**There is no partial result.** The clear and the session delete are one transaction, so neither `mfa.disabled`
+nor `mfa.reset.breakglass` has a `partial` outcome and a failed session delete cannot leave the factor cleared with
+sessions live. A failed Settings clear does not increment
+`yuzu_auth_session_store_degrade_total{op="invalidate_user"}` any more (the disable no longer calls the session
+store's own delete); a database fault surfaces as the `503` / `error` row described above and, where the audit
+store is affected too, in `yuzu_server_audit_emit_failed_total`.
 
-```bash
-psql -q "$YUZU_POSTGRES_DSN" -c \
-  "SELECT to_timestamp(timestamp) AT TIME ZONE 'UTC' AS at_utc, principal, action, result, target_id, detail
-     FROM audit_store.audit_events
-    WHERE action IN ('mfa.disabled', 'mfa.reset.breakglass')
-      AND (result = 'partial' OR detail LIKE '%sessions_ended=failed%')
-      AND timestamp >= extract(epoch FROM now() - interval '7 days')
-    ORDER BY timestamp DESC;"
-```
-
-Each row names the account in `target_id`. End its sessions, run the check above, and
-record the manual deletion in your change-management system. The query is read-only.
-
-**Finding a clear whose outcome is unknown.** Every clear writes an `attempted` intent row first, so a clear that was
-requested but never reported its outcome (the process died after the clear, or the outcome write failed) leaves an
-`attempted` row with no outcome row after it. This query lists, per action and account, the `attempted` rows that
+**Finding a clear whose outcome is unknown.** Every clear writes an `attempted` intent row first. The outcome row commits
+with the clear, so an `attempted` row with no outcome row means the clear did not commit and the factor is intact (the
+request was refused or failed, the transaction rolled back, or the process died first), except in one case: a database
+connection lost exactly at COMMIT. This query lists, per action and account, the `attempted` rows that
 outnumber the outcome rows over the last seven days, leaving out the last minute, where a request may simply be in
 flight. A `blocked:` row (the Settings self-target guard) is written with no `attempted` row, so it is not counted as an
 outcome:
@@ -1002,54 +1043,57 @@ psql -q "$YUZU_POSTGRES_DSN" -c \
     ORDER BY max(timestamp) DESC;"
 ```
 
-A listed account is suspect, not proven: read its rows in `id` order (`timestamp` is whole seconds), check
-`auth.users.mfa_enrolled_at` (null means the factor is cleared), and if it is cleared end the account's sessions as
-above. The comparison is by count, so an old row from before the window can offset a lost one, and an outcome row written inside the window by a build that
-predates the intent row can offset a lone `attempted` row for the same account (a mixed-version window); it also lists a pair whose
-`attempted` row falls inside the window and whose outcome row falls just after it. A requested clear can also leave
-the factor intact: if the process dies between the intent write and the clear, the account is unchanged, so read the
-`attempted` row as "requested, outcome unknown", not as proof that the factor was cleared. That query does **not** list
-a pair whose outcome row is `error`, because an `error` row counts as an outcome there; the next query does.
+A listed account is almost always one whose clear did not happen: read its rows in `id` order (`timestamp` is whole seconds)
+and check `auth.users.mfa_enrolled_at` (null means the factor is cleared; only the COMMIT-loss case can leave it cleared
+here, and then the sessions were ended in the same transaction). The comparison is by count, so an old row from before the
+window can offset a lost one; it also lists a pair whose `attempted` row falls inside the window and whose outcome row falls
+just after it. Read an `attempted` row with no outcome row as "requested, did not commit", not as proof that the factor was
+cleared. That query does **not** list a pair whose outcome row is `error`, because an `error` row counts as an outcome there;
+the next query does.
 
-**Finding a clear that ended `error` or `partial`.** A `result=error` outcome row means the clear reported a failure
-and its state is unknown (the commit acknowledgement may have been lost, so the clear may have landed); a
-`result=partial` row means the factor was cleared but its sessions were not ended. This query lists the last seven days
-of both, for either action, leaving out the `blocked:` self-target refusals (which are `error` rows for a request that
-changed nothing) and never matching the `attempted` intent rows:
+**Finding a clear that ended `error`.** A `result=error` outcome row means the clear failed and rolled back, so nothing was
+changed (the Settings row's detail is `disable failed`; the CLI's are listed above). The one case where the factor may still be
+cleared is a database connection lost exactly at COMMIT, where an `error` row can sit beside a committed `ok` (Settings)
+or `success` (CLI) row. This query lists the last seven days of `error` rows, for either action, leaving out the `blocked:`
+self-target refusals (which are `error` rows for a request that changed nothing) and never matching the `attempted` intent rows:
 
 ```bash
 psql -q "$YUZU_POSTGRES_DSN" -c \
   "SELECT to_timestamp(timestamp) AT TIME ZONE 'UTC' AS at_utc, principal, action, result, target_id, detail
      FROM audit_store.audit_events
     WHERE action IN ('mfa.disabled', 'mfa.reset.breakglass')
-      AND result IN ('partial', 'error')
+      AND result = 'error'
       AND detail NOT LIKE 'blocked:%'
       AND timestamp >= extract(epoch FROM now() - interval '7 days')
     ORDER BY timestamp DESC;"
 ```
 
-For each listed account check `auth.users.mfa_enrolled_at`. If it is NULL the clear landed: end the account's sessions
-by re-running `--mfa-reset` (a re-run clears again idempotently, ends the account's sessions and needs no admin session) or,
-when an administrator session exists, by hand with `DELETE /api/v1/sessions?username=<name>` (the CLI ends no session after a
-failed clear, while the Settings route does), then run the "Check that no session remains" query. If it is not NULL the factor
-is intact, unless the account re-enrolled since a clear that did land; in that case end its sessions anyway with the
-`DELETE` call. Re-run the clear only if it is still wanted. A SIEM rule can use the same predicate.
+For each listed account check `auth.users.mfa_enrolled_at`. If it is not NULL the factor is intact and nothing more is needed;
+re-run the clear only if it is still wanted. If it is NULL, either the clear was completed by a later attempt or the COMMIT-loss
+case applies. The sessions were ended inside the clear's own transaction, so a session row created AFTER the clear is a
+legitimate sign-in and needs no action; only a session row OLDER than the `success` / `ok` row (or, with no such row, older
+than the clear) indicates a fault, and you end it with `DELETE /api/v1/sessions?username=<name>`. To
+compare, list the rows' creation times (`SELECT to_timestamp(created_at_ms / 1000.0) AT TIME ZONE 'UTC' AS created_utc FROM
+session_store.sessions WHERE username = '<name>';`) and read them against the outcome row's time. A SIEM rule can use the same
+predicate. Two other real causes of an `error` row beside a NULL `mfa_enrolled_at` are a concurrent deactivation of the account
+(the deactivation clears the factor itself, so the clear found no active account or lost the row) and a concurrent
+`--mfa-reset` of the same account that cleared it first; neither is a fault, and neither needs a re-run.
 
 **Detective control.** Because the CLI exits without serving, it emits no
 Prometheus metric — the audit row is the only signal. Alert on
 `mfa.reset.breakglass` in `audit_events`; an unexpected one is an
-authentication-downgrade event and should page on-call. Also alert on `mfa.disabled`
-and `mfa.reset.breakglass` rows with `result=partial` or a `detail` containing `sessions_ended=failed`: each is an
-account whose second factor is cleared and whose sessions may still be live. A database fault that fails
-the session delete can fail the outcome audit write too, and a process kill between the two commits
-leaves an `attempted` row with no outcome row (the query above finds them); if `YuzuAuditPersistFailures` fired or
-`yuzu_auth_session_store_degrade_total{op="invalidate_user"}` rose in the same minutes, treat a
-missing outcome row as unknown and end the sessions of any account that disabled MFA then.
+authentication-downgrade event and should page on-call. A `result=error` row for either action is a clear that failed and
+rolled back (nothing was changed, apart from the COMMIT-loss case above); if `YuzuAuditPersistFailures` fired in the same minutes,
+the outcome row, and with it the whole clear, may have been refused, so check the account.
 
-Every clear now writes two rows, the `attempted` intent row and then the outcome row, so a SIEM rule that counts these
+Rows written by 0.15.x builds can carry `result=partial` and `sessions_ended=failed` (those builds cleared the factor and
+ended the sessions in two commits), so keep those values in any query or rule over retained history; this build never writes
+them.
+
+Every clear writes two rows, the `attempted` intent row and then the outcome row, so a SIEM rule that counts these
 actions once per clear counts twice, and a rule written as `result <> 'success'` (or `result != 'ok'`) matches every
 intent row and every `blocked:` row. Exclude `result = 'attempted'` and `detail LIKE 'blocked:%'` from rules that look for
-failures, and key failure rules on `result IN ('partial','error')` as in the query above. Order the two rows by the audit
+failures, and key failure rules on `result = 'error'` as in the query above. Order the two rows by the audit
 `id` (`timestamp` is whole seconds).
 
 It is safe to run while the server is up: the one-shot opens its own pool and
@@ -1064,11 +1108,14 @@ key version that is not registered and that header is corrupt (see
 where a restore of the paired backup comes first when the version once existed); or
 `--mfa-reset` refuses because the audit store does not open or does not accept the intent row
 (`error: audit store unavailable; refusing to clear MFA without an audit record`, or
-`error: audit store did not accept the intent row; nothing was changed`) while an
-operator is locked out and the audit store cannot be restored in the time available.
-**Last resort. It writes no audit row.** In the third case restore the audit store first
-and re-run `--mfa-reset`, which is the audited path; use this SQL only when that cannot be done,
-because it removes exactly the audit guarantee the CLI's refusal exists to keep.
+`error: audit store did not accept the intent row; nothing was changed`), because it does not accept the outcome row
+(`error: audit store did not accept the outcome row; nothing was changed`), or because the session store did not open
+(`error: session store unavailable; nothing was changed`), while an
+operator is locked out and that store cannot be restored in the time available.
+**Last resort. It writes no audit row.** In the third case restore the audit store or the session store first
+and re-run `--mfa-reset`, which is the audited path; use this SQL only when you cannot restore first,
+because it removes exactly the audit guarantee the CLI's refusal exists to keep. The CLI prints a second stderr line
+pointing here after each of those refusals.
 
 Because the database leaves no record of this path, the change-management record that
 follows it is the only evidence. It must state: who ran it (the OS account and the named
@@ -1100,8 +1147,8 @@ COMMIT;
 SQL
 ```
 
-These run in ONE transaction on purpose. Unlike the server's own two commits (the
-factor clear, then the session delete), an interruption cannot leave the factor
+These run in ONE transaction on purpose, as the server's own clear does (`MfaDisableOwner`, which also inserts the audit
+row in that transaction): an interruption cannot leave the factor
 cleared with the sessions live, or the secret cleared with the old recovery codes
 still valid. `ON_ERROR_STOP` makes `psql` stop and exit non-zero if a statement
 fails, so a failed statement cannot turn the `COMMIT` into a silent rollback with
@@ -1140,15 +1187,15 @@ yourself when your retention policy says to, or set `ttl_expires_at` to an epoch
 (`principal` is whatever you typed) and inserting it by hand does not increment the audit counters, so the change ticket, not this row, is the real evidence
 of the clear.
 
-**Reconciliation query.** This lists every operator with a reset (`success` or `partial`) and no enrolment since. Expect
+**Reconciliation query.** This lists every operator with a reset (`success`) and no enrolment since. Expect
 entries under `--mfa-enforcement=optional`; under `required` (or `admin-only` for an administrator) the list should empty
-as people sign in. A reset that ended `error` is not listed because its state is unknown (the factor may or may not be
-cleared): find those with "Finding a clear that ended `error` or `partial`" above.
+as people sign in. A reset that ended `error` is not listed because it rolled back and changed nothing (see the COMMIT-loss
+case above): find those with "Finding a clear that ended `error`" above.
 
 ```sql
 SELECT r.target_id AS operator, to_timestamp(max(r.timestamp)) AT TIME ZONE 'UTC' AS last_reset_utc
   FROM audit_store.audit_events r
- WHERE r.action = 'mfa.reset.breakglass' AND r.result IN ('success', 'partial')
+ WHERE r.action = 'mfa.reset.breakglass' AND r.result = 'success'
    AND NOT EXISTS (SELECT 1 FROM audit_store.audit_events e
                     WHERE e.action = 'mfa.enroll.verified' AND e.result = 'ok'
                       AND e.target_id = r.target_id AND e.timestamp >= r.timestamp)
@@ -1269,6 +1316,18 @@ only — it does not come from `yuzu-server.cfg`, so the one-shot must repeat
 whatever the running service passes in its unit file. Omit it and the command
 exits non-zero with `error: --break-glass-arm requires --break-glass-user`,
 arming nothing.
+
+**After the break-glass login: revoke its sessions.** The arm window authorises the sign-in. The password step and the MFA step both check it (the arm being removed or the window ending between them, within the pending-token life of 120 seconds by default, ends the login with the generic `401`). A session that was already minted inside the window lives its full 8 hours and is NOT revoked when the window ends, and an API token minted from that session stays valid until its own expiry or revocation (token use does not check the arm state). So, after the incident, end the break-glass user's sessions AND revoke its API tokens. Before leaving the break-glass session, call `DELETE /api/v1/sessions/me` (with the session cookie the request needs a same-site `Origin` header) and read its answer: it ends every session of the user and revokes every API token it owns, and `db_persisted` and `api_tokens_db_persisted` must both be `true`. The answer is `200` even when a write did not persist. The Settings button **Sign out everywhere** makes the same call but sends the browser to the sign-in page whatever the answer was, so after using it read the `session.revoke_all.self` audit row instead: `result=success` means both writes persisted, and `result=partial` means one did not (`db_error=true` or `api_tokens_db_error=true` in its detail), so repeat the call (your cookie was cleared, so this needs a new break-glass sign-in, and a new `--break-glass-arm` if the window has ended), or, as an administrator, end the sessions (`db_error=true`) or revoke the tokens (`api_tokens_db_error=true`) as below. If there is no such row at all, the audit write failed (the API answer then carries `audit_emitted=false`): repeat with `DELETE /api/v1/sessions/me` and read its answer. `POST /logout` ends only the current session and leaves API tokens valid. An administrator with `UserManagement:Write` and a fresh MFA proof can run `DELETE /api/v1/sessions?username=<break-glass user>`, which also leaves API tokens valid. To revoke them as an administrator, open Access, Tokens and principals (`/access/tokens`, from a signed-in browser session): an administrator sees every owner's tokens there. Use **Revoke** on each token owned by the break-glass user, then check that it is no longer listed under Active (it is listed as Revoked under All). A revoke needs `ApiToken:Delete`, an effective administrator (or a just-in-time elevation) and a fresh MFA proof. `DELETE /api/v1/tokens/{token_id}` takes the token's id as that page shows it, not its name (the `api_token.create` audit row records the name), and it answers `404 token not found` for an id that does not exist or that you may not revoke; revoking a token that is already revoked answers `200`, so, for an administrator, a `404` means the id is wrong, not that the token is already revoked. There is no host-side command that ends sessions only. Do NOT use `--mfa-reset` for this: it also clears the account's MFA, and the next `--auth-mode=sso-only` start then refuses to boot.
+
+**Arm-state lag and read failures.** The gate that decides whether the break-glass user is armed reads the database at most once per second and fails closed. There is no disarm command: the window ends by itself at its authored end, which the server enforces locally on its monotonic clock. A change before that end (a later `--break-glass-arm`, which writes a new window end; the automatic un-arm when the arming audit row cannot be written; a deactivated account) stops being honoured within about 2 seconds when the database answers inside its caps (a read of at most 1 second plus the 1 second cache), and within 4.5 seconds otherwise: the server stops honouring an "armed" answer once 4.5 seconds have passed, on its monotonic clock, since the start of the read that produced it. That clock does not advance while the host or virtual machine is suspended, and the local end of the window and the life of the cache are measured on it too: after a resume, the password step and the first MFA check can still be answered "armed" from a cache entry that is up to one second old on that clock, even though the authored end has passed. When the second MFA check can read the database, the database's answer decides, on its own clock, with one exception: an "armed" answer is still refused, as a disarm, when this server has recorded a "not armed" read after that check's own read started; a suspend after it has answered and before the session is created is not seen. When that read fails, the login is admitted only if the wall clock also shows at most 4.5 seconds since the read behind the first check started (a wall clock that moved backwards changes nothing, and wall time is never used to admit). That check sees a suspend only if the wall clock moves forward across it, as it does for a host suspend; a virtual machine that its hypervisor pauses may stop the wall clock together with the monotonic clock until time is synchronised again, and then neither clock can see the pause. The 4.5 seconds bound the DECISION to admit; creating the session follows that decision and takes its own bounded database writes, which the figure does not include. If `yuzu_auth_break_glass_arm_gate_total{result="read_failed"}` rises (the server also logs `break-glass arm-state read failed`), the auth store is slow or unreachable and a break-glass login is refused at the password step until a read succeeds; `result="refresh_busy"` counts answers given while a refresh was in flight and the cache was older than 1 second (a flood naming the user, or a database answering slowly), and `result="stale_read"` counts "armed" reads that started more than 4.5 seconds earlier. While any of the three is rising, break-glass logins are being refused, and the cause to fix is the auth store's latency or reachability. None of the three is recorded as "not armed". `yuzu_auth_break_glass_pending_refused_total{reason,stage}` counts logins refused at the MFA step: `reason="disarmed"` (the arm was removed, or this server read it as not armed during the login), `"window_ended"`, or `"transient"` (the arm state could not be read); `stage="pre_verify"` (nothing was verified or spent, and for `transient` the pending token stays usable, so retry) or `"pre_mint"` (after the code was verified). `yuzu_auth_break_glass_pending_transient_admitted_total` counts logins completed while the arm state could not be re-read, inside the bound taken from the read made before verification. The second check at the MFA step reads the arm state itself (it does not wait for another request's read). A `transient` refusal at `pre_mint` needs that read to fail, or to take longer than 4.5 seconds, and either more than 4.5 seconds to have passed since the first check's read started (a slow or failing step in between: the auth store, the recovery-code hash scan, the audit write or the event emission) or this server to have seen a different arm window during the login (a "not armed" read seen in that time is counted as `disarmed`, not `transient`), or the wall clock to have moved forward by more than 4.5 seconds since that read started (a host suspend or a forward clock step). No shipped alert rule covers these series or the login concurrency caps.
+
+**Recovery codes at a break-glass login.** Prefer the TOTP code. A recovery code is consumed as soon as it is checked, so ANY refusal after that (`stage="pre_mint"`: `disarmed`, `window_ended` or `transient`), and a session that cannot then be created because the auth store fails, leaves the code spent behind the same `401` as a wrong code. Each `mfa.recovery_code.used` audit row is one spent code: it is written, best effort, right after the code is consumed, so it also counts a code spent when the server restarted or the connection dropped before any answer reached you (a server killed before even that row was written, or an audit write that failed, spends a code with no row, so when in doubt strike it). After ANY answer other than a success at the code step, a `401` or a dropped connection included, strike that code off and never resubmit it; after a refusal that follows a TOTP code, wait for the next code, because a TOTP code is single-use too. A spent code that is resubmitted counts as a wrong code, and `--auth-lockout-threshold` of them (5 when `0`) lock the second factor (`--break-glass-arm` clears that lock). While `yuzu_auth_break_glass_arm_gate_total` is rising or the Postgres alerts are firing, do not try another recovery code: wait until the auth store answers normally, or use TOTP. For a `window_ended` or `disarmed` refusal, re-arm first. The account has 10 recovery codes; keep them with this runbook, and regenerate them after the incident (Settings, Two-factor sign-in, Regenerate recovery codes). A `disarmed` refusal can also happen while the account is armed: when another break-glass sign-in read the account as not armed just before a `--break-glass-arm` took effect, this server keeps that read, and a sign-in whose own check started before that read was recorded is refused. Re-arming again is harmless, but what clears this case is time: after `--break-glass-arm`, wait at least 5 seconds (longer than the 4.5-second bound on an arm-state answer) before signing in, do not run two break-glass sign-ins at once, and sign in with TOTP rather than a recovery code. Before each retry, count the codes spent: each `mfa.recovery_code.used` row is one, but a spent code can leave no row (see above), so the rows give the fewest codes spent, not the most.
+
+Break-glass password attempts are bounded without a lockout: they take no per-username stripe; each attempt takes a non-blocking slot in the break-glass lane (one per TCP peer address, so everyone behind a proxy shares one; so a second request from the same address is refused at once with the generic `401`, the same answer as a wrong password; `yuzu_auth_pbkdf2_budget_rejected_total{route="login",class="break_glass"}` with `reason` `per_source` or `class_full`). The lane is `min(4, cap/4)` slots: 4 from a pool of 64, 2 on pools of 16-47, and ONE on pools of 10-15, where a single address that keeps an attempt in flight makes the operator's own attempt be refused with that same generic `401` until it stops (a refused attempt is indistinguishable from a wrong password; read the metric above); retry, nothing is locked. A change to the arm state made with `--break-glass-arm` is honoured within about 2 seconds, and within 4.5 seconds at most (see "Arm-state lag and read failures" above). The lane is per server process (N replicas allow N times as many concurrent attempts). The break-glass exemption is from the **password lockout only**: wrong TOTP or recovery codes still
+spend the per-account second-factor failure budget, so a break-glass login can be refused with the
+uniform `401` while that account's second factor is locked. Arming resets that lock in the same
+statement (the audit row says so), which is the host-side remedy; see
+[Second-factor (MFA) lock, `429` and `503` on sign-in](#second-factor-mfa-lock-429-and-503-on-sign-in).
 
 Arming is fail-closed on audit: the audit store is checked reachable and
 migrated *before* the mutate, and if the row fails to persist afterwards the
@@ -1770,7 +1829,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 41 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 42 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2009,8 +2068,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 39 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 39 routes and every account (see
+enrollment, so one of the 40 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 40 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2030,13 +2089,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 39 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 40 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 39 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 40 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
@@ -2196,7 +2255,7 @@ alert on the unit being `failed` or on `up == 0` as well.
    **A clear made while the `users_mfa_factor_gen` trigger was absent or disabled needs this step even
    though the clear also deleted the account's sessions.** If a clear (Settings Disable or
    `--mfa-reset`) ran in that window, the factor generation did not change. The clear ends the account's
-   sessions in a later, separate step, and a TOTP sign-in that was in flight when that delete ran (made under the old
+   sessions in its own transaction, and a TOTP sign-in that was in flight when that delete ran (made under the old
    factor) can survive it and hold a proof equal to the unchanged generation; once the
    trigger is repaired that proof reads as bound to the cleared factor. After repairing the trigger, END EVERY
    SESSION of every account whose factor was cleared in that window. The simplest way is to end all sessions with

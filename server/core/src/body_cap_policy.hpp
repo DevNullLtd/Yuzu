@@ -62,7 +62,7 @@
 /// cap. Chunked request bodies are legal HTTP, and this repo does not
 /// control every client that will ever talk to these routes, so the bit
 /// DEFAULTS OFF and is opted into per class, not per table. It is ON for
-/// seven classes: `/mcp/` (that surface's own protocol/client contract already requires
+/// eight classes: `/mcp/` (that surface's own protocol/client contract already requires
 /// `Content-Length` on every framed body - see `web_utils.hpp:577`'s
 /// `mcp_body_unmeasurable` rationale - so refusing an unmeasurable MCP body
 /// costs a conforming client nothing), `upload_session`, `upload_commit` (a carve-out of
@@ -71,7 +71,9 @@
 /// callers), `dex_score_policy` (one JSON document, capped by its handler),
 /// `dex_score_policy_form` (the DEX Scoring tab's three form POSTs, the same reason) and `commands`
 /// (`POST /api/v1/commands`, a new route whose MCP twin `execute_instruction` already requires a
-/// measurable body, so a REST caller is held to the same contract). Every other
+/// measurable body, so a REST caller is held to the same contract) and `removals_epoch_bump`
+/// (`POST /api/v1/inventory/removals/epoch-bump`, a tiny destructive-to-consumers admin action whose
+/// gates run in the handler, after httplib has buffered the body). Every other
 /// class below — public REST (bundles), SCIM, certificate import (REST + dashboard), the
 /// plugin trust bundle, product-pack/workflow authoring, and the OTA upload — keeps it
 /// OFF and falls back to httplib's 100 MiB backstop for a body it cannot
@@ -82,10 +84,10 @@
 /// KNOWN LIMITATION, recorded deliberately, not implied away: because of the
 /// default above, a chunked or Content-Length-less body is NOT refused BEFORE
 /// BEING READ on any class that keeps `requires_measurable` off (all but the
-/// seven listed above); this table's pre-routing chokepoint
+/// eight listed above); this table's pre-routing chokepoint
 /// admits it, up to httplib's own 100 MiB backstop, without checking this
 /// table's cap at all. A comment or doc that says chunked bodies are
-/// "refused" without naming all seven classes that require a measurable body is wrong.
+/// "refused" without naming all eight classes that require a measurable body is wrong.
 /// This is a recorded adjudication, not an oversight — see the paragraph
 /// above for why — kept in sync with `docs/user-manual/rest-api.md` "Pre-Auth
 /// Request Body Caps".
@@ -560,6 +562,11 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // caller reaching this prefix with a chunked (no Content-Length) body
     // would be uncapped up to httplib's 100 MiB default — the same class the
     // /api/v1/uploads entry above closes.
+    // `GET /api/v1/hardware-ci` (the bulk CI keyset read) is deliberately NOT under this row: it
+    // is a sibling prefix, and matching is on segment boundaries. It is a bodyless GET, so the
+    // catch-all default is the reviewed choice (the same as every other GET read; the
+    // mutating-route inventory covers POST/PUT/PATCH/DELETE only). Do not widen this prefix to
+    // cover it, and do not add a row for it without recording why the catch-all is not enough.
     {kBodyCapAnyMethod, "/api/v1/hardware", 4u * 1024, true, "hardware", kJsonValuesOff},
 
     // /api/v1/rbac/roles/{name}/assignments[/{principal_id}] — A2 global
@@ -666,6 +673,28 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // share the prefix.
     {kBodyCapAnyMethod, "/api/v1/inventory/software/collection-settings", 16u * 1024, false,
      "software_collection_settings", kJsonValuesOff},
+    // /api/v1/inventory/software/lifecycle/rules -- the lifecycle rule import
+    // (software_lifecycle_routes.cpp). POST carries the raw csv or cle file as its body, which
+    // lifecycle_import::parse refuses over kImportMaxBytes (4 MiB), so the cap mirrors that bound
+    // exactly (a static_assert in the routes TU pins the pair). Its own row, not the catch-all:
+    // a csv body is not JSON, and the catch-all's JSON value-count scan would count its commas
+    // and quotes, so the scan is off here (the cle parser applies its own depth and value
+    // budgets). Longer literal prefix than the `/api/v1/inventory` rows. ANY method: GET and
+    // DELETE share the path and carry no body.
+    {kBodyCapAnyMethod, "/api/v1/inventory/software/lifecycle/rules", 4u * 1024 * 1024, false,
+     "software_lifecycle_rules", kJsonValuesOff},
+    // POST /api/v1/inventory/removals/epoch-bump -- the removals feed's operator epoch bump
+    // (hardware_routes.cpp). The body is {"acknowledge_consumers_rebaseline": true}, under 64 bytes
+    // even pretty-printed; 1 KiB mirrors device_removals_epoch_bump::kBodyMaxBytes exactly (a
+    // static_assert in the routes TU pins the pair). Its administrator gate and MFA step-up run in the
+    // handler, after httplib buffers the body, so without its own entry the path would fall to the
+    // 4 MiB catch-all. A SPECIFIC prefix, not `/api/v1/inventory/removals`: the bodyless
+    // `GET /api/v1/inventory/removals` feed read stays on the catch-all, as every other GET read does.
+    // requires_measurable = true: a chunked or length-less POST is refused at this pre-routing cap
+    // rather than buffered ahead of the handler's own gates, like the sibling `hardware` and
+    // `commands` rows. ANY method: matching is on the path.
+    {kBodyCapAnyMethod, "/api/v1/inventory/removals/epoch-bump", 1u * 1024, true,
+     "removals_epoch_bump", kJsonValuesOff},
     // /api/v1/commands -- POST: the REST v1 twin of MCP execute_instruction (command_v1_routes.cpp).
     // The same 4 MiB as the `/mcp/` row because the same worst case rides it: a maximal request
     // (10000 agent ids, 32 parameters of 64 KiB, an 8 KiB scope) is `kExecInstrWorstCaseBody`,

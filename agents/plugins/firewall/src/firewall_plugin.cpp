@@ -16,15 +16,22 @@
  * Acquisition ladder (ADR-3002):
  *   Windows — rung 1, native INetFwPolicy2 COM (agents/shared/win_com.hpp),
  *             replacing both former `netsh` shell-outs.
- *   macOS   — rung 2, run_bounded_subprocess argv (socketfilterfw/pfctl) —
- *             same 3 sites as before, only the acquisition mechanism
- *             changed (popen -> bounded runner); the pure parsers in
- *             firewall_parsers.hpp are untouched.
- *   Linux   — backend probe order: firewalld -> nftables -> ufw -> iptables
- *             -> none.
+ *   macOS   — rung 2, run_bounded_subprocess argv (socketfilterfw; the pf
+ *             reads as `sudo -n -- /sbin/pfctl -s <word>` on the installer's
+ *             exact read-only grants, direct when root) — only the
+ *             acquisition mechanism changed (popen -> bounded runner); the
+ *             pure parsers in firewall_parsers.hpp are untouched.
+ *   Linux   — backend probe order: firewalld -> nftables -> root snapshot
+ *             broker -> ufw -> iptables -> none.
  *               firewalld: rung 1, bounded sd-bus (org.fedoraproject.
  *                 FirewallD1), mirroring guardian_state_reader.cpp's
  *                 timeout-budget-re-arm pattern across sequential calls.
+ *                 It answers first only when its read was complete. An
+ *                 account that polkit refuses getServices (the packaged
+ *                 agent's) reads a partial answer, which is held: nftables
+ *                 and the broker run, only an active ruleset replaces it,
+ *                 and ufw and iptables are not consulted (the hold is in
+ *                 do_state_linux and do_rules_linux).
  *               nftables:  rung 1, bounded NETLINK_NETFILTER (no libnftnl/
  *                 libmnl dependency — neither is a vcpkg dependency today,
  *                 see PR notes). Read-only table/chain/rule enumeration via
@@ -32,32 +39,58 @@
  *                 backend probe here; a mutating nftables leg is explicitly
  *                 out of scope (ADR-3002 Decision 8). Pure decode lives in
  *                 firewall_parsers.hpp's nft_raw namespace / parse_nft_*.
+ *               root snapshot broker: rung 1, an AF_UNIX connection to the
+ *                 root-owned systemd socket yuzu-fw-snapshot.socket (the
+ *                 agent spawns nothing and sends nothing; ADR-3007). The
+ *                 packaged unit (NoNewPrivileges, no CAP_NET_ADMIN) can read
+ *                 neither nftables nor iptables itself, so the broker's
+ *                 fixed read-only script does, and the pure parsers frame
+ *                 and decide its reply (parse_fw_snapshot,
+ *                 linux_snapshot_answer and linux_snapshot_rung, which
+ *                 takes a second snapshot before it answers `inactive`,
+ *                 in firewall_parsers.hpp). With no
+ *                 socket, a non-root agent not under NoNewPrivileges reads
+ *                 the same listing from the root helper's `snapshot` word
+ *                 through sudo (rung 3, site firewall/try_snapshot#1).
  *               ufw / iptables: rung 2, run_bounded_subprocess argv, each
  *                 backend now emitting STRUCTURED rows via its own pure
  *                 parser (parse_ufw_rules / parse_iptables_save) — replacing
  *                 the old single opaque `firewall-cmd --list-all || ufw
  *                 status numbered || iptables -L -n --line-numbers` shell
  *                 chain and its `rule|<raw line>` passthrough.
+ *   Containment calls a non-root agent makes through the root-owned yuzu-fw-helper
+ *   (nft load, iptables, pf load) are rung 3: the helper is a `#!/bin/sh` script, and a
+ *   site's rung is set by the deepest interpreter intentionally invoked (ADR-3002 Decision 5),
+ *   so those sites are registered in docs/agent-spawn-sink-manifest.md. The containment legs'
+ *   descriptors carry the deepest rung they can reach (plugin.h); an agent that runs as root runs
+ *   the tool directly, which is rung 2. The read legs (`state`, `rules`) carry their primary rung and
+ *   name the deeper one in the descriptor's fallback field (the helper's snapshot word, rung 3).
  */
 
 #include <yuzu/plugin.hpp>
 
 #include "firewall_parsers.hpp"
 #include "firewall_quarantine_parsers.hpp"
+#if defined(__linux__)
+#include "firewall_snapshot_reader.hpp"
+#endif
 
+#include <yuzu/agent/network_interfaces.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <spdlog/spdlog.h> // one line per containment state change / non-OK outcome (SRE)
 
-#include <quarantine_serialization.hpp> // MutationGate; PRQ.2 relocates it to agents/shared
+#include <mutation_gate.hpp> // MutationGate
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <format>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -110,6 +143,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <expected>
+#include <fcntl.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
@@ -117,6 +151,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -137,6 +172,10 @@ constexpr std::chrono::milliseconds kAcqDeadline{5000};
 // with no #ifdef needed.
 using yuzu::firewall::sanitize_field;
 using yuzu::firewall::subprocess_complete;
+
+// The containment builders (argv, parsers) live in the quarantine header; the read paths
+// below borrow its pfctl argv builders, so the alias is declared before them.
+namespace fq = yuzu::firewall::quarantine;
 
 #ifdef _WIN32
 
@@ -224,20 +263,25 @@ void do_state_windows(yuzu::CommandContext& ctx) {
     // read as failure here, per the acceptance contract.
     ComPtr<INetFwRules> rules_for_count;
     HRESULT rules_hr = policy->get_Rules(rules_for_count.put());
-    if (SUCCEEDED(rules_hr) && rules_for_count) {
-        LONG rule_count = 0;
-        HRESULT count_hr = rules_for_count->get_Count(&rule_count);
-        if (classify_fw_hr(count_hr) == FwHrResult::Ok) {
-            ctx.write_output(std::format("ruleset|{}", static_cast<long long>(rule_count)));
-        } else {
-            ctx.write_output(
-                std::format("error|rules_count:0x{:08x}", static_cast<uint32_t>(count_hr)));
-        }
-    } else {
-        ctx.write_output(
-            std::format("error|rules_count:0x{:08x}", static_cast<uint32_t>(rules_hr)));
-    }
+    const bool have_rules = SUCCEEDED(rules_hr) && rules_for_count;
+    LONG rule_count = 0;
+    HRESULT count_hr = S_OK;
+    if (have_rules)
+        count_hr = rules_for_count->get_Count(&rule_count);
+    // The row (the count, or the HRESULT of the step that failed) is the pure builder's, pinned
+    // by test_firewall_parsers.cpp: this block only compiles on Windows.
+    ctx.write_output(yuzu::firewall::win_rule_count_row(
+        have_rules, static_cast<uint32_t>(rules_hr), classify_fw_hr(count_hr) == FwHrResult::Ok,
+        static_cast<uint32_t>(count_hr), static_cast<long long>(rule_count)));
 }
+
+// win_rule_row maps the raw enum values (direction 1 in / 2 out, action 0 block / 1 allow); pin
+// them to the OS header so a renumbering could never relabel a rule (cf. the nft UAPI checks in
+// the Linux block below).
+static_assert(NET_FW_RULE_DIR_IN == 1 && NET_FW_RULE_DIR_OUT == 2,
+              "win_rule_row's direction values must be INetFwRule's");
+static_assert(NET_FW_ACTION_BLOCK == 0 && NET_FW_ACTION_ALLOW == 1,
+              "win_rule_row's action values must be INetFwRule's");
 
 void do_rules_windows(yuzu::CommandContext& ctx) {
     ComInit com;
@@ -274,6 +318,20 @@ void do_rules_windows(yuzu::CommandContext& ctx) {
     int count = 0;
     bool truncated = false;
     bool enum_failed = false;
+    // Rules with at least one property that could not be read, and the first HRESULT among them.
+    int property_failures = 0;
+    std::uint32_t first_property_hr = 0;
+    // One `rule|` row (the pure builder's) and its tally: every rule the enumerator returned is
+    // written and counted, with `unknown` in each field whose read did not return S_OK.
+    const auto emit_rule = [&](const yuzu::firewall::WinRuleRead& read) {
+        ctx.write_output(yuzu::firewall::win_rule_row(read));
+        if (const auto failed_hr = yuzu::firewall::win_rule_first_failure(read); failed_hr != 0) {
+            if (property_failures == 0)
+                first_property_hr = failed_hr;
+            ++property_failures;
+        }
+        ++count;
+    };
     for (;;) {
         VARIANT v;
         VariantInit(&v);
@@ -312,16 +370,22 @@ void do_rules_windows(yuzu::CommandContext& ctx) {
             truncated = true;
             break;
         }
+        // The enumerator returned an item, so the count must not lose it: one that is not a rule
+        // object is an all-unknown row, not a skipped one.
         if (v.vt != VT_DISPATCH || !v.pdispVal) {
             VariantClear(&v);
+            emit_rule(yuzu::firewall::win_rule_unobtained(static_cast<std::uint32_t>(DISP_E_TYPEMISMATCH)));
             continue;
         }
         ComPtr<INetFwRule> rule;
         HRESULT qhr = v.pdispVal->QueryInterface(__uuidof(INetFwRule),
                                                  reinterpret_cast<void**>(rule.put()));
         VariantClear(&v);
-        if (FAILED(qhr) || !rule)
+        if (FAILED(qhr) || !rule) {
+            emit_rule(yuzu::firewall::win_rule_unobtained(
+                static_cast<std::uint32_t>(FAILED(qhr) ? qhr : E_NOINTERFACE)));
             continue;
+        }
 
         // RAII over the raw BSTR out-param: the shared win_com.hpp BStr type
         // only constructs by ALLOCATING a new BSTR, so it can't adopt one
@@ -345,165 +409,97 @@ void do_rules_windows(yuzu::CommandContext& ctx) {
             RuleNameBstr(const RuleNameBstr&) = delete;
             RuleNameBstr& operator=(const RuleNameBstr&) = delete;
         } name_bstr;
-        rule->get_Name(&name_bstr.b);
-        std::wstring name_w = name_bstr.b ? name_bstr.b : L"";
-
+        // Every property is read with its own HRESULT kept: an out-parameter left at its default by
+        // a refused or failed read (an empty name, `disabled`, action 0 = BLOCK, profiles 0) is a
+        // plausible, false-safe rule, so the pure builder uses a value only when its read is S_OK.
+        const HRESULT name_hr = rule->get_Name(&name_bstr.b);
+        const std::string name_utf8 = yuzu::win::from_wide(name_bstr.b); // null-safe: a null BSTR is ""
         VARIANT_BOOL enabled = VARIANT_FALSE;
-        rule->get_Enabled(&enabled);
-
-        // Direction/Action are read as explicitly failure-checked (rather
-        // than relying on a sentinel initial value that "happens" not to
-        // collide with a real enumerator) so an unreadable field reports
-        // honestly as unknown regardless of the underlying enum's numbering.
+        const HRESULT enabled_hr = rule->get_Enabled(&enabled);
         NET_FW_RULE_DIRECTION dir{};
-        HRESULT dir_hr = rule->get_Direction(&dir);
-        std::string dir_s = FAILED(dir_hr)          ? "unknown"
-                            : (dir == NET_FW_RULE_DIR_IN)  ? "in"
-                            : (dir == NET_FW_RULE_DIR_OUT) ? "out"
-                                                            : "unknown";
-
+        const HRESULT dir_hr = rule->get_Direction(&dir);
         NET_FW_ACTION action{};
-        HRESULT action_hr = rule->get_Action(&action);
-        std::string action_s = FAILED(action_hr)            ? "unknown"
-                               : (action == NET_FW_ACTION_ALLOW) ? "allow"
-                               : (action == NET_FW_ACTION_BLOCK) ? "block"
-                                                                  : "unknown";
-
+        const HRESULT action_hr = rule->get_Action(&action);
         long profiles_mask = 0;
-        rule->get_Profiles(&profiles_mask);
+        const HRESULT profiles_hr = rule->get_Profiles(&profiles_mask);
 
-        std::string name = sanitize_field(yuzu::win::from_wide(name_w.c_str()));
-
-        ctx.write_output(std::format("rule|{}|{}|{}|{}|{}", name,
-                                     enabled != VARIANT_FALSE ? "enabled" : "disabled", dir_s,
-                                     action_s, profiles_mask));
-        ++count;
+        emit_rule(yuzu::firewall::WinRuleRead{.name_hr = static_cast<std::uint32_t>(name_hr),
+                                              .enabled_hr = static_cast<std::uint32_t>(enabled_hr),
+                                              .dir_hr = static_cast<std::uint32_t>(dir_hr),
+                                              .action_hr = static_cast<std::uint32_t>(action_hr),
+                                              .profiles_hr = static_cast<std::uint32_t>(profiles_hr),
+                                              .name = name_utf8,
+                                              .enabled = enabled != VARIANT_FALSE,
+                                              .dir = static_cast<int>(dir),
+                                              .action = static_cast<int>(action),
+                                              .profiles = profiles_mask});
     }
     // A mid-enumeration COM failure means `count` is a PARTIAL tally, not
     // the ruleset size -- report it as such (error| + ruleset|unknown)
     // rather than presenting a truncated count as though it were complete.
     // Every `rule|` row already emitted above stayed emitted; this only
     // changes what the trailing summary claims about them.
-    if (enum_failed) {
-        ctx.write_output(std::format("error|enum_next:0x{:08x}", static_cast<uint32_t>(hr)));
-        ctx.write_output("ruleset|unknown");
-        return;
-    }
-    ctx.write_output(std::format("ruleset|{}", count));
-    if (truncated)
-        ctx.write_output("truncated|true");
+    for (const auto& row : yuzu::firewall::win_rules_trailer_rows(
+             count, truncated, enum_failed, static_cast<uint32_t>(hr), property_failures,
+             first_property_hr))
+        ctx.write_output(row);
 }
 
 #elif defined(__APPLE__)
 
 void do_state_macos(yuzu::CommandContext& ctx) {
-    // Primary: the macOS Application Firewall — the firewall a Mac admin
+    // Primary: the macOS Application Firewall -- the firewall a Mac admin
     // means. pf is off by default and unrelated, so reporting it as THE
     // state gave false confidence. Unprivileged read.
-    auto alf_res = run_bounded_subprocess(
+    const auto alf_res = run_bounded_subprocess(
         {"/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"},
         SubprocessOptions{.deadline = kAcqDeadline});
-    auto alf = yuzu::firewall::parse_alf_global_state(alf_res.output);
-    ctx.write_output("backend|appfirewall");
-    ctx.write_output(std::format("state|{}", yuzu::firewall::to_string(alf.state)));
-    if (alf.block_all) {
-        ctx.write_output("mode|block_all");
-    }
-    // Secondary: the pf packet filter (reading /dev/pf needs root;
-    // unreadable reports as unknown, never a false-safe value). Absolute
-    // path per the quarantine plugin's kPfctl discipline.
-    auto pf_res =
-        run_bounded_subprocess({"/sbin/pfctl", "-s", "info"}, SubprocessOptions{.deadline = kAcqDeadline});
-    ctx.write_output(std::format(
-        "pf|{}", yuzu::firewall::to_string(yuzu::firewall::parse_pf_status(pf_res.output))));
-
-    // Anchors: emit anchor|<name> rows only from a cleanly-completed read --
-    // honour tool_ran/exit_code/timed_out/output_truncated so a refused or
-    // partial `pfctl -s Anchors` read yields no anchor rows rather than
-    // presenting a partial anchor set as the whole (review R7).
-    auto anchors_res = run_bounded_subprocess({"/sbin/pfctl", "-s", "Anchors"},
-                                              SubprocessOptions{.deadline = kAcqDeadline});
-    if (anchors_res.tool_ran && anchors_res.exit_code == 0 && !anchors_res.timed_out &&
-        !anchors_res.output_truncated) {
-        for (const auto& anchor : yuzu::firewall::parse_pf_anchors(anchors_res.output)) {
-            ctx.write_output(std::format("anchor|{}", sanitize_field(anchor)));
-        }
-    }
-
-    // Ruleset count: emit the numeric count only under the same
-    // completeness gate on `pfctl -s rules` -- count_pf_rules returns 0 for
-    // empty input, which a refused/partial read must not be confused with a
-    // genuine 0-rule pf (see count_pf_rules's own comment). A failed spawn
-    // (tool_ran==false) or non-clean completion reads unknown, never empty.
-    auto rules_res = run_bounded_subprocess({"/sbin/pfctl", "-s", "rules"},
-                                            SubprocessOptions{.deadline = kAcqDeadline});
-    if (rules_res.tool_ran && rules_res.exit_code == 0 && !rules_res.timed_out &&
-        !rules_res.output_truncated) {
-        ctx.write_output(
-            std::format("ruleset|{}", yuzu::firewall::count_pf_rules(rules_res.output)));
-    } else {
-        ctx.write_output("ruleset|unknown");
-    }
+    // Secondary: the pf packet filter. Reading /dev/pf needs root, so each read rides the
+    // installer's exact read-only `sudo -n -- /sbin/pfctl -s <word>` grant (the argv is
+    // unchanged when the agent is root; a refused sudo exits 1 and reads as `unknown` plus the
+    // error row that says why, never a false-safe value). The runner is called directly, not
+    // sudo_runner(): that one merges stderr, and pfctl's "No ALTQ support in kernel" banner
+    // would land in the rule rows and the count. Spawn sites: firewall/do_state_macos#2-#4.
+    const auto pf_res = run_bounded_subprocess(yuzu::shared::sudo_wrap(fq::pfctl_info_argv()),
+                                               SubprocessOptions{.deadline = kAcqDeadline});
+    const auto anchors_res = run_bounded_subprocess(yuzu::shared::sudo_wrap(fq::pfctl_anchors_argv()),
+                                                    SubprocessOptions{.deadline = kAcqDeadline});
+    const auto rules_res = run_bounded_subprocess(yuzu::shared::sudo_wrap(fq::pfctl_rules_argv()),
+                                                  SubprocessOptions{.deadline = kAcqDeadline});
+    // Every decision (the completeness gate on each read, the unknown rows and the error row
+    // that explains them) is the pure builder's; the four results are all this shell hands it.
+    for (const auto& row : yuzu::firewall::macos_state_rows(alf_res, pf_res, anchors_res, rules_res))
+        ctx.write_output(row);
 }
 
 void do_rules_macos(yuzu::CommandContext& ctx) {
-    // App rows: socketfilterfw --listapps is unprivileged; trustworthy only
-    // when the read completed cleanly, otherwise emit no app rows rather
-    // than presenting a partial app set as the whole (review R7).
-    // AlfDecision::unknown is emitted as the literal `unknown` third field,
-    // never dropped or coerced (review R6).
-    auto listapps_res = run_bounded_subprocess(
+    // socketfilterfw --listapps is unprivileged; the app rows are trustworthy only when the
+    // read completed, otherwise there are no app rows and an error row instead of a partial
+    // app set presented as the whole.
+    const auto listapps_res = run_bounded_subprocess(
         {"/usr/libexec/ApplicationFirewall/socketfilterfw", "--listapps"},
         SubprocessOptions{.deadline = kAcqDeadline});
-    if (listapps_res.tool_ran && listapps_res.exit_code == 0 && !listapps_res.timed_out &&
-        !listapps_res.output_truncated) {
-        for (const auto& app : yuzu::firewall::parse_alf_listapps(listapps_res.output)) {
-            const char* decision = app.decision == yuzu::firewall::AlfDecision::allow ? "allow"
-                                   : app.decision == yuzu::firewall::AlfDecision::block ? "block"
-                                                                                        : "unknown";
-            ctx.write_output(std::format("app|{}|{}", sanitize_field(app.path), decision));
-        }
-    }
-
-    // rule| rows and the trailing ruleset| count share ONE completeness gate
-    // -- a truncated or timed-out pfctl read must not publish whatever
-    // partial lines it captured as though they were the whole rule set,
-    // with only the trailing sentinel hinting otherwise (adversarial-review
-    // r1, C1: rows were previously written unconditionally, ahead of the
-    // gate that only protected ruleset|). Matches every other completeness-
-    // gated emission in this function (app|, anchor|) and the honest-status
-    // invariant documented in README.md's "How it works".
-    auto res = run_bounded_subprocess({"/sbin/pfctl", "-s", "rules"},
-                                      SubprocessOptions{.deadline = kAcqDeadline});
-    if (res.tool_ran && res.exit_code == 0 && !res.timed_out && !res.output_truncated) {
-        std::istringstream iss(res.output);
-        std::string line;
-        while (std::getline(iss, line)) {
-            if (!line.empty()) {
-                ctx.write_output(std::format("rule|{}", sanitize_field(line)));
-            }
-        }
-    }
-
-    auto anchors_res = run_bounded_subprocess({"/sbin/pfctl", "-s", "Anchors"},
-                                              SubprocessOptions{.deadline = kAcqDeadline});
-    if (anchors_res.tool_ran && anchors_res.exit_code == 0 && !anchors_res.timed_out &&
-        !anchors_res.output_truncated) {
-        for (const auto& anchor : yuzu::firewall::parse_pf_anchors(anchors_res.output)) {
-            ctx.write_output(std::format("anchor|{}", sanitize_field(anchor)));
-        }
-    }
-
-    // Trailing ruleset|<n>-or-unknown under the same completeness gate,
-    // reusing the `pfctl -s rules` result already captured above.
-    if (res.tool_ran && res.exit_code == 0 && !res.timed_out && !res.output_truncated) {
-        ctx.write_output(std::format("ruleset|{}", yuzu::firewall::count_pf_rules(res.output)));
-    } else {
-        ctx.write_output("ruleset|unknown");
-    }
+    // The rule lines and the trailing ruleset| count share ONE completeness gate, so a
+    // truncated or timed-out pfctl read never publishes whatever partial lines it captured as
+    // the whole rule set. Both pf reads ride the installer's exact read-only sudo grants (see
+    // do_state_macos); spawn sites: firewall/do_rules_macos#2-#3.
+    const auto rules_res = run_bounded_subprocess(yuzu::shared::sudo_wrap(fq::pfctl_rules_argv()),
+                                                  SubprocessOptions{.deadline = kAcqDeadline});
+    const auto anchors_res = run_bounded_subprocess(yuzu::shared::sudo_wrap(fq::pfctl_anchors_argv()),
+                                                    SubprocessOptions{.deadline = kAcqDeadline});
+    for (const auto& row : yuzu::firewall::macos_rules_rows(listapps_res, rules_res, anchors_res))
+        ctx.write_output(row);
 }
 
 #elif defined(__linux__)
+
+/// What the firewalld rung read and the rows it would write for it. The rung writes nothing itself:
+/// the dispatcher decides whether firewalld's answer stands (a complete read) or waits behind the
+/// reads that can see more (do_state_linux, do_rules_linux).
+struct FirewalldRung {
+    yuzu::firewall::FirewalldRead read = yuzu::firewall::FirewalldRead::absent;
+    std::vector<std::string> rows;
+};
 
 #if defined(YUZU_HAVE_LIBSYSTEMD)
 
@@ -556,32 +552,32 @@ constexpr const char* kFirewalldDest = "org.fedoraproject.FirewallD1";
 constexpr const char* kFirewalldPath = "/org/fedoraproject/FirewallD1";
 constexpr const char* kFirewalldZoneIface = "org.fedoraproject.FirewallD1.zone";
 
-struct FirewalldZoneInfo {
-    std::string name;
-    std::vector<std::string> services;
-};
 struct FirewalldQueryResult {
     bool reachable = false; // false -> caller falls through to the next backend
-    std::vector<FirewalldZoneInfo> zones;
+    std::vector<yuzu::firewall::FirewalldZone> zones;
     // false whenever the per-zone getServices loop below either hit the
     // remaining-budget==0 break (some zones never queried at all) or saw any
     // individual getServices call return rc<0 (that zone's services are a
     // silent undercount, not a genuine zero) -- a ruleset|<n> count is only
     // ever emitted from a `true` here (#3462-... completeness-gated count).
-    // Defaults true: the want_rules=false caller never reaches the loop that
-    // would set it false, and has nothing to count anyway.
+    // Defaults true; every exit of a reachable read that did not read every
+    // zone's services sets it false.
     bool services_complete = true;
 };
 
 // NOTE: getActiveZones()'s "a{sa{sas}}" signature (zone -> {"interfaces":
 // [...], "sources": [...]}) and getServices()'s "as" signature are taken
 // from firewalld's published D-Bus API and exercised here via the same
-// enter_container/exit_container idiom as guardian_state_reader.cpp — this
-// leg has not been verified against a live firewalld (no D-Bus broker
-// available in this sandbox; see the PR notes). A signature mismatch fails
-// the corresponding enter_container/read call (rc < 0), which this code
-// treats as "that field unavailable" rather than a crash or a fabricated
-// row — so a wrong guess degrades honestly instead of corrupting output.
+// enter_container/exit_container idiom as guardian_state_reader.cpp.
+// Measured once, on Rocky 9.9 with firewalld running, as the packaged
+// agent account (no polkit rule for it): getActiveZones answered and
+// getServices was refused, so that account reads a `partial` answer
+// (firewalld_read in firewall_parsers.hpp). The getServices reply decode
+// has not been run against a live reply by an account allowed to ask. A
+// signature mismatch fails the corresponding enter_container/read call
+// (rc < 0), which this code treats as "that field unavailable" rather than
+// a crash or a fabricated row — so a wrong guess degrades honestly instead
+// of corrupting output.
 // getPorts() is deliberately NOT queried here: its per-element termination
 // semantics under a manually-entered outer array could not be verified with
 // the same confidence (no live firewalld to test against) and a
@@ -589,7 +585,7 @@ struct FirewalldQueryResult {
 // honestly-empty one — service enumeration alone is the higher-confidence
 // subset. Tracked as a gap for whoever next touches this leg with access to
 // a live firewalld.
-FirewalldQueryResult query_firewalld(bool want_rules) {
+FirewalldQueryResult query_firewalld() {
     FirewalldQueryResult r;
     BusGuard bus;
     if (sd_bus_open_system(&bus.bus) < 0 || !bus.bus)
@@ -613,8 +609,6 @@ FirewalldQueryResult query_firewalld(bool want_rules) {
     if (rc < 0)
         return r; // firewalld not running / not reachable -> fall through
     r.reachable = true;
-    if (!want_rules)
-        return r;
 
     if (sd_bus_message_enter_container(reply.m, 'a', "{sa{sas}}") < 0) {
         // Reachable but the active-zones reply didn't decode -- an empty
@@ -625,8 +619,15 @@ FirewalldQueryResult query_firewalld(bool want_rules) {
         r.services_complete = false;
         return r;
     }
-    while (sd_bus_message_enter_container(reply.m, 'e', "sa{sas}") > 0) {
-        FirewalldZoneInfo zone;
+    for (;;) {
+        // > 0 a zone entry opened, 0 the array ended, < 0 the reply stopped decoding part way: the
+        // zones read so far are then not every zone, so the read is incomplete
+        const int entered = sd_bus_message_enter_container(reply.m, 'e', "sa{sas}");
+        if (entered < 0)
+            r.services_complete = false;
+        if (entered <= 0)
+            break;
+        yuzu::firewall::FirewalldZone zone;
         const char* zone_name = nullptr;
         sd_bus_message_read(reply.m, "s", &zone_name);
         if (zone_name)
@@ -644,6 +645,8 @@ FirewalldQueryResult query_firewalld(bool want_rules) {
         sd_bus_message_exit_container(reply.m); // exit this zone's dict-entry
         if (!zone.name.empty())
             r.zones.push_back(std::move(zone));
+        else
+            r.services_complete = false; // a zone with no name cannot be asked for its services
     }
     sd_bus_message_exit_container(reply.m);
 
@@ -711,49 +714,21 @@ FirewalldQueryResult query_firewalld(bool want_rules) {
     return r;
 }
 
-bool try_firewalld_state(yuzu::CommandContext& ctx) {
-    // want_rules=true (not the old false): the state action's ruleset|<n>
-    // row needs services actually enumerated -- want_rules=false returns
-    // zero services unconditionally, which would misreport as ruleset|0
-    // rather than the honest ruleset|unknown/real count this row promises.
-    auto q = query_firewalld(/*want_rules=*/true);
-    if (!q.reachable)
-        return false;
-    ctx.write_output("backend|firewalld");
-    ctx.write_output("state|running");
-    if (q.services_complete) {
-        std::size_t total = 0;
-        for (const auto& zone : q.zones)
-            total += zone.services.size();
-        ctx.write_output(std::format("ruleset|{}", total));
-    } else {
-        ctx.write_output("ruleset|unknown");
-    }
-    return true;
-}
-
-bool try_firewalld_rules(yuzu::CommandContext& ctx) {
-    auto q = query_firewalld(/*want_rules=*/true);
-    if (!q.reachable)
-        return false;
-    ctx.write_output("backend|firewalld");
-    std::size_t total = 0;
-    for (const auto& zone : q.zones) {
-        for (const auto& svc : zone.services) {
-            ctx.write_output(
-                std::format("rule|firewalld|{}|service|{}", sanitize_field(zone.name), svc));
-            ++total;
-        }
-    }
-    ctx.write_output(q.services_complete ? std::format("ruleset|{}", total)
-                                         : std::string("ruleset|unknown"));
-    return true;
+/// One read of firewalld for `state` or `rules`, as the rows it would write and how complete the read
+/// was. The account that runs the packaged agent has no polkit rule, so firewalld answers its
+/// getActiveZones and refuses getServices (measured on Rocky 9.9, firewalld running): a `partial`
+/// read, which must not stand in for the ruleset the account can read through the broker.
+FirewalldRung firewalld_rung(yuzu::firewall::FwReadAction action) {
+    const auto q = query_firewalld();
+    const auto read = yuzu::firewall::firewalld_read(q.reachable, q.services_complete);
+    if (read == yuzu::firewall::FirewalldRead::absent)
+        return {read, {}};
+    return {read, yuzu::firewall::firewalld_rows(q.zones, q.services_complete, action)};
 }
 
 #else // !YUZU_HAVE_LIBSYSTEMD
 
-bool try_firewalld_state(yuzu::CommandContext&) { return false; }
-bool try_firewalld_rules(yuzu::CommandContext&) { return false; }
+FirewalldRung firewalld_rung(yuzu::firewall::FwReadAction) { return {}; }
 
 #endif // YUZU_HAVE_LIBSYSTEMD
 
@@ -870,62 +845,6 @@ static_assert(nft::kNftPolicyAccept == static_cast<std::uint32_t>(NF_ACCEPT));
 // transcribed constants too.
 static_assert(kNlmFRequest == static_cast<std::uint16_t>(NLM_F_REQUEST));
 static_assert(kNlmFDump == static_cast<std::uint16_t>(NLM_F_DUMP));
-
-/// Remaining time until `deadline`, clamped to zero (never negative).
-[[nodiscard]] std::chrono::milliseconds
-remaining_ms(std::chrono::steady_clock::time_point deadline) noexcept {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline)
-        return std::chrono::milliseconds{0};
-    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-}
-
-/// How an open_nft_socket() failure should be handled by the caller.
-enum class OpenNftErrClass {
-    fd_exhausted,      // EMFILE/ENFILE -- a system-wide condition worth surfacing
-    unsupported,       // EPROTONOSUPPORT/EAFNOSUPPORT -- this kernel has no
-                       // NETLINK_NETFILTER at all; not worth a diagnostic row
-    permission_denied, // EPERM/EACCES -- socket()/bind() itself was refused
-                       // (RestrictAddressFamilies=, seccomp, AppArmor). Distinct
-                       // from `other`: this is diagnosable and actionable the
-                       // same way the existing dump-level eperm token already is
-                       // (governance gate6 sre finding, r2 -- previously fell
-                       // into `other` and emitted no row at all, indistinguishable
-                       // from "kernel genuinely has no nftables").
-    other,
-};
-
-[[nodiscard]] OpenNftErrClass classify_open_errno(int err) noexcept {
-    if (err == EMFILE || err == ENFILE)
-        return OpenNftErrClass::fd_exhausted;
-    if (err == EPROTONOSUPPORT || err == EAFNOSUPPORT)
-        return OpenNftErrClass::unsupported;
-    if (err == EPERM || err == EACCES)
-        return OpenNftErrClass::permission_denied;
-    return OpenNftErrClass::other;
-}
-
-/// Emits a diagnostic row for `sock_err` classes an operator can act on --
-/// `fd_exhausted` and `permission_denied` -- shared by all three
-/// open_nft_socket() call sites in run_nft_probe() so the check-and-emit
-/// pair exists once (code-review finding: it was previously triplicated
-/// with only the surrounding control flow differing). `unsupported`/`other`
-/// stay silent: `unsupported` means the kernel genuinely has no
-/// NETLINK_NETFILTER (not worth a row), and `other` has no known,
-/// specifically-actionable cause yet.
-void report_open_nft_diagnostic(yuzu::CommandContext& ctx, int sock_err) {
-    switch (classify_open_errno(sock_err)) {
-    case OpenNftErrClass::fd_exhausted:
-        ctx.write_output("error|fd_exhausted");
-        return;
-    case OpenNftErrClass::permission_denied:
-        ctx.write_output("error|nftables:socket:eperm");
-        return;
-    case OpenNftErrClass::unsupported:
-    case OpenNftErrClass::other:
-        return;
-    }
-}
 
 /// Opens and binds a NETLINK_NETFILTER socket for one dump round-trip, with
 /// SO_SNDTIMEO bounding the request send() to `send_budget` -- this socket
@@ -1146,9 +1065,11 @@ nft_dump(int fd, std::uint16_t msg_type, std::vector<std::byte>& out,
 /// Bookkeeping try_nftables_state/rules hand back to their caller when
 /// nftables itself could not settle the answer (C4): `tables_seen` says
 /// whether GETTABLE at least succeeded (so *something* is managing this
-/// ruleset even if chain/rule content couldn't be trusted), and `dump`/
-/// `result` identify which follow-up dump failed and how, for the catch-all
-/// nft_diag_row() if no downstream backend answers either.
+/// ruleset even if chain/rule content couldn't be trusted), and `failed`
+/// lists every follow-up dump that was not trusted, and how (#4401), for the
+/// catch-all nft_diag_row() rows if no downstream backend answers either.
+/// `churn_streak` is how many probes in a row have ended in churn, this one
+/// included: the dead-end rows read the same reason the fallthrough rows did.
 ///
 /// Passed by reference (not through std::expected/a return value) as a
 /// deliberate exception to this file's usual output-parameter avoidance
@@ -1161,99 +1082,182 @@ nft_dump(int fd, std::uint16_t msg_type, std::vector<std::byte>& out,
 /// than restructured).
 struct NftFallthroughInfo {
     bool tables_seen = false;
-    std::string_view dump; // "chain" or "rule"
-    yuzu::firewall::NftDumpResult result;
+    /// firewalld answered getActiveZones but its service list was not completely read (a `partial`
+    /// firewalld_rung): its own answer is held behind the reads that can see the ruleset, and until
+    /// one of them shows an active ruleset the nft rung and the snapshot rung write no answer.
+    bool firewalld_running = false;
+    std::vector<yuzu::firewall::NftFailedDump> failed;
+    unsigned churn_streak = 0;
+    /// Rows the dispatcher writes only when no later rung answers: the table dump's own row waits
+    /// here while no table has been seen, because the snapshot rung that follows may read the very
+    /// ruleset the dump was refused, and an EPERM row beside a successful read would mislead.
+    /// Once a table has been seen nothing waits: the snapshot rung's unknown can then rest on the
+    /// netlink read (nft_fallthrough_clamp), so run_nft_probe writes the row at once, before that
+    /// rung runs and whatever it then answers. The row can therefore also stand before an active
+    /// answer, as the fallthrough rows of a pass that got past its table dump can: it names a
+    /// re-run that failed after a pass that saw a table, not an account that cannot read.
+    std::vector<std::string> pending_rows;
+    /// What the netlink read came to (the pure nft_source): the ufw and iptables rungs read it, and
+    /// answer neither `inactive` nor a count while the ruleset was not shown.
+    yuzu::firewall::NftSource netlink = yuzu::firewall::NftSource::unreadable;
 };
 
-/// Runs the shared GETTABLE -> GETCHAIN -> GETRULE probe (table/chain/rule
-/// deadlines split 1000ms/1500ms/remainder within kAcqDeadline's unchanged
-/// 5000ms envelope (C6) — a fresh socket per dump, per UP-1 above). Returns
-/// nullopt if GETTABLE itself did not succeed (nftables entirely
-/// unreachable — info.tables_seen stays false, caller falls through
-/// untouched); otherwise returns the chain/rule buffers alongside whether
-/// both were trustworthy, having already populated `info.tables_seen` and,
-/// on a chain/rule failure, written the fallthrough row and the rest of
-/// `info`.
+/// Consecutive probes whose last pass still ended in torn or generation_changed. A trusted
+/// probe, or any other ending, resets it; from yuzu::firewall::kNftChurnThreshold in a row the
+/// reason says `torn_persistent` (a ruleset that is rewritten continuously is not a one-off
+/// collision). Shared by `state` and `rules`: both read the same ruleset.
+std::atomic<unsigned> g_nft_churn_streak{0};
+
+/// Records how a probe ended and returns the streak including this probe.
+unsigned note_probe_end(bool ended_in_churn) {
+    if (!ended_in_churn) {
+        g_nft_churn_streak.store(0);
+        return 0;
+    }
+    return g_nft_churn_streak.fetch_add(1) + 1;
+}
+
+/// One dump's outcome. `res` stays the default (io_error) when the socket did not open, and
+/// `open_errno` then carries why (the caller collects every socket-open errno so each diagnostic
+/// is written once). `buf` holds this dump's bytes only: every dump owns a fresh buffer, so a
+/// re-run never stacks its bytes on the first pass's.
+struct NftDump {
+    yuzu::firewall::NftDumpResult res;
+    std::vector<std::byte> buf;
+    std::optional<int> open_errno;
+};
+
+/// Opens a socket, runs ONE dump on it, closes it.
+[[nodiscard]] NftDump dump_once(std::uint16_t msg_type,
+                                std::chrono::steady_clock::time_point deadline) {
+    NftDump dump;
+    auto sock = open_nft_socket(yuzu::firewall::remaining_ms(deadline));
+    if (!sock) {
+        dump.open_errno = sock.error();
+        return dump;
+    }
+    dump.res = nft_dump(sock->get(), msg_type, dump.buf, deadline);
+    sock->reset(); // UP-1: fresh fd per dump, no undrained-leftover-bytes risk
+    return dump;
+}
+
 struct NftProbeResult {
     bool trusted = false;
     std::vector<std::byte> chain_buf;
     std::vector<std::byte> rule_buf;
 };
 
+/// Runs the shared GETTABLE -> GETCHAIN -> GETRULE probe (table/chain/rule
+/// deadlines split 1000ms/1500ms/remainder within kAcqDeadline's unchanged
+/// 5000ms envelope (C6) -- a fresh socket per dump, per UP-1 above). Returns
+/// nullopt if GETTABLE itself did not succeed (nftables entirely
+/// unreachable -- the caller falls through; a second pass can reach this too,
+/// and then `info.tables_seen` stays true from the first); otherwise returns
+/// the chain/rule buffers alongside whether the pass was trustworthy, having
+/// already populated `info.tables_seen` and, on a failure, written one
+/// fallthrough row per failed dump and filled `info.failed`.
+///
+/// A pass is trusted only when every dump ended cleanly AND the table, chain
+/// and rule dumps all carry the same ruleset generation (#4400): a commit
+/// that lands between two dumps tears the picture without tearing any one
+/// dump. A torn dump or a moved generation is churn, and churn gets exactly
+/// one more look (nft_rerun_worthwhile: only churn failed, one attempt done,
+/// at least kNftRerunFloor left): the three dumps run again on fresh sockets,
+/// each bounded by the unchanged overall deadline, and the LAST pass is the
+/// answer. A timeout, an error or an oversized dump gets no second look.
 [[nodiscard]] std::optional<NftProbeResult> run_nft_probe(yuzu::CommandContext& ctx,
                                                           NftFallthroughInfo& info) {
     const auto start = std::chrono::steady_clock::now();
-    const auto table_deadline = start + std::chrono::milliseconds{1000};
-    const auto chain_deadline = start + std::chrono::milliseconds{2500};
-    const auto rule_deadline = start + kAcqDeadline; // remainder(>=2500ms)+slack
-
-    auto table_sock = open_nft_socket(remaining_ms(table_deadline));
-    if (!table_sock) {
-        report_open_nft_diagnostic(ctx, table_sock.error());
-        return std::nullopt; // unreachable -- fall through untouched
-    }
-    std::vector<std::byte> table_buf;
-    const auto table_res =
-        nft_dump(table_sock->get(), nft::kNftMsgGettable, table_buf, table_deadline);
-    table_sock->reset(); // UP-1: fresh fd per dump, no undrained-leftover-bytes risk
-    if (table_res.status != yuzu::firewall::NftDumpStatus::ok) {
-        // BR-03: this used to discard table_res silently, making the
-        // documented troubleshooting token (README: "error|nftables:table:
-        // eperm means the netlink read was refused") unreachable in
-        // practice -- no no-cap host would ever actually see it. An error|
-        // row (not fallthrough|: nftables hasn't committed as the live
-        // backend yet, since GETTABLE itself never succeeded) before
-        // falling through to firewalld/ufw/iptables.
-        ctx.write_output(yuzu::firewall::nft_diag_row("table", table_res));
-        return std::nullopt; // unreachable -- fall through untouched
-    }
-
-    info.tables_seen = !yuzu::firewall::parse_nft_tables(table_buf).empty();
-
+    const auto overall_deadline = start + kAcqDeadline;
+    std::vector<int> open_errnos;
     NftProbeResult result;
-    auto chain_sock = open_nft_socket(remaining_ms(chain_deadline));
-    // BR-03: a chain/rule socket-open failure used to silently collapse
-    // into the generic default NftDumpResult (reason "io_error"), losing
-    // the errno classification the table-socket open already gives —
-    // including fd_exhausted, the one that actually needs an operator's
-    // attention. Surface it the same way here.
-    if (!chain_sock)
-        report_open_nft_diagnostic(ctx, chain_sock.error());
-    const auto chain_res = chain_sock ? nft_dump(chain_sock->get(), nft::kNftMsgGetchain,
-                                                 result.chain_buf, chain_deadline)
-                                      : yuzu::firewall::NftDumpResult{};
-    if (chain_sock)
-        chain_sock->reset();
+    std::vector<yuzu::firewall::NftFailedDump> failed;
+    // One dump on its own socket; a socket that would not open is recorded in open_errnos.
+    const auto take = [&](std::uint16_t msg_type, std::chrono::steady_clock::time_point deadline) {
+        auto dump = dump_once(msg_type, deadline);
+        if (dump.open_errno)
+            open_errnos.push_back(*dump.open_errno);
+        return dump;
+    };
 
-    auto rule_sock = open_nft_socket(remaining_ms(rule_deadline));
-    if (!rule_sock)
-        report_open_nft_diagnostic(ctx, rule_sock.error());
-    const auto rule_res = rule_sock ? nft_dump(rule_sock->get(), nft::kNftMsgGetrule,
-                                               result.rule_buf, rule_deadline)
-                                    : yuzu::firewall::NftDumpResult{};
-    if (rule_sock)
-        rule_sock->reset(); // consistency with table_sock/chain_sock above --
-                            // not a leak either way (scope exit closes it),
-                            // but this keeps the fresh-fd-per-dump discipline
-                            // explicit at every call site.
+    for (int attempt = 1;; ++attempt) {
+        // The first pass keeps today's per-dump split of the 5000ms envelope; a re-run has no
+        // split, each dump is bounded by the overall deadline alone.
+        const auto table_deadline =
+            attempt == 1 ? start + std::chrono::milliseconds{1000} : overall_deadline;
+        const auto chain_deadline =
+            attempt == 1 ? start + std::chrono::milliseconds{2500} : overall_deadline;
+        const auto rule_deadline = overall_deadline; // remainder(>=2500ms)+slack
 
-    const bool chains_ok = chain_res.status == yuzu::firewall::NftDumpStatus::ok;
-    const bool rules_ok = rule_res.status == yuzu::firewall::NftDumpStatus::ok;
-    // BR-04: call the pure, unit-tested helper rather than re-deriving the
-    // same `&&` inline -- nft_dumps_trusted() is the single source of truth
-    // for this decision (#3463-2).
-    result.trusted = yuzu::firewall::nft_dumps_trusted(chains_ok, rules_ok);
+        const auto table = take(nft::kNftMsgGettable, table_deadline);
+        if (table.res.status != yuzu::firewall::NftDumpStatus::ok) {
+            // A table socket that would not open writes its diagnostic rows and nothing else (there
+            // was no dump to report); a dump that failed writes its own row (BR-03: this used to
+            // discard table_res silently, making the documented troubleshooting token unreachable).
+            // An error| row, not fallthrough|: nftables has not committed as the live backend yet.
+            // On a re-run this is the same path: the earlier pass's churn is superseded.
+            // The socket-open diagnostics (fd_exhausted, a refused open) are written at once, as
+            // ever. The table-dump row is deferred to the dispatcher
+            // (NftFallthroughInfo::pending_rows) only while no table has been seen: on a first
+            // pass, whatever made its dump fail (the account that cannot read at all among them),
+            // and on a re-run whose first pass listed no table. On a re-run whose first pass saw a
+            // table the row is written at once, as the fallthrough rows of a pass that got past
+            // its table dump are: the snapshot rung then turns an empty listing to unknown on the
+            // strength of this read and writes no error row of its own for it.
+            for (const auto& row : yuzu::firewall::nft_open_diag_rows(open_errnos))
+                ctx.write_output(row);
+            if (!table.open_errno) {
+                if (info.tables_seen)
+                    ctx.write_output(yuzu::firewall::nft_diag_row("table", table.res));
+                else
+                    info.pending_rows.push_back(yuzu::firewall::nft_diag_row("table", table.res));
+            }
+            note_probe_end(/*ended_in_churn=*/false);
+            info.netlink = yuzu::firewall::nft_source(false, info.tables_seen, table.open_errno);
+            return std::nullopt; // unreachable -- fall through
+        }
+        info.tables_seen = info.tables_seen || !yuzu::firewall::parse_nft_tables(table.buf).empty();
+
+        auto chain = take(nft::kNftMsgGetchain, chain_deadline);
+        auto rule = take(nft::kNftMsgGetrule, rule_deadline);
+        const bool consistent = yuzu::firewall::nft_generations_consistent(
+            yuzu::firewall::nft_dump_generation(table.buf, nft::nft_msg_type(nft::kNftMsgNewtable)),
+            yuzu::firewall::nft_dump_generation(chain.buf, nft::nft_msg_type(nft::kNftMsgNewchain)),
+            yuzu::firewall::nft_dump_generation(rule.buf, nft::nft_msg_type(nft::kNftMsgNewrule)));
+        failed = yuzu::firewall::nft_failed_dumps(chain.res, rule.res, consistent);
+        result.chain_buf = std::move(chain.buf);
+        result.rule_buf = std::move(rule.buf);
+        if (!yuzu::firewall::nft_rerun_worthwhile(yuzu::firewall::nft_churn_only(failed), attempt,
+                                                  yuzu::firewall::remaining_ms(overall_deadline)))
+            break;
+    }
+
+    // BR-03/#4402: a socket-open failure used to collapse silently into the generic default
+    // result (reason "io_error"), losing the errno classification, including fd_exhausted, the
+    // one that needs an operator's attention. The three dumps of a pass hit it together, so the
+    // rows are written once, ahead of any fallthrough row.
+    for (const auto& row : yuzu::firewall::nft_open_diag_rows(open_errnos))
+        ctx.write_output(row);
+
+    // BR-04: the pure decision, not a re-derived `&&` here: a pass with no failed dump is
+    // trusted (#3463-2, #4400, #4401).
+    result.trusted = failed.empty();
+    info.netlink = yuzu::firewall::nft_source(result.trusted, info.tables_seen, std::nullopt);
+    const unsigned streak = note_probe_end(yuzu::firewall::nft_churn_only(failed));
     if (!result.trusted) {
-        info.dump = chains_ok ? "rule" : "chain";
-        info.result = chains_ok ? rule_res : chain_res;
-        ctx.write_output(yuzu::firewall::nft_fallthrough_row(info.dump, info.result));
+        info.failed = failed;
+        info.churn_streak = streak;
+        for (const auto& f : failed)
+            ctx.write_output(yuzu::firewall::nft_fallthrough_row(f.dump, f.result, streak));
     }
     return result;
 }
 
 /// true iff a trustworthy state| row was written (dispatch should stop);
 /// false means the caller continues probing ufw/iptables, clamped per
-/// `info.tables_seen` (C4).
+/// `info.netlink` (C4). While `info.firewalld_running`, only an active
+/// ruleset answers: anything else returns false with no backend row, so
+/// firewalld's held answer is replaced only by a read that shows content.
 bool try_nftables_state(yuzu::CommandContext& ctx, NftFallthroughInfo& info) {
     auto probe = run_nft_probe(ctx, info);
     if (!probe)
@@ -1263,7 +1267,6 @@ bool try_nftables_state(yuzu::CommandContext& ctx, NftFallthroughInfo& info) {
 
     auto chains = yuzu::firewall::parse_nft_chains(probe->chain_buf);
     auto rules = yuzu::firewall::parse_nft_rules(probe->rule_buf);
-    ctx.write_output("backend|nftables"); // commits: nftables IS the final answer
     // probe->trusted is already true here (the early return above handles
     // false), so nft_decide_state(true, true, ...) always resolves through
     // its active/inactive branch -- called anyway so the unit-tested
@@ -1271,6 +1274,9 @@ bool try_nftables_state(yuzu::CommandContext& ctx, NftFallthroughInfo& info) {
     // hand-inlined equivalent (#3463-2).
     const auto verdict = yuzu::firewall::nft_decide_state(/*chains_ok=*/true, /*rules_ok=*/true,
                                                             chains, rules);
+    if (info.firewalld_running && verdict != yuzu::firewall::NftVerdict::active)
+        return false;
+    ctx.write_output("backend|nftables"); // commits: nftables IS the final answer
     ctx.write_output(std::format("state|{}", yuzu::firewall::nft_verdict_name(verdict)));
     ctx.write_output(std::format("ruleset|{}", rules.size()));
     return true;
@@ -1284,18 +1290,95 @@ bool try_nftables_rules(yuzu::CommandContext& ctx, NftFallthroughInfo& info) {
     if (!probe->trusted)
         return false;
 
+    const auto chains = yuzu::firewall::parse_nft_chains(probe->chain_buf);
+    const auto rules = yuzu::firewall::parse_nft_rules(probe->rule_buf);
+    if (info.firewalld_running && !yuzu::firewall::nft_has_content(chains, rules))
+        return false;
     ctx.write_output("backend|nftables"); // commits
 
-    for (const auto& c : yuzu::firewall::parse_nft_chains(probe->chain_buf)) {
+    for (const auto& c : chains) {
         if (!c.is_base_chain)
             continue; // regular chains carry no hook/policy of their own
         ctx.write_output(yuzu::firewall::format_nft_chain_rule_row(c));
     }
-    const auto rules = yuzu::firewall::parse_nft_rules(probe->rule_buf);
     for (const auto& r : rules)
         ctx.write_output(yuzu::firewall::format_nft_rule_handle_row(r));
     ctx.write_output(std::format("ruleset|{}", rules.size()));
     return true;
+}
+
+[[nodiscard]] std::optional<std::string_view> privilege_refusal();
+
+// ── root snapshot broker (rung 1, AF_UNIX; docs/adr/3007-os-activated-read-helpers.md) ─────
+//
+// The packaged agent has neither CAP_NET_ADMIN nor a way to escalate, so the root-owned systemd
+// socket unit yuzu-fw-snapshot.socket runs one fixed read-only script per connection and writes the
+// listing to it. The agent connects, sends NOTHING and reads to end of stream: no process is
+// spawned here (rung 1), and the reply is untrusted text that the pure parsers frame and decide.
+// A host without the broker has no socket file, which declines silently, or reads the installer
+// helper's `snapshot` word instead (read_fw_snapshot_via_helper below). The documented opt-out
+// stops the socket and then masks it (`systemctl stop`, then `systemctl mask`): on Rocky 9.9
+// (systemd 252) `mask --now` alone left the socket file and this read reported `connect:refused`.
+// After stop-then-mask the socket file is gone, this rung declines silently and the ladder answers
+// as a host without the broker does: firewalld's own rows on a firewalld host, `unknown` elsewhere,
+// both after the refused netlink read's error row.
+
+// The socket client itself is yuzu::firewall::read_fw_snapshot (firewall_snapshot_reader.hpp), so the
+// plugin and its tests run the same code. The path must fit sockaddr_un with its NUL.
+static_assert(yuzu::firewall::kFwSnapshotSocketPath.size() < sizeof(sockaddr_un::sun_path),
+              "the broker socket path must fit sockaddr_un::sun_path with its NUL");
+
+/// The second transport of the same listing, for a host the installer provisioned (no packaged
+/// socket): the root helper's `snapshot` word through `sudo -n --`. It is used only by a non-root
+/// agent that is not under NoNewPrivileges (the packaged unit, where sudo cannot elevate, has the
+/// broker instead), and only when the helper file is there: a host the installer did not provision
+/// makes no sudo call at all and reads as no transport (an empty token). Once the helper file is
+/// there, the pure helper_snapshot_outcome decides what the run came to: its listing, or
+/// `helper:<token>` for a sudo that refused, a run that timed out, was clipped or failed. The run
+/// gets what is left of `deadline`, which the whole rung shares. The caller parses a listing through
+/// the same strict framing as the socket's reply. Spawn site firewall/try_snapshot#1 (rung 3: the
+/// helper is a `#!/bin/sh` script).
+[[nodiscard]] std::expected<std::string, std::string>
+read_fw_snapshot_via_helper(std::chrono::steady_clock::time_point deadline) {
+    // privilege_refusal() (defined with the containment shell below) is the one reading of
+    // NoNewPrivileges: it refuses a non-root agent under it, which cannot sudo.
+    if (::geteuid() == 0 || privilege_refusal() || ::access(std::string{fq::kFwHelperPath}.c_str(), X_OK) != 0)
+        return std::unexpected(std::string{});
+    const auto left = yuzu::firewall::remaining_ms(deadline);
+    if (left.count() <= 0)
+        return std::unexpected(std::string{"helper:timeout"});
+    return yuzu::firewall::helper_snapshot_outcome(run_bounded_subprocess(
+        yuzu::shared::sudo_wrap({std::string{fq::kFwHelperPath}, "snapshot"}),
+        SubprocessOptions{.deadline = left, .output_cap_bytes = 2 * yuzu::firewall::kFwSnapshotMaxBytes}));
+}
+
+/// true iff the snapshot answered (dispatch stops); false means the next rung runs. A host with no
+/// transport (no socket, no provisioned helper) says nothing; one that has a transport but could
+/// not be read says why in an `error|snapshot:<token>` row. The rows and the decision are the pure
+/// linux_snapshot_rung's: it reads one whole snapshot, and a second before it answers `inactive`.
+/// The reader below chooses its transport again for each read (the socket, else the helper). Both
+/// reads share one deadline, computed once: it bounds the whole rung. A host whose first read is
+/// `inactive` and whose second cannot be taken answers `unknown` with its row and stops here, so no
+/// narrower rung answers for it. A declined first answer (no nft CLI and nothing read shows
+/// content) writes just its `error|` rows and the ladder goes on. While `info.firewalld_running`
+/// only an active answer is written and accepted; any other answer writes just its `error|` rows,
+/// so firewalld's held answer stands and the refusals that explain what was not read are still
+/// reported.
+bool try_snapshot(yuzu::CommandContext& ctx, const NftFallthroughInfo& info,
+                  yuzu::firewall::FwReadAction action) {
+    const auto deadline = std::chrono::steady_clock::now() + kAcqDeadline;
+    const auto read = [&deadline]() -> std::expected<std::string, std::string> {
+        auto reply = yuzu::firewall::read_fw_snapshot(yuzu::firewall::kFwSnapshotSocketPath, deadline);
+        if (!reply && reply.error().empty()) {
+            // No socket file: not the packaged unit. The installer's helper is the other transport.
+            return read_fw_snapshot_via_helper(deadline);
+        }
+        return reply;
+    };
+    const auto rung = yuzu::firewall::linux_snapshot_rung(read, info.tables_seen, info.firewalld_running, action);
+    for (const auto& row : rung.rows)
+        ctx.write_output(row);
+    return rung.answered;
 }
 
 // ── ufw (rung 2, argv) ───────────────────────────────────────────────────
@@ -1304,12 +1387,12 @@ bool try_nftables_rules(yuzu::CommandContext& ctx, NftFallthroughInfo& info) {
 // site in this file — a distro that installs ufw elsewhere falls through to
 // iptables, same as ufw being genuinely absent.
 
-// `tables_seen` (true only when reached via nftables' C4 fallthrough, false
-// on the ordinary probe-order path where it's always a no-op) routes this
-// backend's own verdict through nft_fallthrough_clamp() before it's written,
-// so a "disabled" reading here can't contradict nftables tables already
-// known to exist.
-bool try_ufw_state(yuzu::CommandContext& ctx, bool tables_seen) {
+// `netlink` is what the netlink read came to. While it is unreadable (nft_unshown: a table
+// seen whose content was not trusted, or a refused or failed read) this backend's own verdict
+// goes through nft_fallthrough_clamp() before it is written and its count is withheld, so a
+// "disabled" reading here can't stand for a host whose nf_tables ruleset may hold rules no read
+// showed.
+bool try_ufw_state(yuzu::CommandContext& ctx, yuzu::firewall::NftSource netlink) {
     auto res = run_bounded_subprocess({"/usr/sbin/ufw", "status", "numbered"},
                                       SubprocessOptions{.deadline = kAcqDeadline});
     if (!res.tool_ran)
@@ -1330,20 +1413,27 @@ bool try_ufw_state(yuzu::CommandContext& ctx, bool tables_seen) {
     // ruleset| already used -- a timed-out or output-capped read must not
     // report a parsed status as though it were trustworthy (governance
     // gate2 security-guardian finding, r1). gate_state_on_completeness()
-    // is the shared, unit-tested composition of that check.
+    // is the shared, unit-tested composition of that check. Output that
+    // completed but is not in the shape the parser knows (#4402) is treated the same
+    // way, plus a row that says why.
+    const bool complete = subprocess_complete(res);
+    const bool shaped = yuzu::firewall::ufw_shape_ok(res.output);
+    const bool unshown = yuzu::firewall::nft_unshown(netlink);
     auto state = yuzu::firewall::gate_state_on_completeness(
-        subprocess_complete(res), tables_seen, yuzu::firewall::parse_ufw_status(res.output));
+        complete && shaped, unshown, yuzu::firewall::parse_ufw_status(res.output));
     ctx.write_output(std::format(
         "state|{}", state == yuzu::firewall::FwState::enabled    ? "active"
                     : state == yuzu::firewall::FwState::disabled ? "inactive"
                                                                   : "unknown"));
-    ctx.write_output(subprocess_complete(res)
+    ctx.write_output(complete && shaped && !unshown
                           ? std::format("ruleset|{}", yuzu::firewall::parse_ufw_rules(res.output).size())
                           : std::string("ruleset|unknown"));
+    if (complete && !shaped)
+        ctx.write_output(yuzu::firewall::unrecognised_output_row("ufw"));
     return true;
 }
 
-bool try_ufw_rules(yuzu::CommandContext& ctx) {
+bool try_ufw_rules(yuzu::CommandContext& ctx, yuzu::firewall::NftSource netlink) {
     auto res = run_bounded_subprocess({"/usr/sbin/ufw", "status", "numbered"},
                                       SubprocessOptions{.deadline = kAcqDeadline});
     if (!res.tool_ran)
@@ -1359,124 +1449,213 @@ bool try_ufw_rules(yuzu::CommandContext& ctx) {
                                      sanitize_field(r.to), sanitize_field(r.action),
                                      sanitize_field(r.from)));
     }
-    ctx.write_output(subprocess_complete(res) ? std::format("ruleset|{}", rules.size())
-                                              : std::string("ruleset|unknown"));
+    // Rule rows already parsed stay written; the trailing count is withheld when the output is not
+    // in a shape the parser knows (#4402), with the row that says why, and while the nf_tables
+    // ruleset was not shown, with `rules|unknown` (the list is not known to be complete).
+    const bool complete = subprocess_complete(res);
+    const bool shaped = yuzu::firewall::ufw_shape_ok(res.output);
+    const bool unshown = yuzu::firewall::nft_unshown(netlink);
+    if (unshown)
+        ctx.write_output("rules|unknown");
+    ctx.write_output(complete && shaped && !unshown ? std::format("ruleset|{}", rules.size())
+                                                        : std::string("ruleset|unknown"));
+    if (complete && !shaped)
+        ctx.write_output(yuzu::firewall::unrecognised_output_row("ufw"));
     return true;
 }
 
 // ── iptables (rung 2, argv) — the final backend before "none" ──────────
 
-bool try_iptables_state(yuzu::CommandContext& ctx, bool tables_seen) {
-    auto res = run_bounded_subprocess({"/usr/sbin/iptables", "-S"},
-                                      SubprocessOptions{.deadline = kAcqDeadline});
-    if (!res.tool_ran)
+/// The kernel's list of one family's tables (`/proc/net/ip_tables_names`, `ip6_tables_names`), read
+/// the way the snapshot broker reads it. ENOENT is a family whose core module is not loaded, so it
+/// holds no table, but only while /proc/net itself is visible (without it nothing can be said);
+/// every other failure is unreadable. No file is created and nothing is loaded.
+struct XtNamesRead {
+    yuzu::firewall::IptablesNamesOutcome outcome = yuzu::firewall::IptablesNamesOutcome::unreadable;
+    std::string text;
+};
+
+[[nodiscard]] XtNamesRead read_xt_names(const char* path) {
+    XtNamesRead r;
+    yuzu::agent::ScopedFd fd(::open(path, O_RDONLY | O_CLOEXEC));
+    if (!fd) {
+        if (errno == ENOENT && ::access("/proc/net/dev", F_OK) == 0)
+            r.outcome = yuzu::firewall::IptablesNamesOutcome::none;
+        return r;
+    }
+    std::string buf(4096, '\0'); // the list is a few short names; a longer one is not read
+    const auto n = ::read(fd.get(), buf.data(), buf.size());
+    if (n < 0 || static_cast<std::size_t>(n) == buf.size())
+        return r;
+    buf.resize(static_cast<std::size_t>(n));
+    r.text = std::move(buf);
+    r.outcome = yuzu::firewall::IptablesNamesOutcome::listed;
+    return r;
+}
+
+/// Reads the filter, raw, mangle, nat and security tables of iptables and of ip6tables
+/// (`-t <table> -S`), one bounded run each. Each tool is first asked its flavour once
+/// (`--version`). Only a legacy tool is gated by the kernel's table list (the pure
+/// plan_iptables_family decides which tables run; one the kernel does not list reads empty and
+/// spawns nothing, so no table module is autoloaded). An nf_tables shim, or a tool whose flavour
+/// could not be read, runs all five tables, and when the legacy table list is non-empty or
+/// unreadable the family also reads one unread entry (legacy tables the tool cannot see); for an
+/// unknown flavour a request for an unloaded table can load its module. All the runs share one
+/// deadline, computed once, so the leg stays inside kAcqDeadline; a run that has no time left, or
+/// whose process does not start or fails, is unread, never skipped. nullopt when `iptables` itself
+/// is not installed (the ladder ends at `none`); a missing `ip6tables` leaves all its tables unread
+/// (nothing shows that family empty), so such a host reads `unknown`.
+[[nodiscard]] std::optional<std::vector<yuzu::firewall::IptablesTableRead>> read_iptables_tables() {
+    if (::access("/usr/sbin/iptables", X_OK) != 0)
+        return std::nullopt;
+    const auto deadline = std::chrono::steady_clock::now() + kAcqDeadline;
+    std::vector<yuzu::firewall::IptablesTableRead> reads;
+    for (const bool ip6 : {false, true}) {
+        const char* tool = ip6 ? "/usr/sbin/ip6tables" : "/usr/sbin/iptables";
+        const bool installed = ::access(tool, X_OK) == 0;
+        // The flavour decides whether the kernel's table list may gate the runs (legacy only). One
+        // bounded `--version` run per tool on the shared deadline; a run that cannot be made, fails
+        // or prints neither marker is unknown flavour, which gates nothing.
+        auto flavour = yuzu::firewall::IptablesFlavour::unknown;
+        if (installed) {
+            const auto left = yuzu::firewall::remaining_ms(deadline);
+            if (left.count() > 0) {
+                const auto ver = run_bounded_subprocess({tool, "--version"},
+                                                        SubprocessOptions{.deadline = left});
+                flavour = yuzu::firewall::parse_iptables_flavour(
+                    ver.tool_ran, ver.exit_code == 0, subprocess_complete(ver), ver.output);
+            }
+        }
+        const auto names =
+            read_xt_names(ip6 ? "/proc/net/ip6_tables_names" : "/proc/net/ip_tables_names");
+        const auto plan =
+            yuzu::firewall::plan_iptables_family(flavour, names.outcome, names.text, installed);
+        using Action = yuzu::firewall::IptablesTableAction;
+        for (std::size_t i = 0; i < yuzu::firewall::kIptablesDirectTables.size(); ++i) {
+            const auto table = yuzu::firewall::kIptablesDirectTables[i];
+            const auto left = yuzu::firewall::remaining_ms(deadline);
+            if (plan.action[i] != Action::run || left.count() <= 0) {
+                // iptables_unrun_read maps a table to run that has no time left to unread
+                reads.push_back(yuzu::firewall::iptables_unrun_read(ip6, table, plan.action[i]));
+                continue;
+            }
+            auto res = run_bounded_subprocess({tool, "-t", std::string{table}, "-S"},
+                                              SubprocessOptions{.deadline = left});
+            reads.push_back(yuzu::firewall::classify_iptables_table_read(
+                ip6, table, res.tool_ran, res.exit_code == 0, subprocess_complete(res),
+                res.output));
+        }
+        // tables exist that no run above reads (loaded legacy tables a shim cannot see): unread
+        if (plan.unseen)
+            reads.push_back(yuzu::firewall::iptables_unrun_read(ip6, "legacy", Action::unread));
+    }
+    return reads;
+}
+
+// iptables has no on/off concept the way ufw/firewalld do: any policy other than the default
+// ACCEPT, or any non-policy entry in any table read, is "active"; only bare ACCEPT policies and
+// nothing else, in every table that could be read and with none unread, and with the nf_tables
+// ruleset read or absent (`netlink`), is "inactive". An unreadable table (commonly EPERM --
+// iptables needs root/CAP_NET_ADMIN, and this is the last backend in the probe order), or an
+// nf_tables ruleset the netlink read could not show, is an honest unknown, never a false-safe
+// "inactive".
+// The decision is the pure iptables_direct_answer's.
+bool try_iptables_state(yuzu::CommandContext& ctx, yuzu::firewall::NftSource netlink) {
+    const auto reads = read_iptables_tables();
+    if (!reads)
         return false;
     ctx.write_output("backend|iptables");
-    // A nonzero exit (commonly EPERM -- iptables needs root/CAP_NET_ADMIN,
-    // and this is the last backend in the probe order, so there's nowhere
-    // left to fall through to) means the read did not actually happen --
-    // honest unknown, never a false-safe "inactive" from empty output.
-    if (res.exit_code != 0) {
-        ctx.write_output("state|unknown");
-        ctx.write_output("ruleset|unknown");
-        return true;
-    }
-    auto rules = yuzu::firewall::parse_iptables_save(res.output);
-    // iptables has no on/off concept the way ufw/firewalld do: any policy
-    // other than the default ACCEPT, or any non-policy entry, counts as
-    // "active"; three bare ACCEPT policies and nothing else is "inactive" —
-    // matches this leg's pre-migration semantics.
-    bool has_content = false;
-    int append_count = 0;
-    for (const auto& r : rules) {
-        if (r.type == yuzu::firewall::IptablesEntryType::policy) {
-            if (r.spec != "ACCEPT")
-                has_content = true;
-        } else {
-            has_content = true;
-        }
-        if (r.type == yuzu::firewall::IptablesEntryType::append)
-            ++append_count;
-    }
-    // state| is gated on subprocess_complete(), the same completeness check
-    // ruleset| already used -- exit_code==0 alone doesn't rule out a
-    // timed-out or output-capped read, and a parsed verdict off a partial
-    // -S dump is not trustworthy (governance gate2 security-guardian
-    // finding, r1). gate_state_on_completeness() is the shared,
-    // unit-tested composition of that check.
-    auto state = yuzu::firewall::gate_state_on_completeness(
-        subprocess_complete(res), tables_seen,
-        has_content ? yuzu::firewall::FwState::enabled : yuzu::firewall::FwState::disabled);
-    ctx.write_output(std::format(
-        "state|{}", state == yuzu::firewall::FwState::enabled    ? "active"
-                    : state == yuzu::firewall::FwState::disabled ? "inactive"
-                                                                  : "unknown"));
-    ctx.write_output(subprocess_complete(res) ? std::format("ruleset|{}", append_count)
-                                              : std::string("ruleset|unknown"));
+    const auto answer = yuzu::firewall::iptables_direct_answer(*reads, netlink);
+    ctx.write_output(std::format("state|{}", yuzu::firewall::nft_verdict_name(answer.state)));
+    ctx.write_output(answer.all_read ? std::format("ruleset|{}", answer.appends)
+                                     : std::string("ruleset|unknown"));
+    for (const auto& row : answer.error_rows)
+        ctx.write_output(row);
     return true;
 }
 
-bool try_iptables_rules(yuzu::CommandContext& ctx) {
-    auto res = run_bounded_subprocess({"/usr/sbin/iptables", "-S"},
-                                      SubprocessOptions{.deadline = kAcqDeadline});
-    if (!res.tool_ran)
+bool try_iptables_rules(yuzu::CommandContext& ctx, yuzu::firewall::NftSource netlink) {
+    const auto reads = read_iptables_tables();
+    if (!reads)
         return false;
     ctx.write_output("backend|iptables");
-    // Same reasoning as try_iptables_state above: a nonzero exit (commonly
-    // EPERM) means the read did not actually happen -- report an honest
-    // unknown, never a false-safe empty rule set from unparsed empty output.
-    if (res.exit_code != 0) {
+    const auto answer = yuzu::firewall::iptables_direct_answer(*reads, netlink);
+    for (const auto& row : answer.rule_rows)
+        ctx.write_output(row);
+    // The rule rows of every table that was read stay written; the count is withheld unless every
+    // table was read and the nf_tables ruleset was not left unshown, and `rules|unknown` says that
+    // the list is not known to be complete.
+    if (!answer.all_read)
         ctx.write_output("rules|unknown");
-        ctx.write_output("ruleset|unknown");
-        return true;
-    }
-    int append_count = 0;
-    for (const auto& r : yuzu::firewall::parse_iptables_save(res.output)) {
-        const char* type_s = r.type == yuzu::firewall::IptablesEntryType::policy      ? "policy"
-                             : r.type == yuzu::firewall::IptablesEntryType::new_chain ? "new_chain"
-                             : r.type == yuzu::firewall::IptablesEntryType::append    ? "append"
-                                                                                       : "unknown";
-        ctx.write_output(std::format("rule|{}|{}|{}", type_s, sanitize_field(r.chain),
-                                     sanitize_field(r.spec)));
-        if (r.type == yuzu::firewall::IptablesEntryType::append)
-            ++append_count;
-    }
-    ctx.write_output(subprocess_complete(res) ? std::format("ruleset|{}", append_count)
-                                              : std::string("ruleset|unknown"));
+    ctx.write_output(answer.all_read ? std::format("ruleset|{}", answer.appends)
+                                     : std::string("ruleset|unknown"));
+    for (const auto& row : answer.error_rows)
+        ctx.write_output(row);
     return true;
 }
 
 // ── Linux dispatch (C4-aware) ───────────────────────────────────────────
 //
 // Not a simple `!try_a() && !try_b() && ...` chain any more: the nftables
-// leg's C4 fallthrough needs to thread `tables_seen` into ufw/iptables (to
-// clamp their verdict) and needs its own diagnostic row if NEITHER of them
-// answers either — bookkeeping a boolean chain can't carry.
+// leg's C4 fallthrough needs to thread what the netlink read came to
+// (info.netlink) into ufw/iptables (to clamp their verdict and count) and
+// needs its own diagnostic row if NEITHER of them answers either —
+// bookkeeping a boolean chain can't carry.
 
 void do_state_linux(yuzu::CommandContext& ctx) {
-    if (try_firewalld_state(ctx))
+    // firewalld answers first only when its read was complete. A partial read (getServices refused
+    // to this account) holds its rows behind the reads that can see the ruleset: it says that
+    // firewalld runs, which is true, but not what is filtering, and it must not hide an agent that
+    // can read the ruleset or the broker that can read it for one that cannot.
+    const auto firewalld = firewalld_rung(yuzu::firewall::FwReadAction::state);
+    if (firewalld.read == yuzu::firewall::FirewalldRead::complete) {
+        for (const auto& row : firewalld.rows)
+            ctx.write_output(row);
         return;
+    }
 
     NftFallthroughInfo info;
+    info.firewalld_running = firewalld.read == yuzu::firewall::FirewalldRead::partial;
     if (try_nftables_state(ctx, info))
         return;
 
+    // The packaged unit cannot read nftables or iptables itself: the root snapshot broker can. A
+    // row waits in pending_rows only when the netlink read saw no table (run_nft_probe), so when
+    // the rung answers and the row is dropped, the answer is the snapshot rung's alone, unknown
+    // included: that rung's own error| rows say what it could not read, and the refused netlink
+    // read beside them would name a read the answer does not rest on. When it does not answer,
+    // the row is written and the ladder goes on as before.
+    if (try_snapshot(ctx, info, yuzu::firewall::FwReadAction::state))
+        return;
+    for (const auto& row : info.pending_rows)
+        ctx.write_output(row);
+
+    // Nothing that can see the ruleset showed an active one: a partly read firewalld answers, as it
+    // does on a host without the broker (ufw and iptables are not consulted).
+    if (info.firewalld_running) {
+        for (const auto& row : firewalld.rows)
+            ctx.write_output(row);
+        return;
+    }
+
+    // ufw and iptables next, handed what the netlink read came to: while it did not show the
+    // nf_tables ruleset (a table seen whose content couldn't be trusted, or a refused or failed
+    // read: info.netlink), neither can report a confident "disabled" or a count, since the
+    // ruleset may hold rules no read showed. Any fallthrough row, or the table-dump row, is
+    // already written.
+    if (try_ufw_state(ctx, info.netlink))
+        return;
+    if (try_iptables_state(ctx, info.netlink))
+        return;
     if (info.tables_seen) {
-        // GETTABLE succeeded (something IS managing nftables here) but the
-        // chain/rule content couldn't be trusted -- a fallthrough row was
-        // already written by try_nftables_state. Probe ufw/iptables next,
-        // clamped so neither can report a confident "disabled" that
-        // contradicts the tables just seen.
-        if (try_ufw_state(ctx, /*tables_seen=*/true))
-            return;
-        if (try_iptables_state(ctx, /*tables_seen=*/true))
-            return;
-        // Nothing downstream answered either -- end at nftables' own
+        // GETTABLE succeeded (something IS managing nftables here) and
+        // nothing downstream answered either -- end at nftables' own
         // unknown (not backend|none: nftables DID answer, just not
         // trustworthily) plus the diagnostic for which dump failed.
         ctx.write_output("backend|nftables");
         ctx.write_output("state|unknown");
-        ctx.write_output(yuzu::firewall::nft_diag_row(info.dump, info.result));
+        for (const auto& f : info.failed)
+            ctx.write_output(yuzu::firewall::nft_diag_row(f.dump, f.result, info.churn_streak));
         // BR-02: the incomplete-read count contract (#3462) says every
         // terminal state applies a ruleset row, never just the successful
         // ones -- an unknown state with no ruleset row silently breaks that
@@ -1485,34 +1664,47 @@ void do_state_linux(yuzu::CommandContext& ctx) {
         return;
     }
 
-    // nftables was entirely unreachable (GETTABLE itself never succeeded) --
-    // fall through exactly as before the C4 restructure, no clamp applies.
-    if (try_ufw_state(ctx, /*tables_seen=*/false))
-        return;
-    if (try_iptables_state(ctx, /*tables_seen=*/false))
-        return;
     ctx.write_output("backend|none");
     ctx.write_output("state|unknown");
     ctx.write_output("ruleset|unknown");
 }
 
 void do_rules_linux(yuzu::CommandContext& ctx) {
-    if (try_firewalld_rules(ctx))
+    // firewalld's answer, held when it was only partly read, as in do_state_linux.
+    const auto firewalld = firewalld_rung(yuzu::firewall::FwReadAction::rules);
+    if (firewalld.read == yuzu::firewall::FirewalldRead::complete) {
+        for (const auto& row : firewalld.rows)
+            ctx.write_output(row);
         return;
+    }
 
     NftFallthroughInfo info;
+    info.firewalld_running = firewalld.read == yuzu::firewall::FirewalldRead::partial;
     if (try_nftables_rules(ctx, info))
         return;
 
-    if (try_ufw_rules(ctx))
+    // The root snapshot broker, as in do_state_linux.
+    if (try_snapshot(ctx, info, yuzu::firewall::FwReadAction::rules))
         return;
-    if (try_iptables_rules(ctx))
+    for (const auto& row : info.pending_rows)
+        ctx.write_output(row);
+
+    if (info.firewalld_running) {
+        for (const auto& row : firewalld.rows)
+            ctx.write_output(row);
+        return;
+    }
+
+    if (try_ufw_rules(ctx, info.netlink))
+        return;
+    if (try_iptables_rules(ctx, info.netlink))
         return;
 
     if (info.tables_seen) {
         ctx.write_output("backend|nftables");
         ctx.write_output("rules|unknown");
-        ctx.write_output(yuzu::firewall::nft_diag_row(info.dump, info.result));
+        for (const auto& f : info.failed)
+            ctx.write_output(yuzu::firewall::nft_diag_row(f.dump, f.result, info.churn_streak));
         ctx.write_output("ruleset|unknown"); // BR-02, mirrors do_state_linux
         return;
     }
@@ -1531,14 +1723,11 @@ void do_rules_linux(yuzu::CommandContext& ctx) {
 // TCP probe, and the per-OS Leg. Nothing here decides anything a unit test could
 // pin.
 
-namespace fq = yuzu::firewall::quarantine;
-
 /// One in-flight mutating action at a time (quarantine / release /
 /// quarantine_allow). `quarantine_status` never takes it: a read must not queue
-/// behind a multi-step mutation. Same shape and budget as the legacy plugin's
-/// gate (quarantine_serialization.hpp has the rationale for 2 s).
+/// behind a multi-step mutation (mutation_gate.hpp has the rationale for 2 s).
 constexpr std::chrono::milliseconds kQuarantineLockWait{2000};
-yuzu::quarantine::MutationGate g_quarantine_gate{kQuarantineLockWait};
+yuzu::shared::MutationGate g_quarantine_gate{kQuarantineLockWait};
 
 [[nodiscard]] std::int64_t epoch_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -1664,12 +1853,15 @@ private:
 }
 
 /// The agent-private directory a ruleset is staged in: `<agent.data_dir>/
-/// firewall-staging`, mode 0700 and owned by the agent. The privileged `nft -f` /
-/// `pfctl -f` reads the file after it is written, so a world-writable temp dir
-/// would let another local user swap the content in between. An existing
-/// directory is trusted only when it is a real directory (not a link) owned by
-/// us with no group/other access. Empty when `agent.data_dir` is unset or the
-/// directory cannot be made safe: the apply is then refused, never staged in /tmp.
+/// firewall-staging`, mode 0700 and owned by the agent. The privileged load (the helper's
+/// `nft load` on Linux, `pf load` on macOS) reads the file after it is written, so a
+/// world-writable temp dir would let another local user swap the content in between. The
+/// directory name and the `yuzu-fwq-*.nft` / `yuzu-fwq-*.pf` file names NftLeg and PfLeg stage
+/// are the shape the helper accepts (scripts/install-agent-user.sh; pinned by
+/// tests/test_legacy_quarantine_plugin_removed_lexical.py). An existing directory is trusted
+/// only when it is a real directory (not a link) owned by us with no group/other access. Empty
+/// when `agent.data_dir` is unset or the directory cannot be made safe: the apply is then refused,
+/// never staged in /tmp.
 [[maybe_unused]] std::string private_staging_dir(YuzuPluginContext* raw) {
     const auto data_dir = config_value(raw, "agent.data_dir");
     if (data_dir.empty())
@@ -1740,7 +1932,7 @@ private:
 /// that is the usual case and the core falls back to `sudo nft list table`.
 [[nodiscard]] std::optional<fq::NftTableListing> read_quarantine_table_netlink() {
     const auto deadline = std::chrono::steady_clock::now() + kAcqDeadline;
-    auto sock = open_nft_socket(remaining_ms(deadline));
+    auto sock = open_nft_socket(yuzu::firewall::remaining_ms(deadline));
     if (!sock)
         return std::nullopt;
     std::vector<std::byte> buf;
@@ -1788,8 +1980,11 @@ private:
     if (use != fq::BackendKind::nft && use != fq::BackendKind::iptables)
         use = has_nft ? fq::BackendKind::nft
                       : (has_ipt ? fq::BackendKind::iptables : fq::BackendKind::none);
+    // A static decision on the euid, the one sudo_wrap makes: a root agent has no sudoers grant to
+    // bound and runs the tools itself; any other agent goes through the root-owned helper.
+    const auto access = ::geteuid() == 0 ? fq::ToolAccess::direct : fq::ToolAccess::helper;
     if (use == fq::BackendKind::nft)
-        return std::make_unique<fq::NftLeg>(sudo_runner(), temp_file_stage(raw),
+        return std::make_unique<fq::NftLeg>(sudo_runner(), temp_file_stage(raw), access,
                                             read_quarantine_table_netlink);
     if (use == fq::BackendKind::iptables) {
         // Apply decides IPv6 from the tool AND the stack (iptables_v6_plan refuses a
@@ -1799,7 +1994,7 @@ private:
         const bool has_ip6 = ::access("/usr/sbin/ip6tables", X_OK) == 0;
         const auto mode = for_apply ? fq::iptables_v6_plan(has_ip6, ipv6_stack_present())
                                     : (has_ip6 ? fq::V6Mode::cover : fq::V6Mode::v4_only);
-        return std::make_unique<fq::IptablesLeg>(sudo_runner(), mode);
+        return std::make_unique<fq::IptablesLeg>(sudo_runner(), mode, access);
     }
     return nullptr;
 }
@@ -1954,26 +2149,16 @@ public:
 
     [[nodiscard]] fq::BackendKind kind() const override { return fq::BackendKind::windows; }
 
-    /// Refuse while the legacy plugin's rules (`YuzuQuarantine_*`) are present.
-    /// An unreadable ruleset does not block here: the apply that follows reads
-    /// the same ruleset and fails loudly if it truly cannot.
-    [[nodiscard]] std::optional<std::string> preflight(fq::Deadline& dl) override {
+    /// Refuse while a profile's firewall is switched off or under policy. An
+    /// unreadable policy store does not block here: the apply that follows reads
+    /// the same store and fails loudly if it truly cannot.
+    [[nodiscard]] std::optional<std::string> preflight(fq::Deadline&) override {
         ComInit com;
         ComPtr<INetFwPolicy2> policy;
         ComPtr<INetFwRules> rules;
         if (!com.ok() || FAILED(get_fw_policy(policy)) || FAILED(policy->get_Rules(rules.put())) ||
             !rules)
             return std::nullopt;
-        bool legacy = false;
-        (void)for_each_rule(*rules.get(), dl, [&](INetFwRule& r) {
-            if (fq::is_legacy_marker(rule_name_of(r))) {
-                legacy = true;
-                return false;
-            }
-            return true;
-        });
-        if (legacy)
-            return std::string{"legacy_quarantine_active"};
         // A profile whose firewall is switched off (or cannot be read) would make every
         // rule below inert, and a profile Group Policy or MDM controls (any of the three)
         // ignores local rules and defaults altogether (`gpo_override:<Profile>`): refuse
@@ -1986,6 +2171,19 @@ public:
     [[nodiscard]] fq::StepResult apply(const fq::AllowSet& next, std::uint32_t gen, std::uint32_t,
                                        fq::OsPayload& os, fq::Deadline& dl,
                                        const fq::PersistOs&) override {
+        // One line marks every failure that left apply_steps with `wrote` unset, an exit
+        // added later included.
+        bool wrote = false;
+        auto r = apply_steps(next, gen, os, dl, wrote);
+        r.untouched = !r.ok && !wrote;
+        return r;
+    }
+
+private:
+    /// The apply. `wrote` is set before the first write attempt, to the plugin's storage or
+    /// to the firewall, never after it: a failed write is no proof that nothing was written.
+    [[nodiscard]] fq::StepResult apply_steps(const fq::AllowSet& next, std::uint32_t gen,
+                                             fq::OsPayload& os, fq::Deadline& dl, bool& wrote) {
         ComInit com;
         if (!com.ok())
             return fq::StepResult::fail("com_init");
@@ -2006,20 +2204,15 @@ public:
             !why.empty())
             return fq::StepResult::fail(why);
 
-        // 1. Read the ruleset once: legacy markers, our group, what to disable.
+        // 1. Read the ruleset once: our group, what to disable.
         std::vector<fq::WinRuleInfo> infos;
-        bool legacy = false;
         if (!for_each_rule(*rules.get(), dl, [&](INetFwRule& r) {
-                fq::WinRuleInfo info = rule_info_of(r);
-                legacy = legacy || fq::is_legacy_marker(info.name);
-                infos.push_back(std::move(info));
+                infos.push_back(rule_info_of(r));
                 return true;
             }))
             return enum_fail(dl);
         if (dl.expired())
             return fq::StepResult::fail("deadline_exceeded");
-        if (legacy)
-            return fq::StepResult::fail("legacy_quarantine_active");
         std::vector<std::string> ours;
         for (const auto& i : infos)
             if (fq::is_our_win_rule(i.name, i.group))
@@ -2061,6 +2254,7 @@ public:
         case fq::PriorStore::refuse_unrestorable:
             return fq::StepResult::fail("prior_policy_unrestorable");
         case fq::PriorStore::store:
+            wrote = true;
             if (!pc.storage_set(prior_key, fq::serialize_prior_policy(prior)))
                 return fq::StepResult::fail("prior_policy_not_persisted");
             break;
@@ -2093,6 +2287,9 @@ public:
         const auto merged = fq::win_merge_disabled_list(std::move(stored), to_disable, list_exists);
         if (merged.over_cap)
             return fq::StepResult::fail("too_many_rules");
+        // Outside the `if` on purpose: with a stored image and a list that did not grow,
+        // nothing is stored here and the first write is steps 4 to 6, to the firewall.
+        wrote = true;
         if (merged.grew && !pc.storage_set(list_key, fq::serialize_disabled_rules(merged.list)))
             return fq::StepResult::fail("disabled_list_not_persisted");
 
@@ -2185,6 +2382,7 @@ public:
         return ok;
     }
 
+public:
     [[nodiscard]] fq::StepResult remove(fq::OsPayload& os, fq::Deadline& dl) override {
         ComInit com;
         if (!com.ok())
@@ -2361,11 +2559,9 @@ public:
         if (!com.ok() || FAILED(get_fw_policy(policy)) || FAILED(policy->get_Rules(rules.put())) ||
             !rules)
             return st;
-        bool group = false, legacy = false;
+        bool group = false;
         if (!for_each_rule(*rules.get(), dl, [&](INetFwRule& r) {
-                const auto name = rule_name_of(r);
                 group = group || rule_group_of(r) == fq::kWinGroup;
-                legacy = legacy || fq::is_legacy_marker(name);
                 return true;
             }))
             return st; // unreadable (or out of time): never a guess
@@ -2379,8 +2575,6 @@ public:
                 return st; // unreadable, never a guess
             all_block = all_block && in == NET_FW_ACTION_BLOCK && out == NET_FW_ACTION_BLOCK;
         }
-        if (legacy)
-            st.notes.emplace_back("legacy_quarantine_rules_present=1");
         if (!group && all_block)
             st.notes.emplace_back("rules_missing=1"); // block/block with no rules of ours
         // A switched-off profile, an unreadable switch or policy store and a profile Group
@@ -2644,7 +2838,7 @@ private:
 
 #endif // _WIN32
 
-// ── macOS leg (rung 2, sudo pfctl over the pf sub-anchor) ───────────────────
+// ── macOS leg (rung 2, the helper's pf load and sudo pfctl over the pf sub-anchor) ──
 #if defined(__APPLE__)
 
 /// The current boot's identity, `kern.boottime` as "<sec>.<usec>", read in-process
@@ -2660,9 +2854,13 @@ private:
 }
 
 /// macOS has one backend (pf), so the hint and for_apply carry nothing: release
-/// and status use the same leg that applied.
+/// and status use the same leg that applied. The anchor load goes through the root-owned helper
+/// unless the agent is root: the static decision on the euid that sudo_wrap makes and the Linux
+/// make_leg passes on. Only the load switches on it; the enable reference is released with the
+/// same `pfctl -X <token>` argv in both modes.
 [[nodiscard]] std::unique_ptr<fq::Leg> make_leg(YuzuPluginContext* raw, fq::BackendKind, bool) {
-    return std::make_unique<fq::PfLeg>(sudo_runner(), temp_file_stage(raw), kern_boot_time);
+    const auto access = ::geteuid() == 0 ? fq::ToolAccess::direct : fq::ToolAccess::helper;
+    return std::make_unique<fq::PfLeg>(sudo_runner(), temp_file_stage(raw), kern_boot_time, access);
 }
 
 #endif // __APPLE__
@@ -2877,6 +3075,39 @@ int do_quarantine(yuzu::CommandContext& ctx, yuzu::Params params, YuzuPluginCont
     const auto exceptions = fq::parse_exceptions_csv(params.get("exceptions"));
     if (!exceptions)
         return emit_refusal(ctx, "exceptions_invalid:" + exceptions.error(), "quarantine");
+    // The start-resolved set was read ONCE at agent start and the live peer is the
+    // address agents/core published from the stream the server answered on (never
+    // resolved here: the host being contained must not choose which address survives
+    // its own containment, #3429). The live peer leads the set, so a server that moved
+    // since start is allowed, and it is what the verification connects to.
+    auto allow = fq::build_allow_set(config_value(raw, "agent.server_address_resolved"),
+                                     config_value(raw, "agent.server_address"), host_resolvers(),
+                                     *exceptions, config_value(raw, "agent.server_peer"));
+    if (!allow)
+        return emit_refusal(ctx, allow.error());
+    // A host whose control endpoint is one of its own addresses (loopback included) cannot
+    // be contained: the server it must keep reaching is itself, so the apply could never
+    // be released from outside. Checked on every firewall.quarantine apply that is not
+    // repair=1, whoever sent it (an operator, the server's reconciler, an MCP re-apply) and
+    // an apply to an already-contained device included, before any leg is built; the
+    // host's addresses are read before the call, and a loopback or unspecified control
+    // address is refused whatever that read returned. A refusal changes nothing: no record is
+    // written, no leg is built, and an existing record and its containment are left as they
+    // were, so a contained device that has since become its own server stays contained
+    // (repair, the boot re-apply and release never run this check, so they keep working;
+    // quarantine_allow never reaches this line). The refusal reason alone does not say
+    // whether the device is contained. allow_set_unchanged_note
+    // (firewall_quarantine_parsers.hpp) says when the refusal also carries the allow-set
+    // note; the extra KV read for it is made only on this path.
+    if (const auto why =
+            fq::self_host_refusal(allow->control, yuzu::agent::enumerate_own_addresses())) {
+        auto o = fq::refused(std::string{*why});
+        if (const auto note =
+                fq::allow_set_unchanged_note(KvStateStore{raw}.load(), allow->exceptions))
+            o.notes.emplace_back(*note);
+        emit(ctx, o, "quarantine");
+        return o.rc();
+    }
     // The packaged Linux unit cannot elevate: refuse before any record exists,
     // rather than write `applying` and fail every tool call after it.
     if (const auto why = privilege_refusal())
@@ -2893,17 +3124,6 @@ int do_quarantine(yuzu::CommandContext& ctx, yuzu::Params params, YuzuPluginCont
         private_staging_dir(raw).empty())
         return emit_refusal(ctx, "staging_unavailable");
 #endif
-
-    // The start-resolved set was read ONCE at agent start and the live peer is the
-    // address agents/core published from the stream the server answered on (never
-    // resolved here: the host being contained must not choose which address survives
-    // its own containment, #3429). The live peer leads the set, so a server that moved
-    // since start is allowed, and it is what the verification connects to.
-    auto allow = fq::build_allow_set(config_value(raw, "agent.server_address_resolved"),
-                                     config_value(raw, "agent.server_address"), host_resolvers(),
-                                     *exceptions, config_value(raw, "agent.server_peer"));
-    if (!allow)
-        return emit_refusal(ctx, allow.error());
 
     fq::ApplyRequest req;
     req.allow = *allow;
@@ -3032,24 +3252,31 @@ int do_quarantine_status(yuzu::CommandContext& ctx, YuzuPluginContext* raw,
 // ── ABI4 capability declarations (#2204) ────────────────────────────────
 //
 // Windows: entirely native, zero subprocesses — INetFwPolicy2 COM (rung 1).
-// macOS: run_bounded_subprocess argv, no shell (rung 2) — same 3 sites as
-// before the migration. Linux: firewalld and nftables are both native rung 1
-// (bounded sd-bus / bounded NETLINK_NETFILTER); ufw/iptables are
-// run_bounded_subprocess argv (rung 2), the fallback once neither native
-// backend is reachable. `state` and `rules` never mutate firewall state. The
+// macOS: run_bounded_subprocess argv, no shell (rung 2); the pf reads run under `sudo -n` on the
+// installer's exact NOPASSWD lines (direct when root). Linux: firewalld and nftables are both native
+// rung 1 (bounded sd-bus / bounded NETLINK_NETFILTER), then the root snapshot broker (an AF_UNIX
+// read, rung 1) or, on a host the installer provisioned, the helper's snapshot word through
+// `sudo -n` (rung 3); ufw/iptables are run_bounded_subprocess argv (rung 2), the fallback once none
+// of those answers. `state` and `rules` never mutate firewall state. The
 // four containment actions below do: Windows over COM (rung 1), Linux over
-// `sudo nft -f` / iptables argv (rung 2, with the status read rung 1 -> 2),
-// macOS over `sudo pfctl` (rung 2): an own sub-anchor plus a pf enable reference.
+// the root-owned helper's nft load / iptables argv (rung 3, with the status read rung 1 -> 3),
+// macOS over the root-owned helper's pf load and `sudo pfctl` (rung 3): an own sub-anchor plus a pf
+// enable reference.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "state",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "firewalld sd-bus, else nftables NETLINK_NETFILTER (both rung 1), "
+         "else the root snapshot broker over AF_UNIX (packaged systemd socket), "
          "else ufw/iptables via run_bounded_subprocess (rung 2)",
-         nullptr},
+         "on a host the installer provisioned (no broker socket) the root helper's snapshot word "
+         "through sudo -n (rung 3, site firewall/try_snapshot#1)"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2, "socketfilterfw/pfctl via run_bounded_subprocess", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "socketfilterfw via run_bounded_subprocess; pfctl reads via sudo -n -- on exact NOPASSWD "
+         "lines (direct when root)",
+         nullptr},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "INetFwPolicy2 COM (per-profile FirewallEnabled)", nullptr},
     },
@@ -3058,19 +3285,25 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "firewalld sd-bus, else nftables NETLINK_NETFILTER (both rung 1), "
+         "else the root snapshot broker over AF_UNIX (packaged systemd socket), "
          "else ufw/iptables via run_bounded_subprocess (rung 2)",
-         nullptr},
+         "on a host the installer provisioned (no broker socket) the root helper's snapshot word "
+         "through sudo -n (rung 3, site firewall/try_snapshot#1)"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2, "pfctl via run_bounded_subprocess", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "socketfilterfw via run_bounded_subprocess; pfctl reads via sudo -n -- on exact NOPASSWD "
+         "lines (direct when root)",
+         nullptr},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "INetFwPolicy2 COM (INetFwRules enumeration)", nullptr},
     },
     {
         /* .action      = */ "quarantine",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "sudo nft -f of an own inet table applied as one transaction (policy-drop chains); "
-         "iptables/ip6tables generation chain via run_bounded_subprocess when nft is absent",
+        {YUZU_SUPPORT_CONSTRAINED, 3,
+         "sh: the root-owned yuzu-fw-helper, sudo yuzu-fw-helper nft load of an own inet table "
+         "applied as one transaction (policy-drop chains); iptables/ip6tables generation chain "
+         "through the same helper when nft is absent",
          "the packaged systemd unit (NoNewPrivileges, no sudoers) refuses every containment action "
          "privilege_unavailable; needs the installer's sudoers grant on a unit without NoNewPrivileges; "
          "contains the host's own IP traffic and traffic the host routes (L2-bridged guests and "
@@ -3078,9 +3311,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "wall clock (NTP is blocked while contained) and its expiry release is logged on the "
          "agent only"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "sudo pfctl: own sub-anchor com.apple/000.yuzu_quarantine loaded with -a -f (the main ruleset "
-         "is never loaded), a pf enable reference (-E), one global pf state flush (-F states)",
+        {YUZU_SUPPORT_CONSTRAINED, 3,
+         "sh: the root-owned yuzu-fw-helper, sudo yuzu-fw-helper pf load of an own sub-anchor "
+         "com.apple/000.yuzu_quarantine (the main ruleset is never loaded), sudo pfctl: a pf "
+         "enable reference (-E), one global pf state flush (-F states)",
          "needs Apple's anchor com.apple/* in the main ruleset and no sibling anchor sorting before "
          "000.yuzu_quarantine, else the result is partial or degraded; the state flush cuts every pf "
          "connection once and release does not restore them; a ttl_seconds limit rides the host "
@@ -3104,7 +3338,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "release",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2, "sudo nft delete table / iptables chain removal",
+        {YUZU_SUPPORT_CONSTRAINED, 3,
+         "sh: the root-owned yuzu-fw-helper for the iptables chain removal; sudo nft delete table "
+         "directly",
          "the packaged systemd unit (NoNewPrivileges, no sudoers) refuses every containment action "
          "privilege_unavailable; needs the installer's sudoers grant on a unit without NoNewPrivileges"},
         /* .macos_leg   = */
@@ -3123,9 +3359,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "quarantine_status",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 1,
+        {YUZU_SUPPORT_CONSTRAINED, 3,
          "own nftables table over NETLINK_NETFILTER (rung 1), else sudo nft list table (rung 2); "
-         "iptables chain jumps via argv",
+         "iptables chain listings through sh: the root-owned yuzu-fw-helper",
          "netlink needs CAP_NET_ADMIN, which the unprivileged agent lacks: the sudo read is "
          "the usual path, and on the packaged systemd unit (NoNewPrivileges, no sudoers) it fails, "
          "so a host with a stored record reads degraded; needs the installer's sudoers grant on a "
@@ -3142,13 +3378,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "quarantine_allow",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "atomic nft reload / iptables build-then-swap of a new generation",
+        {YUZU_SUPPORT_CONSTRAINED, 3,
+         "sh: the root-owned yuzu-fw-helper, atomic nft reload / iptables build-then-swap of a new "
+         "generation",
          "the packaged systemd unit (NoNewPrivileges, no sudoers) refuses every containment action "
          "privilege_unavailable; needs the installer's sudoers grant on a unit without NoNewPrivileges"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "sudo pfctl: atomic reload of the own sub-anchor (-a -f), then a global pf state flush",
+        {YUZU_SUPPORT_CONSTRAINED, 3,
+         "sh: the root-owned yuzu-fw-helper, sudo yuzu-fw-helper pf load: atomic reload of the own "
+         "sub-anchor, then a global pf state flush (sudo pfctl -F states)",
          "each update flushes every pf state once, so connections not covered by an allowance are "
          "cut and not restored"},
         /* .windows_leg = */
@@ -3203,7 +3441,7 @@ public:
 #elif defined(__linux__)
             // Every-backend-unreachable and nftables-C4-dead-end honest-
             // unknown fallbacks live in do_state_linux() itself now (the
-            // C4 clamp needs to thread tables_seen through ufw/iptables,
+            // C4 clamp needs to thread the netlink outcome through ufw/iptables,
             // which a flat `!a() && !b() && ...` chain can't carry).
             do_state_linux(ctx);
 #elif defined(__APPLE__)

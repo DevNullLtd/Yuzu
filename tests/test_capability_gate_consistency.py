@@ -161,6 +161,8 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_mgmt_posture.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_shares.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_remote_access_audit.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_process_introspect.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
 ]
@@ -247,9 +249,23 @@ FRAGMENT_FILES = [
 # virtualization (runtime_posture, +1, ReadOnly, Security:Read, gate None) on top of wsl's 249 = 250, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # PRQ.1 firewall containment: +4 firewall (quarantine Destructive/Reversible, release Mutating, quarantine_status
 # ReadOnly, quarantine_allow Mutating) on top of runtime_posture's 250 = 254, then component_inventory (scan, +1,
-# ReadOnly, Inventory:Read, gate None) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES,
+# ReadOnly, Inventory:Read, gate None) = 255, less the old containment plugin's four rows that PRQ.2 removed = 251, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES,
 # not by adding to a baseline.
-EXPECTED_TOTAL_ROWS = 255
+# SAM-39 __sync__.settings: +1 core (Mutating/Reversible, Inventory:Write, system_reserved, gate None) on top of
+# PRQ.2's 251 = 252, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding
+# to a baseline.
+# SAM-22 component_inventory.native: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of SAM-39's 252
+# = 253, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding to a
+# baseline. It ships off through an action-level kill-switch seed, not through its gate (until the
+# on-by-default change removed the seed).
+# process_introspect (inspect, +1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (process_introspect + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
+# = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
+# SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# component_inventory.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (component_inventory.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 260
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

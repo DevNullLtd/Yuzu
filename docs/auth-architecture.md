@@ -109,8 +109,16 @@ of the HA "safe-to-scale" gate. The design:
   sees a store failure (`503`), which the response does not tell apart from a lock
   timeout elsewhere in the transaction. (2) The validate cache carries an epoch
   (`session_cache_epoch_`, under `mu_`) incremented by the generation poll's
-  `sessions_.clear()` and by every targeted erase (sign-out, deactivation,
-  reactivation, password change, role change and a gate refusal); the expiry and
+  `sessions_.clear()`, by every targeted erase (sign-out, deactivation,
+  reactivation, password change, role change and a gate refusal) and by the
+  in-place edits of a cached entry on this replica that are listed here (#8010): the
+  MFA-proof edits (the drop of a cached proof, the post-stamp re-derive and the durable
+  stamp, whether or not the entry is cached) and the elevation clears
+  (`revoke_elevation` and `revoke_user_elevations`; the elevation clears were fixed in
+  the same change). So a validation held across one of those edits is served to its one
+  request but not cached. `elevate_session`'s re-derive and the legacy no-store stamp
+  deliberately do not move it: a stale pre-elevation copy under-grants and self-heals
+  at the next generation poll. The expiry and
   idle evictions inside validation and the legacy in-memory reap do not move it. A
   validation captures the epoch before any store read and inserts its session at
   the tail only if it is unchanged (ADR-0012 section 4, rule 2). On a mismatch the
@@ -324,8 +332,13 @@ scope here.
   `AuthRoutes`, not the database, so it still only serializes attempts within
   one server process. A DB-atomic attempt-reservation (now straightforward on
   Postgres — e.g. `UPDATE ... WHERE failed_login_count < threshold RETURNING`)
-  is the multi-replica-correct form and remains a tracked follow-up, not
-  something this migration delivered incidentally. `login_rate_limit` remains
+  is the multi-replica-correct form and remains a tracked follow-up (#8215), not
+  something this migration delivered incidentally. The stripe wait is bounded
+  (150 ms) and the number of waiters capped (2 per stripe, `max(2, pool/8)` overall), so a
+  flood of one name cannot queue unboundedly; the stripe is per process (N replicas:
+  about threshold + (N - 1) guesses per window, because each replica can have one
+  attempt in flight per name past its lockout check and the failure counter itself
+  is a database-atomic increment). `login_rate_limit` remains
   the companion control for the distributed vector.
   - *On failure*: `record_failed_login` increments the counter and arms
     `locked_until` on the threshold-th failure. A window that has **fully
@@ -387,7 +400,7 @@ conflict`. Then one guarded `UPDATE auth.users` (new hash/salt, `updated_at`,
 the provisional TOTP secret wiped, and — admin reset only — the lockout
 columns cleared); `DELETE FROM session_store.sessions WHERE username=$1`
 (`session_store_sql_helpers.hpp`, the ONE copy, shared with
-`SessionStore::invalidate_user`); the success audit row(s) via
+`SessionStore::invalidate_user` and `MfaDisableOwner`); the success audit row(s) via
 `AuditStore::log_in_txn` — `user.password_change` / `user.password_reset`
 (detail `sessions_revoked=N provisional_mfa_cleared=…`) and, for an admin reset
 of an account that had a lockout (`locked_until` set — even if the lock has
@@ -403,8 +416,8 @@ with the database at commit; a successful sign-in with the new password
 confirms the change, which is audited either way (the audit row is in the same
 commit).
 
-**Lock order** (documented in the owner header; a change inverting it can
-deadlock): the `auth.users` row → `session_store.sessions` rows →
+**Lock order** (documented in the `CredentialChangeOwner` header, and shared by
+`MfaDisableOwner`; a change inverting it can deadlock in either): the `auth.users` row → `session_store.sessions` rows →
 `audit_store.audit_events` (INSERT) → the `session_store.session_meta`
 `write_generation` row → COMMIT. The generation row is last because every
 session create and revoke in the fleet takes it: holding it while waiting on
@@ -415,12 +428,43 @@ waits on `auth.users` or `audit_events`: no `session_store` transaction touches
 another schema, no audit writer touches `session_store`, and the post-mint
 re-read takes `auth.users` only after its session INSERT committed.
 `RbacAdminAuthorityOwner` takes `principal_roles` → `auth.users` and no audit
-lock; in `deactivate_account` (when a `SessionStore` is wired) it then takes the
+lock; when a `SessionStore` is wired it also reaches `session_store`, only through
+the `session_sql::` helpers. `deactivate_account` takes the
 `session_store.session_meta` `write_generation` row last, the same position
-`CredentialChangeOwner` takes it in, before COMMIT. That edge is acyclic because
-no session writer takes an RBAC or account lock. The owner requires AuthDB, SessionStore and AuditStore on
+`CredentialChangeOwner` and `MfaDisableOwner` take it in, before COMMIT. The unassign of a USER
+`Administrator` grant additionally takes ALL of the target's
+`session_store.sessions` rows FOR UPDATE (ordered by `token_hash`) after the
+`auth.users` row and before the `rbac_meta` write-generation row, to end the
+target's elevation in the same transaction, and takes `session_meta` last only
+when it cleared at least one elevation (the ADR-0012 Update titled "the user `Administrator` unassign takes the target's `session_store.sessions` rows" and
+the A2/A1 RBAC administration clause 1 below carry the full order). That edge is
+acyclic because no single-row session writer takes an RBAC or account lock; two
+multi-row writers on one user's sessions can still deadlock on row order, in
+which case Postgres aborts one victim, which can be the other writer (the session reaper,
+for example) and not the unassign; when it is the unassign it rolls back as a
+retryable store failure. While the unassign waits on `session_meta` it holds the counted
+grant rows and, once the clear changed a row, the `rbac_meta` write-generation row, so other
+RBAC writes that bump the RBAC generation queue behind it for that wait, which its own
+2000 ms `lock_timeout` bounds. The owner requires AuthDB, SessionStore and AuditStore on
 ONE pool/database (ADR-0006; server.cpp builds all three on `*pg_pool_`); a
 split fails every statement closed, never a partial write.
+
+**A sibling owner for the factor clear (#6079 PR 2c).** `MfaDisableOwner`
+(`mfa_disable_owner.{hpp,cpp}`) is the second owner that deletes session rows in its own
+transaction, in the same ADR-0012 §3 cross-store owner family, and copies `CredentialChangeOwner`'s shape: one pool
+lease, one `with_txn_for`, schema-qualified SQL across `auth`, `session_store`
+and `audit_store`, built in `server.cpp` on the same `*pg_pool_` and audit store.
+The Settings disable and `yuzu-server --mfa-reset` are its only callers (see
+"Sessions ended when the CLI or Settings clears a factor" below). Its lock order
+is the one above with the same acyclicity argument: the `auth.users` row (the
+clear, with the recovery-code DELETE) → the `session_store.sessions` rows →
+`audit_store.audit_events` (INSERT only) → the `session_store.session_meta`
+`write_generation` row LAST → COMMIT. A clear of an account with no verified
+factor that leaves its sessions alone (the Settings shape) takes a strict prefix
+of that order: the `auth.users` row, then the audit INSERT. Like its sibling it
+is safe only while AuthDB, SessionStore and AuditStore share ONE pool/database; a
+split fails every statement closed (a SQL error rolls the transaction back),
+never a silent partial write, but the owner would then need re-plumbing.
 
 **The locking post-mint read.** `create_local_session(username, role,
 mfa_verified, expected_hash_hex)` takes the verified hash (no default; the MFA
@@ -710,14 +754,15 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it now covers 44 mutating
-  routes (41 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
+  sites and the `/login/mfa/stepup` proof route; it now covers 45 mutating
+  routes (42 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
+  removals-feed epoch bump,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 41 are enforced by the
-  central chokepoint described under "MFA step-up chokepoint" below (39
+  regeneration and MFA disable, JIT elevation). 42 are enforced by the
+  central chokepoint described under "MFA step-up chokepoint" below (40
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
   own stricter gate in the handler.
@@ -756,11 +801,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 39 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 40 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 39 are the 41 enforced routes),
+  to those two rows, which together with the 40 are the 42 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -768,8 +813,8 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 259 mutating REST rows: 39 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  142 `kExempt` and 73 `kPendingRuling`.
+  table has 262 mutating REST rows: 40 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  144 `kExempt` and 73 `kPendingRuling`.
 - **Where it runs.** In `run_post_read_stage` (`step_up_wiring.hpp`), the
   body of the post-read stage `server.cpp` installs through
   `PostReadStageRegistry` and the route sink runs in front of every handler
@@ -839,10 +884,10 @@ by each handler.
   (`result=denied`, detail `engine_session_denied`) and its older body text
   are no longer produced there, so SIEM rules keyed on them need updating.
   `--mfa-step-up-window-secs 0` (or less) disables the stale-proof requirement and
-  the binding check on the 39 `kRequired` rows, but neither the engine denial nor
+  the binding check on the 40 `kRequired` rows, but neither the engine denial nor
   the null-store check below. The escape hatch precedes the SAML denial and the
   store read in `decide_step_up`, so at a window of 0 or less SAML sessions pass
-  all 39 `kRequired` routes and the authentication store is not read; no stale
+  all 40 `kRequired` routes and the authentication store is not read; no stale
   proof is refused (so none is recorded), while engine denials and unwired-store
   refusals are still recorded. The two `kFactorCredential` rows ignore the hatch:
   they always use the approver window (`min(window, 300)`, and 300 when the
@@ -936,7 +981,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the binding stays until then. Until then
   the in-handler calls remain
-  as defence in depth (43 distinct labels: one per enforced row, 41 (39
+  as defence in depth (44 distinct labels: one per enforced row, 42 (40
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -972,9 +1017,12 @@ by each handler.
   confirm (`POST /api/settings/mfa/verify`) stamps the confirming local cookie
   session through the same `stamp_session_mfa_proof`, so a just-enrolled
   administrator is covered inside the window for that session only. The
-  Settings stamp needs a local cookie session of the same user; otherwise the
-  session could not be stamped (a bearer principal, an absent or mismatched
-  cookie, or a store failure) and the enrolment stands unstamped. It writes no
+  confirm itself needs a durable session row (a bearer or cookie-less caller is
+  refused `401` before the code is checked, see "Settings enrolment confirm needs
+  a durable session"), so the session fails to stamp only when it ended between
+  that check and the commit, the stamp is refused (`;factor_changed`,
+  `;verification_future_dated`) or the stamp's store write fails, and the
+  enrolment stands unstamped. It writes no
   `mfa.step_up.passed` row: the evidence is the `step_up_proof=` detail on
   `mfa.enroll.verified`. Every one of these writes stores the proof together with the factor generation
   and the database instant the verifier produced (see "Factor-generation binding
@@ -982,6 +1030,31 @@ by each handler.
   cannot yet prompt for a code,
   so once the window passes its regenerate and disable buttons only show a
   refusal toast until the operator signs in again or steps up out of band.
+- **Settings enrolment confirm needs a durable session (#6079 PR 2c).** The confirming code
+  commits the factor, so `POST /api/settings/mfa/verify` first requires the caller's session to
+  be a durable, valid row, read with `AuthManager::read_durable_mfa_proof` (row existence and
+  ownership only) BEFORE `mfa_verify_enrollment`. A session that is not a durable row (ended,
+  wiped, never persisted) and any API-token (bearer) or cookie-less caller is refused `401` with
+  audit `mfa.enroll.failed` and detail `session_not_durable` (the toast says "This action needs a
+  signed-in browser session. Nothing was enrolled." when the request carries no session cookie at
+  all, and "Your session is no longer valid. Nothing was enrolled; sign in again." when a cookie
+  is present but has no durable row for the user). This is a deliberate fail-closed narrowing and
+  a behaviour change for API-token callers, who used to enrol and end as
+  `step_up_proof=not_stamped`: they must confirm from a signed-in browser session. A session
+  store that cannot be read is refused `503` with `Retry-After: 5` and detail
+  `session_store_unavailable`, and counts `yuzu_auth_session_store_degrade_total{op="validate"}`.
+  Either way nothing is enrolled, no recovery codes are issued and the provisional secret is
+  untouched. After a `401` the operator signs in again, presses Set up (which shows the SAME
+  provisional secret again) and enters a CURRENT code from the same authenticator entry (codes
+  rotate every 30 seconds, so the code typed before is not the one to retry); after the `503` the
+  form is kept and a current code works on retry. The two refusals reuse the action
+  `mfa.enroll.failed`, so a rule that counts it as bad-code attempts must filter on the detail.
+  The check applies only when a session store is wired (a no-store wiring, tests and legacy
+  only, skips it). It runs outside the `auth.users` row lock, because `AuthDB` never reads the
+  session store, so with a store wired the remaining `step_up_proof=not_stamped` causes on
+  `mfa.enroll.verified` are a session that ended between the check and the commit (the
+  enrolment stands and the operator signs in again), a stamp refusal (`;factor_changed`,
+  `;verification_future_dated`) and a stamp store failure.
 - **Classification is enforced three ways.** A compiled test registers every
   route owner it can construct with null dependencies on a `TestRouteSink` and
   asserts that each mutating `(method, pattern)` has a row, comparing the
@@ -998,20 +1071,24 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 41 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 42 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 41 routes; it is not a completeness claim. Other
+  "High-risk" names these 42 routes; it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
   and approval ladder (`docs/mcp-server.md`). The MCP tools are classified in
-  a second table, `step_up_mcp_policy.hpp` (82 rows: 32 `kExempt`, 50
+  a second table, `step_up_mcp_policy.hpp` (88 rows: 38 `kExempt`, 50
   `kPendingRuling`, none `kRequired`), which is data only and changes no MCP
-  behaviour. The pending rows are a frozen baseline of 44 whose count only goes down,
+  behaviour. The exempt rows draw on a closed list of 11 reasons; the two newest
+  (`kLifecycleRules`, `kReferenceDataReplace`) are the REST twins' own reasons,
+  carried by the five software lifecycle-rule and curation writes (SAM-29), whose
+  REST rows are exempt pending an owner ruling on MFA step-up: when it comes, the
+  REST and MCP rows move together. The pending rows are a frozen baseline of 44 whose count only goes down,
   plus a separate list of tools added after it (today six), legal only for a tool
   whose REST twin is `kRequired`, which a compile-time check ties to the REST
   table. Every pending tool with a `kRequired` twin is pending because no MCP
@@ -1080,7 +1157,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 39 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 40 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -1140,12 +1217,14 @@ gate applied.
   (`POST /api/settings/mfa/recovery-codes`, `POST /api/settings/mfa/disable`) admit only a local session,
   use the approver window and are never hatch-exempt. The gate hands the generation it judged to the
   handler (`StepUpAdmission`, for an un-enrolled account the generation read at the gate), and
-  `mfa_regenerate_recovery_codes` and `AuthDB::mfa_disable_report` compare it with
-  `auth.users.mfa_factor_gen` under the same `auth.users` row lock, in the same transaction as the write.
-  A different value returns `AuthDBError::FactorChanged` and writes nothing: the handler answers `409`,
+  `mfa_regenerate_recovery_codes` and the disable's `MfaDisableOwner` (through `auth_sql::clear_mfa_factor_in_txn`,
+  the one copy of the clear statements, which `AuthDB::mfa_disable_report` also uses but no production caller does now)
+  compare it with `auth.users.mfa_factor_gen` under the same `auth.users` row lock, in the same transaction as the write.
+  A different value returns `AuthDBError::FactorChanged` (recovery codes) or `MfaDisableResult::kFactorChanged` (disable)
+  and writes nothing: the handler answers `409`,
   records `denied` with detail `reason=factor_changed expected_gen=<n>` on `mfa.recovery_codes.generated`
-  or `mfa.disabled`, and counts `yuzu_auth_mfa_factor_changed_total{route}`. Each compare is one `auth`
-  transaction. An account admitted un-enrolled at generation `g` that was
+  or `mfa.disabled`, and counts `yuzu_auth_mfa_factor_changed_total{route}`. The recovery-code compare is one `auth`
+  transaction; the disable's compare is inside the owner's one transaction. An account admitted un-enrolled at generation `g` that was
   enrolled in between reads a different generation and is refused, so a cancel can never strip a factor that did not exist
   when the request was admitted. Enrolment init and confirm have their own identity predicates and are not
   gated; `--mfa-reset` and tests pass no generation (break-glass, no gate).
@@ -1155,7 +1234,7 @@ gate applied.
   `search_path=pg_catalog, pg_temp`, so a `CREATE OR REPLACE FUNCTION` without the `SET` clause, or with another path, is refused); if not, the store does not open and the server refuses to start. The one
   exception is the two host recovery one-shots, `--mfa-reset` and `--break-glass-arm`: each passes
   `MfaBindingCheck::kBypassForRecovery` to its bootstrap `AuthDB` (and `--mfa-reset` also to the
-  `SessionStore` it opens to end the account's sessions), logs
+  `SessionStore` it opens so the owner's session delete finds its migrated tables), logs
   a WARN naming the trigger state it found, and reports the
   binding as not enforced for the life of that process, so any binding decision made through them fails
   closed (login still requires the TOTP code; it is not an MFA bypass). Serving and every other mode
@@ -1341,7 +1420,7 @@ Consequences, each deliberate:
   in #6098).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The approver window is 300
   seconds when the setting is `0`, so approvals keep their enrolled-factor and fresh-proof requirement
-  while the 39 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
+  while the 40 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
   window and their binding check). Decisions recorded before this control existed (including
   any made with the setting at `0`) gain no retroactive assurance; see
   `docs/user-manual/upgrading.md`.
@@ -1358,44 +1437,53 @@ Consequences, each deliberate:
   in `AuthRoutes::require_permission` requires the `admin` role for `Approval:Approve`, so a non-admin
   is refused `403` "admin role required" before the MFA gate, and the enrolment paths achieve nothing
   until enforcement is turned on.
-- **Sessions ended when the CLI or Settings clears a factor (API tokens are not; the two steps are not atomic).** The
-  factor clear and the session delete are two separate database commits, so a failed delete or a process kill
-  between them leaves the factor cleared and the sessions live, and the direct-SQL fallback in the recovery runbook,
-  which clears the factor in one transaction and writes no audit row, is written to end the sessions in that
-  same transaction. Both paths audit a clear in two phases. An `attempted` intent row (`mfa.reset.breakglass` or
-  `mfa.disabled`) is written BEFORE the clear and fails closed: the CLI prints `error: audit store did not accept the
-  intent row; nothing was changed` and exits `1`, and Settings answers `503` with `Sec-Audit-Failed: true`, in
-  either case with nothing changed. The outcome row follows the work, so no factor is cleared unless the intent row
-  is durable (on the Settings route that relies on the audit store having opened and the audit writer being wired in, which
-  server boot requires; the CLI checks the write result directly) and an `attempted` row with no outcome row marks a clear that
-  was requested and whose outcome is unknown. The residual, until the clear and the session delete share one transaction, is the
-  loss of the outcome row (the process dies after the clear, or the outcome write fails after it): the factor is cleared, the
-  sessions may be live, and the `attempted` row has nothing after it; a process that dies before the clear leaves the same lone
-  row with the factor intact.
-  `yuzu-server --mfa-reset` deletes the account's durable
-  sessions in the same one-shot (`SessionStore::invalidate_user`, which bumps the generation so every
-  replica drops its cached copy), and exits non-zero if that fails; the outcome row is `success` with
-  `sessions_ended=<n>`, or `partial` with `sessions_ended=failed`. If its clear fails, no session is ended, the outcome row is
-  `error` and the command exits non-zero: the state is unknown, because the commit acknowledgement may have been lost
-  and the clear may have landed. Disabling MFA from Settings (`mfa_disable_report`) deletes EVERY session of the account, the caller's
-  included (`AuthManager::invalidate_user_sessions`, same generation bump), clears the cookie and sends the
-  browser to `/home`; the outcome row records `sessions_ended=<n>`, or result `partial` with
-  `sessions_ended=failed` when the durable delete failed (the factor stays cleared and the page has no retry
-  control: the Disable form exists only in the enrolled view, so an administrator ends the sessions with
-  `DELETE /api/v1/sessions?username=<name>` or `--mfa-reset`). When the clear itself fails the sessions are still ended (the had-a-verified-factor pre-image is
-  read from the clear's own row lock by `AuthDB::mfa_disable_report`, so an enrolment verified in between cannot be
-  missed, and a failed clear leaves it unknown, which counts as a verified factor), because the clear may
-  have committed with its acknowledgement lost (audit `error`, `disable failed (sessions_ended=<n>|failed)`; the user
-  is signed out when the delete succeeded, and when it also failed the page says the state is unknown and asks an
-  administrator to check the account and end its sessions);
-  cancelling an enrolment that was never verified ends none (audit `ok`, `no verified factor to clear`);
-  a factor that changed after the gate admitted the request is refused `409` with nothing cleared and no session ended
-  (audit `denied`, `reason=factor_changed expected_gen=<n>`). The rows are
-  written through the session-bound audit writer, so the actor's principal, role and session are recorded even
-  though that session was just deleted. A lost Settings outcome row cannot undo the clear, so it is a server ERROR line and
-  the request completes; `--mfa-reset` instead exits non-zero when its outcome row cannot be written.
-  `sessions_ended` counts the durable session rows deleted, expired rows the reaper has not yet removed included.
-  Neither path ends API tokens. These are the only two production paths that clear a factor. The factor-generation comparison above remains the second line, and it reads no clock: a
+- **Sessions ended when the CLI or Settings clears a factor (API tokens are not; one transaction, #6079 PR 2c).** `MfaDisableOwner`
+  (see "A sibling owner for the factor clear" above) commits the factor clear (secret, enrolment marker, replay
+  counter), the deletion of the account's recovery codes, the deletion of EVERY durable session of the account, the
+  session write-generation bump and the OUTCOME audit row in ONE database transaction: they all commit or all roll back,
+  and there is no compensating write. A clear whose session delete fails, or whose outcome row cannot be stored, rolls
+  back whole and leaves the factor as it was, so the older residual (a failed delete or a process kill between two
+  commits leaving the factor cleared with sessions live, or a cleared factor with no outcome row) no longer exists, and
+  neither path has a `partial` outcome. The generation bump makes every replica drop its cached copies of those sessions on its next
+  poll; the Settings path also drops this process's in-memory copies after the commit. Both paths still audit a clear in two phases. An `attempted`
+  intent row (`mfa.reset.breakglass` or `mfa.disabled`) is written FIRST, outside the transaction, and fails closed: the CLI
+  prints `error: audit store did not accept the intent row; nothing was changed` and exits `1`, and Settings answers `503`
+  with `Sec-Audit-Failed: true`, in either case with nothing changed. No factor is cleared unless the intent row is
+  durable (on the Settings route that relies on the audit store having opened and the audit writer being wired in, which
+  server boot requires; the CLI checks the write result directly). Because the outcome row now commits with the clear, an
+  `attempted` row with no outcome row means the clear did NOT commit and the factor is intact: the request was refused
+  or failed before the clear, the transaction rolled back, or the process died first (the database aborts a
+  transaction whose connection drops). The one indeterminate case is a connection lost exactly at COMMIT, where the
+  acknowledgement is lost: the transaction may have committed, and if it did the clear, the session delete and the
+  outcome row all landed together; the caller then reports a failure and says the account should be checked.
+  `yuzu-server --mfa-reset` opens a `SessionStore` (so the owner's session statements find their migrated tables) and
+  drives the owner directly with no expected generation, always ending the account's sessions. Its outcome row is
+  `success` with `sessions_ended=<n>`, written inside the transaction; every failure exits `1`, writes a best-effort `error` row
+  (the intent row already records that a clear was requested) and says nothing was changed: the session store did not
+  open, no active account at the clear, the audit store refused the outcome row, or the transaction rolled back
+  (the last also says to check the account's status and re-run, because of the COMMIT-loss case). The session-store,
+  owner-failure and outcome-row refusals also print the runbook's "Fallback: direct SQL" pointer as an extra stderr line after
+  the error line; the no-active-account refusal does not. Disabling MFA from Settings
+  (`POST /api/settings/mfa/disable`, through `AuthManager::commit_mfa_disable`) compares the factor generation the step-up gate admitted
+  under the `auth.users` row lock inside the same transaction, deletes EVERY session of the account, the caller's
+  included, clears the cookie and sends the browser to `/home`; the outcome row records `ok` with `sessions_ended=<n>`.
+  Cancelling an enrolment that was never verified clears no usable factor, so it ends no session and takes no
+  session write-generation lock: the row is `ok` with `no verified factor to clear` and the caller stays signed in.
+  A factor that changed after the gate admitted the request is refused `409` with nothing cleared and no session ended
+  (audit `denied`, `reason=factor_changed expected_gen=<n>`, written by the handler). A store fault, or an account that went
+  away mid-request (owner result `kStoreUnavailable` or `kNotFound`), answers `503` with `Retry-After: 5`, a toast saying MFA
+  may not have been changed and an `error` audit row with detail `disable failed` (written by the handler and, if it also fails
+  to store, logged only); nothing was changed except in the one indeterminate case, a connection lost exactly at COMMIT, which
+  can leave the clear committed (an `ok` row then sits beside the `error` row), and on that case this replica also drops its
+  cached sessions of the account. An outcome row the transaction could not insert (`kAuditUnavailable`) rolls the whole clear
+  back and answers `503` with `Sec-Audit-Failed: true`, nothing changed and NO `error` row, so only the lone `attempted` row
+  remains. Neither path calls `SessionStore::invalidate_user` any more, so neither is counted on
+  `yuzu_auth_session_store_degrade_total{op="invalidate_user"}`; their failures are the `503` / `error` rows and log lines (an
+  outcome-row refusal also moves `yuzu_server_audit_emit_failed_total`), and no replacement metric exists yet. The Settings intent, `denied` and `error` rows are written
+  through the session-bound audit writer, and the success row is built with the same identity builder inside the
+  transaction, so the actor's principal, role and session are recorded even though that session is deleted by the
+  clear. `sessions_ended` counts the durable session rows deleted, expired rows the reaper has not yet removed included.
+  Neither path ends API tokens. These are the only operator-initiated paths that clear an ENROLLED factor while leaving the account active (account deactivation clears it incidentally through `soft_delete_user_in_txn` and ends sessions in a separate step). The factor-generation comparison above remains the second line, and it reads no clock: a
   database clock step cannot make a proof of a replaced factor match. The proof's age ceiling does rest on
   the database primary clock not stepping backward (ADR-2002 section 4 treats database clock integrity as
   a security dependency; the shipped control is the `YuzuSessionReapClockAnomaly` alert, which fires only when a
@@ -1447,10 +1535,134 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   own `session->role == admin` (`403`, audit `elevated_session_eligibility_grant_blocked`);
   revoking stays open. The same rule bars `POST /api/settings/users/{username}/role`
   (`elevated_session_role_change_blocked`).
-  **Revoking eligibility immediately terminates any in-flight elevation** for
+  **Revoking eligibility terminates any in-flight elevation** for
   that user (`AuthManager::revoke_user_elevations`, symmetric with the session
   wipe on demote/delete) — an incident-response "revoke now" drops admin access
-  rather than leaving it standing for the window.
+  rather than leaving it standing for the window. It ends the elevation at once on
+  the replica that handled the call and on the other replicas on their next poll of
+  the session generation (about 1 s; up to about 30 s while that read is failing or
+  slow; the restore caveat in the next bullet applies).
+  **An in-flight `POST /api/v1/elevate` is covered by an ordering argument.** The revoke
+  flips the `elevation_eligible` flag durably BEFORE it clears the user's durable
+  elevations, and `POST /api/v1/elevate` re-reads eligibility (fail closed) AFTER
+  `elevate_session` has committed and before it writes `role.elevation.granted`.
+  Either the re-read sees the flipped flag, and the route
+  compensates with `revoke_elevation` and answers `403` (`503` when the re-read fails;
+  `500` plus a CRITICAL log when the compensation itself fails, with a
+  `role.elevation.denied` row carrying `rollback_failed=true`; the elevation may then be
+  live until the user ends it with `POST /api/v1/elevate/revoke` from the session that
+  holds it, which needs only that session, or an administrator sends the eligibility
+  revoke (which also removes eligibility), and the 500 body names both; beyond the generic session-store degrade counter,
+  no dedicated counter or alert rule ships for that arm), or the flip comes after
+  the re-read, which puts the revoke's clear after the elevation committed so the clear
+  matches the row and ends it. The check before `elevate_session` alone left a window in
+  which the clear matched no row and the elevation then committed and stood with
+  `eligible=false`. No `role.elevation.granted` row is written in the rolled-back cases.
+  Across replicas the same bound as above applies: the replica that served the revoke
+  converges at once, the others at their next generation poll.
+- **What ends a live elevation, and what does not.** An elevation is two
+  durable columns on the user's `session_store.sessions` rows (`elevated_until_ms`,
+  `elevation_issued_ms`); anything that zeroes them or deletes the row ends it.
+  Per session: the window lapsing (the lapsed window's durable zero is written by
+  `AuthManager::reap_expired_elevation`, which clears a window that has already ended and,
+  judged on this replica's cached copy, ends no live one: the clear is by session row with
+  no predicate on the durable window, so on a replica whose cache has not yet converged it
+  can also end a window another replica has just opened, which loses elevation early and
+  never adds access), `POST /api/v1/elevate/revoke` and logout. Per
+  user: revoking eligibility (`revoke_user_elevations`: the eligibility flag is
+  written durably FIRST, then the durable clear, then this replica's cached sessions of
+  the user are dropped, advancing the cache epoch, rather than zeroed in place, so a
+  validator that read an elevated row before the clear cannot re-cache it; other replicas
+  converge on their next generation poll, about 1 s, up to about 30 s while that read is
+  failing or slow, with the restore caveat below; if the clear
+  fails the route answers `503` with the flag already flipped, which is partial
+  containment: no new elevation can open, a live window may stand until it lapses,
+  and repeating the call retries the clear), the session
+  wipes on local demote, delete and deactivation (SCIM deprovision deactivates), an
+  administrator force-logout (`DELETE /api/v1/sessions?username=`), a user's own
+  sign-out everywhere (`DELETE /api/v1/sessions/me`), the session revoke of a
+  deprovision (`deprovision_revoke`) and clearing an account's verified MFA factor
+  (Settings, which ends every session of the account); those four go through
+  `AuthManager::invalidate_user_sessions`, which deletes the durable rows and reports
+  `db_persisted=false` when that delete fails, a credential change (a password change or an administrator password reset: the credential
+  change owner deletes every durable session of the account in its own transaction),
+  `yuzu-server --mfa-reset` (which ends the account's durable sessions after clearing its
+  MFA enrolment), and **removing a user's `Administrator` grant** through `DELETE
+  /api/v1/rbac/roles/{name}/assignments/{principal_id}` or MCP `unassign_rbac_role`.
+  The last one is a clear inside the unassign transaction (see "RBAC administration
+  surface invariants (A2/A1)" clause 1, which owns the lock order): the grant
+  removal and the clear commit together, a failure of the clear rolls the removal
+  back (REST `503`), and this replica's cached sessions of the user are dropped
+  after the commit (`AuthManager::drop_local_sessions_of_user`, wired as the
+  `RbacStore` local-drop callback in `server.cpp`; set once, never cleared). **The
+  clear runs only when a grant row was actually removed.** A just-in-time user who
+  elevates through eligibility alone holds no `Administrator` grant, so
+  unassigning `Administrator` for that user is an idempotent no-op (success,
+  audit `removed=false`, no clear, no local drop) and the elevation stays; the way
+  to end that user's access is to revoke eligibility (the no-op unassign case in
+  `test_rbac_account_lifecycle_guard.cpp` pins it). Other replicas converge
+  on their next generation poll (about 1 s). While a replica's generation read is
+  failing or slow it keeps serving its cached elevation until the 30 s stale-serve
+  bound after its last successful read (`kSessionGenStaleServeBoundMs`); this is an
+  accepted, documented residual. Neither bound holds after a database restore
+  or a failover to a lagging standby: the restore can bring the cleared elevation back, and
+  a session-generation value restored to exactly the one a replica has cached looks
+  unchanged to it, so restart every replica (the "Sessions are durable" section of
+  `docs/ops-runbooks/auth-db-recovery.md`). Does NOT end it: **removing a group-held
+  `Administrator` role**, IdP group reconciliation and the RBAC enforcement toggle
+  (an elevation is independent of every RBAC grant, and `POST /api/v1/elevate` checks
+  `users.elevation_eligible`, not a grant), and **a later re-elevation**: the unassign
+  leaves eligibility untouched, so an eligible user can elevate again. Operator kill
+  order for a full stop: revoke eligibility (it clears the live window; REST only,
+  because that route refuses MCP-tier and service-scoped tokens and no MCP tool
+  for it exists yet), then unassign if the user holds the grant.
+  Residuals: a request already past its authorization check when the clear lands is
+  not recalled; a `POST /api/v1/elevate` that already passed its eligibility check
+  can wait on the unassign's session-row lock and complete just after the unassign
+  commits (an accepted, documented residual in the same family as re-elevation); an
+  open SSE stream revalidates identity only, not elevation
+  (`AuthRoutes::revalidate_stream`); a throw from the post-commit local drop is
+  caught in `RbacStore` (logged and counted in `RbacStore::local_session_drop_failures`,
+  a test and defence signal that is not an exported metric), but the production
+  callback `drop_local_sessions_of_user` is `noexcept` and swallows and logs its own
+  errors, so that catch is a backstop production cannot reach; either way the replica
+  converges on the poll. The audit shape is ` elevations_cleared=N` on the
+  `rbac.role.unassigned` detail (joined to `removed=<bool>` by a space, not `; `)
+  plus one `role.elevation.revoked` row (`reason=administrator_unassign
+  cleared=N role=Administrator`), both only when N > 0, where N counts session rows
+  with a nonzero window (an expired but unreaped window is counted). A retry after a
+  lost COMMIT acknowledgement finds the grant gone, reports `removed=false` and
+  writes neither. Eligibility revoke writes `user.elevation_eligibility.set` only,
+  not `role.elevation.revoked`. The elevate and MFA-stamp
+  writers (`elevate_session`, `stamp_session_mfa_proof`) now drop the cached session
+  after their durable write instead of re-deriving it from the row they wrote, so a
+  writer stalled across an unassign cannot put its pre-revocation elevation back
+  into a cache entry a validator had just repopulated from the cleared row (on the next request of that
+  session the replica re-reads the session row, and for a local account also checks that
+  the account is active);
+  `post_stamp_factor_recheck` keeps its in-place derive. Because the elevate writer
+  now leaves the cache cold, `revoke_elevation` (the self-service step-down and the
+  `/elevate` audit-failure compensating revoke) no longer lets a failed durable
+  read stop the clear: it still attempts the clear and, when that succeeds, answers
+  true if a session row existed and flags the lookup as degraded (`was_elevated` is then
+  unknown: an elevation, if there was one, has been ended; `POST /api/v1/elevate/revoke`
+  then audits `was_elevated=unknown` rather than `true`); a failed read AND a failed clear still
+  fail closed. After a successful durable clear it drops this replica's cached session
+  (advancing the cache epoch) instead of zeroing it in place, so the next request on that
+  session re-reads the cleared durable row and a validator that read the elevated row
+  before the clear cannot re-cache it.
+  If the compensating revoke itself fails the request answers `500` with
+  `Sec-Audit-Failed` and logs at CRITICAL (`manual revocation required`); beyond the
+  generic session-store degrade counter, no dedicated counter or alert rule ships
+  for that compound state. In that state the elevation stays live and unrecorded until
+  it is revoked or lapses. The compensating revoke is keyed by the session, so it also
+  ends a window that a concurrent successful elevate on the same session had just opened
+  (that call's `200` and `granted` row then describe a window that no longer exists); it
+  loses elevation early and never adds access. `revoke_elevation` reads whether the
+  session was elevated from this replica's cached copy first, so `was_elevated` in the
+  `role.elevation.revoked` row can lag another replica's change by the generation poll
+  lag; the clear does not depend on that read. These residuals are known and are not
+  closed here.
 - **Activation** — `POST /api/v1/elevate`
   `{"justification": <required>, "duration_secs": <int>}`. Requires the caller to
   be eligible **and** present a mandatory second factor **and** pass a fresh MFA
@@ -1491,7 +1703,10 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   space) and capped (1 KiB) into the audit detail. The `role.elevation.granted`
   audit is **fail-closed**: if it can't persist, the elevation is rolled back
   (compensating `revoke_elevation`) and the call 500s with `Sec-Audit-Failed`
-  — a privileged activation never stands without a record. Audits
+  — a privileged activation never stands without a record. Before that audit row, and
+  after `elevate_session` has committed, the handler re-reads eligibility once more (fail
+  closed) and compensates the same way when it was revoked (`403`) or cannot be read
+  (`503`); see the ordering argument in the eligibility bullet above. Audits
   `role.elevation.granted` (justification + the true post-clamp duration +
   `expires_at` — kept in sync across the audit row, the JSON response, and the
   analytics event); `role.elevation.denied` for an ineligible /
@@ -1652,7 +1867,12 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
 - **Incident response for a compromised SSO operator (no reaper/SCIM yet —
   #1859, tracked).** Until a deprovisioning sweep ships, stopping a
   compromised SSO operator's privileged access is two manual levers, both
-  immediate: (1) `POST /api/v1/users/{principal}/elevation-eligibility
+  immediate on the replica that handles the call (other replicas converge on their next
+  session-generation poll, about 1 s, up to about 30 s while that read is failing or slow;
+  neither bound holds after a database restore or a failover to a lagging standby, which can
+  bring a cleared elevation back: restart every replica, as the "Sessions are durable"
+  section of `docs/ops-runbooks/auth-db-recovery.md` says):
+  (1) `POST /api/v1/users/{principal}/elevation-eligibility
   {"eligible":false}` — stops future JIT elevation and drops any
   currently-active elevation window (`AuthManager::revoke_user_elevations`);
   (2) `DELETE /api/v1/sessions?username=<principal>` — force-logs-out the
@@ -1673,7 +1893,7 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   clear is rechecked under the exclusive session lock); with several replicas a rare
   duplicate is possible (effectively-once, ADR-2002). A request that finds
   the sentinel already cleared (a prior reap, or a manual
-  `revoke_elevation`/`revoke_user_elevations`, which clear to the same
+  `revoke_elevation`/`revoke_user_elevations`, which clear the durable window to the same
   sentinel) emits nothing, so a manual step-down never ALSO produces a spurious
   `expired` row. **The `role.elevation.expired` emission is itself best-effort:
   it is never retried, so it can be lost** (governance hardening round, UP-3). `elevated_until` is
@@ -1844,6 +2064,32 @@ account policy)"* — this ships **both** halves.
   the password is never evaluated; wrong attempts are still audited
   (`auth.login_failed`) + per-IP rate-limited. Normal lockout still applies in
   standard mode.
+- **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
+  lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
+  count against the durable per-account MFA budget (`auth.users.mfa_failed_count` /
+  `mfa_locked_until` / `mfa_last_attempt_at`; reserve-before-verify in ONE row-locked DB
+  statement, so an attempt that cannot be counted is never verified and answers 503;
+  a verified code refunds only its own reservation) for the break-glass account like
+  any other, because exempting it would leave the only protected factor of the
+  highest-value account open to online guessing by anyone who knows the password.
+  Accepted trade-off: an attacker who already knows the break-glass PASSWORD can keep
+  its MFA locked for one window at a time (`auth.mfa.lockout.applied`). The lock is
+  time-boxed and self-clearing. What clears it early: an operator unlock
+  (`POST /api/v1/users/{name}/unlock` / MCP `unlock_account`), an administrative
+  password reset, reactivation, `--mfa-reset`, and **`--break-glass-arm`** (the
+  out-of-band recovery: it resets the budget in the same statement that arms, and its
+  `auth.breakglass.armed` audit row says so). A self-service password change does NOT
+  clear it. Sole-administrator wedge (sole admin, enrolled factor, no API token, locked
+  at step-up): the only host-CLI remedies are `--break-glass-arm` (if that account is the
+  configured break-glass user) or `--mfa-reset <user>` then re-enrol; otherwise wait out
+  the window.
+- **Lock windows follow the database clock.** The MFA failure budget's `mfa_locked_until` and
+  `mfa_last_attempt_at` are authored from, and compared against, the Postgres `now()` (DB-clock
+  authority, #3715) like the password lockout and the sessions. A forward step of the database
+  clock of at least the remaining lock time ends a live lock early and starts a fresh failure
+  count (a new set of guesses); a backward step lengthens the lock. This is a limit of
+  database-clock authority shared with the password lockout; an operator unlock still clears a
+  lock. Accepted by the owner (2026-11-18) as a documented residual.
 - **Arming is an out-of-band host operation, never a session route.** The IdP
   being down is *why* you break the glass, so arming cannot depend on a login.
   `yuzu-server --break-glass-arm` (with `--break-glass-user` + `--postgres-dsn`
@@ -1858,6 +2104,36 @@ account policy)"* — this ships **both** halves.
   (`resolve_os_principal`, not the forgeable `USER` env var), `principal_role =
   break-glass`. Refuses to arm — and exits non-zero — if any check fails or the
   audit row can't persist.
+
+The gate is tri-state (`SsoOnlyGateResult`: `kOpen`, `kBreakGlassArmed`, `kRefused` for a
+definitive answer, `kTransient` when the arm state could not be established) and has four
+callers: `POST /login`, the password-change verify function, and the MFA step
+(`POST /login/mfa`) before a code is spent and again before the session is minted.
+Standing invariants, pinned by `tests/test_mfa_budget_wiring_lexical.py`: (1) the ONE admit set
+is `SsoOnlyGateResult::admits_password_evaluation()` (open or armed), and `kTransient` is a
+refusal for every caller except the MFA step's second check; (2) a failed, stale or
+in-flight read is never recorded as "not armed" and never cached, and an "armed" snapshot whose read
+started at or before a "not armed" read this server holds is never served from the cache, and the first MFA
+check refuses such an answer as a disarm before anything is verified or spent; the second check applies the
+same test to its own read, so an "armed" own read is refused as a disarm when the "not armed" time this server
+holds is at or after that read started. That time only moves forward (`bg_last_not_armed_at_`): an own read
+records when it ENDED, a shared refresh when it STARTED (recording the end there would refuse re-armed logins
+after their recovery code is spent). The residual, pinned by a test: a shared "not armed" read that started
+before the own read, but finished during it, does not refuse that own read's "armed" answer; (3) no "armed" read is
+honoured more than `kArmSnapshotMaxAge` (4.5 s) after it started, one comparison
+(`arm_observation_fresh`, on the steady clock) at every site; (4) the first MFA check uses the cached
+single-flight mode (its snapshot is what the second check's bounded rule relies on) and puts
+the pending token back on a transient answer; the second check reads the arm state itself
+(`SsoOnlyArmRead::kOwnFreshRead`), never writes the armed cache, and may admit on a failed read
+only inside that bounded rule (before the first snapshot's window end, at most 4.5 s after that
+read started, the same non-empty arm id, no "not armed" read recorded on this server
+since, and at most 4.5 s of WALL time since that read started), with one sample of each clock taken
+after the gate returns. The steady clock does not advance while the host is suspended, so every
+bound above except the wall-time one is measured on it and cannot see a suspend; the wall clock is therefore sampled
+when each shared read starts (the first check carries that sample) and once after the second
+gate call, ONLY to refuse (a wall clock that moved backward changes nothing, and wall time
+never admits). It sees a suspend only if the wall clock moves forward across it. Operator
+text: [Authentication](user-manual/authentication.md) and the break-glass runbook.
 
 Implementation: gate at `auth_routes.cpp` `POST /login` (between the lockout
 pre-check and `verify_password`); accessors `AuthDB::break_glass_status` /
@@ -2078,8 +2354,11 @@ user-editable IdP profile field, controls it. `detail` is a flat
 inject `;`/`=` to forge additional fields or `\r`/`\n`/other control
 bytes to inject fake log lines. `detail::sanitize_detail_value`
 (`auth_routes.hpp`/`.cpp`) is the single chokepoint that neutralises
-this: it replaces `;`, `=`, `\r`, `\n`, and any control byte (incl. DEL)
-with `_`, then truncates to 128 bytes on a UTF-8 code-point boundary.
+this: it first folds the value through `log_key_token` (C0, DEL, well-formed C1
+(U+0080-U+009F), U+2028 and U+2029 become `_`; input over 256 bytes is shortened
+before the 128-byte head clip), then replaces `;`, `=`, `\r`, `\n` and any
+remaining control byte with `_`, then truncates to 128 bytes on a UTF-8
+code-point boundary.
 Every `display=`/`email=`/`oidc_sub`/`name` value attached in
 `/auth/callback` is run through it before concatenation. **It is
 audit-detail-field-injection defense only — it does NOT strip HTML
@@ -2451,7 +2730,7 @@ applies to these two flags).
 | Action | Result | When |
 |---|---|---|
 | `auth.saml_login` | `ok` | ACS validation passed; session minted |
-| `auth.saml_login_failed` | `error` | ACS validation failed (signature, audience, expiry, replay, etc.) |
+| `auth.saml_login_failed` | `error` | ACS validation failed (signature, audience, expiry, replay, etc.). Detail = `detail::neutralise_saml_error`: `log_key_token` (folds C0/C1/Unicode line separators, caps 256) then `sanitize_detail_value` (`;`/`=` to `_`, head-only clip to 128 bytes, no marker); the log line uses `log_key_token` alone (256) |
 
 ### Security posture
 
@@ -2477,18 +2756,18 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 41 listed in the REST API
+session hitting any step-up-gated route (the 42 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (44 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (45 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
-`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 39 `kRequired` routes enforced by the
+`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 40 `kRequired` routes enforced by the
 central check, but not the three JIT-elevation routes, which own their gate and substitute a
 300 s window, so those still deny SAML, and not the two `kFactorCredential` rows, which refuse every
 non-local session whatever the window, with their own `403` `managing an account's second factor
-requires a local interactive session`). Approval approve/reject are among the 39 `kRequired` central
+requires a local interactive session`). Approval approve/reject are among the 40 `kRequired` central
 routes, so with the window enabled the central check answers a SAML session first with this
 generic 403, and the handler never runs. They also carry their own, stricter approver gate
 (#6079), which refuses a SAML session in every configuration; the typed
@@ -3008,7 +3287,7 @@ any of these `503`s (the trail is the `ERROR` log plus the counter, and a bearer
 audited); a lookup `503` whose audit write fails moves `yuzu_scim_audit_write_failures_total`,
 so `YuzuScimAuditWriteFailures` can fire for a request that changed nothing. The
 `YuzuScimGuardStoreUnavailable` rule needs a working scrape, as do the Postgres alerts, so
-the backstops for a TOTAL outage are `/readyz` and an operator-defined `up == 0` alert. The
+the backstops for a TOTAL outage are `/readyz` and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The
 operator-facing matrix of every case, including what is not covered, is in
 `docs/user-manual/scim-provisioning.md` "SCIM failure-mode matrix".
 
@@ -3046,7 +3325,7 @@ Prometheus counters (all in the `yuzu_scim_*` namespace):
 | `yuzu_scim_auth_failures_total` | — | Bearer-auth failures (a missing, malformed or wrong token) on any `/scim/v2/*` route; pairs with `scim.auth.denied` audit rows. (#6835) A store fault while checking the token is a `503` and does not move it: the credential was not checked. |
 | `yuzu_scim_audit_write_failures_total` | — | An audit-log write itself failed. All lifecycle actions (provision, update, deactivate, reactivate, delete, group create/update/delete, role change) are set-and-proceed on this failure mode — the SCIM call still succeeded and the bump is the only record that the evidence row is missing; alert on this counter rather than expecting a `500` (see "All lifecycle audit writes are set-and-proceed" above). |
 | `yuzu_scim_provenance_denied_total` | — | Provenance- or role-guard refusals; pairs with `scim.user.provenance_denied` audit rows. Not moved by a store fault in a deactivate, delete, reactivate, update or a `POST` that revives a removed account (#6836); the `POST` create reads (the provisioning-source read and the duplicate/race reads) are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
-| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation) could not be answered by the user store, so the request answered a retryable `503` instead of `404`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a remote scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (a localhost scrape, `--metrics-no-auth` or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and an operator-defined `up == 0` alert (none ships). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
+| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation) could not be answered by the user store, so the request answered a retryable `503` instead of `404`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (`--metrics-no-auth`, a direct loopback scrape under `--metrics-trust-loopback`, or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
 | `yuzu_scim_role_changes_total` | — | A user's role was recomputed to a new value via Groups → role mapping; pairs with `scim.user.role_changed` audit rows (`success`). |
 | `yuzu_scim_group_recompute_skipped_total` | `cause` | (#4966) Group role-recompute members not applied in one request: `promotion` (skipped after the first failed guarded write; demotions are always attempted) or `undetermined` (a read the decision needed failed, so the role was left untouched); pairs with one `scim.group.recompute_incomplete` audit row per request. |
 | `yuzu_scim_role_change_failures_total` | - | `recompute_scim_user_role`'s `AuthManager::update_role_checked` call reported a genuine AuthDB write failure, a role change that was decided but did not complete: the guarded write failed (the role may not have changed), or the role did change but its durable session wipe failed; pairs with `scim.user.role_changed` audit rows (`failure`). A sustained non-zero rate means role changes are silently not taking effect, alert on it distinctly from `yuzu_scim_audit_write_failures_total` (that counter covers a lost *evidence row* for an otherwise-successful mutation; this one covers the mutation itself failing). |
@@ -3909,7 +4188,7 @@ counter registrations). Tests: `tests/unit/server/test_saml_scim_link.cpp`,
   - All IdP GETs go through one bounded primitive (`http_get_bounded`): 5 s per-operation timeouts and a total bound of 2 x that timeout, 10 s by default, from the start of the request, covering name resolution on Windows and on POSIX (Linux and macOS): there `resolve_host_addresses_status` runs the lookup on a detached worker through `bounded_resolve` (`bounded_resolver.hpp`) with an OIDC-owned pool (cap 16, gauge `yuzu_server_oidc_resolver_in_flight`) and the caller stops waiting at the per-lookup bound, so the IdP GETs, the check before the token-exchange POST connects (`exchange_code` -> `vet_egress_target`) and the one-time NAT64 probe lookup, and with them sign-in and Test Connection, are held to the 10 s figure (on a glibc build the OIDC name lookups could wait about 30 s past the intended 10 s bound; they now stop waiting at the bound). A lookup still running keeps its slot until the resolver returns, and a full pool fails closed at once as "the host name lookup was not started" instead of waiting, as does a name whose lookup was refused or timed out in the last 3 s (`HostLookupAdmission`, `resolver_host_admission.hpp`: at most 8 lookups outstanding per name and 64 names tracked, the count held by the lookup until the resolver returns; a refused name remembered for 3 s, at most 32 names, the refusal never extended, no success cached, the NAT64 probe exempt from both the limit and that memory, so only the pool's cap bounds it; the pool, the limit and the memory are per process, so per replica under high availability; discovery does not remember that refusal: the next attempt looks the name up again, where any other failed discovery arms the 30 s no-retry window). On Windows `resolve_host_addresses` runs its own overlapped `GetAddrInfoExW` lookup, canceled at that timeout rounded up to whole seconds, with up to 5 s more for the canceled lookup to complete; a lookup still not complete then is not freed (the OS may still write into it) but handed to a process-wide ledger that destroys it once its event is signaled, holds at most 16 such requests plus lookups in flight, and makes a new lookup fail closed with "the host name did not resolve" while 16 are stuck: `oidc_abandoned_ledger.hpp`), connect and the response; 256 KiB body cap, redirects not followed.
   - A watchdog thread shuts the socket down at that deadline, and again every 50 ms because a pre-connect shutdown does not persist on macOS (measured), so the bound also covers the TLS handshake, which httplib's own `set_max_timeout` does not. On POSIX the watchdog holds a descriptor it reserved before the client existed (an alias of the socket, made by dup2 from httplib's socket-options callback, so exhaustion fails the request closed with `request failed: no file descriptor available` rather than leaving it unwatched). On Windows it takes a private duplicate of the socket (`WSADuplicateSocketW`, so it never touches a socket number httplib may close and Windows may reuse), and a duplicate that cannot be taken fails the request closed with the same text; from the deadline it calls `CancelIoEx` on the duplicate and shuts the connection down every 50 ms, and after 10 such cuts (500 ms) closes the duplicate with `SO_LINGER` zero, an abortive close that resets the connection (the count restarts for each socket httplib hands it). httplib (0.37.1 and 0.59.0) waits with `WSAPoll` on Windows; the evidence for the cut is the end-to-end Windows drip test. Per-OS test provenance is in `docs/test-coverage.md`.
   - The token-exchange POST has per-operation timeouts only (10/15/15 s on Linux and macOS; Windows uses the WinHTTP defaults) and no total bound. Its response is capped at 256 KiB on every platform (on Windows the size of each chunk is checked against the remaining allowance before it is allocated), and the Windows request sets the WinHTTP redirect policy to never and accepts only HTTP status 200 (`WinHttpQueryHeaders`), so a 3xx answer fails the sign-in instead of being followed to an unchecked host or parsed as a token response.
-  - Every IdP-directed fetch is vetted first (`oidc_egress_policy.hpp`): the host is resolved, every address classified, and the connection pinned to a permitted address; the Windows token POST is only pre-checked, and because WinHTTP may pick any address of its own answer the pre-check is strict there: one refused address in a mixed answer refuses the request outright (the other paths pin the permitted member instead). DNS rebinding between the check and WinHTTP's own lookup is not covered there (it does not follow redirects). Classification also treats the non-global parts of `2001::/23` (Teredo `2001::/32`, benchmarking `2001:2::/48`, ORCHID `2001:10::/28`, the unallocated rest) as non-global, except the sub-ranges the IANA IPv6 special-purpose registry marks globally reachable (`2001:1::1`-`2001:1::3`, `2001:3::/32`, `2001:4:112::/48`, `2001:20::/28`, `2001:30::/28`). NAT64 prefixes learned from `ipv4only.arpa` are only ever added (union across answers, kept for the process lifetime; the TTL controls when to look again, never what is kept), at most 64: an answer that would exceed that is not installed partially, the fetch is refused with a fixed reason. A configured `--oidc-nat64-prefix` is trusted to describe a translator and may therefore permit a destination its own address class would otherwise gate; only the always-refused tier is immutable. Host names are ASCII only (`authority_well_formed` refuses a byte >= 0x80; an internationalized name is given as punycode), so the check and WinHTTP cannot be asked for different names. The process flag `--oidc-allow-private-networks` is the general private-network override (a configured NAT64 prefix has the classification exception above); see `docs/user-manual/authentication.md` "Network and trust".
+  - Every IdP-directed fetch is vetted first (`oidc_egress_policy.hpp`): the host is resolved, every address classified, and the connection pinned to a permitted address; the Windows token POST is only pre-checked, and because WinHTTP may pick any address of its own answer the pre-check is strict there: one refused address in a mixed answer refuses the request outright (the other paths pin the permitted member instead). DNS rebinding between the check and WinHTTP's own lookup is not covered there (it does not follow redirects). Classification also treats the non-global parts of `2001::/23` (Teredo `2001::/32`, benchmarking `2001:2::/48`, ORCHID `2001:10::/28`, the unallocated rest) as non-global, except the sub-ranges the IANA IPv6 special-purpose registry marks globally reachable (`2001:1::1`-`2001:1::3`, `2001:3::/32`, `2001:4:112::/48`, `2001:20::/28`, `2001:30::/28`). NAT64 prefixes learned from `ipv4only.arpa` are only ever added (union across answers, kept for the process lifetime; the TTL controls when to look again, never what is kept), at most 64: an answer that would exceed that is not installed partially, the fetch is refused with a fixed reason. A configured `--oidc-nat64-prefix` is trusted to describe a translator and may therefore permit a destination its own address class would otherwise gate; only the always-refused tier is immutable. SIIT (`::ffff:0:0:0/96`) and IPv4-compatible (`::/96`) addresses are classified by the embedded IPv4 address but never wider than non-global (`embeds_public_ipv4` makes the cleartext rule treat such a form of a public address as public), and a local-use NAT64 address (`64:ff9b:1::/48`) that no configured or learned prefix covers is refused in `vet_egress_target`, since it cannot be decoded. Host names are ASCII only (`authority_well_formed` refuses a byte >= 0x80; an internationalized name is given as punycode), so the check and WinHTTP cannot be asked for different names. The process flag `--oidc-allow-private-networks` is the general private-network override (a configured NAT64 prefix has the classification exception above); see `docs/user-manual/authentication.md` "Network and trust".
   - Exactly one thread fetches discovery at a time (the in-flight mark is cleared by an RAII guard on every exit) and any other caller that needs it fails fast; a failed attempt is remembered for 30 s and a success for the provider's lifetime. Signing keys are not cached: every verification calls `fetch_jwks_snapshot()` and works from the answer it just obtained, so a key the IdP stops publishing stops verifying at the next login (#1901 UP-19; a failed or non-JWKS answer is `kJwksUnavailable`, with no stale-key fallback; related: #1900, #5983), and a token naming a `kid` the key set lacks is refused rather than checked against another key, while a token with no `kid` is checked against each usable key in turn (at most the first 16, in the order published). An RSA key with a modulus under 2048 bits, or an exponent below 3, even or over 32 bits, is skipped at parse: defence in depth against a weak IdP key, not against a tampered JWKS. Provider swaps: a Settings save is serialized by `oidc_save_mu_` (stored-secret read, provider build, swap, persist), replaces the provider under the exclusive `oidc_mu_`, and retires the old one after the lock drops; `/auth/oidc/start` and `/auth/callback` hold a `Lease` (taken under the shared lock) instead of the lock, and the callback compares the published provider with its leased one right after `handle_callback` (lease still held, so the address cannot be reused) and refuses with audit reason `provider_replaced` before any group, role or session work.
   - Verified end to end against Keycloak 26.4.0 (Linux test host, plain `http` and `https` via a TLS-terminating proxy); Entra ID is supported by the standard but not verified by the project.
 - **AD/Entra integration** — Microsoft Graph API for user/group import.
@@ -4190,8 +4469,8 @@ an advisory `administrator` verdict (`may`, `may_not`, `unconfirmed`); the MCP t
 
 ## Periodic access reviews (SOC 2 CC6.2)
 
-Fleet-wide grant export plus a durable attestation-campaign lifecycle (`open` freezes the complete grant
-population as `pending` rows, a reviewer records `attested` or `flagged_revoke` per grant, `close` ends the
+Grant export, listing role grants held fleet-wide and on a management group, plus a durable
+attestation-campaign lifecycle (`open` freezes the complete grant population as `pending` rows, a reviewer records `attested` or `flagged_revoke` per grant, `close` ends the
 campaign) across all three RBAC principal types (user, group, engine). Routes: `/api/v1/access-reviews*` and
 the MCP twins `export_access_review`, `open_access_review`, `record_attestation`, `get_access_review`,
 `list_access_reviews`, `close_access_review`. The routed-concern row in
@@ -4216,17 +4495,22 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
 
 **The five clauses.**
 
-1. **Global gate, not `authorize_list_read` (#2225).** A grant has no per-agent or management-group boundary
-   to admit-then-filter against, and a confinement-filtered slice would be worthless as CC6.2 evidence: an
-   auditor needs the complete grant population every time. The dedicated-securable gate is the stronger
+1. **Global gate, not `authorize_list_read` (#2225).** The export has no boundary to FILTER by: a
+   group-scoped grant has a management-group DIMENSION and is listed with it (`scope`, `scope_group_id`,
+   `scope_group_name`), never filtered by it, and a confinement-filtered slice would be worthless as CC6.2
+   evidence: an auditor needs the complete grant population every time. The dedicated-securable gate is the stronger
    least-privilege posture, because a read-only reviewer can be appointed without `Administrator`.
 2. **Flag is not revoke.** `decision: "flagged_revoke"` records evidence only. It is never wired to an RBAC
    or `EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately gated operator
    action.
-3. **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads
-   `RbacStore::list_all_principal_roles_checked()`, so a grant belonging to a principal outside every roster
-   (a deleted user, a stale IdP row, an orphan SSO principal) is surfaced as `source="orphan"` and never
-   silently omitted.
+3. **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads BOTH grant
+   tables, `rbac_store.principal_roles` (fleet-wide) and `management_group_store.management_group_roles`
+   (management-group scope, with the group's name), through `AccessReviewGrantOwner::read_all_checked()`: one
+   statement, one snapshot. A grant belonging to a principal outside every roster (a deleted user, a stale IdP
+   row, an orphan SSO principal) is surfaced as `source="orphan"` and never silently omitted. A null owner, a
+   pool-acquire timeout, a failed query or a management-group role row with an empty group id is an error, never a fleet-only or partial list. The one-snapshot
+   guarantee covers the grant spine only: the role-permission memo and the roster reads are separate
+   statements, so a roster read a moment older changes a row's display metadata, never whether a grant appears.
 4. **Deliberate no-prune.** A closed campaign is the compliance evidence and persists indefinitely. No retention
    pass is adopted; the disposition is recorded in `docs/clock-guarded-retention.md`, and any retention policy is
    a separate, explicit, separately reviewed decision. The per-grant decision history
@@ -4244,8 +4528,22 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
    `docs/enterprise-readiness-soc2-first-customer.md`).
 5. **The reviewer must differ from the subject of the grant (#4752).** The rules, the window and the residuals
    are under "Separation of duties" below. Every decision is appended with the value it replaced, never
-   overwritten, and REST and MCP share one refusal helper, `server/core/src/access_review_attest_gate.hpp`.
+   overwritten, per grant, where a grant is the five-part key `(campaign_id, principal_type, principal_id,
+   role_name, scope_group_id)`; REST and MCP share one refusal helper, `server/core/src/access_review_attest_gate.hpp`.
    Extend that header; do not write a second per-surface copy.
+
+**Scope of the population (#6969).** The export has one row per `(principal_type, principal_id, scope)`, ordered
+by principal and then scope with the fleet-wide row first. A role granted on a management group is a grant at
+that group's scope, so a principal whose only grant is a group role appears. `effective_permission_count` is per
+row: the distinct allow permissions of THAT row's roles. A group row's permissions apply to that group's devices
+and to its descendant groups' devices; the export is assignment evidence, not a historical device-reach record
+(it freezes neither the hierarchy nor the membership). An IdP or RBAC group that holds a grant appears as ONE
+row; its members are not listed, so access reached through membership of such a group is not on the member's
+own row. A group's id is not a permanent group incarnation: an id can be reused after the group is deleted and
+created again, so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open
+AND the campaign's open time; nothing dereferences the live group after open. A group role row with no group
+row (the foreign key forbids it) is kept with an empty name. `GET /api/v1/rbac/roles/assignments` and the MCP
+`list_rbac_role_assignments` read `rbac_store.principal_roles` only and stay fleet-wide.
 
 **Separation of duties.** `evaluate_attestation_sod` runs as the last call before the store, after the
 permission, session, engine-session and (REST) browser-write checks, on both surfaces. By `principal_type`:
@@ -4370,11 +4668,13 @@ still commit it (the same window as the engine and group reads above, and the do
 cannot decide their own user grant or a group they belong to, so the campaign can only close with those
 grants `pending`.
 
-**The decision history.** The current-state row in `access_review_attestation` keeps its four-part key and
-holds the latest decision plus `decision_seq` (0 while pending). The new table
-`access_review_attestation_history` holds one row per recorded decision, keyed by the same four parts and
-`seq`, with the decision it replaced (`previous_decision`; empty means "not recorded", for a decision
-backfilled by the schema v3 migration, and is never read as pending). Ordering is by `seq`, never by time.
+**The decision history.** The current-state row in `access_review_attestation` is keyed by the five-part grant
+identity `(campaign_id, principal_type, principal_id, role_name, scope_group_id)` (schema v4 added
+`scope_group_id TEXT NOT NULL DEFAULT ''` to both tables; `''` is fleet-wide, and a
+management-group grant carries its group id) and
+holds the latest decision plus `decision_seq` (0 while pending). The table
+`access_review_attestation_history` holds one row per recorded decision, keyed by the same five parts and
+`seq`, with the decision it replaced (`previous_decision`; `pending` for the first). Ordering is by `seq`, never by time.
 The store writes the history row in the same transaction as the state change; the database only guards:
 
 - a trigger on the state table refuses an insert that is not `pending` at seq 0, any delete, and any update
@@ -4421,7 +4721,7 @@ are under "Obtaining the full justification of a superseded decision" below. The
 **Obtaining the full justification of a superseded decision.** The API and the Access page return a 64-character
 preview of a superseded entry, never the full record. The full text is in the table
 `access_review_store.access_review_attestation_history` (schema-qualified), one row per decision, with the key columns
-`campaign_id`, `principal_type`, `principal_id`, `role_name` and `seq`, and the columns `decision`,
+`campaign_id`, `principal_type`, `principal_id`, `role_name`, `scope_group_id` and `seq`, and the columns `decision`,
 `previous_decision`, `reviewer`, `justification` and `decided_at_ms`. For one grant, in decision order:
 
 ```sql
@@ -4429,6 +4729,7 @@ SELECT seq, decision, previous_decision, reviewer, decided_at_ms, justification
   FROM access_review_store.access_review_attestation_history
  WHERE campaign_id = '<campaign id>' AND principal_type = 'user'
    AND principal_id = '<principal id>' AND role_name = '<role name>'
+   AND scope_group_id = ''
  ORDER BY seq;
 ```
 
@@ -4436,14 +4737,15 @@ To reconcile a campaign, list every grant whose `decision_seq` does not equal it
 highest `seq` is not its `decision_seq`); an empty result is the expected answer:
 
 ```sql
-SELECT a.principal_type, a.principal_id, a.role_name, a.decision_seq,
+SELECT a.principal_type, a.principal_id, a.role_name, a.scope_group_id, a.decision_seq,
        count(h.seq) AS history_rows, coalesce(max(h.seq), 0) AS highest_seq
   FROM access_review_store.access_review_attestation a
   LEFT JOIN access_review_store.access_review_attestation_history h
     ON h.campaign_id = a.campaign_id AND h.principal_type = a.principal_type
    AND h.principal_id = a.principal_id AND h.role_name = a.role_name
+   AND h.scope_group_id = a.scope_group_id
  WHERE a.campaign_id = '<campaign id>'
- GROUP BY a.principal_type, a.principal_id, a.role_name, a.decision_seq
+ GROUP BY a.principal_type, a.principal_id, a.role_name, a.scope_group_id, a.decision_seq
 HAVING count(h.seq) <> a.decision_seq OR coalesce(max(h.seq), 0) <> a.decision_seq;
 ```
 
@@ -4453,13 +4755,20 @@ The audit side of the comparison is the `access_review.attested` and `access_rev
 1000 rows per request; page with `offset` or narrow with `since`/`until`). The `detail` of a success row carries
 `seq=<n>` and the grant, so a grant's `seq` values can be matched against its history rows; rows written before the
 build that introduced the history carry the earlier `target_id` shape and are not matched by that filter. Both
-queries were run for syntax and result against a throwaway PostgreSQL 18 database built from the schema DDL of
-migrations v1 to v3 (they returned the expected rows, and the reconciliation returned the grant after a history row was
-deleted with the guard trigger disabled); they were not run against a populated production database. Three caveats.
+queries were run for syntax and result, in their earlier form without `scope_group_id`, against a throwaway PostgreSQL 18
+database built from the schema DDL of migrations v1 to v3 (they returned the expected rows, and the reconciliation
+returned the grant after a history row was deleted with the guard trigger disabled). The forms shown here name
+`scope_group_id`, which exists only from schema v4 (migrations v1 to v4); that is the only difference, and this page does
+not claim a run of the scope-aware forms. Neither form was run against a populated production database. Three caveats.
 This read is outside the product, and Yuzu does not audit it. It needs a database credential, the same trust class that
 could edit these rows, so it shows what the tables hold, not that they were never altered; the audit rows exported off
 the database and the reconciliation are the independent comparison. And the API and the Access page do not return the
 full text of a superseded decision at all: only this database read does.
+
+**Scope.** An attestation request must name the scope of the grant: `scope` is `fleet` or `management_group`, and
+`scope_group_id` is `""` (or absent) for `fleet` and a nonempty string of at most 256 bytes without a NUL byte
+(the management-group id limit) for `management_group`. A missing, mistyped or contradictory scope is a `400` / invalid-params before the gate. A campaign
+freezes fleet-wide and management-group grants, so send `scope` and `scope_group_id` exactly as the attestation row shows them.
 
 **Bounds.** `principal_type`, `principal_id` and `role_name` are 1 to 1024 bytes without a NUL byte (the
 longest ids the identity stores produce are about 520 bytes: `oidc:<iss>#<sub>` with each part capped at 255,
@@ -4572,9 +4881,13 @@ that are not valid UTF8 and may need cleaning before it loads; that step was not
 with a single-byte encoding `left()` counts bytes, so a cut can fall inside a multibyte sequence; what that does to
 the validity of the JSON response was not verified.
 
-**Frozen grants whose ids exceed 1024 bytes.** No known creation path produces an id longer than the limit, but a
-frozen grant whose `principal_id` or `role_name` exceeds 1024 bytes cannot be attested (`400`); it stays pending
-and is reported as an incomplete review when the campaign closes.
+**Grants whose ids are empty or exceed 1024 bytes.** The group role assignment write refuses a
+`principal_id` over 1024 bytes on REST, and on MCP a `principal_id` over 256 bytes and an empty or over-long `principal_type`
+(on REST an empty `principal_id`, a `principal_type` outside user, group and engine and a `role_name` other than Operator or Viewer are refused earlier), so that route cannot produce one. The other sources (a custom role name, an engine principal id) have no cap of their own but cannot reach the grant table today: no route creates a role, and an engine principal cannot hold a built-in (system) role, so the only role it could hold is a custom one that no route can create. If
+a grant held one, opening a campaign is refused with `400` (`bad_request: principal_type, principal_id and
+role_name must be 1-1024 bytes without NUL`, followed by the first such grant: its position among the frozen grants, which is not an export row, its fields and scope each cut to
+64 bytes, and, when there are several, how many in all) and no campaign is created, because a frozen grant like that could never be attested. The grant is
+never dropped or shortened, and the export still lists it, so it can be found there and corrected (a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`, taking the group id from the export's `scope_group_id`).
 
 **Lost COMMIT.** One history event is one committed decision transaction. When the connection drops after
 COMMIT was sent, the server cannot tell whether the decision was recorded and answers a write failure (503 on
@@ -4844,7 +5157,7 @@ A **service-scoped API token** is bound to one IT service's agents (`session->to
 
 **Two authority axes compose, never supersede.** Management-group visibility (`RbacStore::authorize_list_read`, ADR-0017) and service-scope visibility are independent — a session's effective reach is the **intersection**, via `authz::meet`, never one axis overriding the other. Service scope is never left unfiltered because "some other axis already checked."
 
-**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
+**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. The per-device live read (`POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live`) is a route a service-scoped token can use and that reaches the dispatch chokepoint. The chokepoint decides a kind's own pair on the minter's grant and never sees the token's scope, so the live read runs this same ceiling over every pair its kind dispatches (`live::kind_grant_pairs`, `decide_live_service_ceiling`, through `AuthRoutes::service_ceiling_pair`), on REST, on MCP and on the dashboard Get live info cards (which dispatch as the system, so the minter's grants never decided them), before the `requested` audit row and again at the re-decision (the cards decide once, with no `requested` row). On REST and MCP a service-scoped token's effective read is the intersection of the ceiling and its minter's grant on each pair; on the cards the minter's grant is not consulted and only the ceiling and the two scoped route gates apply (an accepted residual: a token whose minter lacks `Infrastructure:Read` but whose ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi there). The ceiling is enforced for the per-device live read and for bundle steps: `POST /api/v1/bundles` and the MCP tool `execute_bundle` stamp `DispatchCaller::service_scoped`, `BundleOrchestrator::dispatch` threads it to every step, and the dispatch chokepoint's permission binder (`visibility::dispatch_permission_for_caller`) then requires the ceiling as well as the minter's grant, failing closed on an unreadable ceiling (#9162). MCP `execute_bundle` also checks the ceiling for `Execution:Execute` itself. A NEW surface that dispatches caller-chosen pairs for a service-scoped token must stamp the field. On the live read, under the seeded roles `users` is refused for a service-scoped token whatever its minter holds, and a ceiling that cannot be read is a retryable `503`. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
 
 `AuthRoutes::require_scoped_permission`'s service branch and `AuthRoutes::require_fleet_read` both apply the same standardized `rbac_enforcement_in_effect` predicate (not raw `is_rbac_enabled()`) and the same RBAC-off hard-`403` posture for a service-scoped session — **`require_fleet_read` deliberately does NOT narrow to a tag-scoped view when RBAC is off; it denies outright**, matching `require_permission`'s posture rather than diverging from it.
 
@@ -5652,7 +5965,7 @@ upgraded before `source_ip` is relied on. See `docs/user-manual/gateway.md`,
 
 - **HTTPS by default** — `https_enabled` defaults to `true`. Operators must provide `--https-cert` and `--https-key`, or use `--no-https` for development. The `--https` flag was replaced with `--no-https`.
 - **Secure bind default** — Web UI binds to `127.0.0.1` by default (not `0.0.0.0`). A startup warning is logged if overridden to all interfaces.
-- **Metrics auth** — `/metrics` allows unauthenticated access from localhost only. Remote access requires authentication. `--metrics-no-auth` overrides for monitoring infrastructure.
+- **Metrics auth** — `/metrics` requires authentication from every peer by default; a loopback peer is NOT exempt (a same-host proxy or sidecar makes remote callers look loopback). `--metrics-trust-loopback` is the explicit opt-in for a direct loopback peer (still refused when a forwarding header is present); `--metrics-no-auth` overrides for monitoring infrastructure. The one decision is `metrics_loopback_peer_exempt` in `web_utils.hpp`, called from the pre-routing handler.
 - **Private key permission validation** — Server refuses to start if TLS private key files are group/others-readable on Unix. Uses `std::filesystem::perms` check. Skipped on Windows.
 - **CORS on all API endpoints** — CORS headers applied via `set_post_routing_handler` for all `/api/` paths.
 - **JSON error envelope** — All error responses use structured `{"error":{"code":N,"message":"..."},"meta":{"api_version":"v1"}}` envelope. Health probes (`/livez`, `/readyz`) use `{"status":"..."}` contract.
@@ -5702,6 +6015,8 @@ Issuance happens on **both** the direct `Register` and the gateway-proxied
 gateway specifics (the agent↔gateway hop is one-way TLS in M1, so through the gateway the
 agent's address is attributed by the app-layer `gateway_observed_peer` — attribution, not
 authentication — until gateway mTLS lands).
+
+**Re-registration proof (WP01).** An already-`approved` agent id is not re-admitted on the caller's say-so: when the id holds a live leaf in `ca_issued`, `Register` and `ProxyRegister` require the current leaf (direct: the mTLS peer certificate; through the gateway: the certificate the gateway witnessed, `RegisterRequest.gateway_attested_peer_cert_pem`) or a fresh single-use enrollment token, and refuse a revoked identity, with a gRPC status before any session state is touched. One shared decision (`agent_reregistration_gate.hpp`); `--agent-reregistration-proof off|audit|enforce` (default `audit`). Full statement and the not-covered list (`--no-tls`, plain TLS, operator-CA agents, expired leaves): `docs/pki-architecture.md` "Re-registration proof (WP01)".
 
 **Bootstrap (chicken-and-egg) — resolved on one port.** The agent has no client
 cert on first boot, but the data plane requires one. Resolution:
@@ -6187,9 +6502,21 @@ per-agent scoped gate: `true` is granted, `false` is a definitive denial, and
 `unexpected(msg)` means the answer is a deny *because a read failed* (the first
 failed read wins; an allow and an explicit deny-group hit are returned as such).
 `check_scoped_permission` is its `value_or(false)` wrapper, so every other
-caller is unchanged. `AuthRoutes::require_scoped_permission` uses it only to
+caller is unchanged. `AuthRoutes::require_scoped_permission_outcome` uses it to
 label the `auth.scoped_permission_required` audit row `(read degraded:
-mgmt_group_store|rbac_store)`; the response stays a fail-closed 403. This **closes the prior "fails open on a corrupt `rbac.db`" hole**:
+mgmt_group_store|rbac_store)` and also returns that class to its caller as a
+typed `ScopedGateOutcome` (`scoped_gate_outcome.hpp`: `Denied`, `Unauthenticated`,
+`Unavailable`, `MgmtGroupReadDegraded`, `RbacReadDegraded`, `Admitted`); the
+Boolean `require_scoped_permission` is that function compared with `Admitted`,
+so every other caller is unchanged and the response stays a fail-closed 403
+whatever the class. The two typed callers today are the Echo purge and re-enable
+fragments and the REST Echo purge. The fragments use the class to tell an outage
+from a denial (503 and `store_unavailable`, not the 404 and `scope_violation`).
+The REST purge keeps the gate's own status (the fail-closed 403 for a degraded
+read) and uses the class only for the metric result and, at the recheck, the
+failure row's detail. The
+engine-principal branch of the gate deliberately keeps the unchecked read, so an
+engine caller's degraded read is the plain `Denied` class. This **closes the prior "fails open on a corrupt `rbac.db`" hole**:
 under SQLite a corrupt/unreadable RBAC store could fall through to an engaged
 allow at some call sites; the PostgreSQL `rbac_store` now denies on any degrade.
 
@@ -6343,7 +6670,7 @@ correct side of this split — see ADR-0041 and
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-**A2/A1 RBAC administration surface — `is_rbac_administrator()` (`rbac_admin_predicate.hpp`) + the closed assignable-role list (`rbac_assignable_roles.hpp`).** `POST/DELETE /api/v1/rbac/roles/{name}/assignments` + MCP twins `assign_rbac_role`/`unassign_rbac_role` mint or revoke a DURABLE Administrator (or one of 6 other built-in roles) fleet-wide; `PUT /api/v1/rbac/enforcement` + MCP `set_rbac_enforcement` (A1) switch enforcement on/off fleet-wide. These, the policy-generation raise (`POST .../policy-generation/raise` + MCP `raise_guardian_policy_generation`) and the REST-only #5342 reset `POST /api/v1/users/{name}/password` (+ regime check, `is_self_target`) gate on it INSTEAD OF `perm_fn`/`require_permission` (EXTEND, never fork). CATASTROPHIC-IF-VIOLATED: (1) the last-Administrator guard (`RbacAdminAuthorityOwner::unassign_role`, `rbac_admin_authority_owner.cpp`, which `RbacStore::unassign_role` delegates to) is the ADR-0012 §3 query owner for cross-schema "authenticatable Administrator" SQL: that SQL lives ONLY there, never in a per-store class, and its JOIN fragment (`kAuthenticatableAdminGrantsFrom`) has ONE production copy, reused by `set_enforcement` and `regime_authority` (clause 9) — never a second copy in `rbac_store.cpp`; `provision_first_admin` alone skips it (two plain INSERTs, own banner); lock order is documented in the owner header's own banner (`rbac_meta('rbac_enabled')` → `principal_roles` FOR UPDATE OF pr → one `auth.users` row → `rbac_meta('write_generation')` last; `deactivate_account`, which never bumps `rbac_meta`, instead takes the `session_store.session_meta` row last when a session store is wired) — a change inverting it can deadlock (#4966); safe ONLY under the ADR-0006 assumption that `RbacStore` and `AuthDB` share ONE PgPool/database in production — a split onto separate connections fails the JOIN closed (SQL-error), never a silent bypass, but still needs this guard re-plumbed; (2) every audit-embedded caller-supplied field on this surface (`principal_id`, `principal_type`, and `unassign_rbac_role`'s `role`, any name within the clean-text rule `rbac_text_is_clean`: NUL, control and DEL bytes refused) MUST route through `audit_token`/`log_token` (CWE-117) — `role` has NO schema `enum` on MCP (by design, so it can clean up an out-of-band grant `assign_rbac_role` could never have created), so it is the one MCP-reachable raw-embed site; (3) `is_rbac_administrator` does NOT consult JIT elevation or a group-held Administrator row (`principal_type="user"` only) — widening either is a privilege-escalation decision; (4) `RbacEnforcementLabel`/`rbac_enforcement_label()` is READ-ONLY except for a consumer proving its use does not change the admission input set — `is_rbac_administrator` and `engine_grant_checked` are the sanctioned non-export consumers; a NEW one needs the same proof; (5) `is_rbac_administrator`'s `RbacAdminSurface` parameter (`kRest`/`kMcp`) has NO default value, BY DESIGN (#520/PR #4985, CRITICAL: the predicate once ignored `session.mcp_tier`, letting an MCP token of ANY tier reach the REST pair with no MFA step-up or approval ticket) — a NEW caller passing `kMcp` from a REST route, or a default argument, reopens that gap; `kRest` structurally denies any non-empty `mcp_tier` (belt-and-suspenders with `deny_mcp_token_session`, called BEFORE the predicate at all FOUR REST routes for accurate audit wording), `kMcp` applies no tier rule (MCP's own tier/approval/#4309 ladder governs it) — never revert to a per-call-site helper; (6) `RbacStore::set_rbac_enforcement` is the ONLY route/MCP-callable toggle — `set_rbac_enabled` is the UNGUARDED seed/test primitive and must NEVER gain a production caller (own `with_txn_for`, NOT an owner wrapper); `set_rbac_enforcement` and `check_caller_authorized_under_current_regime` are the two thin wrappers over `RbacAdminAuthorityOwner::set_enforcement`/`regime_authority` respectively (clause 1); the caller-survives guard runs INSIDE the toggle transaction under the `rbac_meta` row lock, and ONLY the ENABLE direction's destination check additionally takes the FOR UPDATE OF pr lock (clause 1), with BOTH its admit decision and its `post_transition_administrators` count read from THAT SAME locked result, never a second query that could observe a different set — every OTHER check in the guard is lock-free; (7) the guard is caller-inclusive by design, stricter than a fleet-wide "at least one survives" count — relaxing it to fleet-wide-only is a lockout-surface decision; (8) `rbac_enabled_` is adopted ONLY from a `(generation, flag)` pair not behind its OWN `flag_generation_` (`publish_local_toggle` and the gated adopt in `maybe_refresh_generation`) — separate from the shared `cached_generation_` `perm_cache_` uses (an unrelated writer's bump could otherwise mask a toggle's own publish) — a regression onto the shared counter is a one-refresh-interval fail-OPEN window; (9) `set_enforcement` also runs a SOURCE-regime authority check before the destination-regime survival check on every real transition (lock-free `kAuthenticatableAdminGrantsFrom` read for the disable direction) — closing a cross-replica cache-staleness gap in the outer gate (removing it lets a stale-view caller flip enforcement) The SAME fix covers `assign_role`/`unassign_role` (no caller identity of their own) via `regime_authority` (`check_caller_authorized_under_current_regime`), called at all SIX handler sites (REST+MCP) right after `is_rbac_administrator` and before the mutation — a caller admitted under a stale read who mints/revokes a DURABLE grant persists indefinitely, unlike the toggle's transient window.
+**A2/A1 RBAC administration surface — `is_rbac_administrator()` (`rbac_admin_predicate.hpp`) + the closed assignable-role list (`rbac_assignable_roles.hpp`).** `POST/DELETE /api/v1/rbac/roles/{name}/assignments` + MCP twins `assign_rbac_role`/`unassign_rbac_role` mint or revoke a DURABLE Administrator (or one of 6 other built-in roles) fleet-wide; `PUT /api/v1/rbac/enforcement` + MCP `set_rbac_enforcement` (A1) switch enforcement on/off fleet-wide. These, the policy-generation raise (`POST .../policy-generation/raise` + MCP `raise_guardian_policy_generation`), the removals-feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` + MCP `bump_device_removals_epoch`, through `revocation_source::decide_admin`: an Administrator held only through a group does not pass) and the REST-only #5342 reset `POST /api/v1/users/{name}/password` (+ regime check, `is_self_target`) gate on it INSTEAD OF `perm_fn`/`require_permission` (EXTEND, never fork). CATASTROPHIC-IF-VIOLATED: (1) the last-Administrator guard (`RbacAdminAuthorityOwner::unassign_role`, `rbac_admin_authority_owner.cpp`, which `RbacStore::unassign_role` delegates to) is the ADR-0012 §3 query owner for cross-schema "authenticatable Administrator" SQL: that SQL lives ONLY there, never in a per-store class, and its JOIN fragment (`kAuthenticatableAdminGrantsFrom`) has ONE production copy, reused by `set_enforcement` and `regime_authority` (clause 9) — never a second copy in `rbac_store.cpp`; `provision_first_admin` alone skips it (two plain INSERTs, own banner); lock order is documented in the owner header's own banner (`rbac_meta('rbac_enabled')` → `principal_roles` FOR UPDATE OF pr → one `auth.users` row, taken by the unassign only when the removed grant was not already in the locked set → for a USER `Administrator` unassign, ALL of the target's `session_store.sessions` rows FOR UPDATE, ordered by `token_hash` → `rbac_meta('write_generation')` → for that unassign, only when it cleared at least one elevation, the `session_store.session_meta` row LAST; `deactivate_account`, which never bumps `rbac_meta`, instead takes `session_meta` last when a session store is wired) — a change inverting it can deadlock (#4966). The user `Administrator` unassign also ends the target's JIT elevation in that same transaction, but only when its DELETE removed a grant row (an unassign of a grant the user does not hold is an idempotent no-op that clears nothing): `set_txn_timeouts` (the 2000 ms lifecycle `lock_timeout` and the 15 s idle-in-transaction bound) is its FIRST statement, then the session-row lock and the elevation clear as two SEPARATE statements, then the RBAC bump, then at most one `session_meta` bump, and any failure aborts the transaction so the grant removal rolls back (fail closed). ALL of that session SQL lives in `session_store_sql_helpers.hpp` (`session_sql::lock_user_session_rows_in_txn`, `clear_user_elevations_in_txn`, `bump_generation_in_txn`), never in the owner or a `session_store.` literal there. The durable clear is the `RbacStore` DEFAULT (a missing `session_store` schema fails the statement and rolls the unassign back); the one opt-out, `RbacStore::use_no_session_store_for_test()`, is test-only and `server.cpp` never names `kNoSessionStore` (a production store without the clear would answer success while the elevation survives); the post-commit local-drop callback (`set_local_session_drop`) is set once, refuses a second set, is never cleared at teardown, and a throw from it is caught in `RbacStore` and counted (`local_session_drop_failures`) without changing the result, a defensive backstop that production cannot reach because the production callback `AuthManager::drop_local_sessions_of_user` is `noexcept` and swallows and logs its own errors (the count is a test and defence signal, not an exported metric); `server.cpp` already refuses to boot when the `SessionStore` fails to open (the SessionStore construction block), and the unassign wiring repeats that check as a backstop and also refuses to boot if the callback was already set. `tests/test_session_account_gate_wiring.py` pins this as rule (ix) (the unassign body: no `session_store.` literal, `set_txn_timeouts` before the first lock, then the session lock, the clear, the RBAC bump and exactly one `session_sql::bump_generation_in_txn` last, nothing after it) and rule (x) (no production call of `use_no_session_store_for_test(`, no `kNoSessionStore` in `server.cpp`), both lexical tripwires, not proofs. Two multi-row writers on one user's sessions (the unassign's row lock, `invalidate_user`, the reaper's DELETE, `delete_user_sessions_in_txn`, `SessionStore::clear_user_elevations`, which the eligibility revoke runs) can still deadlock on row order; Postgres aborts one victim, which can be the other writer (the session reaper, for example) and not the unassign, and an aborted unassign rolls back as a retryable store failure. No per-user cap exists on session rows, so the row lock and the clear touch every session row the user holds; that count is bounded only by the 8 h absolute session lifetime (`AuthManager::kSessionDuration`), the session reaper and the per-IP login rate limit, and was not measured. The full lock order is also recorded in the 2026-11-16 Update of ADR-0012. The guard is safe ONLY under the ADR-0006 assumption that `RbacStore` and `AuthDB` share ONE PgPool/database in production — a split onto separate connections fails the JOIN closed (SQL-error), never a silent bypass, but still needs this guard re-plumbed; (2) every audit-embedded caller-supplied field on this surface (`principal_id`, `principal_type`, and `unassign_rbac_role`'s `role`, any name within the clean-text rule `rbac_text_is_clean`: NUL, control and DEL bytes refused) MUST route through `audit_token`/`log_token` (CWE-117) — `role` has NO schema `enum` on MCP (by design, so it can clean up an out-of-band grant `assign_rbac_role` could never have created), so it is the one MCP-reachable raw-embed site; (3) `is_rbac_administrator` does NOT consult JIT elevation or a group-held Administrator row (`principal_type="user"` only) — widening either is a privilege-escalation decision; (4) `RbacEnforcementLabel`/`rbac_enforcement_label()` is READ-ONLY except for a consumer proving its use does not change the admission input set — `is_rbac_administrator` and `engine_grant_checked` are the sanctioned non-export consumers; a NEW one needs the same proof; (5) `is_rbac_administrator`'s `RbacAdminSurface` parameter (`kRest`/`kMcp`) has NO default value, BY DESIGN (#520/PR #4985, CRITICAL: the predicate once ignored `session.mcp_tier`, letting an MCP token of ANY tier reach the REST pair with no MFA step-up or approval ticket) — a NEW caller passing `kMcp` from a REST route, or a default argument, reopens that gap; `kRest` structurally denies any non-empty `mcp_tier` (belt-and-suspenders with `deny_mcp_token_session`, called BEFORE the predicate at all FOUR REST routes for accurate audit wording), `kMcp` applies no tier rule (MCP's own tier/approval/#4309 ladder governs it) — never revert to a per-call-site helper; (6) `RbacStore::set_rbac_enforcement` is the ONLY route/MCP-callable toggle — `set_rbac_enabled` is the UNGUARDED seed/test primitive and must NEVER gain a production caller (own `with_txn_for`, NOT an owner wrapper); `set_rbac_enforcement` and `check_caller_authorized_under_current_regime` are the two thin wrappers over `RbacAdminAuthorityOwner::set_enforcement`/`regime_authority` respectively (clause 1); the caller-survives guard runs INSIDE the toggle transaction under the `rbac_meta` row lock, and ONLY the ENABLE direction's destination check additionally takes the FOR UPDATE OF pr lock (clause 1), with BOTH its admit decision and its `post_transition_administrators` count read from THAT SAME locked result, never a second query that could observe a different set — every OTHER check in the guard is lock-free; (7) the guard is caller-inclusive by design, stricter than a fleet-wide "at least one survives" count — relaxing it to fleet-wide-only is a lockout-surface decision; (8) `rbac_enabled_` is adopted ONLY from a `(generation, flag)` pair not behind its OWN `flag_generation_` (`publish_local_toggle` and the gated adopt in `maybe_refresh_generation`) — separate from the shared `cached_generation_` `perm_cache_` uses (an unrelated writer's bump could otherwise mask a toggle's own publish) — a regression onto the shared counter is a one-refresh-interval fail-OPEN window; (9) `set_enforcement` also runs a SOURCE-regime authority check before the destination-regime survival check on every real transition (lock-free `kAuthenticatableAdminGrantsFrom` read for the disable direction) — closing a cross-replica cache-staleness gap in the outer gate (removing it lets a stale-view caller flip enforcement) The SAME fix covers `assign_role`/`unassign_role` (no caller identity of their own) via `regime_authority` (`check_caller_authorized_under_current_regime`), called at all SIX handler sites (REST+MCP) right after `is_rbac_administrator` and before the mutation — a caller admitted under a stale read who mints/revokes a DURABLE grant persists indefinitely, unlike the toggle's transient window.
 
 ## Authentication and RBAC chokepoint invariants
 
@@ -6351,8 +6678,10 @@ The canonical full statement of these catastrophic-if-violated invariants. The a
 
 Authentication, RBAC, headers, tokens, self-target principal-destruction guard (#397/#403). Every new list/fan-out read of per-agent data MUST use the admit-then-filter `authorize_list_read` chokepoint (World A, ADR-0017) — never a bare global `require_permission` (inert for confined operators; `require_permission`/`require_scoped_permission` fail **closed** on any `rbac_store` degrade: Postgres denies on acquire timeout/query error/store-not-open, deny-on-degrade ADR-0041, `yuzu_server_rbac_read_degrade_total` — but a bare gate still discloses the whole fleet to any global-permission holder). **Engine principals** (ADR-1005 class; ADR-0031) are default-deny: they resolve authority RBAC-only in `require_permission`/`require_scoped_permission` (never pre-RBAC legacy or service-scoped fallback; 403 no-grant or fresh RBAC-off, 503 store-unavailable; the gates but `require_scoped_permission` decide through `engine_grant_checked`, which refuses a degraded view; that one keeps raw `is_rbac_enabled()`, deny-only; the visibility resolvers keep `rbac_enforcement_in_effect`), cannot hold a system role (`assign_role`'s `is_system` bar; a hand-made namesake role is not barred); a wildcard custom role is permitted, detected afterwards by the fail-closed `audit/no-admin` auditor (ruling 2026-10-23, #2485). Grants: `/api/v1/engine-principals/{id}/roles` + MCP twins; boot-time `engine:` collision scan fails **closed** (degraded `rbac_store` refuses boot). **CATASTROPHIC-IF-VIOLATED (#3623/#3952): `rbac_meta.backfill_complete`/`backfill_source_fingerprint` must be POISONED, never DELETEd.** `rbac_store.cpp`'s `migrations()` v4 step forces `backfill_source_fingerprint` to `"sourceless"` (`kSourcelessFingerprint`), never removing the rows — a bare `DELETE` reproduces "marker absent," read by the retired idempotency check as "never migrated," bypassing its fingerprint check into an UNCONDITIONAL overwrite of live `rbac_enabled` from any legacy `rbac.db` a rolled-back binary finds (`up-1`, #3952). The other 5 retired stores are safe with a bare `DROP TABLE` (42P01); only live `rbac_meta` must poison.
 
+**The scoped gate has ONE body (#2532).** `AuthRoutes::require_scoped_permission_outcome` holds every check, status, response body, audit row and metric of the per-device scoped gate and returns a `ScopedGateOutcome`; `require_scoped_permission` is `return require_scoped_permission_outcome(...) == ScopedGateOutcome::Admitted;` and nothing else. Never add a second body (a typed twin that re-implements the checks is how the two drift), and never add a second admitting value: a caller admits ONLY on `== Admitted`. The zero value of the enum is `Denied`, so a value-initialised or out-of-range outcome refuses, and `enum class` has no bool conversion, so a stray `return true` in the body is a compile error. The class never changes what the gate answers: a degraded RBAC or management-group read is still the ADR-0041 fail-closed 403, and the class only tells a caller why. `tests/test_echo_security_wiring_lexical.py` pins the wrapper's exact form and the order of the typed lambda's two wirings in `server.cpp` (the REST setter must precede `register_routes`).
+
 ## Periodic access review invariants (full statement)
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-Periodic Access Reviews (SOC 2 CC6.2): fleet-wide grant export + attestation-campaign lifecycle across all three RBAC principal types. CATASTROPHIC-IF-VIOLATED: (1) **#2225 global gate is deliberate, do NOT "fix" it onto `authorize_list_read`**: a grant has no per-agent boundary to admit-then-filter against, and a confined slice is worthless as CC6.2 evidence (an auditor needs the complete population). The gate is the **dedicated** `AccessReview:Read`/`AccessReview:Attest` securable (seeded ONLY to Administrator + Reviewer), **never** `AuditLog:*`: an earlier round used it and over-disclosed the grant population to `Operator`/`PlatformEngineer`; do NOT revert (#2225 round 2: routed doc, "Periodic access reviews (SOC 2 CC6.2)" > "#2225 round 2"). (2) **flag != revoke.** `record_attestation`'s `decision:"flagged_revoke"` records evidence ONLY; never wire it to an RBAC/`EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately-gated operator action. (3) **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads `RbacStore::list_all_principal_roles_checked()` so a grant outside every roster (deleted user, stale IdP row, orphan SSO principal) is surfaced as `source="orphan"`, never silently omitted. (4) **Deliberate no-prune; never copy the `/auto` Preflight 14-day cadence.** A closed campaign IS the evidence and persists indefinitely; `access_review_attestation_history` is append-only against the application path by a DDL guard (not owner-proof); its only growth bound is the per-grant limit of 100 decisions; any retention policy is a separate, explicit, separately-reviewed decision. (5) **Reviewer != subject (#4752).** The user rule is decided in C++ from the arguments before any lease (the UPDATE predicate and history CHECK are backstops); the engine-owner and group-member rules are a gate pre-read through the owning stores' degrade-aware reads, failing CLOSED, with a documented window (no nested lease, ADR-0012). Every decision is APPENDED with its prior value, never overwritten; REST and MCP share ONE refusal helper.
+Periodic Access Reviews (SOC 2 CC6.2): grant export (fleet-wide and management-group role grants) + attestation-campaign lifecycle across all three RBAC principal types. CATASTROPHIC-IF-VIOLATED: (1) **#2225 global gate is deliberate, do NOT "fix" it onto `authorize_list_read`**: the export has no boundary to FILTER by (a group-scoped grant has a group DIMENSION and is listed with it, not filtered by it), and a confined slice is worthless as CC6.2 evidence (an auditor needs the complete population). The gate is the **dedicated** `AccessReview:Read`/`AccessReview:Attest` securable (seeded ONLY to Administrator + Reviewer), **never** `AuditLog:*`: an earlier round used it and over-disclosed the grant population to `Operator`/`PlatformEngineer`; do NOT revert (#2225 round 2: routed doc, "Periodic access reviews (SOC 2 CC6.2)" > "#2225 round 2"). (2) **flag != revoke.** `record_attestation`'s `decision:"flagged_revoke"` records evidence ONLY; never wire it to an RBAC/`EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately-gated operator action. (3) **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads BOTH grant tables (`rbac_store.principal_roles` and `management_group_store.management_group_roles`) through `AccessReviewGrantOwner::read_all_checked()` (one statement, one snapshot; a failed read is an error, never a fleet-only list) so a grant outside every roster (deleted user, stale IdP row, orphan SSO principal) is surfaced as `source="orphan"`, never silently omitted. One row per principal per scope; an IdP or RBAC group that holds a grant is one row, its members are not listed; a group id is not an incarnation (identify a frozen group grant by id, frozen name and campaign open time). (4) **Deliberate no-prune; never copy the `/auto` Preflight 14-day cadence.** A closed campaign IS the evidence and persists indefinitely; `access_review_attestation_history` is append-only against the application path by a DDL guard (not owner-proof); its only growth bound is the per-grant limit of 100 decisions; any retention policy is a separate, explicit, separately-reviewed decision. (5) **Reviewer != subject (#4752).** The user rule is decided in C++ from the arguments before any lease (the UPDATE predicate and history CHECK are backstops); the engine-owner and group-member rules are a gate pre-read through the owning stores' degrade-aware reads, failing CLOSED, with a documented window (no nested lease, ADR-0012). Every decision is APPENDED with its prior value, never overwritten; REST and MCP share ONE refusal helper.

@@ -3,8 +3,10 @@
 /// @file agent_registry.hpp
 /// Agent session tracking, scope evaluation, and fleet health aggregation.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -35,6 +37,7 @@
 #include "dispatch_denial.hpp"
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
+#include "ota_transfer_watchdog.hpp"  // AgentRegistry::write_watchdog_ bounds command writes
 #include "scope_eval_error.hpp" // #4981 PR-1: ScopeEvalError, evaluate_scope's typed failure surface
 #include "scope_engine.hpp"
 
@@ -122,7 +125,8 @@ classify_and_authorize_dispatch(
     const CommandCapabilityRegistry& registry, const DispatchCaller& caller,
     std::string_view plugin, std::string_view action,
     const std::function<bool(std::string_view principal, std::string_view securable,
-                             authz::Operation operation)>& has_permission) {
+                             authz::Operation operation)>& has_permission,
+    const std::unordered_map<std::string, std::string>* parameters = nullptr) {
     auto classified = registry.classify(plugin, action);
     if (!classified) {
         return std::unexpected(DispatchDenial{
@@ -130,7 +134,22 @@ classify_and_authorize_dispatch(
                                                                   : DispatchDenialReason::Unclassified,
             {}, authz::Operation::Read});
     }
-    const CommandCapability cap = *classified;
+    CommandCapability cap = *classified;
+    // sg10 / UP-1: a parameter key with a control byte, a NUL or invalid UTF-8 is a DENIAL, never
+    // a truncation: the agent's C-string key would match a name the server's exact lookup missed.
+    // Judged for system callers too, before their early return.
+    if (parameters != nullptr && !parameters_well_formed(*parameters))
+        return std::unexpected(DispatchDenial{DispatchDenialReason::Forbidden,
+                                              std::string(effective_securable(cap, parameters)),
+                                              cap.operation});
+    // sg10: a row that escalates its securable on a parameter (`CommandCapability::
+    // param_escalation_key`) is judged, and reported, under the escalated securable when the
+    // parameter is supplied and non-empty. `parameters == nullptr` means the caller does not know
+    // them (the MCP/REST pre-dispatch DRY RUN): the escalation is then NOT evaluated here and is
+    // enforced at the send path, `ServerImpl::build_classified_command`, which always passes them, and
+    // at schedule/outbox arming (`schedule_arming_permitted`), which judges the same rule at fire
+    // and at delivery. A `.system = true` caller (below) skips the permission check entirely.
+    cap.securable = effective_securable(cap, parameters);
 
     // #1398 defense in depth: see DispatchDenialReason::Unclassified's doc
     // comment — every fragment's compile-time sweep should make this
@@ -145,8 +164,22 @@ classify_and_authorize_dispatch(
             DispatchDenial{DispatchDenialReason::Unclassified, {}, authz::Operation::Read});
     }
 
-    if (caller.system)
+    if (caller.system) {
+        // sg10 RULE for every `.system = true` dispatch (policy evaluator, preflight, canned
+        // panels): a system caller holds no grant, so
+        // a PARAMETER-ESCALATED securable (`cap.securable` above differs from the row's own) has no one to
+        // prove it and is REFUSED, never admitted by the early return. Operator-authored
+        // parameters therefore cannot ride a system dispatch past an escalation. A system dispatch with
+        // NO escalating parameter (policy evaluator, triggers, pre-flight, canned panels) is
+        // unaffected. Schedule and outbox dispatches are not system dispatches: they re-resolve the
+        // arming principal and are authorised against the escalated securable at arming
+        // (`schedule_arming_permitted`) and again here as that caller.
+        if (cap.securable != classified->securable)
+            return std::unexpected(
+                DispatchDenial{DispatchDenialReason::Forbidden, std::string(cap.securable),
+                               cap.operation});
         return cap;
+    }
 
     // No anonymous operator dispatch (PLAN item 2): an empty principal must
     // never reach `has_permission`, where a legacy-open store would admit it
@@ -333,8 +366,8 @@ private:
 /// this directly rather than re-deriving the condition.
 ///
 /// Protective-action exemption: a PROTECTIVE action
-/// (`yuzu::protective::is_protective_action` — the quarantine plugin's four
-/// actions, the firewall plugin's four containment actions plus `__guard__.push_rules`) is never refused here: the callback is
+/// (`yuzu::protective::is_protective_action` — the firewall plugin's four
+/// containment actions plus `__guard__.push_rules`) is never refused here: the callback is
 /// not consulted (so a degraded store's nullopt cannot refuse it) and the
 /// returned OS set is empty, which means no `ids_with_os` presence read and no
 /// send-time OS withhold downstream.
@@ -442,6 +475,29 @@ struct PluginMeta {
     std::vector<std::string> actions;
 };
 
+// -- Command writes on a direct agent stream ----------------------------------
+
+/// The write boundary of a direct agent's Subscribe stream: the interface type (which the live
+/// `grpc::ServerReaderWriter` derives from), so a test can stand a fake in for it.
+using AgentCommandStream =
+    grpc::ServerReaderWriterInterface<pb::CommandRequest, pb::CommandResponse>;
+
+/// Deadline for one command write: kStreamWriteDeadline per started kStreamWriteDeadlineUnitBytes
+/// of the serialised command (the rate the update-download chunk bound allows), for at most
+/// kStreamWriteDeadlineMaxUnits units. That cap is the maximum, enforced here rather than assumed
+/// from a size limit elsewhere.
+// ponytail: no flag; add one when an operator reports a cancel on a healthy slow link.
+inline constexpr std::chrono::seconds kStreamWriteDeadline{30};
+inline constexpr std::size_t kStreamWriteDeadlineUnitBytes{64 * 1024};
+inline constexpr std::size_t kStreamWriteDeadlineMaxUnits{64};
+
+[[nodiscard]] constexpr std::chrono::seconds stream_write_deadline(std::size_t wire_bytes) {
+    const std::size_t units = wire_bytes / kStreamWriteDeadlineUnitBytes +
+                              (wire_bytes % kStreamWriteDeadlineUnitBytes != 0 ? 1u : 0u);
+    return kStreamWriteDeadline * static_cast<int>(std::clamp<std::size_t>(
+                                      units, 1u, kStreamWriteDeadlineMaxUnits));
+}
+
 // -- Agent session (one per connected agent) ----------------------------------
 //
 // IMMUTABILITY CONTRACT: the identity fields (agent_id..scopable_tags) are
@@ -450,25 +506,50 @@ struct PluginMeta {
 // does not edit in place. Lock-free readers (scope evaluation, the DEX perf
 // provider) depend on this — NONE of them reads `gateway_node`,
 // `gateway_wire_capabilities`, or `gateway_stream_home_id` (verified: their
-// only readers are send_to/send_to_all and agent_registry.cpp's own
-// gateway_stream_home_id() accessor, all under `stream_mu`), which is
-// exactly why those three are NOT in this list. Post-publication writes are
+// readers are AgentRegistry::deliver (behind send_to/send_to_all),
+// `send_via_directory`, `has_remote_presence`,
+// `lacks_local_delivery_path`/`needs_directory_consult` (#5685 hp-1, via
+// `no_delivery_path`, which only TRY-locks `stream_mu`) and
+// agent_registry.cpp's own gateway_stream_home_id() accessor, all under
+// `stream_mu`), which is exactly why those three are NOT in this list.
+// Post-publication writes are
 // confined to stream/server_context/peer_cert_pem, gateway_node +
 // gateway_wire_capabilities + gateway_stream_home_id (all under stream_mu —
 // the trio published together by set_gateway_route, M1 review fix +
 // #4324; an earlier revision wrote gateway_node under the registry mu_
 // instead, which both raced stream_mu's readers and contradicted this
-// comment) and the atomic last_activity_epoch_ms. `session_id` is ALSO
-// rewritten in place after publication, by AgentRegistry::map_session under
+// comment) and the atomics last_activity_epoch_ms and
+// presence_plugins_published and presence_plugins_retry_after_ms (written by HeartbeatIngestion). `session_id` is ALSO
+// rewritten in place after publication, by AgentRegistry::map_session (and by
+// set_stream, which shares its body) under
 // AgentRegistry::mu_ (an exception to the identity-field rule above): read
 // it only through session_is()/session_id_of(), never through a
 // get_session()/find_by_session() pointer after the lock is released (#5684).
+//
+// LOCKS. Each session has two, with different jobs:
+//   stream_mu  guards the post-publication connection fields named above. It is held to read or
+//              write them, never across a stream write.
+//   write_mu   serialises writes on the stream and is the ONLY lock held across one. Every write
+//              is registered with the registry's write watchdog, which cancels the stream when
+//              the write is still in flight at its deadline (stream_write_deadline).
+// A sender takes write_mu, reads the fields under stream_mu, releases stream_mu, then writes.
+// detach_stream unpublishes the stream, waits for write_mu, then clears the stream's context and
+// certificate if they are still its own: a stream's handler returns only once no write can still
+// be using that stream or its context, and detach_stream does not clear the context and
+// certificate while a write is still using the stream. (set_stream and clear_stream_if_session
+// replace or clear the published fields at once.)
+// reap_stale_sessions try-locks write_mu and never waits on it: a session with a command write in
+// flight is left to that write's deadline.
+// ORDER: write_mu -> stream_mu -> gw_pending_mu_; write_mu -> the watchdog's own mutex;
+// AgentRegistry::mu_ -> stream_mu (set_stream). Never hold mu_ or stream_mu while waiting for
+// write_mu; never take mu_ under stream_mu or write_mu. Code that takes only mu_ and stream_mu, or
+// only try-locks write_mu, never waits on a stream write.
 // (Governance G3 cpp-safety — keep it true.)
 
 struct AgentSession {
     std::string agent_id;
     // Unique per connection — used to prevent stale cleanup races. Rewritten in place by
-    // map_session under AgentRegistry::mu_: read only via session_is()/session_id_of().
+    // map_session/set_stream under AgentRegistry::mu_: read only via session_is()/session_id_of().
     std::string session_id;
     std::string hostname;
     std::string os;
@@ -476,6 +557,9 @@ struct AgentSession {
     std::string agent_version;
     std::vector<std::string> plugin_names;
     std::vector<PluginMeta> plugin_meta;
+    /// True when the inventory reported the retired plugin name `tar` and no `echo` (set once in
+    /// register_agent, before the session is published). Counted by retired_tar_only_count().
+    bool retired_tar_only = false;
     std::unordered_map<std::string, std::string> scopable_tags;
     std::string gateway_node; // Non-empty if agent is connected via gateway
     /// HA WS-4 4.3: the gateway cluster this session's most recent CONNECTED
@@ -491,7 +575,7 @@ struct AgentSession {
     std::string cluster_id;
 
     // Stream pointer -- valid only while Subscribe() RPC is active.
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream = nullptr;
+    AgentCommandStream* stream = nullptr;
     grpc::ServerContext* server_context = nullptr; // for timeout cancellation
     // PR3 H-1: the client leaf PEM presented when this Subscribe stream was
     // established, captured so a background sweep can re-evaluate revocation on
@@ -519,6 +603,16 @@ struct AgentSession {
     /// (`GatewayUpstreamServiceImpl::NotifyStreamStatus`).
     std::string gateway_stream_home_id;
     std::mutex stream_mu;
+    /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
+    std::mutex write_mu;
+
+    /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
+    /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
+    /// re-sending a list that only changes at re-registration (a new session starts false).
+    std::atomic<bool> presence_plugins_published{false};
+    /// steady_clock ms before which a failed publish is not retried (a backoff, so an unhealthy
+    /// store or an unpublishable list costs no database round trip per heartbeat).
+    std::atomic<std::int64_t> presence_plugins_retry_after_ms{0};
 
     // Last activity timestamp -- updated on Subscribe reads and Heartbeats.
     // Atomic to avoid acquiring the registry mutex on every stream Read.
@@ -532,7 +626,12 @@ struct AgentSession {
 
 class AgentRegistry {
 public:
-    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics);
+    /// `write_sweep_interval` is how often the write watchdog looks for a command write past its
+    /// deadline; 0 starts no sweeper thread (tests, which drive
+    /// `write_watchdog_for_test().sweep_once()` themselves).
+    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                           std::chrono::milliseconds write_sweep_interval =
+                               std::chrono::milliseconds{1000});
 
     /// Register (or re-register) an agent. On re-registration, first revokes any device tokens
     /// bound to this agent_id (W1.5 / #823, corrected by #3401 — see `revoke_by_device`) BEFORE
@@ -566,10 +665,28 @@ public:
     [[nodiscard]] std::expected<std::shared_ptr<AgentSession>, std::string>
     register_agent(const pb::AgentInfo& info);
 
-    void set_stream(const std::string& agent_id,
-                    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-                    grpc::ServerContext* context = nullptr,
-                    const std::string& peer_cert_pem = {});
+    /// Attach a direct agent's Subscribe stream. A non-empty `session_id` is mapped in the same
+    /// `mu_` hold (as `map_session` does it), so the stream and the session id are published
+    /// together. Returns the session attached to, which the handler passes to `detach_stream`;
+    /// nullptr for an unknown agent.
+    std::shared_ptr<AgentSession> set_stream(const std::string& agent_id,
+                                             AgentCommandStream* stream,
+                                             grpc::ServerContext* context = nullptr,
+                                             const std::string& peer_cert_pem = {},
+                                             const std::string& session_id = {});
+
+    /// A stream's handler calls this on every exit path before it returns. It unpublishes `stream`
+    /// if that is still the session's stream (a finished stream is cleared by identity), waits for
+    /// write_mu, then clears the stream's context and certificate if they are still its own, so a
+    /// send already using the stream has returned when this does, and this call does not clear the
+    /// context and certificate while that write is still using the stream. Takes no registry-wide
+    /// lock, so it also covers a session a re-registration has since replaced. A null session is a
+    /// no-op; safe to call more than once.
+    void detach_stream(const std::shared_ptr<AgentSession>& session,
+                       const AgentCommandStream* stream) noexcept;
+
+    /// TEST ONLY: the watchdog that bounds command writes.
+    OtaTransferWatchdog& write_watchdog_for_test() { return write_watchdog_; }
 
     void clear_stream(const std::string& agent_id);
 
@@ -592,7 +709,8 @@ public:
     /// Update last_activity timestamp for an agent (called on heartbeat + subscribe reads).
     void touch_activity(const std::string& agent_id);
 
-    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout.
+    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout. A session
+    /// with a command write in flight is left alone; the write deadline bounds that write.
     void reap_stale_sessions(std::chrono::seconds timeout);
 
     void remove_agent(const std::string& agent_id);
@@ -802,6 +920,10 @@ public:
     /// — no caller in `server/core/src/**` references it.
     void expire_presence_cache_for_test();
 
+    /// Test hook: age every cached plugin-capability entry by `by`, so a test can place an entry
+    /// inside or beyond `kMaxStaleServe` without sleeping.
+    void age_plugin_cache_for_test(std::chrono::seconds by);
+
     /// W1.5 / #823: install the device-token store so `register_agent`
     /// revokes any device tokens bound to a previous incarnation of the
     /// same agent_id whenever a re-registration is detected. Optional —
@@ -857,8 +979,10 @@ public:
     int send_to_all(const ClassifiedCommand& cmd);
 
     // WS-4 4.2b Task C: fallback-ONLY queue for an agent this replica has NO
-    // local session for at all (the precondition every caller must have
-    // already established — this method does not itself check `agents_`).
+    // local session for at all — or (#5685 hp-1) one whose local session
+    // `lacks_local_delivery_path` (the precondition every caller must have
+    // already established — this method does not itself check `agents_`,
+    // except to apply the #5294 per-OS kill switch to a local session's OS).
     // The caller (`GatewayRouteFallback`, dispatch_route_fallback.hpp) has
     // already resolved `cluster_id` from a BATCHED GatewayRouteStore
     // directory read. Mirrors `send_to`'s existing gateway_node branch: the
@@ -866,10 +990,10 @@ public:
     // just keyed off a directory-resolved cluster rather than a live
     // session's advertised `gateway_node`. Returns false only on a
     // malformed dispatch tag (the defensive check); queuing itself cannot
-    // fail. NEVER call this for an agent that DOES have a local session —
-    // `send_to` is the sole path for that (this method has no capability
-    // advertisement to check, because there is no session to have
-    // advertised one).
+    // fail. Returns false too when the #5294 kill switch withholds the local
+    // session's OS. NEVER call this for an agent whose local session CAN
+    // deliver — `send_to` is the sole path for that (this method has no
+    // capability advertisement to check).
     bool send_via_directory(const std::string& agent_id, const ClassifiedCommand& cmd,
                             const std::string& cluster_id);
 
@@ -924,6 +1048,13 @@ public:
     // Per-action description map: "plugin.action" -> human-readable description.
     static const std::unordered_map<std::string, std::string>& action_descriptions();
 
+    /// WP06 F31: the predicate that decides which agent-reported (plugin, action) pairs may appear
+    /// in the served plugin catalogue (`help_json` and the dashboard help): the server's
+    /// capability catalogue (`CommandCapabilityRegistry::classify`). UNSET = nothing agent-reported
+    /// is served (fail closed). Does not touch `plugin_names` (Echo gating, heartbeat logic).
+    using CatalogueFilterFn = std::function<bool(std::string_view plugin, std::string_view action)>;
+    void set_catalogue_filter(CatalogueFilterFn fn);
+
     // Build help catalog: deduplicated plugin metadata across all agents.
     std::string help_json() const;
 
@@ -941,7 +1072,7 @@ public:
     // this replica has no local session for — local ids always take
     // precedence, no id is ever duplicated. Unconfigured (no presence store
     // wired), this is byte-identical to the pre-WS-5 local-only behavior.
-    std::vector<std::string> all_ids() const;
+    std::vector<std::string> all_ids(bool* degraded = nullptr) const;
 
     // The ids of the sessions held ON THIS REPLICA only, under the same lock all_ids() takes, and
     // with NO presence read at all: nothing here can fail, be truncated or hit Postgres. The
@@ -989,7 +1120,32 @@ public:
     // since genuinely registered locally, this correctly reports "no longer
     // remote" and the fast path (which walks the CURRENT registry) reaches
     // it anyway.
+    //
+    // #5685 hp-1: ALSO true when an id has a local session that
+    // `lacks_local_delivery_path` — `send_to_all` skips such a session, so the
+    // unfiltered fast path would silently drop an agent the directory can reach.
     [[nodiscard]] bool has_remote_presence(const std::vector<std::string>& ids) const;
+
+    /// HA WS-5 #5685 hp-1: true iff this replica holds a session for `agent_id`
+    /// that `send_to` cannot deliver on: an EMPTY `gateway_node` AND no
+    /// Subscribe stream. That is the state a non-owning replica's CONNECTED
+    /// leaves behind (the CONNECTED was handled elsewhere, so the local
+    /// session never learns its placement), and it shadowed the directory
+    /// fallback, which used to consult the store only on a TOTAL local miss.
+    /// It is exactly the state in which `send_to` returns false, so routing
+    /// such an id to the directory can change no outcome that used to succeed:
+    /// a direct agent has a stream, a gateway agent has a `gateway_node`. False
+    /// for an unknown id (that is a plain local miss, handled by the caller).
+    /// Takes `mu_` only to copy the session pointer, then only TRY-locks
+    /// `stream_mu` (never both at once): a held `stream_mu` means the
+    /// connection fields are being read or published, and is reported as HAVING
+    /// a path. `stream_mu` is never held across a stream write, so a caller of
+    /// this never waits on one.
+    [[nodiscard]] bool lacks_local_delivery_path(const std::string& agent_id) const;
+
+    /// What `GatewayRouteFallback::prepare` asks per candidate, in ONE registry lookup: true when
+    /// there is no local session at all, or the session `lacks_local_delivery_path`.
+    [[nodiscard]] bool needs_directory_consult(const std::string& agent_id) const;
 
     // HA WS-5 (ADR-2002 §7a): wires the durable cross-replica presence store
     // that all_ids()/evaluate_scope() merge in for ids absent from the local
@@ -1008,6 +1164,23 @@ public:
     /// `has_remote_presence`) or it self-deadlocks.
     using PresenceReadFn = std::function<
         std::expected<std::vector<PresenceIdentity>, PresenceReadError>(std::chrono::seconds)>;
+    /// Injectable "live ids whose recorded plugin list lacks `plugin`" read (the
+    /// `query_live_ids_without_plugin` seam). Bound by the store overload of `configure_presence`;
+    /// tests may feed a stub through `configure_presence_plugin_reader`.
+    using PluginMissingReadFn = std::function<
+        std::expected<std::vector<PluginAbsence>, PresenceReadError>(std::chrono::seconds,
+                                                                     std::string_view)>;
+    void configure_presence_plugin_reader(PluginMissingReadFn reader,
+                                          std::chrono::seconds ttl = std::chrono::hours{1});
+    /// Injectable CONFIRMATION read for a plugin-absence verdict (#5685 follow-up): given the
+    /// (agent, session) claims of the candidates, the ids whose ROUTABLE directory row
+    /// (`agent_routes`) still names that session; `nullopt` is a degraded read. Production binds
+    /// `make_route_session_confirmer(GatewayRouteStore&)` (plugin_absence_confirmation.hpp) in
+    /// `server.cpp`. It runs with NO registry lock held and must not call back into the registry.
+    /// Unset (or degraded) means no cross-replica absence is ever withheld: fail open. Counted on
+    /// `yuzu_server_plugin_absence_confirm_total{outcome}` (seeded here).
+    using RouteSessionReadFn = RouteSessionConfirmFn;
+    void configure_route_session_reader(RouteSessionReadFn reader);
     /// Test-facing overload: assigns the reader AND the TTL it is called with.
     void configure_presence(PresenceReadFn reader, std::chrono::seconds ttl);
 
@@ -1017,7 +1190,13 @@ public:
 
     std::size_t agent_count() const;
 
-    // Map a session_id to an agent_id (called when Subscribe completes handshake).
+    /// Server-held sessions whose agent reports the retired `tar` plugin and no `echo` (not an
+    /// Echo agent: its corruption signal is never read). A count over this replica's sessions,
+    /// so a true zero; published by the health sweep as yuzu_fleet_retired_tar_plugin_agents.
+    std::size_t retired_tar_only_count() const;
+
+    // Map a session_id to an agent_id (gateway registration; a direct Subscribe maps through
+    // set_stream).
     void map_session(const std::string& session_id, const std::string& agent_id);
 
     // Look up agent session by session_id (for heartbeat validation).
@@ -1054,6 +1233,19 @@ public:
     // quarantine/Guardian dispatch; a device that genuinely lacks the plugin
     // answers "plugin not found" itself, which is observable, unlike a
     // server-side withhold.
+    //
+    // #5685 follow-up: ALSO merges ids with NO local session whose durable presence row records a
+    // plugin list lacking `plugin` (`OfflineEndpointStore::query_live_ids_without_plugin`), so a
+    // replica that does not own an agent's session still reports plugin_not_found for it. Local
+    // wins (a local session is judged by its own list, as in `ids_with_os`); an agent with no
+    // recorded list is unknown and fails open; a degraded read fails open too (the cached
+    // failure is served for `kPresenceCacheTtl`, the store counts it).
+    //
+    // A cross-replica absence is only a CANDIDATE (cached for `kPresenceCacheTtl`): it is withheld
+    // only while the agent's ROUTABLE directory row, read per call through the
+    // `RouteSessionReadFn`, still names the session that published the list. A re-registered
+    // agent's row names the new session, so the old list stops applying at once; no row, an
+    // unroutable row, a degraded read or an unwired reader fail open.
     std::unordered_set<std::string> ids_missing_plugin(std::string_view plugin,
                                                        std::string_view action) const;
 
@@ -1220,9 +1412,30 @@ public:
 private:
     mutable std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<AgentSession>> agents_;
+    // The served plugin catalogue (WP06 F31), recomputed only when `catalogue_gen_` moved.
+    std::function<bool(std::string_view, std::string_view)> catalogue_filter_;
+    std::uint64_t catalogue_gen_{0};
+    mutable std::uint64_t catalogue_cache_gen_{~std::uint64_t{0}};
+    mutable std::vector<PluginMeta> catalogue_cache_;
+    [[nodiscard]] const std::vector<PluginMeta>& catalogue_locked() const;
+    /// Entries of agents_ with retired_tar_only, kept at every insert, replace and erase (guarded
+    /// by mu_), so the health sweep reads it in O(1) instead of scanning the fleet under the
+    /// routing lock.
+    std::size_t retired_tar_only_n_ = 0;
     std::unordered_map<std::string, std::string> session_to_agent_;
     EventBus& bus_;
     yuzu::MetricsRegistry& metrics_;
+
+    /// `map_session`'s body. Caller holds `mu_`.
+    void map_session_locked(const std::string& session_id, const std::string& agent_id);
+    /// The one send path of `send_to` and `send_to_all`: queue `cmd` for a gateway-routed session,
+    /// or write it on the direct stream under `deadline`. Returns whether it was queued, or what
+    /// the write returned. Caller holds `s.write_mu`.
+    bool deliver(AgentSession& s, const std::string& agent_id, const ClassifiedCommand& cmd,
+                 std::chrono::seconds deadline);
+    /// Cancels a direct stream whose command write is still in flight at its deadline. This
+    /// registry's own instance, so the bound cannot be left unwired.
+    OtaTransferWatchdog write_watchdog_;
 
     /// HA WS-5 (ADR-2002 §7a). Empty = presence unconfigured (local-only
     /// behavior, unchanged from pre-WS-5). Set once via configure_presence
@@ -1269,6 +1482,39 @@ private:
         std::vector<PresenceIdentity>{}};
     mutable std::chrono::steady_clock::time_point presence_cache_at_{};
 
+    /// #5685 follow-up (plugin-capability visibility): the cross-replica "live ids whose published
+    /// plugin list lacks `plugin`" read and its per-plugin cache (a success OR a failure, held for
+    /// `kPresenceCacheTtl`). A DEDICATED mutex, never `presence_cache_mu_`: the reader is a
+    /// Postgres query and runs with NO registry lock held (single-flight per plugin through
+    /// `missing_plugin_inflight_`), so it can never stall `live_presence()` or an unrelated
+    /// dispatch. A cached failure is a null pointer (callers fail open). The result is shared, not
+    /// copied, because it can be fleet-sized.
+    using MissingPluginIds = std::shared_ptr<const std::vector<PluginAbsence>>;
+    struct MissingPluginCacheEntry {
+        std::chrono::steady_clock::time_point at{};
+        MissingPluginIds ids;
+    };
+    static constexpr std::size_t kMissingPluginCacheMax = 64;
+    /// A refresh in flight lets other callers serve the previous entry only while it is this
+    /// recent; an older one fails open instead.
+    static constexpr std::chrono::seconds kMaxStaleServe{30};
+    mutable std::mutex missing_plugin_mu_;
+    PluginMissingReadFn presence_missing_plugin_reader_;
+    RouteSessionReadFn route_session_reader_; ///< guarded by `missing_plugin_mu_`
+    /// At most this many confirmation reads may be in flight at once. Each holds a pool lease and
+    /// builds fleet-sized arrays, and the pool is shared with presence upserts, lease renewals and
+    /// registration, so a dispatch burst must not be able to take it over. A caller past the cap
+    /// is shed: it withholds nothing (fail open) and is counted `outcome="shed"`.
+    static constexpr int kMaxConcurrentConfirms = 2;
+    mutable std::atomic<int> confirms_in_flight_{0};
+    /// Steady-clock ms of the last warn for a degraded or shed confirmation (rate limit).
+    /// Starts one interval in the past so the FIRST warning is never suppressed, whatever the
+    /// steady clock reads at process start.
+    mutable std::atomic<std::int64_t> confirm_warn_at_ms_{-60'000};
+    std::chrono::seconds missing_plugin_ttl_{};
+    mutable std::unordered_map<std::string, MissingPluginCacheEntry> missing_plugin_cache_;
+    mutable std::unordered_set<std::string> missing_plugin_inflight_;
+
     /// Returns the cached (or freshly-fetched, if stale/first-call) live
     /// presence set — or the cached/fresh `PresenceReadError` on a degraded
     /// read (#4981 PR-1 Finding B). Always acquires `presence_cache_mu_` first, so
@@ -1277,6 +1523,16 @@ private:
     /// single-replica case pays one uncontended mutex acquisition plus the
     /// pointer check, and can never fail this way.
     std::expected<std::vector<PresenceIdentity>, PresenceReadError> live_presence() const;
+
+    /// Cached cross-replica "live ids lacking `plugin`" read; null when no reader is wired or the
+    /// read degraded (callers fail open). Takes only `missing_plugin_mu_`, never across the read.
+    MissingPluginIds missing_plugin_from_presence(std::string_view plugin) const;
+
+    /// Row count of the cached live-presence set (refreshing it like `live_presence()` does, but
+    /// without copying it out); 0 when presence is not wired, nullopt on a degraded read.
+    std::optional<std::size_t> presence_row_count() const;
+    /// Refreshes `presence_cache_` when stale. Caller holds `presence_cache_mu_`.
+    void refresh_presence_cache_locked() const;
 
     // #4981 PR-1 (Finding B4): which agent population evaluate_scope_impl
     // considers. `LocalOnly` skips the live_presence() call AND the

@@ -3,7 +3,8 @@
  * its three per-OS leg TUs.
  *
  * Holds (a) the per-OS entry-point declarations, (b) the pure row formatters,
- * and (c) the degradation reporters. Modelled on
+ * (c) the degradation reporters, and (d) the pure Windows input mappers (a
+ * STORAGE_BUS_TYPE value to Bus, a seek-penalty answer to Media). Modelled on
  * filesystem_posture_legs.hpp, which is the most recent plugin to establish
  * this shape.
  *
@@ -93,6 +94,21 @@ constexpr std::string_view bus_token(Bus b) noexcept {
     return "unknown";
 }
 
+/// A Windows STORAGE_BUS_TYPE value to Bus. It takes the integer so every host's unit suite can
+/// test it; disk_actions_win.cpp static_asserts the SDK names through it.
+constexpr Bus bus_from_storage_type(std::uint32_t bus_type) noexcept {
+    switch (bus_type) {
+    case 17: return Bus::Nvme;
+    case 3:             // ATA
+    case 11: return Bus::Sata;
+    case 7:  return Bus::Usb;
+    case 10: return Bus::Sas;
+    case 14:            // virtual
+    case 15: return Bus::Virtual; // file-backed virtual
+    default: return Bus::Unknown;
+    }
+}
+
 enum class Media { Ssd, Hdd, Unknown };
 
 constexpr std::string_view media_token(Media m) noexcept {
@@ -102,6 +118,13 @@ constexpr std::string_view media_token(Media m) noexcept {
     case Media::Unknown: return "unknown";
     }
     return "unknown";
+}
+
+/// A drive's seek-penalty answer to Media; nullopt (it would not answer) is unknown, never a guess.
+constexpr Media media_from_seek_penalty(std::optional<bool> seek_penalty) noexcept {
+    if (!seek_penalty)
+        return Media::Unknown;
+    return *seek_penalty ? Media::Hdd : Media::Ssd;
 }
 
 namespace detail {
