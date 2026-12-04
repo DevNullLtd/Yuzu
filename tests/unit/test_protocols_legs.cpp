@@ -411,6 +411,14 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
     CHECK(g.end.reason == reason::link_not_followed);
     CHECK(g.rows.size() == 1);
 
+    // a spelling the reader refuses, in an include: a refused path, not an absent file and not `unreadable`
+    Fake odd;
+    odd.files["/etc/nginx/nginx.conf"] = nginx_with_include("/etc/./x.conf");
+    odd.file_status["/etc/./x.conf"] = ReadStatus::invalid;
+    g = collect(find(plan_linux(), "linux.nginx"), odd);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_path_refused);
+
     // a single file the reader answers `link` to
     Fake s;
     s.file_status["/etc/ssh/sshd_config"] = ReadStatus::link;
@@ -900,7 +908,7 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
         {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::unreadable},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
-        {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::unreadable},
+        {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::invalid},
     };
     for (const auto& [chunk, leg] : rows) {
         FakeReader r;

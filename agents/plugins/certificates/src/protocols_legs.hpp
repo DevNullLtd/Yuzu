@@ -112,10 +112,11 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // ---------------------------------------------------------------------------
 
 /// `link`: the path is a link (or a link lies on it), which the reader never follows.
+/// `invalid`: a spelling the reader refuses (a `.` component, a filesystem root).
 /// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
 enum class ReadStatus {
-    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, unanswered, out_of_time
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time
 };
 
 struct FileRead {
@@ -371,6 +372,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = r.status == fr::ReadStatus::not_found       ? ReadStatus::absent
                      : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
                      : r.status == fr::ReadStatus::link          ? ReadStatus::link
+                     : r.status == fr::ReadStatus::invalid       ? ReadStatus::invalid
                      : r.status == fr::ReadStatus::unanswered && last_call != yuzu::agent::BoundedStatus::Completed
                          ? ReadStatus::unanswered
                          : ReadStatus::unreadable;
@@ -565,6 +567,9 @@ public:
             return true;
         case ReadStatus::link: // a policy refusal: no link is followed (ADR-3008), and it is never silent
             end_.note(CoverageState::inaccessible, reason::link_not_followed);
+            return true;
+        case ReadStatus::invalid: // a spelling the reader refuses is a refused path, never an absent file
+            end_.note(CoverageState::partial, reason::include_path_refused);
             return true;
         case ReadStatus::over_bound:
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
