@@ -2053,9 +2053,19 @@ example `vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.
 gets no `.orig`. What the start script then does depends on how the gateway is started
 (relx 4.10.0 `extended_bin`):
 
-- *Container image.* `RELX_REPLACE_OS_VARS` is not set, so the file is used as it is,
-  with no substitution. It must hold literal `-name` and `-setcookie` values. Mount
-  the file and set `VMARGS_PATH` to its path inside the container.
+- *Container image.* `RELX_REPLACE_OS_VARS` is not set, so a plain file is used as it
+  is, with no substitution. Use the `.src` route below instead: mount your file as
+  `<file>.src` with `-setcookie ${YUZU_GW_COOKIE:-}`, as the shipped file has, into a
+  directory the gateway's user can write (the render writes `<file>` beside it), and
+  set `VMARGS_PATH` to `<file>`. The entrypoint checks `YUZU_GW_COOKIE` before the VM
+  starts (at least 32 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
+  `+`, not the published default) and refuses to start without a good one; the render
+  then puts that same checked value into the file. That pre-start check reads only the
+  variable, never your file: a literal `-setcookie` in a plain file is not checked
+  before the VM starts, and only the gateway's in-VM check refuses a weak one, after
+  distribution is already listening. If you must keep a literal, make it meet the same
+  rule (for example `openssl rand -hex 32`) and set `YUZU_GW_COOKIE` to the same value,
+  or the entrypoint refuses to start.
 - *systemd package.* The unit sets `RELX_REPLACE_OS_VARS=true`, so the first boot
   copies the file to `<file>.orig` and renders it from that copy at every boot, which
   needs the directory to be writable. The unit allows writes only under
@@ -2064,7 +2074,8 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   from the environment, as in the shipped file. Edit the `.orig` copy afterwards, and
   only as `yuzu-gw`, for example
   `sudoedit -u yuzu-gw /opt/yuzu_gw/custom/vm.args.orig`: a change to the file itself
-  is overwritten at the next boot.
+  is overwritten at the next boot. The unit's pre-start check reads `YUZU_GW_COOKIE` from
+  the environment in the same way, whatever the file holds.
 - *Either.* If `<file>.src` sits beside the file, the start script renders it into
   `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
   be writable. That keeps a literal cookie out of the file you keep.
