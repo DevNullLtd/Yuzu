@@ -414,14 +414,14 @@ TEST_CASE("pkcs12 wipe: the scratch buffer is zero after a normal exit and after
     {
         fill(normal);
         REQUIRE_FALSE(all_zero(normal)); // the control: it held something
-        const ks::WipeOnExit guard{normal};
+        const cd::WipeOnExit guard{normal};
     }
     CHECK(normal.size() == secret.size());
     CHECK(all_zero(normal));
     std::string thrown;
     try {
         fill(thrown);
-        const ks::WipeOnExit guard{thrown};
+        const cd::WipeOnExit guard{thrown};
         throw std::runtime_error("x");
     } catch (const std::runtime_error&) {
     }

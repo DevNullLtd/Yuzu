@@ -169,12 +169,6 @@ inline constexpr std::array<OpenedWith, 3> kCandidates = {OpenedWith::no_passwor
     return ::yuzu::certificates_p11kit::detail::text_prop(std::move(key), value);
 }
 
-/// Zeroes a buffer when it goes out of scope, a throw included (cd::parse_and_wipe does the same for the file).
-struct WipeOnExit {
-    std::string& buffer;
-    ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-};
-
 
 // ---- PKCS#7 ----
 
@@ -306,18 +300,19 @@ struct MdCtxDeleter {
     if (verdict != KdfBudget::Verdict::ok || store.mac.size() != kBksMacBytes || store.salt.empty())
         return verdict;
     const std::size_t key_len = store.version == 2 ? 20 : 2;
-    unsigned char key[20];
+    std::string key(key_len, '\0'); // the derived key: wiped on every exit
+    const cd::WipeOnExit wipe_key{key};
     unsigned char mac[EVP_MAX_MD_SIZE];
     unsigned int mac_len = 0;
     const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate);
     const bool keyed = PKCS12_key_gen_utf8_ex(pw, pw ? -1 : 0, const_cast<unsigned char*>(store.salt.data()),
                                               static_cast<int>(store.salt.size()), PKCS12_MAC_ID,
-                                              static_cast<int>(store.iterations), static_cast<int>(key_len), key,
-                                              EVP_sha1(), nullptr, nullptr) == 1;
-    if (keyed && HMAC(EVP_sha1(), key, static_cast<int>(key_len), store.signed_part.data(), store.signed_part.size(), mac,
-                      &mac_len) != nullptr)
+                                              static_cast<int>(store.iterations), static_cast<int>(key_len),
+                                              reinterpret_cast<unsigned char*>(key.data()), EVP_sha1(), nullptr,
+                                              nullptr) == 1;
+    if (keyed && HMAC(EVP_sha1(), key.data(), static_cast<int>(key_len), store.signed_part.data(),
+                      store.signed_part.size(), mac, &mac_len) != nullptr)
         matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac, store.mac.data(), kBksMacBytes) == 0;
-    OPENSSL_cleanse(key, sizeof key);
     ERR_clear_error();
     return verdict;
 }
@@ -653,7 +648,7 @@ inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
 ///   walk_budget              more certificates than the cap
 [[nodiscard]] inline std::optional<cd::ParsedFile> parse_pkcs12(std::string_view bytes, KdfBudget& budget,
                                                                 std::string& scratch) {
-    const WipeOnExit wipe{scratch};
+    const cd::WipeOnExit wipe{scratch};
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
     const std::unique_ptr<OSSL_LIB_CTX, detail::LibCtxDeleter> ctx(OSSL_LIB_CTX_new());
