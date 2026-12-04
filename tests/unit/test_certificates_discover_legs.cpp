@@ -928,14 +928,14 @@ const win::ProfileStep* step_of(const std::vector<win::ProfileStep>& steps, cons
 
 TEST_CASE("discover windows profile plan: an unloaded profile is read from disk and reported, a loaded one is skipped",
           "[certificates_discover_legs][windows_blob]") {
-    auto f = facts_of({{kSid1, "C:\\Users\\one", false}, {kSid2, "C:\\Users\\two", false}});
+    auto f = facts_of({{kSid1, "C:\\Users\\jsmith", false}, {kSid2, "C:\\Users\\runner", false}});
     f.hku_names = {kSid2, std::string(kSid2) + "_Classes", ".DEFAULT"};
     f.users_store_sids = {kSid2}; // the live Users location carries kSid2's stores
     const auto steps = win::plan_profiles(f);
     // kSid1: not loaded: its My store from disk, and one row for the hive-backed stores no hive is mounted for
     const auto* my = step_of(steps, std::string("win:profile:") + kSid1 + ":My");
     REQUIRE(my != nullptr);
-    CHECK(my->native_root == "C:\\Users\\one");
+    CHECK(my->native_root == "C:\\Users\\jsmith");
     CHECK(my->sid == kSid1);
     const auto* hive = step_of(steps, std::string("win:profile:") + kSid1 + ":hive_stores");
     REQUIRE(hive != nullptr);
@@ -949,13 +949,13 @@ TEST_CASE("discover windows profile plan: an unloaded profile is read from disk 
 
 TEST_CASE("discover windows profile plan: a hive loaded after the store names were read is read from disk, never dropped",
           "[certificates_discover_legs][windows_blob]") {
-    auto f = facts_of({{kSid1, "C:\\Users\\one", false}});
+    auto f = facts_of({{kSid1, "C:\\Users\\jsmith", false}});
     f.hku_names = {kSid1}; // HKEY_USERS says loaded (a logon between the two reads) ...
     f.users_store_sids = {};   // ... but the Users listing this plan read does not carry it
     const auto steps = win::plan_profiles(f);
     const auto* my = step_of(steps, std::string("win:profile:") + kSid1 + ":My");
     REQUIRE(my != nullptr);
-    CHECK(my->native_root == "C:\\Users\\one");
+    CHECK(my->native_root == "C:\\Users\\jsmith");
     const auto* row = step_of(steps, std::string("win:profile:") + kSid1 + ":hive_stores");
     REQUIRE(row != nullptr);
     CHECK(row->status.state == "partial");
@@ -1013,16 +1013,16 @@ TEST_CASE("discover windows profile plan: a cut, failed or empty profile list is
 
 TEST_CASE("discover windows profile plan: a profile path that is not a plain absolute one is never walked",
           "[certificates_discover_legs][windows_blob]") {
-    CHECK(win::plain_absolute_native_path("C:\\Users\\x"));
+    CHECK(win::plain_absolute_native_path("C:\\Users\\jsmith"));
     CHECK(win::plain_absolute_native_path("d:/Users/x"));
     CHECK_FALSE(win::plain_absolute_native_path("C:\\Users\\..\\Windows"));
-    CHECK_FALSE(win::plain_absolute_native_path("C:\\Users\\x\\.."));
+    CHECK_FALSE(win::plain_absolute_native_path("C:\\Users\\jsmith\\.."));
     CHECK_FALSE(win::plain_absolute_native_path("C:/Users/../../Windows"));
     CHECK_FALSE(win::plain_absolute_native_path("..\\x"));
     CHECK_FALSE(win::plain_absolute_native_path("Users\\x"));      // relative
     CHECK_FALSE(win::plain_absolute_native_path("\\\\server\\share\\x")); // not a local drive
     CHECK_FALSE(win::plain_absolute_native_path(""));
-    CHECK(win::plain_absolute_native_path("C:\\Users\\a..b")); // a name that merely contains two dots
+    CHECK(win::plain_absolute_native_path("C:\\Users\\jsmith\\a..b")); // a name that merely contains two dots
     auto f = facts_of({{kSid1, "C:\\Users\\..\\..\\Windows", false}});
     const auto steps = win::plan_profiles(f);
     REQUIRE(steps.size() == 1);
