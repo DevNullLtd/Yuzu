@@ -3931,24 +3931,46 @@ test('server feature option lint',
   timeout: 300,
 )
 
-# Three shards of one selftest (`<index>/<count>` picks every count-th case): it runs the real runner
-# in a fresh set of shells per case, which takes about 19 s on an idle Windows runner and passed the
-# 30 s limit on a loaded one (#8207), the split the CI guard's own warning asks for.
-test('local test runner platform selftest 1 of 3',
+# Six shards of one selftest: it runs the real runner in a fresh set of shells per case, which takes
+# about 28 s in all on CI's idle Windows runner, and passed the 30 s limit as one test on a loaded one
+# (#8207). The cases go to shards by measured cost (SHARD_COST and assign_shards in the test file;
+# costliest first, each into the cheapest shard so far), not every third case by name, which put the
+# costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
+# on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# A new case needs a SHARD_COST entry or every shard fails.
+test('local test runner platform selftest 1 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '0/3'],
+  args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
   timeout: 30,
 )
-test('local test runner platform selftest 2 of 3',
+test('local test runner platform selftest 2 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '1/3'],
+  args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
   timeout: 30,
 )
-test('local test runner platform selftest 3 of 3',
+test('local test runner platform selftest 3 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '2/3'],
+  args: [files('test_run_tests_platform.py'), '2/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 4 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '3/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 5 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '4/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 6 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
   timeout: 30,
 )
