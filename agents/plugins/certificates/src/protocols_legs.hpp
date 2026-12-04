@@ -93,24 +93,6 @@ inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one i
 inline constexpr std::size_t kMaxSourceRows = 20000;   ///< rows one source offers its sink; one more ends it partial
 inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfigBytes one source reads before it reads no more
 
-/// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
-/// from documentation or is not bound yet. None of the spikes has run. Every fixture of every source is
-/// constructed from a documented format and none is a capture. The real-host proof of the other sources runs
-/// before the action that reads them ships; a source on this list stays unproven until a capture is committed
-/// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
-/// must still prove:
-///   mac.profiles      (lab Mac, a profile installed) that `/usr/bin/profiles show -output stdout-xml` run as
-///                     the root daemon prints the device profiles with no prompt and exits 0, and the real
-///                     payload keys in its output; then the argv runner, its Boundaries entry and the parse of
-///                     its output are added with its row in docs/agent-spawn-sink-manifest.md. Until then the
-///                     source makes no call and ends `inaccessible`, reason profiles_not_readable
-///
-/// This list is the record of what still needs a spike, not a mark on every other source: no source has a
-/// capture behind its fixtures, and the one here is the one whose own format or read is unproven. It has no
-/// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
-/// by test_certificates_protocols_legs.cpp.
-inline constexpr std::array<std::string_view, 1> kUnverifiedSources = {"mac.profiles"};
-
 // ---------------------------------------------------------------------------
 // The injected boundaries
 // ---------------------------------------------------------------------------
@@ -1226,23 +1208,6 @@ inline SourceSpec sqlserver() {
 
 } // namespace detail
 
-// --- macOS command source -----------------------------------------------------------------
-
-namespace detail {
-
-/// No call is made yet: the argv runner is added, with its row in docs/agent-spawn-sink-manifest.md,
-/// together with the spike that proves `profiles show` (kUnverifiedSources), so until then the source says it
-/// could not read the profiles.
-inline SourceSpec mac_profiles() {
-    auto spec = spec_of("mac.profiles", Family::tls, "profiles", "command");
-    spec.collect = [](const Boundaries&, const RowSink&) {
-        return SourceEnd{CoverageState::inaccessible, reason::profiles_not_readable, false, 0, 0};
-    };
-    return spec;
-}
-
-} // namespace detail
-
 // ---------------------------------------------------------------------------
 // The three plans
 // ---------------------------------------------------------------------------
@@ -1388,7 +1353,10 @@ inline SourceSpec mac_profiles() {
         p.push_back(file_source("mac.openvpn", Family::tls, "openvpn",
                                 {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true, false,
                                 Decode::text, Locator::ordinal));
-        p.push_back(mac_profiles());
+        // `profiles show` would be a spawned process on the agent: it has no capture showing it prints the device
+        // profiles as the root daemon without a prompt, so the source is unsupported, no runner is bound and no spawn
+        // is made.
+        p.push_back(unsupported_source("mac.profiles", Family::tls, "profiles", reason::profiles_not_readable));
         // An MDM writes managed preferences as binary property lists, and no reader of one is built into this report
         // (it would be a parser of hostile bytes in the agent on every OS), so the source is unsupported and no file of
         // /Library/Managed Preferences is opened.

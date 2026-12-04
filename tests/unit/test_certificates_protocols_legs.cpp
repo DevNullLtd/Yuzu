@@ -248,17 +248,22 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     CHECK(win_ids.back() == "win.apache");
     CHECK(ids(plan_linux()) == ids(plan_linux()));
     CHECK(f.calls.empty());
-    // The list of sources that still need a spike is exactly this one id.
-    CHECK(std::vector<std::string_view>(kUnverifiedSources.begin(), kUnverifiedSources.end()) ==
-          std::vector<std::string_view>{"mac.profiles"});
-    // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
-    for (const auto id : kUnverifiedSources) {
-        std::size_t found = 0;
-        for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
-            found += static_cast<std::size_t>(std::count_if(plan.begin(), plan.end(), [&](const auto& s) { return s.id == id; }));
-        INFO(id);
-        CHECK(found == 1);
-    }
+    // The unsupported sources of each OS are exactly these, each with its closed reason: a source that ships
+    // unsupported is a decision, never a default.
+    const auto unsupported = [](std::span<const SourceSpec> plan) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& s : plan)
+            if (s.source_kind == "unsupported")
+                out.emplace_back(std::string(s.id), std::string(collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason));
+        return out;
+    };
+    using Pairs = std::vector<std::pair<std::string, std::string>>;
+    CHECK(unsupported(plan_windows()) ==
+          Pairs{{"win.winrm", "winrm_listener_format"}, {"win.ipsec", "ipsec_policy_format"},
+                {"win.ldaps", "implicit_certificate_selection"}, {"win.nginx", "no_fixed_location"},
+                {"win.apache", "no_fixed_location"}});
+    CHECK(unsupported(plan_linux()).empty());
+    CHECK(unsupported(plan_macos()) == Pairs{{"mac.profiles", "profiles_not_readable"}, {"mac.managed_prefs", "binary_plist_unsupported"}});
 }
 
 TEST_CASE("protocols legs: every source over empty boundaries ends with a coverage state", "[protocols][legs]") {
@@ -1691,12 +1696,13 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
 }
 
-TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and the managed preferences are unsupported",
+TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and the managed preferences are unsupported too",
           "[protocols][legs]") {
     Fake f;
     const auto g = collect(find(plan_macos(), "mac.profiles"), f);
-    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.state == CoverageState::unsupported);
     CHECK(g.end.reason == reason::profiles_not_readable);
+    CHECK(find(plan_macos(), "mac.profiles").source_kind == "unsupported");
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty());
     CHECK(f.calls.empty()); // no runner exists: the source never touches a boundary

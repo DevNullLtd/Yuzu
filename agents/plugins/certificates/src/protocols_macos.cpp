@@ -3,9 +3,9 @@
  * /etc, /var and /tmp to /private alias (macos_private_alias), is in protocols_legs.hpp; the file and
  * directory binding is shared (protocols_reader.cpp).
  *
- * No argv runner exists: mac.profiles makes no call and reports `profiles_not_readable` until
- * its spike proves `/usr/bin/profiles show -output stdout-xml`; the runner is then added together with its
- * sink-manifest row (docs/agent-spawn-sink-manifest.md).
+ * No process is spawned: mac.profiles and mac.managed_prefs are unsupported sources (a closed reason in
+ * their coverage rows) and make no call. A runner would be added together with its row in
+ * docs/agent-spawn-sink-manifest.md.
  */
 #include "protocols_legs.hpp"
 
