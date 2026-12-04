@@ -5,11 +5,11 @@
 |---|---|
 | **What it does** | Certificate inventory and management for system stores |
 | **Version** | 1.0.0 |
-| **Kind** | Action · mutating · gathered (security.certificates.list, security.certificates.details, security.certificates.delete) |
+| **Kind** | Action · mutating · gathered (security.certificates.list, security.certificates.details, security.certificates.delete, security.certificates.discover) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `list` (definition `security.certificates.list`) |
-| **Security** | `list`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `details`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `delete`: securable `Security` · operation Delete · risk High · dispatch Destructive · approval gate AdminOrApproval |
-| **Roles** | execute: `list`: endpoint-admin, endpoint-operator, security-admin; `details`: endpoint-admin, endpoint-operator, security-admin; `delete`: endpoint-admin, security-admin · author: content-author |
+| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `discover` (definition `security.certificates.discover`) · `list` (definition `security.certificates.list`) |
+| **Security** | `list`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `details`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `discover`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `delete`: securable `Security` · operation Delete · risk High · dispatch Destructive · approval gate AdminOrApproval |
+| **Roles** | execute: `list`: endpoint-admin, endpoint-operator, security-admin; `details`: endpoint-admin, endpoint-operator, security-admin; `delete`: endpoint-admin, security-admin; `discover`: endpoint-admin, endpoint-operator, security-admin · author: content-author |
 <!-- END GENERATED -->
 
 ## How it works
@@ -20,9 +20,11 @@ Windows reads the CryptoAPI stores `MY`, `ROOT`, `CA` and `Trust` in process und
 
 `delete` is destructive and cannot be undone by Yuzu; the certificate has to be re-imported by other means. On macOS it first proves the certificate is present (an absent one is `status|not_found`, not a command failure), runs `security delete-certificate` against `System.keychain`, then re-reads the keychain and reports `deleted` only if the certificate is gone. On Linux it removes the matching directory entry (a symlink is removed, never its target) after re-checking the entry's identity immediately before `unlinkat`. The plugin does not run `update-ca-certificates` or edit any combined bundle.
 
+`discover` is the on-demand inventory. It reads every store of the device it runs on (Windows system stores of every location, Linux trust directories and p11-kit source files, macOS keychains and trust settings) and writes one `cert` row per certificate with every decoded data point, one `occ` row per place the certificate was found (a certificate in several stores is one `cert` row and several `occ` rows), the store's own properties as `prop` rows and the exact encoded bytes as `bytes` rows. It reads and decodes only: it opens no private key, returns no key material and changes nothing; a key is reported only as the store's own metadata says (`key.association` is `present`, `none` or `unknown`). Filters (`source_kinds`, `where` and sixteen convenience parameters) narrow what is reported, never what is read. One call is one slice of at most 8 MiB, continued by the `cursor` row; every answer ends with one `discover` row and carries one `coverage` row per source read, so an empty answer is never confusable with an unread one. The sections below give the rows, the sources, the limits and the paging rule.
+
 ```mermaid
 flowchart LR
-  OP["Operator or workflow"] --> SRV["Server authz; list, details: Security.Read; delete: Security.Delete, AdminOrApproval"]
+  OP["Operator or workflow"] --> SRV["Server authz; list, details, discover: Security.Read; delete: Security.Delete, AdminOrApproval"]
   SRV -- "gRPC mTLS" --> HOST["Agent plugin host"] --> EX["certificates.execute"]
   EX --> WIN["Windows leg; CryptoAPI in process"]
   EX --> MAC["macOS leg; SecItem for System and root; subprocess for login keychain and delete"]
@@ -43,6 +45,9 @@ The diagram shows where each OS leg gets its data. Reads need Security read; `de
 | What expires soon? | `list` with `expiring_within_days` | Same filter on `not_after`. | Same. | Same. |
 | Is this specific certificate present, and where? | `details` with a thumbprint | Searches all four stores. | `store` narrows to `login`, `System`, `root` or `all`. | Searches the directory. |
 | Which certificates are not from the usual public authorities? | `list`, compare `issuer` and `subject` against a known list | Yes. | Yes. | Yes. |
+| Where is the certificate with this fingerprint, and what do the stores say about it? | `discover` with `fingerprint` | Every system store of every location, with its friendly name, archived flag and key provider information. | Every keychain read, with its label and trust settings. | Every trust directory and p11-kit file, with its trust and distrust records. |
+| Which certificates are weak or about to expire? | `discover` with `key_bits_below`, `sig_alg`, `expires_within_days` and `as_of` | Same filters, every store. | Same. | Same. |
+| Which certificates have a private key associated? | `discover` with `key_present=true` | `present` when the certificate has key provider information. | `present` when a private key in the same keychain has the certificate's public key hash; the login keychain reads `unknown`. | Always `unknown`: a file says nothing about a key. |
 | Remove a rogue or expired certificate | `delete` | Named store, LocalMachine only. | `System.keychain` only. | The matching file or link in `/etc/ssl/certs`. |
 
 `expiring_within_days=N` keeps certificates whose `not_after` is within N days, including ones that have already expired, and any whose date could not be parsed. `0` returns everything.
@@ -51,10 +56,225 @@ Safe workflow for `delete`: run `details` with the thumbprint to confirm the exa
 
 What a result does and does not prove:
 
-- Presence in a store is not the same as being trusted for every purpose. The plugin reads store contents only; it does not read macOS trust settings, Windows disallowed lists or application-specific bundles.
+- Presence in a store is not the same as being trusted for every purpose. `list` and `details` read store contents only. `discover` also reads macOS trust settings, the OpenSSL trust record of a `TRUSTED CERTIFICATE` block and the p11-kit trust and distrust attributes, and it reads the Windows `Disallowed` store like any other system store, but it reports what a store holds and never decides whether a certificate is trusted; application-specific bundles are not read.
 - A `CONSTRAINED` status or a `not_available` row means part of the inventory is missing. Treat the list as incomplete, never as "nothing there".
 - An empty Linux list with no status means `/etc/ssl/certs` does not exist. Distributions that keep trust anchors elsewhere are not covered.
 - Thumbprints identify certificates, not devices or people, but `subject` for code-signing certificates is effectively a software-publisher list (see Sensitivity).
+
+### Discover rows
+
+Every row is one line, pipe-delimited, the row kind first. A value is escaped so a pipe, carriage return or line feed cannot add a column or a row, and every other control octet is shown as a space (the exact bytes are in the `bytes` rows). `id` is the SHA-256 of the object's exact bytes (64 lowercase hex digits).
+
+```
+cert|id|kind|decode|subject|issuer|not_before|not_after|key_alg|key_bits|sig_alg|notes
+ext|id|order|oid|critical|decode|len|value-or-dash|offset
+name|id|subject-or-issuer|rdn|attr|oid|string_type|value|off|len
+san|id|subject-or-issuer|index|type|value|off|len
+field|id|key|type|value|off|len
+occ|id|occ_id|source_kind|source_id|store_id|store_or_path|user|container|alias|ordinal|offset
+prop|id|occ_id|key|type|value|len
+bytes|id|offset|total|base64
+coverage|source_id|source_kind|state|reason|objects=n
+cursor|token
+discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial
+```
+
+- **One certificate, many places.** The identity rows (`cert`, `field`, `name`, `san`, `ext`, `bytes`) are written once per certificate id in a slice, and the `occ` and `prop` rows once per place. A consumer joins on `id`, and joins a `prop` row to its place on `(id, occ_id)`; `(id, occ_id)` is also the dedupe key of an `occ` row. The `occ_id` is the first 16 bytes of the SHA-256 over the id and the fields that name the place (source id, store id, store or path, user, container); the alias, the ordinal and every property are not inputs, so the `occ_id` is the same on every page, replay and retry while the certificate stays where it is. A later slice that meets the same certificate writes its identity rows again.
+- **Values read from the object and values about it.** A `field`, `ext`, `name` or `san` value read from the object's own bytes carries the `off` and `len` of its encoding in the object (`-` for a computed value); one over 4096 bytes is written `-` and its span is then the value, read from the `bytes` rows. A `prop` is metadata that is not in the object (store properties, labels, trust settings, file times); it is always inline, text as text and bytes as lowercase hex, `len` its raw length. A property over 64 KiB is a `prop` row with value `-` and its real length, followed by a `note` property `prop_over_bound:<key>`.
+- **The decode column.** `ok`: the structure walked and the extensions decoded. `failed`, `unsupported` or `raw`: the walk or a decoder stopped, and the rows that were read are still written. `skipped`: the object is over 4 MiB, is not read and has no `bytes` rows. Notes on the `cert` row name what is unusual: `v1`, `negative_serial`, `empty_serial`, `ber`, `trailing_bytes`, `duplicate_extension`, `value_unlocated`, `over_object_bound`.
+- **Filters.** `where` is `key op value` items separated by `;`, all of which must hold for a certificate and one of its places. Operators are `exists`, `absent`, `eq`, `contains`, `lt`, `gt` and `in`; `lt` and `gt` compare integers and times only; a key that repeats on a certificate matches when any value does. The sixteen convenience parameters are rewritten into the same predicates by one table, at most 16 predicates in all. Age and expiry predicates need `as_of`. A refused request answers a `discover` row with status `invalid` and a closed reason (`bad_source_kinds`, `bad_as_of`, `as_of_required`, `bad_cursor` or one of the filter tokens in the parameter description) and exit code 1; it searched nothing.
+
+### Discover sources
+
+| OS | What is read | Not attempted, and its coverage reason | What a place carries |
+|---|---|---|---|
+| Windows | Every system store of the eight locations `CertEnumSystemStore` lists (LocalMachine, LocalMachineGroupPolicy, LocalMachineEnterprise, Services, Users, CurrentUser, CurrentUserGroupPolicy, CurrentService), each opened read-only and existing-only, source id `win:<Location>\<store>`; for each profile whose registry hive is not loaded, the `My` store kept as files under `AppData\Roaming\Microsoft\SystemCertificates\My\Certificates`, source id `win:profile:<sid>:My` | The other stores of an unloaded profile live in its hive, and no hive is ever mounted: `not_attempted` with `profile_hive_not_loaded`. A failed profile listing: `inaccessible` with `read_failed` or `hku_list_incomplete`. | The user (Users location) or container (Services) from the store name; every safe store property (`win.friendly_name`, `win.description`, `win.archived`, `win.eku_prop`, `win.key_identifier`, `win.auto_enroll`, `win.prop.<id>` for any other id) and, from the key provider information, `win.key_prov.provider`, `.container`, `.type` and `.key_spec`; `key.association` is `present` when that information exists, else `none`. |
+| Linux | Thirteen trust roots (`/etc/ssl/certs`, `/usr/share/ca-certificates`, `/usr/local/share/ca-certificates`, `/etc/pki/tls/certs`, the Red Hat, SUSE and Arch `ca-trust` anchor and extracted directories) and, for `.p11-kit` files only, the four p11-kit source directories; source kind `trust`, depth 2, links never followed, a directory on a network mount never opened; every PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` and `X509 CERTIFICATE` block of a file, and a file that frames as one DER certificate | An absent root is complete with reason `absent`; a root that is a link is `not_attempted` with `root_is_link`; a directory or file on a network mount is `partial` with `network_mount`. A block with any other label (a private key, a request, a CRL) is counted and never decoded, and the buffer is wiped. | `file.modified` and `file.changed`; `openssl.aux.trust`, `.reject` and `.alias` from a `TRUSTED CERTIFICATE` block; `p11kit.label`, `.trusted`, `.distrusted` and the two distrust-after times. `key.association` is always `unknown`. File birth time is not reported. |
+| macOS | The System and system-root keychains, every keychain on the search lists and every `*.keychain` and `*.keychain-db` file in `/Library/Keychains` (each paged in process), the console user's login keychain through the same `launchctl asuser` and `sudo -n -u` argv hop as `list`, and the trust settings of the system and admin domains | Other users' login keychains and the user trust domain need a user session: `not_attempted` with `needs_user_session`; no console user reads the same way. A failed login read is `inaccessible` with `read_failed`. | `mac.label` (also the alias), `occ.added` and `occ.modified`; `mac.trust.system` and `mac.trust.admin` (one property per trust constraint); `key.association` is `present` when a private key in the same keychain has the certificate's public key hash (attributes only: no key reference or data is requested), `none` when none does, and `unknown` for the login keychain. |
+
+The source kind `file` names no source in this version and reads nothing. The Linux trust roots follow the Debian, Red Hat, SUSE and Arch layouts of `docs/crypto-slice2-certificate-design.md`; the layouts of the non-Debian families have not been checked on a host of that family by this change. The `key.exportable` property is always `unknown` and every key answer carries `key.note` `key_may_since_have_been_deleted`: the answer is the store's metadata at the time of the read. No key API is called on any OS (`tests/test_certificates_no_key_material.py`), and the Windows properties that yield or transfer a key handle or carry smart-card data are refused by id (twelve ids, listed with their SDK symbols in ADR-3010 D6).
+
+### Discover coverage and limits
+
+- **Coverage rows.** One per source read, after the object rows: `coverage|<source id>|<source kind>|<state>|<reason>|objects=<n>`. The state is `complete`, `partial`, `inaccessible`, `unsupported` or `not_attempted`. The reasons are a closed set: `absent`, `permission_denied`, `root_is_link`, `network_mount`, `profile_hive_not_loaded`, `hku_list_incomplete`, `needs_user_session`, `store_changed_during_read`, `duplicate_run_over_page`, `over_object_bound`, `prop_over_bound`, `deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`, `open_failed`, `not_readable`, `read_failed`, `unreadable_directory`, `unreadable_file`, `walk_budget`, `name_too_long`, `not_supported_here`, `no_progress`, `slice_continues` and `refused_mount`; `-` means none. `objects` counts the certificates written from the source in this slice, not those examined. The trailer's `coverage=complete` says no source so far was read partly or not at all; it does not say whether more slices follow, the `cursor` row does.
+- **Bounds.** A slice is 8 MiB less a 1 MiB tail reserve; no row exceeds 192 KiB, so a fresh slice always writes at least one row and a cursor always advances. An object over 4 MiB is reported `skipped` with the note `over_object_bound`; a property over 64 KiB is cut as above; a Windows store enumeration lists at most 1024 store names and 64 properties of a certificate; a Linux file is read in 1 MiB chunks up to a 16 MiB window. Every blocking OS read has its own single-flight slot and deadline (5 s for a name or search-list read, 15 s for a page; ADR-3008 D6), and a deadline or an overlapping call is a `coverage` reason, never an empty success. A device the load check reads as busy answers `busy` with the reason `device_busy` and the cursor it was given.
+- **Paging is replayable, not a snapshot.** The cursor is `cd1.<sealed body>.<mac>`, sealed under a key the agent draws once per process and never persists, so a token the agent did not issue, one from before an agent restart and one carried to a changed request or a changed plan are refused with `bad_cursor` before anything is read; the server never retains it. A store or keychain resumes strictly above the identity it last delivered, so a certificate added below that point between two slices is missed and nothing reports it; a directory keeps its place only while it is unchanged, and an entry created below the cursor floor between two pages is not visited. A replayed cursor repeats its slice and never skips one. No answer claims that no entry was skipped.
+- **What is stored.** Every certificates action's rows, `discover` included, are readable only with a global `Forensics:Read` (ADR-3010 D2); a caller without it sees the stored result as absent, so an empty read does not mean no certificates exist.
+
+### Discover keys
+
+The field, property and column keys a `field`, `prop` or `occ` row carries and a `where` predicate can name, generated from `kKeyTable` in `agents/shared/cert_rows.hpp` (`tests/test_certificates_definition.py` pins this table to it). Beyond the table: `ext.<oid>` (the extension is present; its value is its raw bytes as hex), `ext.<oid>.critical`, `name.<subject|issuer>.<oid>` (a name attribute's text), and the dynamic keys `x509.ext.aia.<other>`, `x509.ext.sia.<other>` and `win.prop.<id>`.
+
+| Key | Type | Read from | Meaning |
+|---|---|---|---|
+| `x509.version` | int | `field` row | certificate version, 1 to 3 |
+| `x509.serial` | text | `field` row | serial, uppercase hex with no leading zeros |
+| `x509.serial.raw` | bytes | `field` row | serial, the INTEGER's content octets |
+| `x509.tbs_sig_alg` | oid | `field` row | signature algorithm inside tbsCertificate |
+| `x509.tbs_sig_alg.params` | bytes | `field` row | its parameters, whole encoding |
+| `x509.tbs_sig_alg.pss.hash` | oid | `field` row | RSASSA-PSS hash algorithm (inner) |
+| `x509.tbs_sig_alg.pss.mgf` | oid | `field` row | RSASSA-PSS mask generation function (inner) |
+| `x509.tbs_sig_alg.pss.mgf_hash` | oid | `field` row | RSASSA-PSS mask function hash (inner) |
+| `x509.tbs_sig_alg.pss.salt_length` | int | `field` row | RSASSA-PSS salt length (inner) |
+| `x509.tbs_sig_alg.pss.trailer` | int | `field` row | RSASSA-PSS trailer field (inner) |
+| `x509.sig_alg` | oid | `field` row | signature algorithm of the certificate |
+| `x509.sig_alg.name` | text | `field` row | its name, or the dotted OID when unnamed |
+| `x509.sig_alg.params` | bytes | `field` row | its parameters, whole encoding |
+| `x509.sig_alg.pss.hash` | oid | `field` row | RSASSA-PSS hash algorithm |
+| `x509.sig_alg.pss.mgf` | oid | `field` row | RSASSA-PSS mask generation function |
+| `x509.sig_alg.pss.mgf_hash` | oid | `field` row | RSASSA-PSS mask function hash |
+| `x509.sig_alg.pss.salt_length` | int | `field` row | RSASSA-PSS salt length |
+| `x509.sig_alg.pss.trailer` | int | `field` row | RSASSA-PSS trailer field |
+| `x509.signature` | bytes | `field` row | signature value |
+| `x509.not_before` | time | `field` row | start of validity (RFC 3339, or text `unknown`) |
+| `x509.not_before.encoding` | text | `field` row | utctime or generalizedtime |
+| `x509.not_before.raw` | text | `field` row | the time as encoded |
+| `x509.not_after` | time | `field` row | end of validity (RFC 3339, or text `unknown`) |
+| `x509.not_after.encoding` | text | `field` row | utctime or generalizedtime |
+| `x509.not_after.raw` | text | `field` row | the time as encoded |
+| `x509.issuer_uid` | bytes | `field` row | issuer unique ID |
+| `x509.subject_uid` | bytes | `field` row | subject unique ID |
+| `x509.issuer_name` | text | `field` row | issuer DN, RFC 4514 |
+| `x509.subject_name` | text | `field` row | subject DN, RFC 4514 |
+| `x509.issuer_hash` | text | `field` row | OpenSSL issuer name hash, 8 hex digits |
+| `x509.subject_hash` | text | `field` row | OpenSSL subject name hash, 8 hex digits |
+| `x509.key.alg` | text | `field` row | public key algorithm name, or the dotted OID |
+| `x509.key.alg_oid` | oid | `field` row | public key algorithm OID |
+| `x509.key.params` | bytes | `field` row | algorithm parameters, whole encoding |
+| `x509.key.public` | bytes | `field` row | the subjectPublicKey bits |
+| `x509.key.bits` | int | `field` row | key size: RSA modulus bits, EC group order bits, by algorithm for the rest |
+| `x509.key.rsa.modulus` | bytes | `field` row | RSA modulus |
+| `x509.key.rsa.exponent` | int | `field` row | RSA public exponent (bytes when it does not fit 63 bits) |
+| `x509.key.ec.curve_oid` | oid | `field` row | EC named curve OID |
+| `x509.key.ec.curve` | text | `field` row | EC named curve name |
+| `x509.key.ec.explicit` | bool | `field` row | EC parameters written explicitly, not as a named curve |
+| `x509.key.ec.point` | bytes | `field` row | EC public point |
+| `x509.key.pss.hash` | oid | `field` row | RSA-PSS key restriction: hash |
+| `x509.key.pss.mgf` | oid | `field` row | RSA-PSS key restriction: mask function |
+| `x509.key.pss.mgf_hash` | oid | `field` row | RSA-PSS key restriction: mask function hash |
+| `x509.key.pss.salt_length` | int | `field` row | RSA-PSS key restriction: salt length |
+| `x509.key.pss.trailer` | int | `field` row | RSA-PSS key restriction: trailer field |
+| `x509.sha256` | text | `field` row | SHA-256 of the object, the id |
+| `x509.sha1` | text | `field` row | SHA-1 of the object |
+| `x509.md5` | text | `field` row | MD5 of the object (absent under a FIPS provider) |
+| `x509.tbs_sha256` | text | `field` row | SHA-256 over tbsCertificate |
+| `x509.spki_sha256` | text | `field` row | SHA-256 over the SubjectPublicKeyInfo |
+| `x509.validity_days` | int | `field` row | whole days from not_before to not_after (text `unknown`) |
+| `x509.self_signed` | bool | `field` row | issuer and subject are the same name |
+| `x509.age_days` | int | `field` row | whole days since not_before, as_of given |
+| `x509.expires_in_days` | int | `field` row | whole days until not_after, as_of given (negative once expired) |
+| `x509.san` | text | `field` row | subject alternative name, any type |
+| `x509.ian` | text | `field` row | issuer alternative name, any type |
+| `x509.ext.basic_constraints.ca` | bool | `field` row | basic constraints cA |
+| `x509.ext.basic_constraints.path_len` | int | `field` row | basic constraints path length |
+| `x509.ext.key_usage` | text | `field` row | a key usage bit that is set |
+| `x509.ext.eku` | oid | `field` row | an extended key usage |
+| `x509.ext.ski` | bytes | `field` row | subject key identifier |
+| `x509.ext.aki.key_id` | bytes | `field` row | authority key identifier: key id |
+| `x509.ext.aki.issuer` | text | `field` row | authority key identifier: issuer name |
+| `x509.ext.aki.serial` | text | `field` row | authority key identifier: serial |
+| `x509.ext.cdp.name` | text | `field` row | CRL distribution point name |
+| `x509.ext.cdp.relative_name` | text | `field` row | CRL distribution point relative name |
+| `x509.ext.cdp.reasons` | bytes | `field` row | CRL distribution point reasons |
+| `x509.ext.cdp.crl_issuer` | text | `field` row | CRL issuer |
+| `x509.ext.freshest_crl.name` | text | `field` row | freshest CRL distribution point name |
+| `x509.ext.freshest_crl.relative_name` | text | `field` row | freshest CRL relative name |
+| `x509.ext.freshest_crl.reasons` | bytes | `field` row | freshest CRL reasons |
+| `x509.ext.freshest_crl.crl_issuer` | text | `field` row | freshest CRL issuer |
+| `x509.ext.aia.ocsp` | text | `field` row | authority information access: OCSP |
+| `x509.ext.aia.ca_issuers` | text | `field` row | authority information access: CA issuers |
+| `x509.ext.sia.ca_repository` | text | `field` row | subject information access: CA repository |
+| `x509.ext.sia.time_stamping` | text | `field` row | subject information access: time stamping |
+| `x509.ext.policy` | oid | `field` row | a certificate policy |
+| `x509.ext.policy.cps` | text | `field` row | policy qualifier: CPS URI |
+| `x509.ext.policy.notice_org` | text | `field` row | policy qualifier: notice organization |
+| `x509.ext.policy.notice_text` | text | `field` row | policy qualifier: notice text |
+| `x509.ext.policy.qualifier` | oid | `field` row | a policy qualifier this reader has no decoder for |
+| `x509.ext.policy_mapping.issuer_domain` | oid | `field` row | policy mapping: issuer domain |
+| `x509.ext.policy_mapping.subject_domain` | oid | `field` row | policy mapping: subject domain |
+| `x509.ext.policy_constraints.require_explicit` | int | `field` row | policy constraints: require explicit policy |
+| `x509.ext.policy_constraints.inhibit_mapping` | int | `field` row | policy constraints: inhibit mapping |
+| `x509.ext.inhibit_any_policy` | int | `field` row | inhibit anyPolicy |
+| `x509.ext.name_constraints.permitted` | text | `field` row | name constraints: a permitted subtree |
+| `x509.ext.name_constraints.excluded` | text | `field` row | name constraints: an excluded subtree |
+| `x509.ext.pkup.not_before` | time | `field` row | private key usage period: start |
+| `x509.ext.pkup.not_after` | time | `field` row | private key usage period: end |
+| `x509.ext.tls_feature` | int | `field` row | a TLS feature |
+| `x509.ext.subject_dir_attr` | text | `field` row | a subject directory attribute: oid=value |
+| `x509.ext.qc.statement` | oid | `field` row | a QC statement |
+| `x509.ext.qc.type` | oid | `field` row | a QC type |
+| `x509.ext.qc.pds_url` | text | `field` row | a QC PDS location URL |
+| `x509.ext.qc.pds_language` | text | `field` row | a QC PDS location language |
+| `x509.ext.qc.retention_years` | int | `field` row | QC retention period |
+| `x509.ext.ms_template.name` | text | `field` row | Microsoft certificate template name (v1) |
+| `x509.ext.ms_template.oid` | oid | `field` row | Microsoft certificate template OID (v2) |
+| `x509.ext.ms_template.major_version` | int | `field` row | template major version |
+| `x509.ext.ms_template.minor_version` | int | `field` row | template minor version |
+| `x509.ext.ms_app_policy` | oid | `field` row | Microsoft application policy |
+| `x509.ext.ms_ca_version.cert_index` | int | `field` row | CA version: certificate index |
+| `x509.ext.ms_ca_version.key_index` | int | `field` row | CA version: key index |
+| `x509.ext.ms_sid` | text | `field` row | Microsoft SID extension |
+| `x509.ext.netscape.cert_type` | text | `field` row | a Netscape certificate type bit that is set |
+| `x509.ext.netscape.comment` | text | `field` row | Netscape comment |
+| `x509.ext.ct_poison` | bool | `field` row | precertificate poison |
+| `x509.ext.sct.version` | int | `field` row | an SCT's version |
+| `x509.ext.sct.log_id` | bytes | `field` row | an SCT's log id |
+| `x509.ext.sct.timestamp` | time | `field` row | an SCT's timestamp |
+| `x509.ext.sct.signature_algorithm` | text | `field` row | an SCT's hash and signature algorithm |
+| `occ.added` | time | `prop` row | when the store recorded the certificate (store-added time) |
+| `occ.modified` | time | `prop` row | when the store last changed the entry |
+| `file.birth` | time | `prop` row | file birth time |
+| `file.modified` | time | `prop` row | file modification time |
+| `file.changed` | time | `prop` row | file change time |
+| `key.association` | text | `prop` row | present, none or unknown: the key associated with the certificate, never opened |
+| `key.provider` | text | `prop` row | the key provider's raw name |
+| `key.exportable` | text | `prop` row | always unknown |
+| `key.note` | text | `prop` row | key_may_since_have_been_deleted, on every key answer |
+| `win.friendly_name` | text | `prop` row | Windows friendly name |
+| `win.description` | text | `prop` row | Windows description |
+| `win.archived` | bool | `prop` row | Windows archived flag |
+| `win.eku_prop` | bytes | `prop` row | Windows enhanced key usage property |
+| `win.key_identifier` | bytes | `prop` row | Windows key identifier property |
+| `win.auto_enroll` | bytes | `prop` row | Windows auto-enrollment property |
+| `win.key_prov.provider` | text | `prop` row | Windows key provider name |
+| `win.key_prov.container` | text | `prop` row | Windows key container name |
+| `win.key_prov.type` | int | `prop` row | Windows key provider type |
+| `win.key_prov.key_spec` | int | `prop` row | Windows key spec |
+| `mac.label` | text | `prop` row | macOS keychain label |
+| `mac.trust.system` | text | `prop` row | macOS system-domain trust settings |
+| `mac.trust.admin` | text | `prop` row | macOS admin-domain trust settings |
+| `openssl.aux.trust` | oid | `prop` row | OpenSSL trust auxiliary: a trusted purpose |
+| `openssl.aux.reject` | oid | `prop` row | OpenSSL trust auxiliary: a rejected purpose |
+| `openssl.aux.alias` | text | `prop` row | OpenSSL trust auxiliary alias |
+| `p11kit.trusted` | bool | `prop` row | p11-kit: trusted |
+| `p11kit.distrusted` | bool | `prop` row | p11-kit: distrusted |
+| `p11kit.distrust_after.server` | time | `prop` row | p11-kit: server distrust-after |
+| `p11kit.distrust_after.email` | time | `prop` row | p11-kit: e-mail distrust-after |
+| `p11kit.label` | text | `prop` row | p11-kit label |
+| `occ.source_kind` | text | `occ` column | machine, user, service, policy, enterprise, trust or file |
+| `occ.source_id` | text | `occ` column | the source's id |
+| `occ.store_id` | text | `occ` column | canonical store id |
+| `occ.store_or_path` | text | `occ` column | store name or file path |
+| `occ.user` | text | `occ` column | user of a per-user place |
+| `occ.container` | text | `occ` column | container (service) of a place |
+| `occ.alias` | text | `occ` column | alias in the store |
+| `kind` | text | the object | x509 |
+
+```mermaid
+sequenceDiagram
+  participant C as Caller
+  participant S as Server
+  participant A as Agent certificates plugin
+  C->>S: discover, filters, no cursor
+  S->>A: dispatch under Security.Read
+  A->>A: build the plan, one bounded read of store names
+  loop each source in plan order, until the slice is full
+    A->>A: bounded page read, decode, filter, write rows
+  end
+  A-->>S: rows, a coverage row per source, a cursor row if more, the discover row
+  S-->>C: stored rows, readable with Forensics.Read
+  C->>S: discover again with the cursor row's token and the same request
+```
 
 ### Diagrams
 
@@ -127,12 +347,15 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 |---|---|---|---|
 | `delete` | ✅ supported · rung 1 · CryptoAPI (CertDeleteCertificateFromStore) | 🟡 constrained · rung 2 · security delete-certificate via subprocess runner | ✅ supported · rung 1 · libcrypto X509 match + held-dirfd openat/fstatat/unlinkat with pre-unlink identity recheck |
 | `details` | ✅ supported · rung 1 · CryptoAPI (CertEnumCertificatesInStore) | ✅ supported · rung 2 · SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · libcrypto X509 (in-process PEM parse) |
+| `discover` | 🟡 constrained · rung 1 · CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) | 🟡 constrained · rung 2 · SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk |
 | `list` | ✅ supported · rung 1 · CryptoAPI (CertEnumCertificatesInStore) | ✅ supported · rung 2 · SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · libcrypto X509 (in-process PEM parse) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`delete` / macOS** — SystemRootCertificates.keychain is sealed under SIP and rejected outright; only System/MY store deletes are supported
 - **`details` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
+- **`discover` / Windows** — the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its My store is read from disk
+- **`discover` / macOS** — other users' login keychains and the user trust domain need a user session and are reported not_attempted
 - **`list` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
 <!-- END GENERATED -->
 
@@ -140,11 +363,11 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service account (LocalSystem today) | `list` and `details`: none, since reading the machine stores needs no elevation. `delete`: the plugin requests and enables no privilege of its own; the write to a LocalMachine store succeeds as `SYSTEM`. `docs/agent-privilege-model.md` lists `SeBackupPrivilege` and `SeRestorePrivilege` for this action, but nothing in the plugin code uses or requires either, and a narrower account has not been measured | `SYSTEM` on bare-metal Windows 10.0.26200, 2026-09-07, `list` and `details`; the captured `delete` exercises only its parameter check | A store that cannot be opened (even after the CurrentUser fallback) is a `not_available` row with `CONSTRAINED` and `cryptoapi:store-open`; one that ends abnormally is `cryptoapi:store-enum`. `details` never reports `not_found` for a store it could not fully read; it reports one combined scan-incomplete row. `delete` opens LocalMachine only and reports `error` with a non-zero exit, never `not_found` |
-| macOS | agent daemon, root (the LaunchDaemon has no `UserName` key; the sample was captured unprivileged, see Measured) | System and root keychains: none, read in process. Login keychain: root, through `launchctl asuser` and `sudo -n -u`; this works only because the daemon runs as root today, and a non-root agent would need the sudoers grant described in `docs/agent-privilege-model.md`. `delete` (System keychain only) runs `/usr/bin/security delete-certificate` as the daemon | bare-metal macOS 26.6.2, euid 501, 2026-09-07, through the test harness rather than the root LaunchDaemon, so the sample shows the login-keychain read degrading | A keychain that is unreadable, times out, hits the bounded-call ceiling or is capped emits a `not_available` row naming it, with `CONSTRAINED` and provenance `secitem:<keychain>`; an empty answer counts as "zero certificates" only if the keychain's read-permission bit is set. A login-keychain failure (no console user, user changed, spawn failed) is `not_available` with `login-keychain` |
-| Linux | agent daemon, dedicated unprivileged account, never root by design (`docs/agent-privilege-model.md`) | `list` and `details`: none, a filesystem read and in-process parse. `delete`: write permission on the `/etc/ssl/certs` directory itself, which is normally root-owned; without it the `unlinkat` fails and the result is `status\|delete_failed` with a non-zero exit | Debian GNU/Linux 13 container, euid 0, 2026-09-06; delete as the unprivileged account is not measured | An unreadable or unparseable file is a row marked `(unreadable)` with `CONSTRAINED` and `libcrypto:unreadable-file`. A directory that cannot be opened (including a symlink or non-directory at that path) is `not_available` with `posix:cert-dir`; a listing that fails part-way is `posix:cert-enum`. An identity change between match and unlink is `error` with `posix:delete-recheck`, and nothing is removed |
+| Windows | agent service account (LocalSystem today) | `list` and `details`: none, since reading the machine stores needs no elevation. `delete`: the plugin requests and enables no privilege of its own; the write to a LocalMachine store succeeds as `SYSTEM`. `docs/agent-privilege-model.md` lists `SeBackupPrivilege` and `SeRestorePrivilege` for this action, but nothing in the plugin code uses or requires either, and a narrower account has not been measured. `discover`: none requested; it enables no privilege and opens no key, and what it reads of each store is what the service account's token is allowed to read | `SYSTEM` on bare-metal Windows 10.0.26200, 2026-09-07, `list` and `details`; the captured `delete` exercises only its parameter check. `discover` is not yet measured on Windows (see Sample output) | A store that cannot be opened (even after the CurrentUser fallback) is a `not_available` row with `CONSTRAINED` and `cryptoapi:store-open`; one that ends abnormally is `cryptoapi:store-enum`. `details` never reports `not_found` for a store it could not fully read; it reports one combined scan-incomplete row. `delete` opens LocalMachine only and reports `error` with a non-zero exit, never `not_found`. `discover`: a store that cannot be listed or read is its own `coverage` row (`inaccessible` with `permission_denied` or `open_failed`), and a failed profile listing is `inaccessible` with `read_failed` or `hku_list_incomplete` |
+| macOS | agent daemon, root (the LaunchDaemon has no `UserName` key; the sample was captured unprivileged, see Measured) | System and root keychains: none, read in process. Login keychain: root, through `launchctl asuser` and `sudo -n -u`; this works only because the daemon runs as root today, and a non-root agent would need the sudoers grant described in `docs/agent-privilege-model.md`. `delete` (System keychain only) runs `/usr/bin/security delete-certificate` as the daemon. `discover` reads the system, search-list and `/Library/Keychains` keychains in process and the login keychain through the same hop as `list`; other users' login keychains and the user trust domain are never attempted | bare-metal macOS 27.2.1, euid 501, 2026-12-04, through the test harness rather than the root LaunchDaemon, so the sample shows the login-keychain read degrading (`discover` reports it as `inaccessible` with `read_failed`) | A keychain that is unreadable, times out, hits the bounded-call ceiling or is capped emits a `not_available` row naming it, with `CONSTRAINED` and provenance `secitem:<keychain>`; an empty answer counts as "zero certificates" only if the keychain's read-permission bit is set. A login-keychain failure (no console user, user changed, spawn failed) is `not_available` with `login-keychain`. `discover` reports each unreadable keychain as its own `coverage` row (`inaccessible` with `not_readable`, `open_failed`, `deadline_exceeded` or another closed reason) |
+| Linux | agent daemon, dedicated unprivileged account, never root by design (`docs/agent-privilege-model.md`) | `list` and `details`: none, a filesystem read and in-process parse. `delete`: write permission on the `/etc/ssl/certs` directory itself, which is normally root-owned; without it the `unlinkat` fails and the result is `status\|delete_failed` with a non-zero exit. `discover`: none, a filesystem read of the trust directories (a root or file the account cannot read is a `coverage` row) | Debian GNU/Linux 13 container, euid 0, 2026-09-06; delete as the unprivileged account is not measured. `discover` is not yet measured on Linux (see Sample output) | An unreadable or unparseable file is a row marked `(unreadable)` with `CONSTRAINED` and `libcrypto:unreadable-file`. A directory that cannot be opened (including a symlink or non-directory at that path) is `not_available` with `posix:cert-dir`; a listing that fails part-way is `posix:cert-enum`. An identity change between match and unlink is `error` with `posix:delete-recheck`, and nothing is removed. `discover`: a root or file that cannot be read is a `coverage` row (`partial` with `permission_denied`, `unreadable_directory` or `unreadable_file`) |
 
-Binaries and network: Windows runs none, in-process CryptoAPI only. Linux runs none, in-process libcrypto only. macOS runs `/usr/bin/openssl` (parses each login-keychain PEM block), `/usr/bin/security` (`find-certificate` for the login keychain, `delete-certificate`), `/bin/launchctl` and `/usr/bin/sudo` (the login-keychain session hop) and `/usr/bin/stat` (console-user lookup), all through the bounded subprocess runner with a pre-split argv and no shell. No network access on any OS.
+Binaries and network: Windows runs none, in-process CryptoAPI only, and links OpenSSL for the decoder. Linux runs none, in-process libcrypto only. macOS runs `/usr/bin/openssl` (parses each login-keychain PEM block), `/usr/bin/security` (`find-certificate` for the login keychain, `delete-certificate`), `/bin/launchctl` and `/usr/bin/sudo` (the login-keychain session hop) and `/usr/bin/stat` (console-user lookup), all through the bounded subprocess runner with a pre-split argv and no shell; `discover` adds no binary (its login-keychain read is the same `security find-certificate` hop). No network access on any OS.
 
 ## Data contract
 
@@ -157,13 +380,33 @@ Binaries and network: Windows runs none, in-process CryptoAPI only. Linux runs n
 | `security.certificates.delete` | `store` | string | no | MY | - | The certificate store to delete from. On Windows: MY, ROOT, CA, or Trust. Defaults to "MY". On macOS: "MY" (the default) or "System" deletes from /Library/Keychains/System.keychain, matching prior behaviour. "root" is REJECTED (non-zero exit, unsupported) -- SystemRootCertificates.keychain is sealed by System Integrity Protection on modern macOS and cannot actually be modified, so attempting it would report a change that never took effect. "login" and "all" are also not supported for delete and are rejected with an error rather than silently deleting from an unintended store, as is any other unrecognized value. Ignored on Linux. On Windows the named store is opened under the LocalMachine hive only; if it cannot be opened there the action reports error\|<store> store could not be opened; nothing removed (non-zero exit) and never falls back to the CurrentUser hive. |
 | `security.certificates.details` | `thumbprint` | string | yes | - | - | SHA-1 thumbprint (hex string, no colons) of the certificate to retrieve. Case-insensitive. |
 | `security.certificates.details` | `store` | string | no | all | - | On macOS, restrict the search to one store: "login" (the current console user's login keychain -- returns not_available\|no console session when nobody is logged in at the console, or not_available\|<reason> when the console user could not be determined; in the latter case the search result is PARTIAL and never a definitive status\|not_found, because the login keychain was not opened), "System" (/Library/Keychains/System.keychain), "root" (SystemRootCertificates.keychain), or "all" (System and root, plus login when a console user is present). Ignored on Windows and Linux, which always search every store. Defaults to "all". |
+| `security.certificates.discover` | `source_kinds` | string | no | - | maxLength 128 | Optional comma-separated list of the source kinds to read, from machine, user, service, policy, enterprise, trust and file (a kind the OS has no source for reads nothing and is not an error). Empty reads every source the OS has. A name outside the list is refused with bad_source_kinds. |
+| `security.certificates.discover` | `where` | string | no | - | maxLength 4096 | Optional device-side filter: key op value items separated by a semicolon, all of which must hold for a certificate and one of its places. Operators are exists, absent, eq, contains, lt, gt and in; the value is the rest of the item after the operator and one space, %XX escapes a byte, and in takes a comma-separated list. Keys are the field and property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical and name.subject.<oid> or name.issuer.<oid>. A key that repeats on a certificate matches when any value matches. At most 16 predicates in all, counting the convenience parameters. A refused filter answers invalid with its own token (too_many_predicates, unknown_operator, bad_predicate, bad_escape, bad_value, operator_not_for_type, where_too_long). |
+| `security.certificates.discover` | `as_of` | string | no | - | maxLength 20 | The instant the age and expiry parameters are measured from, as seconds since the epoch or as RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ). Required with expires_within_days, age_over_days or a where predicate on x509.age_days or x509.expires_in_days (as_of_required otherwise), because the device is never asked what time it is for a fleet-wide comparison. |
+| `security.certificates.discover` | `cursor` | string | no | - | maxLength 12288 | The token of the cursor row of the previous slice of this same discovery; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (source kinds, filters and as_of): a token the agent did not issue, one from before an agent restart and one carried to a changed request are refused with bad_cursor before anything is read. |
+| `security.certificates.discover` | `issuer` | string | no | - | maxLength 1024 | Keep certificates whose issuer name contains this text (x509.issuer_name contains). |
+| `security.certificates.discover` | `subject` | string | no | - | maxLength 1024 | Keep certificates whose subject name contains this text (x509.subject_name contains). |
+| `security.certificates.discover` | `san` | string | no | - | maxLength 1024 | Keep certificates with a subject alternative name that contains this text (x509.san contains). |
+| `security.certificates.discover` | `sig_alg` | string | no | - | maxLength 1024 | Keep certificates whose signature algorithm name contains this text, for example sha1 (x509.sig_alg.name contains). |
+| `security.certificates.discover` | `key_alg` | string | no | - | maxLength 1024 | Keep certificates whose public key algorithm name contains this text, for example rsa or ec (x509.key.alg contains). |
+| `security.certificates.discover` | `key_bits_below` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates whose public key is smaller than this many bits (x509.key.bits lt). |
+| `security.certificates.discover` | `expires_within_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates that expire within this many days of as_of, including those already expired (x509.expires_in_days lt the value plus one). Needs as_of. |
+| `security.certificates.discover` | `age_over_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates issued more than this many days before as_of (x509.age_days gt). Needs as_of. |
+| `security.certificates.discover` | `validity_over_days` | int32 | no | - | minimum 0 · maximum 999999999 | Keep certificates whose validity period is longer than this many days (x509.validity_days gt). |
+| `security.certificates.discover` | `ca` | string | no | - | enum: true, false | Keep certificates whose basic constraints say they are (true) or are not (false) a certificate authority. |
+| `security.certificates.discover` | `self_signed` | string | no | - | enum: true, false | Keep certificates whose issuer and subject are the same name (true), or the others (false); no signature is verified. |
+| `security.certificates.discover` | `eku` | string | no | - | maxLength 1024 | Keep certificates that list this extended key usage: a name (serverauth, clientauth, codesigning, emailprotection, timestamping, ocspsigning, anyextendedkeyusage) or a dotted OID. |
+| `security.certificates.discover` | `fingerprint` | string | no | - | maxLength 1024 | Keep the certificate with this fingerprint of its encoded bytes: SHA-256 (64 hex digits), SHA-1 (40) or MD5 (32), upper or lower case, with or without colons. The length picks the hash. |
+| `security.certificates.discover` | `serial` | string | no | - | maxLength 1024 | Keep certificates with this serial number, in hex, with or without colons and leading zeros. |
+| `security.certificates.discover` | `kind` | string | no | - | enum: x509 | Keep objects of this kind; x509 is the only kind this version reads and the others are reserved. |
+| `security.certificates.discover` | `key_present` | string | no | - | enum: true, false, present, none, unknown | Keep certificates a store says a private key is associated with (true or present), says none is (false or none), or cannot say (unknown). The answer is the store's metadata; no key is opened to give it, and the key may since have been deleted. |
 | `security.certificates.list` | `store` | string | no | all | - | Filter by store name. On Windows: MY, ROOT, CA, Trust, or "all" for all stores. On macOS: "login" (the current console user's login keychain -- returns not_available\|no console session when nobody is logged in at the console, or not_available\|<reason> when the console user could not be determined, e.g. the directory lookup timed out; the two are deliberately distinct, a degraded lookup is never reported as an empty console), "System" (/Library/Keychains/System.keychain), "root" (SystemRootCertificates.keychain), or "all" (System and root, plus login when a console user is present). Ignored on Linux, which always enumerates every available certificate. Defaults to "all". |
 | `security.certificates.list` | `expiring_within_days` | int32 | no | 0 | minimum 0 | Only return certificates expiring within this many days. Set to 0 to return all certificates regardless of expiry. Useful for compliance audits of soon-to-expire certificates. |
 <!-- END GENERATED -->
 
 ### Outputs
 
-`list` and `details` write a header row followed by zero or more pipe-delimited certificate rows, or a `status|not_found` / `not_available|<reason>` line in place of a row when nothing matched or a store couldn't be read; on Windows, a `not_available|<store> store (LocalMachine) could not be opened; rows read from CurrentUser` line precedes that store's own rows rather than replacing them, disclosing the CurrentUser fallback. `delete` writes one line only: `status|<value>`, `error|<message>`, or (macOS only) `not_available|<reason>`. `(unknown)` is the honest per-field sentinel for a value that failed to parse — it never means zero or empty; `subject`/`issuer`/`serial`/`key_usage` are escaped so a hostile value can never inject an extra pipe-delimited column or newline-delimited row.
+`list` and `details` write a header row followed by zero or more pipe-delimited certificate rows, or a `status|not_found` / `not_available|<reason>` line in place of a row when nothing matched or a store couldn't be read; on Windows, a `not_available|<store> store (LocalMachine) could not be opened; rows read from CurrentUser` line precedes that store's own rows rather than replacing them, disclosing the CurrentUser fallback. `delete` writes one line only: `status|<value>`, `error|<message>`, or (macOS only) `not_available|<reason>`. `discover` writes the eleven row kinds of Discover rows above in `row_kind` plus `field_1` to `field_11` columns, `row_kind` naming the shape, and ends every slice with one `discover` row; unused trailing columns are absent. `(unknown)` is the honest per-field sentinel for a value that failed to parse — it never means zero or empty; `subject`/`issuer`/`serial`/`key_usage` are escaped so a hostile value can never inject an extra pipe-delimited column or newline-delimited row.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`security.certificates.delete` — `status`**
@@ -184,6 +427,23 @@ Binaries and network: Windows runs none, in-process CryptoAPI only. Linux runs n
 | `serial` | string | - | Windows, Linux, macOS | `076C11D1` | Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex). |
 | `store` | string | - | Windows, Linux, macOS | `System.keychain` | Which store/keychain/directory the matching row was found in. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs".. |
 | `key_usage` | string | - | Windows, Linux, macOS | `Digital Signature, Key Encipherment, Data Encipherment` | Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)". |
+
+**`security.certificates.discover` — `row_kind|field_1|field_2|field_3|field_4|field_5|field_6|field_7|field_8|field_9|field_10|field_11`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `cert` `ext` `name` `san` `field` `occ` `prop` `bytes` `coverage` `cursor` `discover` | Windows, Linux, macOS | `cert` | Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice). |
+| `field_1` | string | - | Windows, Linux, macOS | `0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d` | cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error. |
+| `field_2` | string | - | Windows, Linux, macOS | `x509` | cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-". |
+| `field_3` | string | - | Windows, Linux, macOS | `ok` | cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). discover: seq=<n>, the slice number. |
+| `field_4` | string | - | Windows, Linux, macOS | `CN=Example Root CA,O=Example` | cert: the subject name, or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor. |
+| `field_5` | string | - | Windows, Linux, macOS | `CN=Example Root CA,O=Example` | cert: the issuer name, or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">. |
+| `field_6` | string | - | Windows, Linux, macOS | `2024-01-09T00:00:00Z` | cert: not_before as RFC 3339 UTC, or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does). |
+| `field_7` | string | - | Windows, Linux, macOS | `2034-01-09T00:00:00Z` | cert: not_after as RFC 3339 UTC, or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". |
+| `field_8` | string | - | Windows, Linux, macOS | `rsaEncryption` | cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". |
+| `field_9` | string | - | Windows, Linux, macOS | `2048` | cert: the public key size in bits, or "-". name: the length of the value in the object, or "-". occ: the label or alias the store gives the place, or "-". |
+| `field_10` | string | - | Windows, Linux, macOS | `sha256WithRSAEncryption` | cert: the signature algorithm, or "-". occ: the ordinal of the place within its source. |
+| `field_11` | string | - | Windows, Linux, macOS | `-` | cert: notes about the object, comma-joined, or "-" (v1, negative_serial, empty_serial, ber, trailing_bytes, duplicate_extension, value_unlocated). occ: the offset of the object within the file it was found in, or "-". |
 
 **`security.certificates.list` — `subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage`**
 
@@ -214,20 +474,20 @@ Binaries and network: Windows runs none, in-process CryptoAPI only. Linux runs n
 | `CONSTRAINED` | `PARTIAL` | `secitem:System.keychain` | macOS: System.keychain was not readable (no read permission), timed out, was refused at the bounded-call ceiling, failed to open, or its scan was capped |
 | `CONSTRAINED` | `PARTIAL` | `secitem:SystemRootCertificates.keychain` | macOS: SystemRootCertificates.keychain was not readable (no read permission), timed out, was refused at the bounded-call ceiling, failed to open, or its scan was capped |
 
-A clean run on any OS leaves the default `UNDECLARED` / `UNKNOWN` status. The plugin sets a status only to report a degraded read, so the table rows above are the only statuses it emits; the Sample output shows this. A failed `delete` is reported by its `error|...` line and a non-zero exit, and sets a status only on the paths named above.
+`discover` sets no result status: its own `discover` row says whether the slice ran (`ok`, `invalid`, `busy` or `internal_error`) and each `coverage` row says whether a source was read in full; it exits 1 for `invalid` and 0 for every other answer. A clean run on any OS leaves the default `UNDECLARED` / `UNKNOWN` status. The plugin sets a status only to report a degraded read, so the table rows above are the only statuses it emits; the Sample output shows this. A failed `delete` is reported by its `error|...` line and a non-zero exit, and sets a status only on the paths named above.
 
 ### Where the data goes
 
-- **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore (90-day default retention), queryable at `/api/responses/{id}`; `list` also aggregates by `store` and `issuer` through its definition's `aggregation` block.
-- **Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics — no reference to the `certificates` plugin or its definition ids exists outside `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`.
-- **Sensitivity.** `list`/`details` rows carry every certificate's `subject` and `issuer` — for code-signing certs (the Windows sample) this is effectively an installed-software-publisher inventory (e.g. `Logitech Inc`, `Microsoft Corporation`) by another route, and on macOS a successful login-keychain read can surface the signed-in user's own personal certificates; `thumbprint`/`serial` uniquely identify a specific certificate but not a device or person directly.
+- **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore (90-day default retention), queryable at `/api/responses/{id}`; `list` also aggregates by `store` and `issuer` through its definition's `aggregation` block. Every row of every certificates action, stored results included, is served only to a caller holding a global `Forensics:Read` (an Administrator while RBAC is off), is audited as `response.forensics.read`, and never seeds a result set; ADR-3010 records the decision.
+- **Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics. The certificate inventory daily-sync source of ADR-0070 is a separate collector and shares only the decoder, in a later change; `discover` does not write to its store.
+- **Sensitivity.** `list`/`details` rows carry every certificate's `subject` and `issuer` — for code-signing certs (the Windows sample) this is effectively an installed-software-publisher inventory (e.g. `Logitech Inc`, `Microsoft Corporation`) by another route, and on macOS a successful login-keychain read can surface the signed-in user's own personal certificates; `thumbprint`/`serial` uniquely identify a specific certificate but not a device or person directly. `discover` adds, per place, the user a per-user store belongs to (a name on Linux and macOS, a SID on Windows), the path or store a certificate sits in, keychain labels and Windows friendly names, and the whole certificate, whose subject, issuer and alternative names can hold a person's name or e-mail address; it returns no private key and no key material, and a key is reported only as present, absent or unknown.
 - **Siblings:** none in this plugin group; the `diagnostics.certificates` action (a different plugin, TLS cert/key diagnostics) is unrelated despite the similar name.
-- **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("security.certificates.list")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`.
+- **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("security.certificates.list")` or `get_definition("security.certificates.discover")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`.
 
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 12fa059e66fa
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash f9a4be0a217c
 
 ```
 == action=list
@@ -251,13 +511,16 @@ subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057|2025-01-09|2026-01-09|09CFB6DE3AB5124757FFEFDF3759BBF2|ROOT|Digital Signature
 [result_status] UNDECLARED / UNKNOWN
 
+== action=discover
+[not captured] hardware-absent: no Windows capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on the lab Windows host and replaces this marker with the capture
+
 == action=delete
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 12fa059e66fa
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash f9a4be0a217c
 
 ```
 == action=list
@@ -273,12 +536,28 @@ C=US, O=Internet Security Research Group, CN=ISRG Root X1|C=US, O=Internet Secur
 C=US, O=Apple Inc., CN=Apple Platform Code Signing ECC Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform Code Signing ECC Root CA - G1|E8DA8B1EFCFE2EB2FCEB9D41981E1869A71A9C13|2024-12-13|2049-12-08|521223A7BFF487D04BD387D29127D824|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 CN=ACCVRAIZ1, OU=PKIACCV, O=ACCV, C=ES|CN=ACCVRAIZ1, OU=PKIACCV, O=ACCV, C=ES|93057A8815C64FCE882FFA9116522878BC536417|2011-05-05|2030-12-31|5EC3B7A6437FA4E0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Certainly, CN=Certainly Root R1|C=US, O=Certainly, CN=Certainly Root R1|A050EE0F2871F427B2126D6F509625BACC8642AF|2021-04-01|2046-04-01|8E0FF94B907168653354F4D44439B7E0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-… 12 of 162 rows shown
+… 12 of 155 rows shown
 [result_status] CONSTRAINED / PARTIAL / login-keychain
 
-== action=details thumbprint=0C24DA5DE02640D8924F5C7BCB7D5F734815228D
+== action=details thumbprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
+C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|17F3DE5E9F0F19E98EF61F32266E20C407AE30EE|2021-01-15|2046-01-14|09E09365ACF7D9C8B93E1C0B042A2EF3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
+[result_status] UNDECLARED / UNKNOWN
+
+== action=discover fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
+occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|trust|mac:/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|||DigiCert TLS ECC P384 Root G5|0|-
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|mac.label|text|DigiCert TLS ECC P384 Root G5|29
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.association|text|none|4
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.exportable|text|unknown|7
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.note|text|key_may_since_have_been_deleted|31
+cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.tbs_sig_alg|oid|1.2.840.10045.4.3.3|35|8
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.issuer_name|text|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|45|78
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_before|time|2021-01-15T00:00:00Z|127|13
+… 12 of 65 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -287,7 +566,7 @@ error|thumbprint parameter required
 [rc] 1
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 12fa059e66fa
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash f9a4be0a217c
 
 ```
 == action=list
@@ -311,6 +590,9 @@ subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
 [result_status] UNDECLARED / UNKNOWN
 
+== action=discover
+[not captured] hardware-absent: no Linux capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on a lab VM and replaces this marker with the capture
+
 == action=delete
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN
@@ -320,18 +602,19 @@ error|thumbprint parameter required
 
 ## Caveats and known gaps
 
-1. **Coverage is a fixed set of stores, not everything the device trusts.** Windows reads the machine stores `MY`, `ROOT`, `CA` and `Trust`; Linux reads `.pem` and `.crt` files directly in `/etc/ssl/certs` and only the first certificate in each; macOS reads the System, system-root and (with a console user, and as root) login keychains. Trust settings, the Windows disallowed store, application-private bundles and any other trust-store location are not read, so presence in a listed store does not prove a certificate is trusted for every purpose.
+1. **Coverage is a fixed set of sources, and `discover` is not exhaustive.** `list` and `details` read the fixed stores described above. `discover` reads far more, but not other users' login keychains or the user trust domain on macOS, the stores a Windows profile keeps in a hive that is not loaded, trust roots a Linux distribution keeps outside the directories it walks, application-private bundles, or a certificate held in hardware, a cloud service or a remote store; a source it cannot read is a `coverage` row, never dropped, and presence in a listed store does not prove a certificate is trusted for every purpose.
 2. **Linux `delete` is coarse and keeps a narrow race.** It removes the first matching directory entry as a whole, so a file holding several certificates goes with its first one, and a symlink is removed without touching its target. POSIX has no unlink by descriptor, so a small window remains between the identity re-check and `unlinkat`, and because identity is inode and link text rather than content, an in-place rewrite of the same file in that window is not detected.
-3. **macOS `delete` covers the System keychain only, and the login keychain read is a subprocess.** `SystemRootCertificates.keychain` is sealed by System Integrity Protection and is rejected, and `login` and `all` are rejected for `delete` rather than redirected. The login-keychain read runs through `launchctl asuser` and `sudo -u`, works only because the daemon runs as root today, and the console-owner re-check narrows but does not close the fast-user-switch race.
-4. **Degraded reads are disclosed, with one quiet exception.** An unopenable or incomplete store, an unreadable file, a timed-out keychain or an unavailable login keychain each produces a `not_available` row and a `CONSTRAINED` / `PARTIAL` status. A Linux host with no `/etc/ssl/certs` directory returns the header row alone with no status, which looks the same as an empty store.
-5. **The macOS sample was captured unprivileged, and test-only overrides exist.** The sample shows the login-keychain read degrading and never a successful one. The `YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_ROOT_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_USER_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_OWNER_UID_OVERRIDE` and `YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE` environment variables redirect or simulate those reads for unit tests and must never be set in production; `delete` ignores the keychain path overrides.
+3. **macOS `delete` covers the System keychain only, and the login keychain read is a subprocess.** `SystemRootCertificates.keychain` is sealed by System Integrity Protection and is rejected, and `login` and `all` are rejected for `delete` rather than redirected. The login-keychain read, which `discover` shares, runs through `launchctl asuser` and `sudo -u`, works only because the daemon runs as root today, and the console-owner re-check narrows but does not close the fast-user-switch race.
+4. **Degraded reads are disclosed, with two limits.** `list` and `details` report an unopenable or incomplete store, an unreadable file, a timed-out keychain or an unavailable login keychain as a `not_available` row with a `CONSTRAINED` / `PARTIAL` status, except that a Linux host with no `/etc/ssl/certs` returns the header row alone, which looks like an empty store. A `discover` answer is replayable, not a snapshot: a certificate added below a store's cursor floor between two slices is missed, an entry created below a directory's floor is not visited, a cursor does not survive an agent restart, and no answer says that no entry was skipped.
+5. **Key answers are metadata, and two samples are not yet captured.** `key.association` is what the store says (Windows key provider information, a macOS private key with the same public key hash), not proof that a usable key exists; `key.exportable` is always `unknown`, the macOS login keychain and every Linux file read `unknown`, and file birth time is not reported. The `discover` samples for Linux and Windows are `[not captured]` markers until the lab capture replaces them; the macOS sample was captured unprivileged, so the login-keychain read degrades in it, and the `YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_ROOT_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_USER_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_OWNER_UID_OVERRIDE` and `YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE` environment variables redirect or simulate those reads for unit tests and must never be set in production; `delete` ignores the keychain path overrides.
 
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_x509.hpp`
+- Plugin: `agents/plugins/certificates/src/certificates_discover.hpp` · `agents/plugins/certificates/src/certificates_discover_linux.cpp` · `agents/plugins/certificates/src/certificates_discover_macos.cpp` · `agents/plugins/certificates/src/certificates_discover_win.cpp` · `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_p11kit.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_win_blob.hpp`
 - Definitions: `content/definitions/certificates.yaml`
-- Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
-- Tests: `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_x509.cpp`
+- Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp`
+- Tests: `tests/test_certificates_definition.py` · `tests/test_certificates_no_key_material.py` · `tests/unit/test_certificates_discover.cpp` · `tests/unit/test_certificates_discover_legs.cpp` · `tests/unit/test_certificates_discover_local_dispatcher.cpp` · `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_x509.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/9309-certificates-restricted-tier.changed.md`
 <!-- END GENERATED -->

@@ -28,6 +28,7 @@ CERT_ROWS = SHARED / "cert_rows.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
+README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 
 DISCOVER_ID = "security.certificates.discover"
 ALL_OS = ["windows", "linux", "darwin"]
@@ -105,6 +106,17 @@ def _eku_names() -> list:
     m = re.search(r"kEkuNames\[\]\s*=\s*\{(.*?)\n\};", _text(CERT_FILTER), re.S)
     assert m, "kEkuNames not found in cert_filter.hpp"
     return re.findall(r'\{"(\w+)",\s*"[0-9.]+"\}', m.group(1))
+
+
+def _key_table() -> list:
+    """[(key, type, where, meaning)] from kKeyTable in cert_rows.hpp, spelled as the README table spells them."""
+    m = re.search(r"kKeyTable\[\]\s*=\s*\{(.*?)\n\};", _text(CERT_ROWS), re.S)
+    assert m, "kKeyTable not found in cert_rows.hpp"
+    rows = re.findall(r'\{"([^"]+)",\s*FieldType::(\w+),\s*KeyWhere::(\w+),\s*"([^"]*)"\}', m.group(1))
+    assert len(rows) > 100, "kKeyTable parsed to too few rows"
+    types = {"text": "text", "integer": "int", "time": "time", "oid": "oid", "bytes": "bytes", "boolean": "bool"}
+    where = {"field": "`field` row", "prop": "`prop` row", "occ_column": "`occ` column", "object": "the object"}
+    return [(k, types[ty], where[w], d.replace("|", "\\|")) for k, ty, w, d in rows]
 
 
 def _words(text: str) -> str:
@@ -272,6 +284,29 @@ class CertificatesDiscoverContract(unittest.TestCase):
         for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
+
+
+class CertificatesReadmeKeyTable(unittest.TestCase):
+    def test_the_readme_key_table_is_the_key_table_of_the_header(self):
+        lines = _text(README).splitlines()
+        start = lines.index("| Key | Type | Read from | Meaning |") + 2
+        got = []
+        for line in lines[start:]:
+            if not line.startswith("| `"):
+                break
+            cells = re.match(r"\| `([^`]+)` \| (\S+) \| (.+?) \| (.*) \|$", line)
+            self.assertTrue(cells, line)
+            got.append(cells.groups())
+        self.assertEqual(got, _key_table(), "regenerate the README key table from kKeyTable (cert_rows.hpp)")
+
+    def test_every_dynamic_key_family_is_named_in_the_readme(self):
+        text = _text(README)
+        for family in ("ext.<oid>", "ext.<oid>.critical", "name.<subject|issuer>.<oid>", "win.prop.<id>"):
+            with self.subTest(family=family):
+                self.assertIn(family, text)
+        prefixes = re.search(r"kDynamicKeyPrefixes\[\]\s*=\s*\{(.*?)\};", _text(CERT_ROWS), re.S)
+        self.assertEqual(re.findall(r'"([^"]+)"', prefixes.group(1)),
+                         ["x509.ext.aia.", "x509.ext.sia.", "win.prop.", "ext.", "name."])
 
 
 def _walk_keys(node, path=()):
