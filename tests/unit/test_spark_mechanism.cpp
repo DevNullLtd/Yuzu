@@ -4045,6 +4045,19 @@ struct ScopedBusError8985 {
     ~ScopedBusError8985() { sd_bus_error_free(&err); }
 };
 
+/// NameHasOwner on an already-started connection; false on any failure.
+bool started_bus_name_has_owner(sd_bus* bus, const char* name) {
+    ScopedBusError8985 err;
+    sd_bus_message* raw_reply = nullptr;
+    const int r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                     "org.freedesktop.DBus", "NameHasOwner", &err.err, &raw_reply,
+                                     "s", name);
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
+                                                                           sd_bus_message_unref};
+    int has_owner = 0;
+    return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+}
+
 bool private_bus_name_has_owner(const std::string& address, const char* name) {
     sd_bus* raw = nullptr;
     if (sd_bus_new(&raw) < 0 || raw == nullptr)
@@ -4055,15 +4068,22 @@ bool private_bus_name_has_owner(const std::string& address, const char* name) {
         sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
         sd_bus_start(bus.get()) < 0)
         return false;
-    ScopedBusError8985 err;
-    sd_bus_message* raw_reply = nullptr;
-    const int r = sd_bus_call_method(bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                     "org.freedesktop.DBus", "NameHasOwner", &err.err, &raw_reply,
-                                     "s", name);
-    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
-                                                                           sd_bus_message_unref};
-    int has_owner = 0;
-    return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+    return started_bus_name_has_owner(bus.get(), name);
+}
+
+/// NameHasOwner on the HOST system bus (sd_bus_open_system, which honours
+/// DBUS_SYSTEM_BUS_ADDRESS); false when the bus is unreachable or the call fails. The direct
+/// host-bus [8985] cases use it: a host whose bus has no org.freedesktop.systemd1 owner (a
+/// container with D-Bus and no systemd) starts the mechanism, which is then runtime-inert, not
+/// boot-inert, so the boot_inert check alone would not skip there.
+bool host_system_bus_name_has_owner(const char* name) {
+    sd_bus* raw = nullptr;
+    if (sd_bus_open_system(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0)
+        return false;
+    return started_bus_name_has_owner(bus.get(), name);
 }
 
 /// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
@@ -4369,6 +4389,23 @@ bool boot_inert_host_8985(ISparkMechanism& mech) {
     return mech.stats().boot_inert;
 }
 
+/// True (after skip_or_fail_dbus) when a direct host-bus case cannot run: the mechanism is
+/// boot-inert (no system bus), or the host system bus has no org.freedesktop.systemd1 owner (the
+/// mechanism is then runtime-inert and never becomes capable). Under YUZU_REQUIRE_SPARK_DBUS_TESTS
+/// either reason is a failure. `what` names the case in the message.
+bool host_bus_case_cannot_run_8985(ISparkMechanism& mech, const std::string& what) {
+    if (boot_inert_host_8985(mech)) {
+        skip_or_fail_dbus("no system bus on this host: the Service " + what + " case cannot run");
+        return true;
+    }
+    if (!host_system_bus_name_has_owner("org.freedesktop.systemd1")) {
+        skip_or_fail_dbus("the host system bus has no org.freedesktop.systemd1 owner: the Service " +
+                          what + " case cannot run");
+        return true;
+    }
+    return false;
+}
+
 void expect_all_stats_false_8985(const SparkMechanismStats& s) {
     CHECK_FALSE(s.inert);
     CHECK_FALSE(s.boot_inert);
@@ -4388,9 +4425,8 @@ template <typename Thrower> void service_exception_death_case_8985(Thrower throw
                                                   SparkCoverage) { thrower(); }));
     mech->start([](const std::string&, SparkData) {},
                 [](const std::string&, bool, std::string_view) {});
-    if (boot_inert_host_8985(*mech)) {
+    if (host_bus_case_cannot_run_8985(*mech, "worker-death")) {
         mech->stop();
-        skip_or_fail_dbus("no system bus on this host: the Service worker-death case cannot run");
         return;
     }
     const auto params = absent_unit_params_8985();
@@ -4586,10 +4622,8 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first p
     set_stall_deadline_8985(*mech, 50ms);
     gate.arm();
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     // Queued right after start(), usually while the worker is still in its initial subscribe():
     // the first report is then made in the first pass, before the first poll, and only the
     // entry stamp covers it. When the worker has already reached poll, the post-poll stamp
@@ -4627,10 +4661,8 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in a pass afte
     REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
     set_stall_deadline_8985(*mech, 50ms);
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     REQUIRE(mech->watch("k-8985-one", absent_unit_params_8985("one")).has_value());
     REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
     // The first pass has reported to its sink (the count above). reads_healthy is only
@@ -4656,10 +4688,8 @@ TEST_CASE("Service mechanism (Linux, direct): a parked idle poll thread never re
     GateReleaser8985 releaser{gate};
     REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     REQUIRE(mech->watch("k-8985-idle", absent_unit_params_8985()).has_value());
     REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
     // The worker has finished its pass and is parked in poll() for its (long) backstop.
@@ -4694,10 +4724,8 @@ TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control does
     REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
     gate.arm();
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     REQUIRE(mech->watch("k-8985-zero", absent_unit_params_8985()).has_value());
     REQUIRE(gate.wait_entered());
     // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
@@ -4723,10 +4751,8 @@ TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leav
     REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
     gate.arm();
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     REQUIRE(mech->watch("k-8985-zero-low", absent_unit_params_8985()).has_value());
     REQUIRE(gate.wait_entered());
     // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
@@ -4789,10 +4815,8 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never read
     const auto deadline = 50ms * yuzu::test::kSpinScale;
     set_stall_deadline_8985(*mech, deadline);
     start_mechanism_8985(*mech);
-    if (mech->stats().boot_inert) {
-        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
         return;
-    }
     REQUIRE(mech->watch("k-8985-dead", absent_unit_params_8985()).has_value());
     REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
     // The pulse Scope closed during unwinding, before the catch block published the death, so a
