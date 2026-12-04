@@ -247,6 +247,14 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
         for (const auto& s : plan)
             CHECK(s.unverified == (std::find(kUnverifiedSources.begin(), kUnverifiedSources.end(), s.id) != kUnverifiedSources.end()));
+    // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
+    for (const auto id : kUnverifiedSources) {
+        std::size_t found = 0;
+        for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
+            found += static_cast<std::size_t>(std::count_if(plan.begin(), plan.end(), [&](const auto& s) { return s.id == id; }));
+        INFO(id);
+        CHECK(found == 1);
+    }
 }
 
 TEST_CASE("protocols legs: every source over empty boundaries ends with a coverage state", "[protocols][legs]") {

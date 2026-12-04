@@ -79,13 +79,31 @@ inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 
-/// Sources whose format or location still needs a spike on a lab host: their parser or reason is
-/// from documentation (README: `unverified`). What each spike must still prove:
-///   win.winrm       the value names under WSMAN\Listener (CertificateThumbprint, Port, Transport)
-///   win.ipsec       whether the connection-security rule values are a stable text form
-///   mac.profiles    that `profiles show -output stdout-xml` prints device profiles for the root
-///                   daemon with no prompt, and the real payload keys in its output
-///   mac.managed_prefs the keys a seeded profile writes there, and whether the files are binary plists
+/// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
+/// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
+/// constructed from a documented format and none is a capture; a source off this list is proved by the
+/// follow-up's real-host runs (F5), and one on it stays `unverified` (README) until a capture is committed as
+/// a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
+/// must still prove:
+///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
+///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
+///                     `<address>+<transport>`; that the certificate is the value `CertificateThumbprint`
+///                     and which type it has (REG_SZ text or REG_BINARY: value_sha1 takes both); and
+///                     whether `Port` is a value of that key (the leg asks for it, no parser reads it)
+///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
+///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
+///                     whether their values are a text form stable across builds, and whether it names the
+///                     authentication certificate; until then the source is `unsupported`, reason
+///                     ipsec_policy_format
+///   mac.profiles      (lab Mac, a profile installed) that `/usr/bin/profiles show -output stdout-xml` run as
+///                     the root daemon prints the device profiles with no prompt and exits 0, and the real
+///                     payload keys in its output; then the argv runner is bound in protocols_macos.cpp
+///                     with its row in docs/agent-spawn-sink-manifest.md. Until then the source ends
+///                     `inaccessible`, reason profiles_not_readable
+///   mac.managed_prefs (lab Mac, the same profile) the keys the profile writes under
+///                     /Library/Managed Preferences, and whether those files are binary plists: the parser
+///                     reads XML plists only, so a `bplist00` file ends the source `partial`, reason
+///                     binary_plist_unsupported
 inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
                                                                        "mac.managed_prefs"};
 
