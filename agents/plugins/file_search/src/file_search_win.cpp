@@ -674,6 +674,12 @@ std::vector<std::string> os_user_roots(const Unit& unit) {
     return roots;
 }
 
+// ---- the package probe ----
+
+PackageProbeFactory os_make_package_probe() {
+    return {}; // package_files is Linux only
+}
+
 /// A PE declares a product name: a Windows search can answer a product filter.
 bool os_product_filter_supported() noexcept {
     return true;
