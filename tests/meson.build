@@ -4931,7 +4931,7 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
 test('server httplib clients use harden_outbound_client lexical gate (#8209)',
   _python3_test,
   args: [files('test_server_http_no_decompress_lexical.py')],
-  suite: 'server',
+  suite: 'docs',
   timeout: 60,
 )
 
