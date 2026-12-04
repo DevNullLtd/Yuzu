@@ -118,16 +118,6 @@ namespace detail {
     return r.empty() || r[0] == '$' || r.starts_with("data:") || r.starts_with("engine:");
 }
 
-inline std::string join_args(const std::vector<std::string>& args, std::size_t from = 0) {
-    std::string out;
-    for (std::size_t i = from; i < args.size(); ++i) {
-        if (!out.empty())
-            out += ' ';
-        out += args[i];
-    }
-    return out;
-}
-
 [[nodiscard]] inline Binding path_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
                                           std::string endpoint, std::string_view root, std::string_view ref) {
     const bool unreadable = is_unreadable_ref(ref);

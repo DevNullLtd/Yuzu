@@ -29,6 +29,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace yuzu::certificates_protocols {
 
@@ -391,6 +392,18 @@ using IncludeFn = std::function<bool(std::string_view pattern, const IncludePars
                                           std::string_view value) {
     return make_setting(f, role, Origin::default_, 0, std::move(scope), std::move(key), std::string(value));
 }
+
+namespace detail {
+inline std::string join_args(const std::vector<std::string>& args, std::size_t from = 0) {
+    std::string out;
+    for (std::size_t i = from; i < args.size(); ++i) {
+        if (!out.empty())
+            out += ' ';
+        out += args[i];
+    }
+    return out;
+}
+} // namespace detail
 
 [[nodiscard]] inline std::string_view trim(std::string_view s) {
     constexpr std::string_view ws = " \t\r\n\f\v";
