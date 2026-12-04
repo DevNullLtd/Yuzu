@@ -2326,17 +2326,29 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
 /// The discover action's ONE containment at the plugin ABI seam: nothing leaves `execute` through the C
 /// boundary. `run_discover` parses the request before the slice's own catch and `run_slice` writes its
 /// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
-/// output callback could otherwise cross. The recovery is itself no-throw: if even the trailer cannot be
-/// written the call ends with exit code 1 and no row, which reads as a failure, never as an empty sweep.
+/// output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the trailer
+/// (`internal_error`, reason `action_failed`), the typed result status and a log line. If even the trailer
+/// cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an empty
+/// sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
 int run_discover_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
     try {
         return run_discover(ctx, params);
     } catch (...) {
-        try {
+        const auto quietly = [](auto&& step) noexcept {
+            try {
+                step();
+            } catch (...) { // NOLINT(bugprone-empty-catch): a failed recovery step leaves the exit code alone
+            }
+        };
+        quietly([&] {
             ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
                                                                 std::nullopt, false));
-        } catch (...) { // NOLINT(bugprone-empty-catch): the answer is the exit code alone now
-        }
+        });
+        quietly([&] {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "certificates:discover:internal_error");
+        });
+        quietly([] { spdlog::warn("certificates: discover ended with an escaping exception (internal_error)"); });
         return 1;
     }
 }
