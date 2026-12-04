@@ -3460,6 +3460,7 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 #include <unistd.h> // getpid
 
 #include <yuzu/agent/scoped_fd.hpp> // ScopedFd
+#include <yuzu/agent/guard_systemd.hpp> // SystemdServiceGuard: the legacy guard's ServiceUnknown cases (#8985)
 
 #include <systemd/sd-bus.h> // the private-bus harness: a fake systemd1 owner and its parent-side probe (#8985)
 
@@ -6233,6 +6234,132 @@ TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 o
         bus.kill();
         CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName)); // no daemon, no owner
     }
+}
+
+// ── #8985: the LEGACY Linux guard reads ServiceUnknown as an unavailable destination ────────
+//
+// SystemdServiceGuard (the legacy `service` guard, still the production path while prefer_spark_
+// is false) classified org.freedesktop.DBus.Error.ServiceUnknown as unit ABSENCE through the
+// shared systemd_error_name_is_absence(). On a reachable bus where org.freedesktop.systemd1 has no
+// owner that name means the DESTINATION is unavailable, so the guard fabricated Absent and a
+// `service-stopped` rule was falsely satisfied. The guard now uses systemd_unit_error_is_absence
+// (the pure case is in test_guard_systemd.cpp) at both sites: the LoadUnit resolve and the
+// ActiveState read. These cases run the REAL guard in a hidden child against a private daemon.
+//
+// The guard watches a Desired::Running rule: Absent is not compliant for Running, so a fabricated
+// Absent is visible on the sink as a drift with detected_value "absent" (for Desired::Stopped
+// Absent is compliant and the sink stays silent, which would hide the defect). Tokens: "R" the
+// guard started; "D:<value>" a drift reached the sink; "T" done.
+#define YUZU_GUARD_8985_CHILD_CASE_NAME \
+    "Guard 8985 child: run the legacy systemd service guard on the private bus"
+
+TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const char* unit = std::getenv("YUZU_GUARD_8985_UNIT");
+    REQUIRE(unit != nullptr);
+    const char* await_env = std::getenv("YUZU_GUARD_8985_AWAIT_DRIFT");
+    const bool await_drift = await_env != nullptr && std::string_view{await_env} == "1";
+
+    std::atomic<int> drifts{0};
+    yuzu::agent::ServiceGuard::Config cfg;
+    cfg.rule_id = "guard-8985";
+    cfg.rule_name = "guard 8985";
+    cfg.service_name = unit;
+    cfg.desired = yuzu::agent::ServiceGuard::Desired::Running;
+    cfg.event_debounce_ms = 0;
+    yuzu::agent::SystemdServiceGuard guard(cfg, [&](const yuzu::agent::GuardDrift& d) {
+        drifts.fetch_add(1, std::memory_order_relaxed);
+        const std::string tok = "D:" + d.detected_value + "\n";
+        deaf_child_report(report_fd, tok.c_str());
+    });
+    REQUIRE(guard.start()); // a bus with no systemd1 owner is still a bus: start() succeeds
+    deaf_child_report(report_fd, "R\n");
+    if (await_drift) {
+        (void)eventually_8985([&] { return drifts.load(std::memory_order_relaxed) >= 1; }, 20000ms);
+    } else {
+        // The first reconcile runs on the watch thread at start; it logs (or emits) within
+        // milliseconds, and the next one is a 30 s retry away, so this window sees exactly one.
+        std::this_thread::sleep_for(2500ms * yuzu::test::kSpinScale);
+    }
+    guard.stop();
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a bus with no systemd1 owner is a transient "
+          "fault at the LoadUnit resolve, never an absent unit, and is retried at the paced "
+          "cadence (#8985)",
+          "[spark][linux][8985][guard][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/false,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // Never a fabricated Absent: the sink saw no drift of any kind.
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The resolve took the transient branch, and named the cause. One attempt in the window:
+    // the retry is kAbsentRetryMs (30 s) away, not a tight loop.
+    CHECK(count_lines_8985(log, "LoadUnit 'yuzu-nosuch-8985-guard.service' transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that answers NoSuchUnit is a "
+          "genuine absent unit and still reads Absent (#8985)",
+          "[spark][linux][8985][guard][absent]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=1"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find("D:absent\n") != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The owner answered, so the resolve was NOT the transient branch.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that vanishes before the "
+          "ActiveState read is a transient fault, never an absent unit (#8985)",
+          "[spark][linux][8985][guard][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    // The fake serves the unit and releases the systemd1 name before it answers LoadUnit, so the
+    // state read that follows meets a destination with no owner (ServiceUnknown).
+    rig.fake_active_prefix = "yuzu-guard-8985-";
+    rig.fake_drop_unit = "yuzu-guard-8985-a.service";
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-guard-8985-a.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The fault came from the state read: the unit resolved (no LoadUnit warning), and the read
+    // named the cause.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
 
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD

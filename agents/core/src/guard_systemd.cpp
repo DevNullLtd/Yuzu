@@ -68,6 +68,18 @@ bool systemd_error_name_is_absence(std::string_view name) {
            name == "org.freedesktop.DBus.Error.FileNotFound";
 }
 
+bool systemd_unit_error_is_absence(std::string_view name) {
+    // The shared list folds ServiceUnknown into absence. For a call addressed to
+    // org.freedesktop.systemd1 that name means the DESTINATION has no owner (a bus with
+    // no systemd), not that the unit is gone: reading it as Absent would let a reachable
+    // bus with no systemd satisfy a `service-stopped` rule. Same split as the Spark
+    // reader's unit_error_is_absence (guardian_state_reader.cpp) and
+    // is_destination_ownerless (spark_service.cpp). #8985.
+    if (name == "org.freedesktop.DBus.Error.ServiceUnknown")
+        return false;
+    return systemd_error_name_is_absence(name);
+}
+
 bool systemd_state_is_transitional(SystemdState s) {
     switch (s) {
     case SystemdState::Reloading:
@@ -357,9 +369,12 @@ void SystemdServiceGuard::run() try {
     };
 
     // LoadUnit force-loads the unit and returns its object path (valid even when
-    // inactive). A remote D-Bus error (NoSuchUnit / LoadFailed) means the unit is
-    // genuinely Absent; a bare transport failure (no error name) means the bus is
-    // gone — reopen rather than report a false Absent.
+    // inactive). A "does not exist" D-Bus error (NoSuchUnit / UnknownObject /
+    // FileNotFound) means the unit is genuinely Absent. Every other failure is
+    // transient and reopens the bus rather than reporting a false Absent: a bare
+    // transport failure (no error name), and ServiceUnknown, which on a call to
+    // org.freedesktop.systemd1 means that destination has no owner (a reachable bus
+    // with no systemd), not that the unit is gone (systemd_unit_error_is_absence, #8985).
     auto resolve_path = [&]() -> ResolveResult {
         sd_bus_error err = SD_BUS_ERROR_NULL;
         sd_bus_message* reply = nullptr;
@@ -376,15 +391,16 @@ void SystemdServiceGuard::run() try {
             } else {
                 res = ResolveResult::NotFound;
             }
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
+        } else if (systemd_unit_error_is_absence(err.name ? err.name : "")) {
             spdlog::debug("Guardian SystemdServiceGuard[{}]: unit '{}' absent (name='{}')",
                           yuzu::log_id_token(cfg_.rule_id), yuzu::log_key_token(unit),
                           err.name ? err.name : "(none)");
             res = ResolveResult::NotFound;
         } else {
-            // A named-but-transient error (AccessDenied/NoReply/TimedOut/…) or a bare
-            // transport failure — neither proves the unit is gone, so reopen rather than
-            // fabricate a false Absent drift (fjarvis #2 / UP-4).
+            // A named-but-transient error (AccessDenied/NoReply/TimedOut/…), a bare
+            // transport failure, or ServiceUnknown (the systemd1 destination has no
+            // owner) — none proves the unit is gone, so reopen rather than fabricate a
+            // false Absent drift (fjarvis #2 / UP-4, #8985).
             spdlog::warn("Guardian SystemdServiceGuard[{}]: LoadUnit '{}' transient error "
                          "(name='{}', {}) — reopening, no false Absent",
                          yuzu::log_id_token(cfg_.rule_id), yuzu::log_key_token(unit),
@@ -403,8 +419,10 @@ void SystemdServiceGuard::run() try {
     // resolve_path's BusError split. Without it a dbus-restart / daemon-reexec read
     // fails, falls through to Absent, and fabricates a false "stopped" drift (the same
     // UP-4 fleet-wide-spurious-drift hazard the resolve_path fix closed, in a sibling
-    // function). A remote D-Bus error (the unit's object was removed) IS a genuine
-    // Absent terminal state; only a no-error-name transport failure yields nullopt.
+    // function). A "does not exist" D-Bus error (the unit's object was removed) IS a
+    // genuine Absent terminal state; a no-error-name transport failure and
+    // ServiceUnknown (the systemd1 destination lost its owner after the path resolved,
+    // not a removed unit) yield nullopt so the caller reopens (#8985).
     auto read_state = [&]() -> std::optional<SystemdState> {
         if (unit_path.empty())
             return SystemdState::Absent;
@@ -415,11 +433,12 @@ void SystemdServiceGuard::run() try {
                                            &err, &s);
         if (r >= 0 && s) {
             st = parse_active_state(s);
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
+        } else if (systemd_unit_error_is_absence(err.name ? err.name : "")) {
             st = SystemdState::Absent; // unit object genuinely removed/unknown — absent
         } else {
-            // Named-but-transient (AccessDenied/NoReply/TimedOut/…) or a bare transport
-            // failure — reopen, never a false "stopped" (fjarvis #2 / UP-4).
+            // Named-but-transient (AccessDenied/NoReply/TimedOut/…), a bare transport
+            // failure, or ServiceUnknown (systemd1 has no owner) — reopen, never a false
+            // "stopped" (fjarvis #2 / UP-4, #8985).
             spdlog::warn("Guardian SystemdServiceGuard[{}]: ActiveState read transient error "
                          "(name='{}', {}) — reopening, no false drift",
                          yuzu::log_id_token(cfg_.rule_id), err.name ? err.name : "(none)",

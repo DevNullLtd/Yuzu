@@ -85,6 +85,16 @@ YUZU_EXPORT SystemdState parse_active_state(std::string_view active_state);
 /// cross-platform-tested; the caller passes `sd_bus_error.name`.
 YUZU_EXPORT bool systemd_error_name_is_absence(std::string_view error_name);
 
+/// The classifier the guard applies to a failed call addressed to the
+/// `org.freedesktop.systemd1` destination (LoadUnit / an ActiveState read). Same as
+/// systemd_error_name_is_absence EXCEPT for `org.freedesktop.DBus.Error.ServiceUnknown`:
+/// on a call to that destination it means the DESTINATION has no owner (a reachable bus
+/// with no systemd), not that the unit is gone, so it is NOT absence here: the guard
+/// reopens instead of fabricating Absent, which would falsely satisfy a `service-stopped`
+/// rule (#8985). The genuine unit-gone names (NoSuchUnit / UnknownObject / FileNotFound)
+/// still count. Pure + cross-platform-tested; the caller passes `sd_bus_error.name`.
+YUZU_EXPORT bool systemd_unit_error_is_absence(std::string_view error_name);
+
 /// True for the systemd states that are MID-TRANSITION (or not understood): the
 /// guard holds on these — no compare, no drift — and waits for a terminal state,
 /// mirroring the Windows guard holding on *_PENDING.

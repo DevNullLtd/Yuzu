@@ -52,6 +52,30 @@ TEST_CASE("systemd_error_name_is_absence: only not-exist names read as absence",
     CHECK_FALSE(systemd_error_name_is_absence("")); // bare transport failure → reopen
 }
 
+TEST_CASE("systemd_unit_error_is_absence: ServiceUnknown is an unavailable destination, not an "
+          "absent unit (#8985)",
+          "[guardian][guard][systemd][absence][8985]") {
+    // On a call addressed to org.freedesktop.systemd1, ServiceUnknown means the destination has
+    // no owner (a reachable bus with no systemd). Reading it as Absent would falsely satisfy a
+    // service-stopped rule, so the guard's classifier refuses it...
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.ServiceUnknown"));
+    // ...while the shared list keeps it (the Spark mechanism and reader build on that list).
+    CHECK(systemd_error_name_is_absence("org.freedesktop.DBus.Error.ServiceUnknown"));
+    // The genuine unit-gone names still read as absence.
+    CHECK(systemd_unit_error_is_absence("org.freedesktop.systemd1.NoSuchUnit"));
+    CHECK(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.UnknownObject"));
+    CHECK(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.FileNotFound"));
+    // Everything else stays transient: no fabricated Absent.
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.AccessDenied"));
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.NoReply"));
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.TimedOut"));
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.Disconnected"));
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.systemd1.LoadFailed"));
+    CHECK_FALSE(systemd_unit_error_is_absence(""));
+    // Exact match only: a longer or shorter name is not the ServiceUnknown carve-out.
+    CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.ServiceUnknown2"));
+}
+
 // Ownership contract (cpp-safety): the guard owns an eventfd + an sd_bus* + a
 // std::thread; copy or move would double-close / double-join. Non-copyable AND
 // non-movable, exactly like the other guards.
