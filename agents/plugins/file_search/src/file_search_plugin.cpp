@@ -109,21 +109,28 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "searched"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "resumable sorted depth-first search of one fixed volume through parent-handle-relative no-reparse "
-         "opens; the volume type and the drive type decide whether it is searched; the extents of every "
-         "matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after "
-         "FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for "
-         "their attributes and read only when a version or product filter asks, by one bounded agent-core "
-         "read that re-opens the file itself",
-         "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; names compare upper-cased; links, "
-         "junctions and mount points are skipped and counted; a populated cloud-synced folder is searched; "
-         "placeholder and offline files and folders are never opened, except that each folder of the "
-         "operator-named root's own path is opened (never listed) before any listing decision (tracked in "
-         "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap; with "
-         "a filter, a link or other reparse-point file and a placeholder or offline file are never opened "
-         "for data and are a version_unreadable gap; the product filter matches the PE ProductName; the "
-         "search takes no extra privilege; the verdict reads partial when any volume, directory or name was "
-         "not searched"},
+         "resumable search of one fixed volume, one slice per call: a whole-volume search of an NTFS volume by "
+         "an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, "
+         "FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every "
+         "name of each match by file id; every other search is a sorted "
+         "depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type "
+         "decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on "
+         "an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; "
+         "matched files are opened for their attributes and read only when a version or product filter asks, by "
+         "one bounded agent-core read that re-opens the file itself",
+         "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; names compare upper-cased; the walk "
+         "skips and counts links, junctions and mount points, and the NTFS enumeration matches a link as itself; "
+         "a populated cloud-synced folder is searched; placeholder and offline files and folders are never "
+         "opened (the NTFS enumeration counts such a file instead of naming it), except that each folder of the "
+         "operator-named root's own path is opened (never listed) before any listing decision and that the NTFS "
+         "enumeration opens the parent folder of a matched local file by id, for its attributes only (tracked in "
+         "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap in the "
+         "walk, while the NTFS enumeration lists names whatever a folder's access list says only while "
+         "the backup privilege is enabled on that token (a name whose by-id open is refused is counted in "
+         "gaps_dropped and not listed); with a filter, a "
+         "link or other reparse-point file and a placeholder or offline file are never opened for data and are a "
+         "version_unreadable gap, and the product filter matches the PE ProductName; the search enables "
+         "no extra privilege; the verdict reads partial when any volume, directory or name was not searched"},
     },
     {
         /* .action      = */ "package_files",

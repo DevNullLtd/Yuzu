@@ -775,6 +775,7 @@ agent_test_exe = executable(
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
+    'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
     'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
     'unit/test_file_search_rows.cpp',            # file search plugin: row arity, budgets, extents model and the user-directory tag (agents/plugins/file_search/src), portable
     'unit/test_file_search_win_rules.cpp',       # file search plugin: every pure Windows decision -- root normaliser, label, entry classifier, extents decision and mapper, id policy, volume tokens (agents/plugins/file_search/src/file_search_win_rules.hpp), portable
@@ -5019,9 +5020,9 @@ test('spark test-control export lexical gate (#8985)',
   timeout: 30,
 )
 
-# ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
-# plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
-# may spell. Lexical; the second entry runs its own mutation self-test.
+# ADR-3008: the NTFS volume reads are agent-core code, outside the file_search plugin tripwire's scope (that
+# tripwire pins only the plugin's calls to them). This pins the control codes, the two path opens and the rights
+# win_ntfs_enum.cpp may spell. Lexical; the second entry runs its own mutation self-test.
 test('agent-core NTFS volume read lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_win_ntfs_enum_lexical.py')],
