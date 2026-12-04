@@ -2159,7 +2159,8 @@ public:
                           "agent's certificate) and `unbound_stream` (the direct stream did not "
                           "present the agent's own verified client certificate: a plaintext "
                           "listener, a certificate-less or legacy session, a mismatched or "
-                          "foreign-CA certificate). Zero means the check ran and passed.",
+                          "foreign-CA certificate). Zero means no secret-bearing command was refused: "
+                          "either none was sent or every one was delivered.",
                           "counter");
         for (auto reason : {"gateway_route", "unbound_stream"})
             metrics_.counter("yuzu_server_secret_delivery_refused_total", {{"reason", reason}});
