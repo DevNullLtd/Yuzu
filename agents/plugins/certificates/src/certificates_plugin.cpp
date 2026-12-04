@@ -7,16 +7,18 @@
  *   "list"    — List certificates in system stores (pipe-delimited).
  *   "details" — Get details for a specific certificate by thumbprint.
  *   "delete"  — Delete a certificate by thumbprint from a given store.
+ *   "discover" — Every certificate in the OS stores of the device, with every decoded data point, as typed
+ *               pipe-delimited rows (certificates_discover.hpp; ADR-3010).
  *
  * Output is pipe-delimited via write_output().
  *
  * Platform implementations:
  *   Windows — CryptoAPI (CertOpenStore, CertEnumCertificatesInStore, etc.)
  *   Linux   — PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
- *             (certificates_x509.hpp) -- no subprocess.
+ *             (cert_x509.hpp) -- no subprocess.
  *   macOS   — System.keychain / SystemRootCertificates.keychain read via a
  *             bounded, in-process SecItem query in agent-core
- *             (yuzu/agent/keychain_read.hpp; certificates_x509.hpp's DER
+ *             (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER
  *             parse backs the result); the login keychain still reads
  *             via a `security find-certificate` subprocess routed through
  *             the per-user launchd/Aqua session, as a pre-split argv
@@ -40,6 +42,7 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -106,14 +109,19 @@
 using namespace yuzu::certificates_linux;
 #endif
 
-#if defined(__linux__) || defined(__APPLE__)
-// yuzu::certificates_x509 -- in-process libcrypto PEM/DER parsing (WP-B).
-// Backs the Linux PEM-file read entirely and the macOS System.keychain/
-// SystemRootCertificates.keychain SecItem read's DER decode; the macOS
-// login-keychain path stays on the PEM-block parse in
-// certificates_macos_parsers.hpp / parse_pem_block_macos below, untouched.
-#include "certificates_x509.hpp"
-#endif
+// yuzu::certificates_x509 -- in-process libcrypto PEM/DER parsing (WP-B). Backs the Linux PEM-file read
+// entirely and the macOS System.keychain/SystemRootCertificates.keychain SecItem read's DER decode; the macOS
+// login-keychain path stays on the PEM-block parse in certificates_macos_parsers.hpp / parse_pem_block_macos
+// below, untouched. The `discover` action decodes with decode_x509 on EVERY OS, so the header is included on
+// every OS (the Windows leg links libcrypto for it).
+#include "cert_x509.hpp"
+
+// The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
+// builds it (the Windows leg links libcrypto for the same extractor).
+#include "certificates_discover.hpp"
+#include <device_load_read.hpp> // agents/core/src: one device load reading
+#include <file_search_load.hpp> // judge_load: the limits the file search already holds
+#include <openssl/rand.h>
 
 // The pure parse/validate/classify/verdict helpers this file shares with
 // tests/unit/test_certificates_macos.cpp live in yuzu::certificates_macos
@@ -131,7 +139,7 @@ namespace {
 // is_safe_path() (a shell-metacharacter allowlist guarding the filename this
 // file used to interpolate into an `openssl x509 -in "<path>"` command
 // line) and run_command() (the popen-or-bounded-subprocess wrapper that ran
-// that command) are DELETED as of WP-B: certificates_x509.hpp's in-process
+// that command) are DELETED as of WP-B: cert_x509.hpp's in-process
 // libcrypto parse and native std::ifstream file I/O (see
 // read_linux_cert_record() below) never build a shell command line from a
 // filesystem path, so there is nothing left for either to guard.
@@ -219,7 +227,7 @@ void mark_result_partial(yuzu::CommandContext& ctx, std::string_view provenance,
 #if defined(__linux__) || defined(__APPLE__)
 // Adopt a certificates_x509::CertFields (the pure libcrypto parse result)
 // into this file's own CertRecord shape, setting `store` from the caller --
-// certificates_x509.hpp never knows which keychain/directory a certificate
+// cert_x509.hpp never knows which keychain/directory a certificate
 // came from, only the plugin's platform-specific read sites do. Shared by
 // the Linux PEM-file path (read_linux_cert_record) and the macOS SecItem
 // System/root path (list/details_cert_macos) so both adopt CertFields into
@@ -2231,12 +2239,126 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 
 #endif // __APPLE__
 
+// ── discover (ADR-3010) ──────────────────────────────────────────────────────
+//
+// The glue only: the request, the slice loop, the sources and the cursor are in certificates_discover.hpp and
+// the OS shells. The cursor key is 32 random bytes drawn once at plugin init, never stored or logged; a cursor
+// is valid only in this process. The whole action is bounded: past kDiscoverActionBudget a slice ends between
+// two objects with a cursor.
+constexpr std::chrono::seconds kDiscoverActionBudget{60};
+
+/// The cursor key: drawn once for the process, and drawn again after a failed draw. Dispatches run on any thread,
+/// so the draw and every copy of the key sit under one lock; the key stays all zero (refused by the driver as
+/// `key_unavailable`) until a draw succeeds.
+yuzu::shared::sealed_token::Key discover_key() noexcept {
+    static std::mutex mu;
+    static yuzu::shared::sealed_token::Key key{}; // never destroyed before the last use: a static of the plugin image
+    const std::lock_guard lock(mu);
+    if (!yuzu::shared::sealed_token::key_is_set(key) &&
+        (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(key)))
+        key = {}; // a failed or all-zero draw is no key: never seal under it
+    return key;
+}
+
+/// One reading, no baseline: memory and battery are judged, the rates need a second reading and are
+/// unchecked. A reading the agent could not finish is every signal unchecked, which is not busy.
+bool discover_device_busy() {
+    const auto read = yuzu::agent::read_device_load({}, yuzu::agent::kDeviceLoadDeadline);
+    if (read.status != yuzu::agent::BoundedStatus::Completed)
+        return false;
+    return yuzu::shared::file_search::judge_load(0, read.reading, yuzu::shared::file_search::LoadLimits{}).busy != 0;
+}
+
+int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
+    namespace cd = yuzu::certificates_discover;
+    const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); });
+    const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
+
+    cd::PlatformCtx platform;
+    platform.stop = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+#ifdef __APPLE__
+    // The console user's login keychain, through the same session hop `list` makes: the console owner is
+    // resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
+    platform.login_keychain = [deadline]() -> cd::LoginKeychain {
+        cd::LoginKeychain lk;
+        auto cu = resolve_console_user(deadline);
+        if (cu.outcome == ConsoleUserOutcome::kNoSession) {
+            lk.state = cd::LoginKeychain::State::no_session;
+            return lk;
+        }
+        if (cu.outcome != ConsoleUserOutcome::kResolved || !cu.user || cu.user->home_dir.empty())
+            return lk; // degraded
+        auto owner = snapshot_console_owner();
+        if (classify_console_owner_recheck(owner.ok, owner.uid, cu.user->uid) != ConsoleOwnerRecheck::kUnchanged)
+            return lk;
+        auto argv = yuzu::macos::build_login_keychain_read_argv(cu.user->uid, cu.user->username, cu.user->home_dir,
+                                                                caller_is_root());
+        auto read_deadline = clamp_to_action_budget(deadline, kKeychainReadDeadline);
+        if (argv.empty() || read_deadline <= std::chrono::milliseconds::zero())
+            return lk;
+        // sink: certificates/discover_macos#1 — rung-2 runner argv (launchctl asuser + sudo -u session hop), see manifest
+        auto injected = injected_login_keychain_read_failure();
+        auto result = injected ? std::move(*injected)
+                               : run_bounded_checked(argv, yuzu::agent::SubprocessOptions{.deadline = read_deadline},
+                                                     "discover login keychain read");
+        if (!result.ok)
+            return lk;
+        lk.state = cd::LoginKeychain::State::read;
+        lk.user = cu.user->username;
+        lk.path = cu.user->home_dir + "/Library/Keychains/login.keychain-db";
+        lk.pem = std::move(result.output);
+        return lk;
+    };
+#endif
+
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [platform] { return cd::build_platform_plan(platform); };
+    env.key = discover_key(); // a draw that failed at init is tried again here
+    env.device_busy = [] { return discover_device_busy(); };
+    env.stop = platform.stop;
+    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(der, as_of);
+    };
+    return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+}
+
+/// The discover action's ONE containment at the plugin ABI seam: nothing leaves `execute` through the C
+/// boundary. `run_discover` parses the request before the slice's own catch and `run_slice` writes its
+/// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
+/// output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the trailer
+/// (`internal_error`, reason `action_failed`), the typed result status and a log line. If even the trailer
+/// cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an empty
+/// sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
+int run_discover_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
+    try {
+        return run_discover(ctx, params);
+    } catch (...) {
+        const auto quietly = [](auto&& step) noexcept {
+            try {
+                step();
+            } catch (...) { // NOLINT(bugprone-empty-catch): a failed recovery step leaves the exit code alone
+            }
+        };
+        quietly([&] {
+            ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
+                                                                std::nullopt, false));
+        });
+        quietly([&] {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "certificates:discover:internal_error");
+        });
+        quietly([] { spdlog::warn("certificates: discover ended with an escaping exception (internal_error)"); });
+        return 1;
+    }
+}
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Windows enumerates/deletes via CryptoAPI natively (rung 1). Linux (WP-B)
 // enumerates PEM files from /etc/ssl/certs via native filesystem I/O and
 // parses every field (subject/issuer/dates/serial/thumbprint/key usage)
-// in-process via libcrypto (certificates_x509.hpp) — no subprocess of any
+// in-process via libcrypto (cert_x509.hpp) — no subprocess of any
 // kind, rung 1 for list/details/delete alike; the openssl-subprocess
 // mechanism this replaced, and the /bin/sh -c governed-shell rung it used
 // to run under, are gone. macOS list/details are a genuine HYBRID: reading
@@ -2283,6 +2405,22 @@ const YuzuActionDescriptor kActionDescriptors[] = {
                               nullptr},
     },
     {
+        /* .action      = */ "discover",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk",
+         nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
+         "via subprocess runner (login)",
+         "other users' login keychains and the user trust domain need a user session and are reported "
+         "not_attempted"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
+         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
+    },
+    {
         /* .action      = */ "delete",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -2314,7 +2452,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "details", "delete", nullptr};
+        static const char* acts[] = {"list", "details", "delete", "discover", nullptr};
         return acts;
     }
 
@@ -2325,7 +2463,12 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
+        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` retries the
+        // draw on each call and answers internal_error/key_unavailable while there is none.
+        (void)discover_key();
+        return {};
+    }
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
@@ -2415,6 +2558,9 @@ public:
 #endif
             return 0;
         }
+
+        if (action == "discover")
+            return run_discover_contained(ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
