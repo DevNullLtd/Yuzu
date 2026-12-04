@@ -20,8 +20,15 @@
  * kMaxPredicates (16) predicates in all. Every convenience parameter is rewritten into predicates by ONE
  * table (`kConvenience`), so nothing is filterable only by a convenience parameter.
  *
- * Every refusal is a closed token: too_many_predicates, unknown_operator, bad_predicate, bad_escape,
- * bad_value, operator_not_for_type, where_too_long.
+ * A key must be one the plugin can produce: a key of the table, or a member of a dynamic family
+ * (`ext.<oid>`, `ext.<oid>.critical`, `name.<subject|issuer>.<oid>`, `x509.ext.aia.<name>`,
+ * `x509.ext.sia.<name>`, `win.prop.<id>`). Any other key is refused, because a mistyped key would otherwise
+ * match nothing, and an empty answer that read complete looks like a clean sweep. The families are typed:
+ * `ext.<oid>` is bytes, `ext.<oid>.critical` boolean, a name attribute and an access-method key text; a
+ * `win.prop.<id>` key is typed by the property it names, so it is accepted untyped here.
+ *
+ * Every refusal is a closed token: too_many_predicates, unknown_operator, unknown_key, bad_predicate,
+ * bad_escape, bad_value, operator_not_for_type, where_too_long.
  */
 #pragma once
 
@@ -159,25 +166,74 @@ namespace detail {
     return std::nullopt;
 }
 
-/// The refusal for a predicate over a key whose type is known, or empty.
+/// True for an OID in dotted-decimal form: digits in groups separated by single dots.
+[[nodiscard]] inline bool is_dotted_oid(std::string_view s) noexcept {
+    if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
+        return false;
+    return std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || c == '.'; });
+}
+
+/// What a filter key resolves to: not a key the plugin can produce (`known` false), or a key and its type
+/// (`typed` false when the property it names decides the type at run time).
+struct KeyType {
+    bool known{false};
+    bool typed{false};
+    FieldType type{FieldType::text};
+};
+
+[[nodiscard]] inline KeyType key_type(std::string_view key) noexcept {
+    if (const KeyInfo* k = find_key(key))
+        return {true, true, k->type};
+    constexpr std::string_view kExt = "ext.", kName = "name.", kAia = "x509.ext.aia.", kSia = "x509.ext.sia.",
+                               kWin = "win.prop.";
+    if (key.starts_with(kExt)) {
+        std::string_view oid = key.substr(kExt.size());
+        constexpr std::string_view kCritical = ".critical";
+        const bool critical = oid.ends_with(kCritical);
+        if (critical)
+            oid.remove_suffix(kCritical.size());
+        if (!is_dotted_oid(oid))
+            return {};
+        return {true, true, critical ? FieldType::boolean : FieldType::bytes};
+    }
+    if (key.starts_with(kName)) {
+        const std::string_view rest = key.substr(kName.size());
+        const std::size_t dot = rest.find('.');
+        if (dot == std::string_view::npos)
+            return {};
+        const std::string_view which = rest.substr(0, dot);
+        if ((which != "subject" && which != "issuer") || !is_dotted_oid(rest.substr(dot + 1)))
+            return {};
+        return {true, true, FieldType::text};
+    }
+    if ((key.starts_with(kAia) && key.size() > kAia.size()) || (key.starts_with(kSia) && key.size() > kSia.size()))
+        return {true, true, FieldType::text};
+    if (key.starts_with(kWin) && key.size() > kWin.size())
+        return {true, false, FieldType::text};
+    return {};
+}
+
+/// The refusal for a predicate over a key that is unknown, or whose type does not fit it, or empty.
 [[nodiscard]] inline std::string_view check_against_table(const Predicate& p) noexcept {
-    const KeyInfo* k = find_key(p.key);
-    if (k == nullptr || p.op == Op::exists || p.op == Op::absent)
+    const KeyType k = key_type(p.key);
+    if (!k.known)
+        return "unknown_key";
+    if (!k.typed || p.op == Op::exists || p.op == Op::absent)
         return {};
-    const bool orderable = k->type == FieldType::integer || k->type == FieldType::time;
+    const bool orderable = k.type == FieldType::integer || k.type == FieldType::time;
     if ((p.op == Op::lt || p.op == Op::gt) && !orderable)
         return "operator_not_for_type";
-    if (p.op == Op::contains && (k->type == FieldType::integer || k->type == FieldType::time || k->type == FieldType::boolean))
+    if (p.op == Op::contains && (k.type == FieldType::integer || k.type == FieldType::time || k.type == FieldType::boolean))
         return "operator_not_for_type";
     if (p.op == Op::in) {
         for (const auto& e : p.list)
-            if (!value_fits(k->type, e))
+            if (!value_fits(k.type, e))
                 return "bad_value";
         return {};
     }
-    if (p.op == Op::contains && k->type != FieldType::bytes)
+    if (p.op == Op::contains && k.type != FieldType::bytes)
         return {};
-    return value_fits(k->type, p.value) ? std::string_view{} : std::string_view{"bad_value"};
+    return value_fits(k.type, p.value) ? std::string_view{} : std::string_view{"bad_value"};
 }
 
 [[nodiscard]] inline bool key_chars_ok(std::string_view key) noexcept {

@@ -231,7 +231,7 @@ TEST_CASE("discover request: parameters, convenience filters and the closed refu
     CHECK(request_of({{"expires_within_days", "30"}, {"as_of", "1767225600"}}).error.empty());
     std::string many;
     for (int i = 0; i < 15; ++i)
-        many += (i ? ";" : "") + std::string("k") + std::to_string(i) + " exists";
+        many += (i ? ";" : "") + std::string("occ.alias exists");
     // 15 where items and two convenience filters are 17 predicates
     CHECK(request_of({{"where", many}, {"issuer", "a"}, {"subject", "b"}}).error == "too_many_predicates");
 

@@ -221,8 +221,8 @@ class CertificatesDiscoverParameters(unittest.TestCase):
             with self.subTest(eku=name):
                 self.assertIn(name, eku)
         where = _words(props["where"]["description"])
-        for token in ("too_many_predicates", "unknown_operator", "bad_predicate", "bad_escape", "bad_value",
-                      "operator_not_for_type", "where_too_long"):
+        for token in ("too_many_predicates", "unknown_operator", "unknown_key", "bad_predicate", "bad_escape",
+                      "bad_value", "operator_not_for_type", "where_too_long"):
             with self.subTest(token=token):
                 self.assertIn(token, where)
                 self.assertIn(token, _text(CERT_FILTER))

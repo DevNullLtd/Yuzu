@@ -494,16 +494,17 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
           "[cert_filter]") {
     cert::ObjectRecord rec;
     rec.id = std::string(64, 'a');
+    rec.decode = cert::DecodeStatus::ok; // a decoded key is judged only on an object that decoded
     rec.fields = {
-        {"t.text", cert::FieldType::text, "Hello World", std::nullopt},
-        {"t.int", cert::FieldType::integer, "2048", std::nullopt},
-        {"t.time", cert::FieldType::time, "2026-06-01T12:00:00Z", std::nullopt},
-        {"t.oid", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt},
-        {"t.bytes", cert::FieldType::bytes, "00aabbccdd", std::nullopt},
-        {"t.bool", cert::FieldType::boolean, "true", std::nullopt},
-        {"t.many", cert::FieldType::text, "alpha", std::nullopt},
-        {"t.many", cert::FieldType::text, "beta", std::nullopt},
-        {"t.many", cert::FieldType::text, "gamma", std::nullopt},
+        {"x509.subject_name", cert::FieldType::text, "Hello World", std::nullopt},
+        {"x509.key.bits", cert::FieldType::integer, "2048", std::nullopt},
+        {"x509.not_after", cert::FieldType::time, "2026-06-01T12:00:00Z", std::nullopt},
+        {"x509.sig_alg", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt},
+        {"x509.ext.ski", cert::FieldType::bytes, "00aabbccdd", std::nullopt},
+        {"x509.self_signed", cert::FieldType::boolean, "true", std::nullopt},
+        {"x509.san", cert::FieldType::text, "alpha", std::nullopt},
+        {"x509.san", cert::FieldType::text, "beta", std::nullopt},
+        {"x509.san", cert::FieldType::text, "gamma", std::nullopt},
     };
     const auto hit = [&](const std::string& where) {
         const auto p = cert::parse_where(where);
@@ -511,55 +512,60 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
         return cert::matches_all(p.predicates, rec, {}, {});
     };
     // exists and absent
-    CHECK(hit("t.text exists"));
-    CHECK_FALSE(hit("t.nothing exists"));
-    CHECK(hit("t.nothing absent"));
-    CHECK_FALSE(hit("t.many absent"));
+    CHECK(hit("x509.subject_name exists"));
+    CHECK_FALSE(hit("x509.ian exists"));
+    CHECK(hit("x509.ian absent"));
+    CHECK_FALSE(hit("x509.san absent"));
     // text
-    CHECK(hit("t.text eq Hello World"));
-    CHECK_FALSE(hit("t.text eq hello world"));
-    CHECK(hit("t.text contains lo Wo"));
-    CHECK(hit("t.text contains LO wO")); // contains folds ASCII case; eq does not
-    CHECK_FALSE(hit("t.text contains lo  Wo"));
-    CHECK(hit("t.text in x,Hello World,y"));
-    CHECK_FALSE(hit("t.text in x,y"));
+    CHECK(hit("x509.subject_name eq Hello World"));
+    CHECK_FALSE(hit("x509.subject_name eq hello world"));
+    CHECK(hit("x509.subject_name contains lo Wo"));
+    CHECK(hit("x509.subject_name contains LO wO")); // contains folds ASCII case; eq does not
+    CHECK_FALSE(hit("x509.subject_name contains lo  Wo"));
+    CHECK(hit("x509.subject_name in x,Hello World,y"));
+    CHECK_FALSE(hit("x509.subject_name in x,y"));
     // int: numeric
-    CHECK(hit("t.int eq 2048"));
-    CHECK(hit("t.int lt 4096"));
-    CHECK_FALSE(hit("t.int lt 2048"));
-    CHECK(hit("t.int gt 1024"));
-    CHECK_FALSE(hit("t.int gt 2048"));
-    CHECK(hit("t.int in 1,2048"));
-    CHECK_FALSE(hit("t.int contains 20")); // contains is not for integers
+    CHECK(hit("x509.key.bits eq 2048"));
+    CHECK(hit("x509.key.bits lt 4096"));
+    CHECK_FALSE(hit("x509.key.bits lt 2048"));
+    CHECK(hit("x509.key.bits gt 1024"));
+    CHECK_FALSE(hit("x509.key.bits gt 2048"));
+    CHECK(hit("x509.key.bits in 1,2048"));
+    CHECK_FALSE(hit("x509.key.bits contains 20")); // contains is not for integers
     // time: ordered text
-    CHECK(hit("t.time lt 2026-07-01T00:00:00Z"));
-    CHECK(hit("t.time gt 2026-01-01T00:00:00Z"));
-    CHECK_FALSE(hit("t.time gt 2026-06-01T12:00:00Z"));
-    CHECK(hit("t.time eq 2026-06-01T12:00:00Z"));
+    CHECK(hit("x509.not_after lt 2026-07-01T00:00:00Z"));
+    CHECK(hit("x509.not_after gt 2026-01-01T00:00:00Z"));
+    CHECK_FALSE(hit("x509.not_after gt 2026-06-01T12:00:00Z"));
+    CHECK(hit("x509.not_after eq 2026-06-01T12:00:00Z"));
     // oid
-    CHECK(hit("t.oid eq 1.3.6.1.5.5.7.3.1"));
-    CHECK(hit("t.oid contains 5.5.7"));
+    CHECK(hit("x509.sig_alg eq 1.3.6.1.5.5.7.3.1"));
+    CHECK(hit("x509.sig_alg contains 5.5.7"));
     // bytes: hex, eq in either case, a byte-aligned substring
-    CHECK(hit("t.bytes eq 00AABBCCDD"));
-    CHECK(hit("t.bytes contains aabb"));
-    CHECK(hit("t.bytes contains BBCC"));
-    CHECK_FALSE(hit("t.bytes contains abbc")); // found at an odd offset: not a byte substring
-    CHECK_FALSE(hit("t.bytes contains ee"));
+    CHECK(hit("x509.ext.ski eq 00AABBCCDD"));
+    CHECK(hit("x509.ext.ski contains aabb"));
+    CHECK(hit("x509.ext.ski contains BBCC"));
+    CHECK_FALSE(hit("x509.ext.ski contains abbc")); // found at an odd offset: not a byte substring
+    CHECK_FALSE(hit("x509.ext.ski contains ee"));
     // boolean
-    CHECK(hit("t.bool eq true"));
-    CHECK_FALSE(hit("t.bool eq false"));
+    CHECK(hit("x509.self_signed eq true"));
+    CHECK_FALSE(hit("x509.self_signed eq false"));
     // repeated: any value
-    CHECK(hit("t.many eq beta"));
-    CHECK(hit("t.many contains amm"));
-    CHECK_FALSE(hit("t.many eq delta"));
-    CHECK(hit("t.many in zzz,gamma"));
+    CHECK(hit("x509.san eq beta"));
+    CHECK(hit("x509.san contains amm"));
+    CHECK_FALSE(hit("x509.san eq delta"));
+    CHECK(hit("x509.san in zzz,gamma"));
     // all must hold
-    CHECK(hit("t.text exists;t.int gt 1;t.many eq alpha"));
-    CHECK_FALSE(hit("t.text exists;t.int gt 1;t.many eq delta"));
-    // a type mismatch never matches
-    CHECK_FALSE(hit("t.text lt 5"));
-    CHECK_FALSE(hit("t.bool gt 1"));
-    CHECK_FALSE(hit("t.int eq notanumber"));
+    CHECK(hit("x509.subject_name exists;x509.key.bits gt 1;x509.san eq alpha"));
+    CHECK_FALSE(hit("x509.subject_name exists;x509.key.bits gt 1;x509.san eq delta"));
+    // a type mismatch never matches. The parser refuses these combinations (below), so the matcher is
+    // driven with hand-built predicates: it must stay safe for a predicate that did not come from the parser.
+    const auto raw_hit = [&](const std::string& key, cert::Op op, const std::string& value) {
+        const std::vector<cert::Predicate> preds = {cert::Predicate{key, op, value, {}}};
+        return cert::matches_all(preds, rec, {}, {});
+    };
+    CHECK_FALSE(raw_hit("x509.subject_name", cert::Op::lt, "5"));
+    CHECK_FALSE(raw_hit("x509.self_signed", cert::Op::gt, "1"));
+    CHECK_FALSE(raw_hit("x509.key.bits", cert::Op::eq, "notanumber"));
 }
 
 TEST_CASE("cert_filter: two different requests never share a canonical form", "[cert_filter]") {
@@ -605,8 +611,9 @@ TEST_CASE("cert_filter: sig_alg=sha1 finds every spelling of the SHA-1 signature
     CHECK_FALSE(sweep(cert::der::oid_name("1.2.840.10045.4.3.2")));   // ecdsa-with-SHA256
     // an OID value folds too
     cert::ObjectRecord rec;
-    rec.fields = {{"t.oid", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt}};
-    CHECK(cert::matches_all(cert::parse_where("t.oid contains 5.5.7").predicates, rec, {}, {}));
+    rec.decode = cert::DecodeStatus::ok;
+    rec.fields = {{"x509.sig_alg", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt}};
+    CHECK(cert::matches_all(cert::parse_where("x509.sig_alg contains 5.5.7").predicates, rec, {}, {}));
 }
 
 TEST_CASE("cert_filter: an object whose decode failed is not judged on decoded keys, only on its occurrence",
@@ -659,16 +666,56 @@ TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean k
     CHECK(cert::parse_where("x509.ext.ski eq xyz").error == "bad_value");
     CHECK(cert::parse_where("x509.self_signed eq maybe").error == "bad_value");
     CHECK(cert::parse_where("x509.key.bits in 1,two").error == "bad_value");
-    // an unknown key is accepted: a type mismatch is a non-match, not an error
-    CHECK(cert::parse_where("other.key lt 5").error.empty());
+    // a key the plugin cannot produce is refused: a mistyped key would match nothing and an empty answer
+    // that reads complete looks like a clean sweep
+    CHECK(cert::parse_where("other.key lt 5").error == "unknown_key");
+    CHECK(cert::parse_where("x509.key.bit lt 2048").error == "unknown_key"); // a typo of x509.key.bits
+    CHECK(cert::parse_where("x509 exists").error == "unknown_key");
+    CHECK(cert::parse_where("x509.key.bits.extra exists").error == "unknown_key");
+    CHECK(cert::parse_where("kind eq x509").error.empty());
+    CHECK(cert::parse_where("occ.alias exists").error.empty());
+}
+
+TEST_CASE("cert_filter: the dynamic key families are accepted, typed, and refused when malformed",
+          "[cert_filter]") {
+    // ext.<oid> is bytes (hex), ext.<oid>.critical boolean
+    CHECK(cert::parse_where("ext.2.5.29.19 exists").error.empty());
+    CHECK(cert::parse_where("ext.2.5.29.19 eq 3000").error.empty());
+    CHECK(cert::parse_where("ext.2.5.29.19 eq xyz").error == "bad_value");
+    CHECK(cert::parse_where("ext.2.5.29.19 lt 5").error == "operator_not_for_type");
+    CHECK(cert::parse_where("ext.2.5.29.19.critical eq true").error.empty());
+    CHECK(cert::parse_where("ext.2.5.29.19.critical eq maybe").error == "bad_value");
+    CHECK(cert::parse_where("ext. exists").error == "unknown_key");
+    CHECK(cert::parse_where("ext.not-an-oid exists").error == "unknown_key");
+    CHECK(cert::parse_where("ext.2..5 exists").error == "unknown_key");
+    CHECK(cert::parse_where("ext..critical exists").error == "unknown_key");
+    // name.<subject|issuer>.<oid> is text
+    CHECK(cert::parse_where("name.subject.2.5.4.3 contains Example").error.empty());
+    CHECK(cert::parse_where("name.issuer.2.5.4.10 eq Example Corp").error.empty());
+    CHECK(cert::parse_where("name.subject.2.5.4.3 lt a").error == "operator_not_for_type");
+    CHECK(cert::parse_where("name.owner.2.5.4.3 exists").error == "unknown_key");
+    CHECK(cert::parse_where("name.subject exists").error == "unknown_key");
+    CHECK(cert::parse_where("name.subject. exists").error == "unknown_key");
+    CHECK(cert::parse_where("name.subject.cn exists").error == "unknown_key");
+    // access-method keys beyond the four in the table are text; a bare prefix is not a key
+    CHECK(cert::parse_where("x509.ext.aia.other eq http://x.test").error.empty());
+    CHECK(cert::parse_where("x509.ext.sia.other exists").error.empty());
+    CHECK(cert::parse_where("x509.ext.aia. exists").error == "unknown_key");
+    CHECK(cert::parse_where("x509.ext.sia. exists").error == "unknown_key");
+    // win.prop.<id> is typed by the property it names, so it is accepted with any operator here
+    CHECK(cert::parse_where("win.prop.11 exists").error.empty());
+    CHECK(cert::parse_where("win.prop.11 lt 5").error.empty());
+    CHECK(cert::parse_where("win.prop. exists").error == "unknown_key");
+    // the refusal comes before the predicate cap and before any value check of the key's type
+    CHECK(cert::parse_where("nope eq x").error == "unknown_key");
 }
 
 TEST_CASE("cert_filter: more than 16 predicates and an unknown operator are refused with their own token",
           "[cert_filter]") {
     std::string sixteen, seventeen;
     for (int i = 0; i < 16; ++i)
-        sixteen += (i ? ";" : "") + std::string("k") + std::to_string(i) + " exists";
-    seventeen = sixteen + ";k16 exists";
+        sixteen += (i ? ";" : "") + std::string("occ.alias exists");
+    seventeen = sixteen + ";occ.alias exists";
     const auto ok = cert::parse_where(sixteen);
     CHECK(ok.error.empty());
     CHECK(ok.predicates.size() == 16);
@@ -687,7 +734,7 @@ TEST_CASE("cert_filter: more than 16 predicates and an unknown operator are refu
     CHECK(cert::parse_where("").predicates.empty());
     CHECK(cert::parse_where(";;").predicates.empty());
     // escapes: a value may hold ;, a space and a comma
-    const auto esc = cert::parse_where("k eq a%3Bb%20c;j in x%2Cy,z");
+    const auto esc = cert::parse_where("occ.alias eq a%3Bb%20c;occ.user in x%2Cy,z");
     REQUIRE(esc.error.empty());
     CHECK(esc.predicates[0].value == "a;b c");
     REQUIRE(esc.predicates[1].list.size() == 2);
