@@ -319,8 +319,19 @@ YUZU_EXPORT void yuzu_ctx_set_result_status(YuzuCommandContext* ctx, YuzuResultS
 YUZU_EXPORT const char* yuzu_ctx_get_config(YuzuPluginContext* ctx, const char* key);
 
 /**
- * Retrieve a named secret (e.g. credential) injected by the server.
- * Returns NULL if not present.
+ * Retrieve a named secret (e.g. credential) the server delivered WITH THE COMMAND being executed
+ * (ADR-3011). Scope: this plugin and this command only. An action opts in by naming the request
+ * parameter that carries the secret's KEY (a reference, never a value), and the operator
+ * configures the secret for the plugin beforehand; the plugin reads the reference parameter and
+ * passes it as `key`.
+ *
+ * Lifetime: the returned pointer is a NUL-terminated string valid until `execute` returns, on the
+ * execute thread only. Use it inside `execute`; never keep it, log it, store it or return it.
+ *
+ * Returns NULL when: no secret was delivered under `key` for this command, outside an `execute`
+ * call, on any other thread, for a context named for another plugin, when `ctx` or `key` is NULL,
+ * and on an agent that predates delivery. Secrets are strings: a value holding a NUL byte is never
+ * delivered.
  */
 YUZU_EXPORT const char* yuzu_ctx_get_secret(YuzuPluginContext* ctx, const char* key);
 
