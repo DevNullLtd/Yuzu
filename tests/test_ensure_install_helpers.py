@@ -156,7 +156,7 @@ if [ "$1" = -m ] && [ "$2" = venv ]; then
   cat > "$3/bin/pip" <<'EOF'
 #!/bin/sh
 echo "pip $*" >> "$STUB_LOG"
-if [ -n "$STUB_PIP_SLEEP_FLAG" ]; then : > "$STUB_PIP_SLEEP_FLAG"; sleep 300; fi
+if [ -n "$STUB_PIP_SLEEP_FLAG" ]; then : > "$STUB_PIP_SLEEP_FLAG"; sleep 60; fi
 echo "pip """ + _FD9 + """" >> "$STUB_LOG.fd9"
 [ "${STUB_PIP_RC:-0}" = 0 ] || { echo "pip ERROR: boom" >&2; exit "$STUB_PIP_RC"; }
 EOF
@@ -1437,14 +1437,22 @@ class GcovrCase(SandboxCase):
         `sleep`; dash (Debian/Ubuntu's sh) CATCHES SIGINT when it runs a script and holds it while it forks a
         command and waits for it. A SIGINT landing between the flag and the fork is acted on only after that
         command ends, and the sleep forked after it never received it: the script under test then waits for that
-        sleep to end. (The stub sleeps far longer than communicate_or_report's bound, so that case fails with the
-        script's output instead of racing the bound.) On a loaded runner a poll that sees the flag may signal inside that window. Once `sleep` has
-        exec'd, SIGINT has its default action there (exec resets caught signals) and kills it at once."""
+        sleep to end. On a loaded runner a poll that sees the flag may signal inside that window. Once `sleep` has
+        exec'd, SIGINT has its default action there (exec resets caught signals) and kills it at once.
+
+        The stub sleeps 60 s, well past communicate_or_report's 30 s bound, so a signal that is lost or ignored fails
+        with the script's output instead of racing the bound; 60 s also caps how long a sleep outlives a test that
+        meson kills mid-run (the script runs in its own session, out of reach of meson's kill)."""
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if flag.exists() and self._sleep_in_group(proc.pid):
                 return
             if proc.poll() is not None:
+                import signal
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)   # anything still in its group (the stub, if bash was killed)
+                except ProcessLookupError:
+                    pass
                 out, err = proc.communicate()
                 self.fail(f"{self.SCRIPT} exited ({proc.returncode}) before {what} was sleeping; its stderr:\n{err}"
                           f"\nits stdout:\n{out}")
