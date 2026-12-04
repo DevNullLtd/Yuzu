@@ -239,8 +239,9 @@ struct SourceSpec {
     return path.find(':', drive ? 2 : 0) != std::string_view::npos;
 }
 
-/// fnmatch for one path component: `*`, `?` and `[set]` (with `!` or `^` negation and ranges). A name
-/// starting with `.` matches only a pattern that starts with `.`.
+/// fnmatch for one path component: `*`, `?` and `[set]` (with `!` or `^` negation and ranges). A `[` with no
+/// closing `]` is a literal character, as in glob(3). A name starting with `.` matches only a pattern that
+/// starts with `.`.
 [[nodiscard]] inline bool glob_match(std::string_view pattern, std::string_view name) {
     if (!name.empty() && name[0] == '.' && (pattern.empty() || pattern[0] != '.'))
         return false;
@@ -256,10 +257,8 @@ struct SourceSpec {
         if (p < pattern.size() && pattern[p] == '*') {
             star = p++;
             mark = n;
-        } else if (p < pattern.size() && pattern[p] == '[') {
+        } else if (p < pattern.size() && pattern[p] == '[' && pattern.find(']', p + 2) != std::string_view::npos) {
             const auto close = pattern.find(']', p + 2);
-            if (close == std::string_view::npos)
-                return false;
             auto set = pattern.substr(p + 1, close - p - 1);
             const bool neg = !set.empty() && (set[0] == '!' || set[0] == '^');
             if (neg)
@@ -525,8 +524,10 @@ public:
     /// run first and make no call when they refuse; the text is wiped when `use` returns or throws. Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
     /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
-    /// further file call. `named`: a path a config file names (an include) spends the file bound whether or
-    /// not it exists; a plan candidate that is not there does not (the candidate list is its own bound).
+    /// further file call. `named`: a path a config file names (an include), or one a listing returned, spends
+    /// the file bound whether or not it is there, and a file that is not there ends the source partial
+    /// (named_file_absent); a plan candidate that was never listed does neither (the candidate list is its own
+    /// bound, and its absence is the host not having the product).
     template <class F>
     bool with_file(std::string path, F&& use, bool named = false) {
         if (files_dead_ || !alive())
@@ -546,6 +547,11 @@ public:
             ++files_read_;
         switch (fr.status) {
         case ReadStatus::absent:
+            // A file a config names, or a listing has just returned, that is not there is never silent: the
+            // source is not complete. A plan candidate that was never listed may be absent (the host does not
+            // have that product).
+            if (named)
+                end_.partial(reason::named_file_absent);
             return true;
         case ReadStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
@@ -774,8 +780,11 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
                 src.end().note(CoverageState::not_attempted, reason::path_unresolved);
                 continue;
             }
+            // A wildcard in the LEAF means each candidate came from a listing a moment ago: it is a named file.
+            const bool listed = has_wild(std::string_view(pattern).substr(pattern.find_last_of("/\\") + 1));
             for (auto& path : src.expand(std::move(pattern)))
-                if (!src.with_file(std::move(path), [&](const std::string& p, std::string_view t) { return parse(src, p, t); }))
+                if (!src.with_file(std::move(path), [&](const std::string& p, std::string_view t) { return parse(src, p, t); },
+                                   listed))
                     return src.finish(true);
         }
         return src.finish(true);

@@ -674,7 +674,8 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     CHECK(g.end.reason == reason::include_files);
     CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
 
-    // file count: 65 includes of files that are not there still stop at 64 reads, not at the clock
+    // file count: 65 includes of files that are not there still stop at 64 reads, not at the clock; each file
+    // that is not there is itself a reason, and the first reason of a source is the one it keeps
     Fake absent;
     std::string includes = "http {\n";
     for (int i = 0; i < 65; ++i) {
@@ -685,7 +686,7 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     absent.files["/etc/nginx/nginx.conf"] = includes + "}\n";
     g = collect(find(plan_linux(), "linux.nginx"), absent);
     CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_files);
+    CHECK(g.end.reason == reason::named_file_absent);
     CHECK(std::count_if(absent.calls.begin(), absent.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
 
     // a listing that was cut
@@ -701,6 +702,52 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     Fake odd;
     odd.files["/etc/nginx/nginx.conf"] = nginx_with_include("~/x.conf");
     CHECK(collect(find(plan_linux(), "linux.nginx"), odd).end.reason == reason::include_unsupported);
+}
+
+TEST_CASE("protocols legs: a file a config names, or a listing returned, that is not there is never a complete source",
+          "[protocols][legs]") {
+    // A single include of an absent file.
+    Fake single;
+    single.files["/etc/nginx/nginx.conf"] = nginx_with_include("gone.conf");
+    auto g = collect(find(plan_linux(), "linux.nginx"), single);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::named_file_absent);
+
+    // A glob match the listing returned and the read then found gone.
+    Fake glob;
+    glob.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    glob.dirs["/etc/nginx/conf.d"] = {"a.conf", "b.conf"};
+    glob.files["/etc/nginx/conf.d/a.conf"] = "http { }\n"; // b.conf vanished between the listing and its read
+    g = collect(find(plan_linux(), "linux.nginx"), glob);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::named_file_absent);
+
+    // A plan candidate whose LEAF is a wildcard came from a listing too.
+    Fake leaf;
+    leaf.dirs["/etc/wpa_supplicant"] = {"a.conf"}; // listed, then gone
+    g = collect(find(plan_linux(), "linux.wpa_supplicant"), leaf);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::named_file_absent);
+
+    // A plan candidate that was never listed may simply be absent, and so may a wildcard in a directory part.
+    Fake none;
+    g = collect(find(plan_linux(), "linux.nginx"), none);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.reason == reason::absent);
+    Fake jvm;
+    jvm.subdirs["/usr/lib/jvm"] = {"jdk-17"}; // the tail java.security is fixed, not listed
+    g = collect(find(plan_linux(), "linux.java"), jvm);
+    CHECK(g.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {
+    CHECK(glob_match("a[b", "a[b"));
+    CHECK_FALSE(glob_match("a[b", "ab"));
+    CHECK(glob_match("[abc", "[abc"));
+    CHECK_FALSE(glob_match("[abc", "x"));
+    CHECK(glob_match("*[x", "foo[x"));
+    CHECK(glob_match("[ab]c", "bc")); // a balanced set is still a set
+    CHECK_FALSE(glob_match("[ab]c", "[ab]c"));
 }
 
 TEST_CASE("protocols legs: a private-key directive is never followed and a dot-dot path is never handed to a reader",
