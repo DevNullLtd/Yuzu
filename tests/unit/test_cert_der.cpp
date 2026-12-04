@@ -439,7 +439,7 @@ TEST_CASE("cert_der: EC, explicit-parameter EC and DSA keys give their size by t
         const auto w = cert::walk_certificate(sp(b));
         CHECK(only(w, "x509.key.ec.explicit") == "true");
         CHECK(values(w, "x509.key.ec.curve_oid").empty());
-        CHECK(values(w, "x509.key.bits").empty()); // explicit parameters: no table to read the order from
+        CHECK(only(w, "x509.key.bits") == "384"); // explicit parameters: the bit length of the order INTEGER
         CHECK(only(w, "x509.key.params").size() > 100);
     }
     {
@@ -809,4 +809,23 @@ TEST_CASE("cert_der: one budget caps the records of a walk, and the walk keeps w
     REQUIRE(w.complete);
     CHECK(w.sans.size() == 1000);
     CHECK(w.notes.empty());
+}
+
+TEST_CASE("cert_der: named curves of SEC 2, X9.62 and RFC 5639 have a name and a size", "[cert_der]") {
+    CHECK(der::curve_order_bits("1.3.132.0.8") == 161);  // secp160r1: the order is one bit over the field
+    CHECK(der::oid_name("1.3.132.0.8") == "secp160r1");
+    CHECK(der::curve_order_bits("1.3.132.0.16") == 281); // sect283k1
+    CHECK(der::curve_order_bits("1.3.36.3.3.2.8.1.1.1") == 160); // brainpoolP160r1
+    CHECK(der::curve_order_bits("1.2.840.10045.3.1.7") == 256);
+    CHECK(der::oid_name("1.2.840.10045.3.1.7") == "prime256v1");
+    CHECK(der::curve_order_bits("1.2.3.4") == 0); // a curve nobody named: no size, and `x509.key.bits` absent
+    for (const auto& e : der::kCurves) {
+        INFO(e.oid);
+        CHECK(der::oid_name(e.oid) == e.name);
+        CHECK(der::curve_order_bits(e.oid) == e.order_bits);
+    }
+    // an OID appears once, so a name never has two sizes
+    for (std::size_t i = 0; i < std::size(der::kCurves); ++i)
+        for (std::size_t j = i + 1; j < std::size(der::kCurves); ++j)
+            CHECK(der::kCurves[i].oid != der::kCurves[j].oid);
 }

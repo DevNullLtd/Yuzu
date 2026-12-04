@@ -831,6 +831,48 @@ inline constexpr std::string_view kOidSha1 = "1.3.14.3.2.26";
 inline constexpr std::string_view kOidEc = "1.2.840.10045.2.1";
 inline constexpr std::string_view kOidDsa = "1.2.840.10040.4.1";
 
+/// One named elliptic curve: its OID, its name and the bit length of its group order (the key size).
+struct CurveEntry {
+    std::string_view oid, name;
+    std::size_t order_bits;
+};
+
+/// The named curves of SEC 2 (secp, sect), ANSI X9.62 (prime, c2) and RFC 5639 (brainpool). ONE table gives a
+/// curve its name and its size, so no weak curve has a name but no size. tests/unit/test_cert_x509_decode.cpp
+/// checks every row against libcrypto's own order size (skipping a curve the linked build lacks), so a
+/// hand-typed number cannot be wrong unseen.
+inline constexpr CurveEntry kCurves[] = {
+    {"1.2.840.10045.3.0.1", "c2pnb163v1", 163}, {"1.2.840.10045.3.0.2", "c2pnb163v2", 162},
+    {"1.2.840.10045.3.0.3", "c2pnb163v3", 162}, {"1.2.840.10045.3.0.4", "c2pnb176v1", 161},
+    {"1.2.840.10045.3.0.5", "c2tnb191v1", 191}, {"1.2.840.10045.3.0.6", "c2tnb191v2", 190},
+    {"1.2.840.10045.3.0.7", "c2tnb191v3", 189}, {"1.2.840.10045.3.0.10", "c2pnb208w1", 193},
+    {"1.2.840.10045.3.0.11", "c2tnb239v1", 238}, {"1.2.840.10045.3.0.12", "c2tnb239v2", 237},
+    {"1.2.840.10045.3.0.13", "c2tnb239v3", 236}, {"1.2.840.10045.3.0.16", "c2pnb272w1", 257},
+    {"1.2.840.10045.3.0.17", "c2pnb304w1", 289}, {"1.2.840.10045.3.0.18", "c2tnb359v1", 353},
+    {"1.2.840.10045.3.0.19", "c2pnb368w1", 353}, {"1.2.840.10045.3.0.20", "c2tnb431r1", 418},
+    {"1.2.840.10045.3.1.1", "prime192v1", 192}, {"1.2.840.10045.3.1.2", "prime192v2", 192},
+    {"1.2.840.10045.3.1.3", "prime192v3", 192}, {"1.2.840.10045.3.1.4", "prime239v1", 239},
+    {"1.2.840.10045.3.1.5", "prime239v2", 239}, {"1.2.840.10045.3.1.6", "prime239v3", 239},
+    {"1.2.840.10045.3.1.7", "prime256v1", 256}, {"1.3.36.3.3.2.8.1.1.1", "brainpoolP160r1", 160},
+    {"1.3.36.3.3.2.8.1.1.2", "brainpoolP160t1", 160}, {"1.3.36.3.3.2.8.1.1.3", "brainpoolP192r1", 192},
+    {"1.3.36.3.3.2.8.1.1.4", "brainpoolP192t1", 192}, {"1.3.36.3.3.2.8.1.1.5", "brainpoolP224r1", 224},
+    {"1.3.36.3.3.2.8.1.1.6", "brainpoolP224t1", 224}, {"1.3.36.3.3.2.8.1.1.7", "brainpoolP256r1", 256},
+    {"1.3.36.3.3.2.8.1.1.8", "brainpoolP256t1", 256}, {"1.3.36.3.3.2.8.1.1.9", "brainpoolP320r1", 320},
+    {"1.3.36.3.3.2.8.1.1.10", "brainpoolP320t1", 320}, {"1.3.36.3.3.2.8.1.1.11", "brainpoolP384r1", 384},
+    {"1.3.36.3.3.2.8.1.1.12", "brainpoolP384t1", 384}, {"1.3.36.3.3.2.8.1.1.13", "brainpoolP512r1", 512},
+    {"1.3.36.3.3.2.8.1.1.14", "brainpoolP512t1", 512}, {"1.3.132.0.1", "sect163k1", 163},
+    {"1.3.132.0.2", "sect163r1", 162}, {"1.3.132.0.3", "sect239k1", 238}, {"1.3.132.0.4", "sect113r1", 113},
+    {"1.3.132.0.5", "sect113r2", 113}, {"1.3.132.0.6", "secp112r1", 112}, {"1.3.132.0.7", "secp112r2", 110},
+    {"1.3.132.0.8", "secp160r1", 161}, {"1.3.132.0.9", "secp160k1", 161}, {"1.3.132.0.10", "secp256k1", 256},
+    {"1.3.132.0.15", "sect163r2", 163}, {"1.3.132.0.16", "sect283k1", 281}, {"1.3.132.0.17", "sect283r1", 282},
+    {"1.3.132.0.22", "sect131r1", 131}, {"1.3.132.0.23", "sect131r2", 131}, {"1.3.132.0.24", "sect193r1", 193},
+    {"1.3.132.0.25", "sect193r2", 193}, {"1.3.132.0.26", "sect233k1", 232}, {"1.3.132.0.27", "sect233r1", 233},
+    {"1.3.132.0.28", "secp128r1", 128}, {"1.3.132.0.29", "secp128r2", 126}, {"1.3.132.0.30", "secp160r2", 161},
+    {"1.3.132.0.31", "secp192k1", 192}, {"1.3.132.0.32", "secp224k1", 225}, {"1.3.132.0.33", "secp224r1", 224},
+    {"1.3.132.0.34", "secp384r1", 384}, {"1.3.132.0.35", "secp521r1", 521}, {"1.3.132.0.36", "sect409k1", 407},
+    {"1.3.132.0.37", "sect409r1", 409}, {"1.3.132.0.38", "sect571k1", 570}, {"1.3.132.0.39", "sect571r1", 570},
+};
+
 /// A name for an algorithm, hash or curve OID from a fixed table (so a name is the same on every OS leg
 /// whatever library is linked), or the dotted OID itself when the table does not know it.
 [[nodiscard]] inline std::string oid_name(std::string_view oid) {
@@ -869,17 +911,11 @@ inline constexpr std::string_view kOidDsa = "1.2.840.10040.4.1";
         {"2.16.840.1.101.3.4.2.1", "sha256"},
         {"2.16.840.1.101.3.4.2.2", "sha384"},
         {"2.16.840.1.101.3.4.2.3", "sha512"},
-        {"1.2.840.10045.3.1.1", "prime192v1"},
-        {"1.3.132.0.33", "secp224r1"},
-        {"1.2.840.10045.3.1.7", "prime256v1"},
-        {"1.3.132.0.34", "secp384r1"},
-        {"1.3.132.0.35", "secp521r1"},
-        {"1.3.132.0.10", "secp256k1"},
-        {"1.3.36.3.3.2.8.1.1.7", "brainpoolP256r1"},
-        {"1.3.36.3.3.2.8.1.1.11", "brainpoolP384r1"},
-        {"1.3.36.3.3.2.8.1.1.13", "brainpoolP512r1"},
     };
     for (const auto& e : kNames)
+        if (e.oid == oid)
+            return std::string(e.name);
+    for (const auto& e : kCurves)
         if (e.oid == oid)
             return std::string(e.name);
     return std::string(oid);
@@ -887,18 +923,9 @@ inline constexpr std::string_view kOidDsa = "1.2.840.10040.4.1";
 
 /// The bit length of a named curve's group order; 0 for a curve this table does not know.
 [[nodiscard]] inline std::size_t curve_order_bits(std::string_view oid) noexcept {
-    struct Entry {
-        std::string_view oid;
-        std::size_t bits;
-    };
-    static constexpr Entry kCurves[] = {
-        {"1.2.840.10045.3.1.1", 192}, {"1.3.132.0.33", 224},  {"1.2.840.10045.3.1.7", 256},
-        {"1.3.132.0.34", 384},        {"1.3.132.0.35", 521},  {"1.3.132.0.10", 256},
-        {"1.3.36.3.3.2.8.1.1.7", 256}, {"1.3.36.3.3.2.8.1.1.11", 384}, {"1.3.36.3.3.2.8.1.1.13", 512},
-    };
     for (const auto& e : kCurves)
         if (e.oid == oid)
-            return e.bits;
+            return e.order_bits;
     return 0;
 }
 
@@ -1852,6 +1879,14 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
                 bd.add("x509.key.ec.curve", FieldType::text, d::oid_name(*curve), std::nullopt);
                 key_bits = d::curve_order_bits(*curve);
             }
+        } else if (a->params->is_universal(d::kSequence) && a->params->constructed) {
+            // ECParameters { version, fieldID, curve, base, order, cofactor }: the size is the order's bit length
+            d::Reader pr = d::Reader::children(bd.b, *a->params);
+            std::optional<d::Tlv> order;
+            for (int i = 0; i < 5; ++i)
+                order = pr.next();
+            if (order && order->is_universal(d::kInteger))
+                key_bits = d::bit_length(d::magnitude(d::content_of(bd.b, *order)));
         }
     } else if (a->oid == d::kOidDsa && a->params && a->params->is_universal(d::kSequence)) {
         d::Reader pr = d::Reader::children(bd.b, *a->params);

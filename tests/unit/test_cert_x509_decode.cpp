@@ -24,6 +24,9 @@
 
 #include "cert_corpus_fixtures.hpp"
 
+#include <openssl/ec.h>
+#include <openssl/objects.h>
+
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -372,4 +375,24 @@ TEST_CASE("cert_x509 decode: every fixture truncated at every length and with ev
         }
     }
     CHECK(decoded > 20000);
+}
+
+TEST_CASE("cert_x509 decode: every named-curve size of cert_der.hpp equals libcrypto's group order size",
+          "[cert_x509_decode]") {
+    // the table is hand-kept (cert_der.hpp kCurves); a wrong number would pass every other test and make
+    // key_bits_below miss a weak curve, so each row is checked against the library that knows the group
+    std::size_t checked = 0;
+    for (const auto& e : cert::der::kCurves) {
+        const int nid = OBJ_txt2nid(std::string(e.oid).c_str());
+        if (nid == NID_undef)
+            continue; // a build of libcrypto that lacks this curve: nothing to check it against
+        EC_GROUP* group = EC_GROUP_new_by_curve_name(nid);
+        if (group == nullptr)
+            continue;
+        INFO(e.oid << " " << e.name);
+        CHECK(static_cast<std::size_t>(EC_GROUP_order_bits(group)) == e.order_bits);
+        EC_GROUP_free(group);
+        ++checked;
+    }
+    CHECK(checked >= 9); // not vacuous: the nine curves every build of libcrypto has were found
 }
