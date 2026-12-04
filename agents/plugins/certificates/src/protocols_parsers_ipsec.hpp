@@ -183,8 +183,8 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
 // OpenVPN
 // ---------------------------------------------------------------------------
 
-inline constexpr std::array<std::string_view, 6> kOpenvpnKeys = {"tls-version-min", "tls-version-max", "tls-cipher",
-                                                                 "tls-ciphersuites", "cipher", "data-ciphers"};
+inline constexpr std::array<std::string_view, 7> kOpenvpnKeys = {"tls-version-min", "tls-version-max", "tls-cipher",
+                                                                 "tls-ciphersuites", "cipher", "data-ciphers", "auth"};
 
 namespace detail {
 

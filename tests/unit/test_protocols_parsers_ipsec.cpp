@@ -183,17 +183,23 @@ TEST_CASE("protocols ipsec: OpenVPN tls-version-min and data-ciphers, inline key
         "<tls-auth>\n"
         "S3CRET-tls\n"
         "</tls-auth>\n"
-        "cipher AES-256-CBC\n";
+        "cipher AES-256-CBC\n"
+        "auth SHA256\n";
     const auto r = run([&](Emitter& out) {
         REQUIRE(parse_openvpn_conf(text, ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/client/corp.conf"), out));
     });
-    REQUIRE(r.rows.size() == 5);
+    REQUIRE(r.rows.size() == 6);
     CHECK(S(r.rows[0]).key == "tls-version-min");
     CHECK(S(r.rows[0]).value == "1.2 or-highest");
     CHECK(S(r.rows[0]).role == Role::client);
     CHECK(B(r.rows[2]).ref == "/etc/openvpn/client/ca.crt");
     CHECK(B(r.rows[3]).ref == "/etc/openvpn/client/client.crt");
     CHECK(S(r.rows[4]).key == "cipher");
+    CHECK(S(r.rows[5]).key == "auth"); // the HMAC digest: allow-listed by its exact name
+    CHECK(S(r.rows[5]).value == "SHA256");
+    for (const auto& row : r.rows)
+        if (const auto* set = std::get_if<Setting>(&row))
+            CHECK(set->key != "auth-user-pass"); // a credential file: only `auth` itself is allow-listed
     CHECK(everything(r).find(kSecret) == std::string::npos);
     CHECK(everything(r).find("client.key") == std::string::npos);
 
