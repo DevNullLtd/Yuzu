@@ -648,12 +648,13 @@ TEST_CASE("the shipped macOS reads answer: the search list, a page of the system
     CHECK(std::ranges::find(list.paths, "/Library/Keychains/System.keychain") != list.paths.end());
 
     const std::string roots = "/System/Library/Keychains/SystemRootCertificates.keychain";
+    constexpr std::size_t kPageBudgetBytes = 1u << 24; // about the DER one page may carry (past its first item)
     // read the whole keychain through small pages: disjoint, in order, every id the hash of its bytes
     std::set<std::string> ids;
     std::string floor;
     std::size_t pages = 0;
     for (;;) {
-        const auto page = yuzu::agent::read_keychain_page_bounded(roots, floor, 40, 1u << 24,
+        const auto page = yuzu::agent::read_keychain_page_bounded(roots, floor, 40, kPageBudgetBytes,
                                                                   yuzu::agent::kKeychainPageDeadline);
         REQUIRE(page.status == yuzu::agent::BoundedStatus::Completed);
         REQUIRE(page.keychain == KeychainReadStatus::Completed);
@@ -686,7 +687,7 @@ TEST_CASE("the shipped macOS reads answer: the search list, a page of the system
 
     for (const auto domain : {yuzu::agent::TrustDomain::System, yuzu::agent::TrustDomain::Admin}) {
         const auto trust =
-            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, 8u << 20, yuzu::agent::kTrustSettingsDeadline);
+            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, kPageBudgetBytes, yuzu::agent::kTrustSettingsDeadline);
         REQUIRE(trust.status == yuzu::agent::BoundedStatus::Completed);
         CHECK(trust.os_status == 0);
         for (const auto& it : trust.items) {
