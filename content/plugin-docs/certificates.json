@@ -1261,6 +1261,7 @@
       "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp"
     ],
     "changelog": [
+      "changelog.d/9309-certificates-discover-stores.added.md",
       "changelog.d/9309-certificates-restricted-tier.changed.md"
     ],
     "definitions": [

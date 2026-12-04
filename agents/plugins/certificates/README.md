@@ -616,5 +616,5 @@ error|thumbprint parameter required
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp`
 - Tests: `tests/test_certificates_definition.py` · `tests/test_certificates_no_key_material.py` · `tests/unit/test_certificates_discover.cpp` · `tests/unit/test_certificates_discover_legs.cpp` · `tests/unit/test_certificates_discover_local_dispatcher.cpp` · `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_x509.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/9309-certificates-restricted-tier.changed.md`
+- Changelog: `changelog.d/9309-certificates-discover-stores.added.md` · `changelog.d/9309-certificates-restricted-tier.changed.md`
 <!-- END GENERATED -->
