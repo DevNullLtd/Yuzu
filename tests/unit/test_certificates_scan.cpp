@@ -1,6 +1,7 @@
 /**
  * test_certificates_scan.cpp -- the certificates `scan` action below the driver: the source-kind vocabulary,
- * the file source's admit rule, depth and container answer.
+ * the file source's admit rule, depth and container answer, the integrity control over bytes assembled from more
+ * than one chunk call (#9364), the candidate tiers, the sniff read and the key-derivation work budget.
  *
  * Every test runs over an injected listing and reader (no temp tree, no OS call, no process), so the suite costs
  * the same on every host and counts the calls it cares about.
@@ -9,6 +10,8 @@
  *  - kinds: discover accepting `file`, or scan accepting one of discover's six, fails [kinds].
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
  *    fails [admit].
+ *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
+ *    still emits fails [integrity].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -256,4 +259,69 @@ TEST_CASE("scan file source: a container's alias and key answer reach the occurr
     CHECK(def.items[0].occ.alias.empty());
     CHECK(std::ranges::any_of(def.items[0].occ.props,
                               [](const sc::Prop& p) { return p.key == "key.association" && p.value == "unknown"; }));
+}
+
+namespace {
+
+/// A certificate PEM followed by padding comment lines up to `size` bytes: a file of more than one chunk that
+/// still parses as exactly one certificate.
+std::string padded_pem(std::size_t size) {
+    std::string out = pem_of(raw_of(corpus::kRsaLeafHex));
+    while (out.size() < size)
+        out += "# padding line that is not a PEM block, so the file is one certificate and some prose\n";
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice and must match",
+          "[certificates_scan][integrity]") {
+    FakeTree tree;
+    tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
+    cd::FileRoot root = root_over("/r");
+    root.verify_multi_chunk = true;
+
+    SECTION("identical reads: the certificate is delivered, after exactly two reads of the file") {
+        const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+        CHECK(walked.items.size() == 1);
+        CHECK(walked.gaps.empty());
+        CHECK(tree.reads_from_zero == 2);
+        CHECK(tree.reads["/r/big.pem"] == 4); // two chunk calls per read
+    }
+    SECTION("the second read differs with an unchanged stamp: store_changed_during_read and no object") {
+        tree.mutate = [](const std::string&, std::size_t read_number, std::string& served) {
+            if (read_number == 2)
+                served[served.size() - 10] ^= 0x01; // the tail, in the second chunk
+        };
+        const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+        CHECK(walked.items.empty());
+        REQUIRE(walked.gaps.size() == 1);
+        CHECK(walked.gaps[0].state == "partial");
+        CHECK(walked.gaps[0].reason == "store_changed_during_read");
+    }
+    SECTION("a file that arrives in one chunk call is read once, never twice") {
+        FakeTree small;
+        small.files["/r/small.pem"] = padded_pem(0);
+        const Walked walked = walk_all(cd::file_reader(root, small.leg()));
+        CHECK(walked.items.size() == 1);
+        CHECK(small.reads_from_zero == 1);
+        CHECK(small.reads["/r/small.pem"] == 1);
+    }
+    SECTION("the control is keyed on the chunk calls, not the size: a big file served in one call is read once") {
+        FakeTree one_call;
+        one_call.files["/r/exact.pem"] = padded_pem(1024 * 1024);
+        one_call.files["/r/exact.pem"].resize(1024 * 1024); // exactly one full chunk: one call that delivers bytes
+        const Walked walked = walk_all(cd::file_reader(root, one_call.leg()));
+        CHECK(walked.gaps.empty());
+        CHECK(one_call.reads_from_zero == 1);
+    }
+}
+
+TEST_CASE("scan integrity: discover, which does not set the control, reads a multi-chunk file once",
+          "[certificates_scan][integrity]") {
+    FakeTree tree;
+    tree.files["/r/big.pem"] = padded_pem(1536 * 1024);
+    const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
+    CHECK(walked.items.size() == 1);
+    CHECK(tree.reads_from_zero == 1);
 }

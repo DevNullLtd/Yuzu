@@ -586,6 +586,10 @@ struct FileRoot {
     FileParser parse;
     std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
     std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
+    /// Bytes assembled from more than one chunk call are read a second time and their digests compared (#9364):
+    /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
+    /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
+    bool verify_multi_chunk = false;
 };
 
 namespace detail {
@@ -735,15 +739,42 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 found = std::move(u);
                 return true;
             }
-            rd::ReadBudget budget;
-            budget.max_bytes = kFileWindowBytes;
-            budget.chunk_bytes = kFileChunkBytes;
-            budget.deadline = leg.now() + std::chrono::seconds(30);
-            rd::ReadResult read = rd::read_bounded(
-                [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0, budget, leg.now,
-                leg.stop);
+            std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
+            const auto read_whole = [&] {
+                rd::ReadBudget budget;
+                budget.max_bytes = kFileWindowBytes;
+                budget.chunk_bytes = kFileChunkBytes;
+                budget.deadline = leg.now() + std::chrono::seconds(30);
+                return rd::read_bounded(
+                    [&](std::uint64_t off, std::size_t n) {
+                        rd::Chunk c = leg.read_chunk(path, off, n);
+                        if (c.status == rd::ReadStatus::ok && !c.bytes.empty())
+                            ++chunk_calls;
+                        return c;
+                    },
+                    0, budget, leg.now, leg.stop);
+            };
+            rd::ReadResult read = read_whole();
             Found f;
             f.path = path;
+            if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
+                const auto digest = [](const std::string& b) {
+                    ::yuzu::shared::Sha256 h;
+                    h.update(b.data(), b.size());
+                    return h.raw_digest();
+                };
+                chunk_calls = 0;
+                rd::ReadResult again = read_whole();
+                const bool same = again.stop == read.stop && again.bytes.size() == read.bytes.size() &&
+                                  digest(again.bytes) == digest(read.bytes);
+                OPENSSL_cleanse(again.bytes.data(), again.bytes.size());
+                if (!same) { // nothing from a file that did not read the same twice is parsed or emitted
+                    OPENSSL_cleanse(read.bytes.data(), read.bytes.size());
+                    f.parsed.gaps.push_back({"partial", "store_changed_during_read"});
+                    found = std::move(f);
+                    return true;
+                }
+            }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
                 if (const auto gap = detail::read_gap(read.status))
