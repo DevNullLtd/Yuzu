@@ -662,10 +662,9 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
                     ? yuzu::server::describe_dispatch_denial(denial.reason, plugin, action, denial,
                                                              yuzu::server::DenialSurface::kRest)
                     : yuzu::server::DispatchDenialText{};
-            const int status =
-                is_secret_denial
-                    ? (secret_text.cls == yuzu::server::DispatchDenialClass::kInternal ? 500 : 400)
-                    : (is_classification_error ? 400 : 403);
+            const int status = is_secret_denial
+                                   ? yuzu::server::denial_http_status(secret_text.cls)
+                                   : (is_classification_error ? 400 : 403);
             const std::string message =
                 is_secret_denial
                     ? secret_text.message

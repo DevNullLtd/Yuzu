@@ -4182,10 +4182,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 const auto text = describe_dispatch_denial(build_denial->reason, def.plugin,
                                                            def.action, *build_denial,
                                                            DenialSurface::kRest);
-                const bool internal = text.cls == DispatchDenialClass::kInternal;
-                const int denial_status =
-                    internal ? 500
-                             : (text.cls == DispatchDenialClass::kInvalidParams ? 400 : 403);
+                const bool internal = zero_reach_denial(build_denial->reason).retryable;
+                const int denial_status = denial_http_status(text.cls);
                 res.status = denial_status;
                 res.set_content(
                     nlohmann::json(
