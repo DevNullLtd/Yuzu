@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""test_certificates_definition.py -- pins the `security.certificates.discover` definition to the plugin
-that answers it (ADR-3010): the row_kind-first field_1..field_N columns against the row shapes
+"""test_certificates_definition.py -- pins the `security.certificates.discover` and `security.certificates.scan`
+definitions to the plugin that answers them (ADR-3010; the scan definition shares discover's result columns and
+filters, has no password parameter, and states the window, tiers, depth and unsupported formats the code holds): the row_kind-first field_1..field_N columns against the row shapes
 agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
@@ -31,6 +32,8 @@ BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 
 DISCOVER_ID = "security.certificates.discover"
+SCAN_ID = "security.certificates.scan"
+SCAN = PLUGIN_SRC / "certificates_scan.hpp"
 ALL_OS = ["windows", "linux", "darwin"]
 # The window of an RFC 3339 UTC instant (YYYY-MM-DDTHH:MM:SSZ): certificates_discover.hpp parse_as_of
 # takes either this or up to twelve digits, and spells the 20 as a literal.
@@ -58,12 +61,17 @@ def _definitions() -> list:
     docs = [d for d in yaml.safe_load_all(_text(DEFINITION)) if d]
     assert [d["metadata"]["id"] for d in docs] == [
         "security.certificates.list", "security.certificates.details",
-        "security.certificates.delete", DISCOVER_ID], "certificates.yaml defines list, details, delete, discover"
+        "security.certificates.delete", DISCOVER_ID, SCAN_ID], \
+        "certificates.yaml defines list, details, delete, discover, scan"
     return docs
 
 
 def _definition() -> dict:
-    return _definitions()[-1]
+    return _definitions()[3]
+
+
+def _scan_definition() -> dict:
+    return _definitions()[4]
 
 
 def _row_shapes() -> dict:
@@ -255,7 +263,8 @@ class CertificatesDiscoverContract(unittest.TestCase):
 
     def test_the_other_three_definitions_are_untouched_in_identity(self):
         docs = _definitions()
-        self.assertEqual([d["spec"]["execution"]["action"] for d in docs], ["list", "details", "delete", "discover"])
+        self.assertEqual([d["spec"]["execution"]["action"] for d in docs],
+                         ["list", "details", "delete", "discover", "scan"])
         self.assertEqual(docs[2]["spec"]["approval"]["mode"], "role-gated")
 
     def test_approval_mode_matches_the_catalogue_gate(self):
@@ -284,6 +293,120 @@ class CertificatesDiscoverContract(unittest.TestCase):
         for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
+
+
+def _product(path: Path, name: str) -> int:
+    """The value of `name = a * b * ...;` (digit separators and u/ull suffixes allowed) in `path`."""
+    m = re.search(rf"\b{name}\s*=\s*([0-9'uUlL]+(?:\s*\*\s*[0-9'uUlL]+)*)\s*;", _text(path))
+    assert m, f"{name} not found in {path.name}"
+    value = 1
+    for term in m.group(1).split("*"):
+        value *= int(re.sub(r"[uUlL']", "", term))
+    return value
+
+
+def _constant_list(path: Path, name: str) -> list:
+    """The string literals of `name = {...};` (an array of views) in `path`."""
+    m = re.search(rf"\b{name}\s*=\s*\{{\{{?([^;]*?)\}}\}}?\s*;", _text(path), re.S)
+    assert m, f"{name} not found in {path.name}"
+    return re.findall(r'"([^"]*)"', m.group(1))
+
+
+def _root_specs(name: str) -> list:
+    m = re.search(rf"\b{name}\s*=\s*\{{\{{(.*?)\}}\}}\s*;", _text(SCAN), re.S)
+    assert m, f"{name} not found in certificates_scan.hpp"
+    return [(p, int(d)) for p, d in re.findall(r'\{"([^"]+)",\s*(\d+)\}', m.group(1))]
+
+
+NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+
+class CertificatesScanDefinition(unittest.TestCase):
+    """The scan definition: the same rows, filters and cursor as discover over a different plan, no password
+    parameter, and every bound it states pinned to the constant the agent enforces."""
+
+    def test_it_is_the_same_rows_and_filters_with_its_own_action_gate_and_vocabulary(self):
+        scan, disc = _scan_definition(), _definition()
+        self.assertEqual(scan["spec"]["execution"], {"plugin": "certificates", "action": "scan", "concurrency": "per-device"})
+        self.assertEqual(scan["spec"]["result"]["columns"], disc["spec"]["result"]["columns"])
+        self.assertEqual(sorted(scan["spec"]["parameters"]["properties"]), sorted(disc["spec"]["parameters"]["properties"]))
+        for name, prop in scan["spec"]["parameters"]["properties"].items():
+            if name not in ("source_kinds", "cursor"):
+                self.assertEqual(prop, disc["spec"]["parameters"]["properties"][name], name)
+        self.assertEqual(scan["spec"]["platforms"], ALL_OS)
+        self.assertEqual(scan["spec"]["type"], "question")
+        self.assertEqual(scan["spec"]["gather"]["ttlSeconds"], 300)
+        self.assertEqual(scan["status"]["phase"], "active")
+
+    def test_no_parameter_carries_a_password_or_a_secret(self):
+        # PR 4 never calls yuzu_ctx_get_secret and has no operator-supplied password: building one is a later change
+        # on the secret plane, not a parameter here
+        for name in _scan_definition()["spec"]["parameters"]["properties"]:
+            with self.subTest(parameter=name):
+                self.assertNotRegex(name, re.compile(r"pass|secret|credential|token|pin$|key_?file", re.I))
+        text = _text(SCAN) + _text(PLUGIN_SRC / "certificates_plugin.cpp")
+        self.assertNotIn("yuzu_ctx_get_secret", text)
+
+    def test_the_source_kind_is_the_one_the_agent_has_and_the_others_are_refused(self):
+        kinds = _constant_list(SCAN.parent / "certificates_discover.hpp", "kScanSourceKinds")
+        self.assertEqual(kinds, ["file"])
+        text = _words(_scan_definition()["spec"]["parameters"]["properties"]["source_kinds"]["description"])
+        self.assertIn("file", text)
+        self.assertIn("bad_source_kinds", text)
+        for kind in _source_kinds():
+            self.assertIn(kind, text)  # named as refused
+        self.assertIn("bad_cursor", _words(_scan_definition()["spec"]["parameters"]["properties"]["cursor"]["description"]))
+
+    def test_approval_mode_matches_the_catalogue_gate(self):
+        row = re.search(r'\.action = "scan",(.*?)\n    \},', _text(FRAGMENT), re.S)
+        self.assertTrue(row, "no scan row in the certificates fragment")
+        self.assertIn("ExecuteGate::AdminOrApproval", row.group(1))
+        self.assertNotIn(".continuation_param", row.group(1))  # an approval covers one dispatch: roadmap L5
+        self.assertIn("DispatchClass::ReadOnly", row.group(1))
+        self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
+        self.assertEqual(_scan_definition()["spec"]["approval"]["mode"], "role-gated")
+
+    def test_description_states_the_wording_that_must_not_drift(self):
+        text = _words(_scan_definition()["metadata"]["description"])
+        for phrase in (
+            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
+            "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
+            "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
+            "never opened",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        for token in ("user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable", "keystore_locked",
+                      "kdf_over_bound", "store_changed_during_read"):
+            with self.subTest(reason=token):
+                self.assertIn(token, _coverage_reasons())
+        for phrase in ("exhaustive", "no entry is skipped", "export the key", "snapshot of the device"):
+            with self.subTest(forbidden=phrase):
+                self.assertNotIn(phrase, text)
+
+    def test_the_window_tiers_depth_and_unsupported_formats_are_the_constants_the_agent_holds(self):
+        text = _words(_scan_definition()["metadata"]["description"])
+        discover = _text(DISCOVER)
+        window = _product(PLUGIN_SRC / "certificates_discover.hpp", "kFileWindowBytes")
+        self.assertIn(f"{window // (1024 * 1024)} mib", text)
+        self.assertIn(f"{_product(PLUGIN_SRC / 'certificates_discover.hpp', 'kSniffBytes') // 1024} kib", text)
+        self.assertIn(f"{_int_constant(PLUGIN_SRC / 'certificates_discover.hpp', 'kMaxCertsPerContainer')} certificates", text)
+        self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')})", text)
+        for ext in _constant_list(SCAN, "kTier1Extensions"):
+            self.assertIn(ext.lstrip("."), text, ext)
+        for name in _constant_list(SCAN, "kTier1Names"):
+            self.assertIn(name, text, name)
+        for ext in _constant_list(SCAN, "kUnsupportedExtensions"):
+            self.assertIn(ext.lstrip(".") if ext != ".kdb" else "kdb", text.replace("ibm kdb", "ibm kdb kdb"), ext)
+        self.assertIn("cert8", text)
+        self.assertIn("sst", text)
+        for path, depth in _root_specs("kLinuxRoots"):
+            if path in ("/etc", "/usr/local/etc"):
+                self.assertIn(f"{path} to {NUMBER_WORDS[depth]} levels", text, path)
+        for tier2 in _constant_list(SCAN, "kTier2Extensions"):
+            self.assertTrue(tier2.startswith("."))
+        self.assertIn("kScanSourceKinds", discover)
 
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
