@@ -2484,17 +2484,20 @@ fi
 #   - an unknown key and a deleted key are refused with reason secret_not_configured, worded as
 #     such and never as 'permission denied', and another plugin's key of the same name is never
 #     delivered;
-#   - the same dispatch to a gateway-routed agent is not sent, and the refusal is counted
-#     gateway_route;
+#   - the same dispatch to a gateway-routed agent is not sent, the refusal is counted
+#     gateway_route and audited (one command.dispatch_withheld row, reason=secret_route_refused);
+#   - an agent that enrols and subscribes WITHOUT a client certificate (a second extra agent,
+#     started with --no-cert-discovery --no-auto-provision-cert) is not sent a secret: counted
+#     unbound_stream and audited the same way. If the listener refuses such an agent, or it never
+#     registers within its poll, the run logs exactly that and goes on: that is a fact about the
+#     rig, not a failure of the rule the unit tests pin (AgentServiceImpl::stream_identity_bound),
+#     and the PR body says which happened;
 #   - no secret value appears in any log or in a data-only dump of the run database, and the
 #     audit table holds a plugin_secret.deliver row naming the key.
 # It runs only under --tls (the stream is identity-bound only over mutual TLS) and in an own
 # stack, and BEFORE Test 19a, which enrols TOTP on admin and so changes every later login. A
-# missing example plugin or a direct agent that never registers FAILS the run; nothing here skips.
-#
-# NOT covered here: an agent on a certificate-less session. The unit tests pin that refusal
-# (unbound_stream) and the rule that decides it (AgentServiceImpl::stream_identity_bound); this
-# rig has no way to start an enrolled agent that subscribes without its leaf on demand.
+# missing example plugin or an identity-bound direct agent that never registers FAILS the run;
+# the certificate-less agent is the one thing here that may log "not admitted" instead.
 if $USE_TLS && ! $REUSE_STACK; then
     log ""
     log "Test Category: per-command secret delivery (direct, identity-bound agent)"
@@ -2603,8 +2606,11 @@ SECRETPY
     sd() { python3 "$SECRET_DRIVER" "$SERVER_WEB_PORT" admin adminpassword1 "$@" 2>&1 || true; }
     sd_field() { sed -n "s/^$1=//p" <<< "$2" | head -1; }
     metric_sum() {   # metric_sum <name> <label-regex>: the sum of the matching series on the server
-        curl -sf --max-time 5 "http://127.0.0.1:$SERVER_WEB_PORT/metrics" 2>/dev/null \
-            | awk -v n="$1" -v l="$2" '$0 ~ "^"n"\\{" && $0 ~ l { sum += $NF } END { print sum + 0 }'
+        # A failed scrape is 0, never an exit of the script (set -e with pipefail).
+        local out
+        out="$(curl -sf --max-time 5 "http://127.0.0.1:$SERVER_WEB_PORT/metrics" 2>/dev/null \
+            | awk -v n="$1" -v l="$2" '$0 ~ "^"n"\\{" && $0 ~ l { sum += $NF } END { print sum + 0 }')" || out=0
+        echo "${out:-0}"
     }
 
     # The example plugin must be in the build under test: a missing one fails, never skips.
@@ -2622,6 +2628,7 @@ SECRETPY
     SEC_B="$(openssl rand -hex 24 | cut -c1-41)"
     SEC_S="$(openssl rand -hex 24 | cut -c1-23)"
     SEC_A2="$(openssl rand -hex 24 | cut -c1-29)"
+    CERTLESS_AUDIT_EXPECTED=0   # set to 1 when the certificate-less refusal was seen
     assert_eq "PUT secret example/it_a answers 200" "200" "$(sd_field STATUS "$(sd put example it_a "$SEC_A")")"
     assert_eq "PUT secret example/it_b answers 200" "200" "$(sd_field STATUS "$(sd put example it_b "$SEC_B")")"
     assert_eq "PUT secret status/it_a answers 200" "200" "$(sd_field STATUS "$(sd put status it_a "$SEC_S")")"
@@ -2670,8 +2677,15 @@ SECRETPY
         stop_secret_agent
         start_secret_agent
         sd wait-agent "$SECRET_AGENT_ID" 90 > /dev/null
-        sleep 6   # one heartbeat: the new Subscribe stream is attached
-        RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+        # The agent is listed at Register; its Subscribe stream attaches a moment later. Retry the
+        # dispatch until the secret is read or a deadline passes (a fixed sleep is a rig guess).
+        POLL_DEADLINE=$((SECONDS + 60))
+        while :; do
+            RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+            [[ "$(sd_field OUTPUT "$RESULT")" == *"|present|37" ]] && break
+            (( SECONDS >= POLL_DEADLINE )) && break
+            sleep 3
+        done
         log "  RESTART NEEDED for the first enrolment's stream to be identity-bound"
     else
         log "  No restart needed: the first enrolment's stream was identity-bound"
@@ -2724,6 +2738,58 @@ SECRETPY
     assert_ge "The gateway-route refusal is counted (yuzu_server_secret_delivery_refused_total{reason=\"gateway_route\"})" \
         "$((${GW_REFUSED_BEFORE%.*} + 1))" "${GW_REFUSED_AFTER%.*}"
 
+    # An agent that enrols and subscribes WITHOUT a client certificate (CF-1-4, ADR-3011 D3): the
+    # listener asks for a client certificate and does not require one, so it may admit such an
+    # agent on a certificate-less session, which is not identity-bound and must be sent no secret.
+    CERTLESS_ID="integration-agent-certless"
+    CERTLESS_DIR="$WORK_DIR/agent-certless"
+    mkdir -p "$CERTLESS_DIR"
+    # shellcheck disable=SC2086
+    ( trap - EXIT TERM; exec "$BUILDDIR/agents/core/yuzu-agent" \
+        --server "127.0.0.1:$SERVER_AGENT_PORT" \
+        --agent-id "$CERTLESS_ID" \
+        --data-dir "$CERTLESS_DIR" \
+        --heartbeat 5 \
+        --enrollment-token "$ENROLL_TOKEN" \
+        ${SECRET_PLUGIN_FLAGS[@]+"${SECRET_PLUGIN_FLAGS[@]}"} \
+        --cert-dir "$CERTLESS_DIR/certs" \
+        $TLS_AGENT_FLAGS \
+        --no-cert-discovery --no-auto-provision-cert \
+        >> "$WORK_DIR/agent-certless.log" 2>&1 ) &
+    CERTLESS_PID=$!
+    CERTLESS_STAMP="$(proc_stamp "$CERTLESS_PID")"
+    if [[ "$(sd_field FOUND "$(sd wait-agent "$CERTLESS_ID" 45)")" == "yes" ]]; then
+        CERTLESS_BEFORE="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="unbound_stream"')"
+        CERTLESS_DELIVERED=no
+        CERTLESS_REFUSED=no
+        CERTLESS_DEADLINE=$((SECONDS + 45))
+        while :; do
+            RESULT="$(sd dispatch "$CERTLESS_ID" example secret_check it_b)"
+            [[ "$(sd_field OUTPUT "$RESULT")" == *present* ]] && CERTLESS_DELIVERED=yes
+            CERTLESS_AFTER="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="unbound_stream"')"
+            if (( ${CERTLESS_AFTER%.*} > ${CERTLESS_BEFORE%.*} )); then CERTLESS_REFUSED=yes; break; fi
+            (( SECONDS >= CERTLESS_DEADLINE )) && break
+            sleep 3
+        done
+        TESTS=$((TESTS + 1))
+        if [[ "$CERTLESS_DELIVERED" == "yes" ]]; then
+            fail "A secret-bearing command was DELIVERED to a certificate-less agent"
+        else
+            pass "A secret-bearing command is not delivered to a certificate-less agent"
+        fi
+        if [[ "$CERTLESS_REFUSED" == "yes" ]]; then
+            pass "The certificate-less refusal is counted (yuzu_server_secret_delivery_refused_total{reason=\"unbound_stream\"})"
+            CERTLESS_AUDIT_EXPECTED=1
+        else
+            log "  The certificate-less agent registered but no unbound_stream refusal was seen within 45 s (its Subscribe stream may not have attached): not asserted"
+        fi
+    else
+        log "  The certificate-less agent was not admitted: it did not register within 45 s (the listener refused it or it never connected); the rule is pinned by the unit tests only"
+    fi
+    signal_own TERM "$CERTLESS_PID" "$CERTLESS_STAMP" || true
+    sleep 2
+    signal_own KILL "$CERTLESS_PID" "$CERTLESS_STAMP" || true
+
     # Non-disclosure: no value in any log, none in a data-only dump of the run database; the
     # audit table holds a plugin_secret.deliver row that names the key.
     stop_secret_agent
@@ -2732,30 +2798,46 @@ SECRETPY
         if grep -rqF -- "$v" "$WORK_DIR"/*.log 2>/dev/null; then LEAKS=$((LEAKS + 1)); fi
     done
     assert_eq "No secret value appears in the server, agent or gateway logs" "0" "$LEAKS"
+    # A data-only dump through psql (a prerequisite already, and with no refusal of a server of a
+    # newer major version than the client, which pg_dump has): every user table, COPY to stdout.
     TESTS=$((TESTS + 1))
-    if command -v pg_dump > /dev/null 2>&1; then
-        DUMP="$WORK_DIR/run-db-data.sql"
-        if PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" pg_dump --data-only --no-owner "$IT_DSN" > "$DUMP" 2>/dev/null; then
-            DB_LEAKS=0
-            for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
-                if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
-            done
-            if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then
-                pass "No secret value appears in a data-only dump of the run database"
-            else
-                fail "A secret value appears in the run database dump ($DB_LEAKS value(s)), or the dump is empty"
-            fi
-        else
-            fail "pg_dump of the run database failed (the data-only non-disclosure check cannot run)"
-        fi
+    DUMP="$WORK_DIR/run-db-data.sql"
+    : > "$DUMP"
+    DUMP_TABLES="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
+        "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')" 2>/dev/null || true)"
+    DUMP_FAILED=""
+    while IFS= read -r DUMP_TABLE; do
+        [[ -n "$DUMP_TABLE" ]] || continue
+        PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -q -c "COPY $DUMP_TABLE TO STDOUT" >> "$DUMP" 2>/dev/null \
+            || DUMP_FAILED="$DUMP_FAILED $DUMP_TABLE"
+    done <<< "$DUMP_TABLES"
+    if [[ -z "$DUMP_TABLES" ]]; then
+        fail "The run database lists no user table (the data-only non-disclosure check cannot run)"
+    elif [[ -n "$DUMP_FAILED" ]]; then
+        fail "COPY of the run database table(s) failed:$DUMP_FAILED (the data-only non-disclosure check is incomplete)"
     else
-        fail "pg_dump is not on PATH (the data-only non-disclosure check cannot run)"
+        DB_LEAKS=0
+        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
+            if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
+        done
+        if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then
+            pass "No secret value appears in a data-only dump of the run database"
+        else
+            fail "A secret value appears in the run database dump ($DB_LEAKS value(s)), or the dump is empty"
+        fi
     fi
     AUDIT_SCHEMA="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
         "SELECT table_schema FROM information_schema.tables WHERE table_name = 'audit_events' LIMIT 1" 2>/dev/null || true)"
     AUDIT_ROWS="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
         "SELECT count(*) FROM ${AUDIT_SCHEMA:-public}.audit_events WHERE action = 'plugin_secret.deliver' AND detail LIKE '%key=it_a%'" 2>/dev/null || echo 0)"
     assert_ge "The audit table holds plugin_secret.deliver rows naming the key (not the value)" 1 "${AUDIT_ROWS:-0}"
+    # GOV-B4: a refused route is audited as well as counted: ONE aggregate command.dispatch_withheld
+    # row per dispatch (reason=secret_route_refused agents=N), one for the gateway-routed dispatch
+    # above and one more when the certificate-less agent was refused.
+    WITHHELD_ROWS="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
+        "SELECT count(*) FROM ${AUDIT_SCHEMA:-public}.audit_events WHERE action = 'command.dispatch_withheld' AND detail LIKE '%reason=secret_route_refused agents=%'" 2>/dev/null || echo 0)"
+    assert_ge "The refused secret routes are audited (command.dispatch_withheld, reason=secret_route_refused)" \
+        "$((1 + CERTLESS_AUDIT_EXPECTED))" "${WITHHELD_ROWS:-0}"
 fi
 
 # ── Test 19a: MFA step-up chokepoint refuses a session whose MFA proof is stale ──
