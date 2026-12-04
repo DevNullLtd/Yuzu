@@ -12929,8 +12929,11 @@ tests:
           - labels: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
-  # CASE B -- a flat zero (the pre-seeded series, nothing refused) never alerts, and neither does
-  # one old refusal that stopped rising: the rule reads the increase over the last 5 m.
+  # CASE B -- a flat zero (the pre-seeded series, nothing refused) never alerts. One old refusal
+  # that stopped rising (s2 steps from 0 to 4 at 3m) does fire briefly: it is pending from the
+  # step and firing from about 5m to 8m, while the 5 m window still holds it, and it is quiet
+  # again well before the 30m the assertion reads. The rule reads the increase over the last 5 m,
+  # so an old total never keeps it firing.
   - interval: 1m
     name: secret delivery unavailable - flat zero and an old stopped total stay quiet
     input_series:
