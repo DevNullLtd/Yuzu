@@ -69,7 +69,8 @@
  *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf, has a ".." in any
  *                      other component (refused before any hop is opened), or holds a NUL; also any EINVAL
  *                      the kernel answers; a "." in the middle is one: the hop opener refuses it with EINVAL, after
- *                      the hops before it are opened
+ *                      the hops before it are opened (unless the judged path is under a refused mount: then
+ *                      it is `mount_refused` and no hop is opened)
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
  * ctime (the status-change time: a write moves it, and an unprivileged writer cannot restore it). What a stamp

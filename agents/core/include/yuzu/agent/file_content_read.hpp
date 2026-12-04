@@ -33,7 +33,7 @@
  * WHY A CHUNK WAS REFUSED, per OS (the full tables are the banners of fs_walk_posix.hpp and fs_walk_win.hpp):
  *   POSIX    mount_refused (the path is, or lies under, a refused mount; or the opened file is on a network,
  *            FUSE or pseudo filesystem), link, not_found, permission_denied, placeholder (macOS: a dataless file,
- *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads io), invalid (a relative path, a "." or ".." leaf, a ".." in any other component (a "." in the middle is refused by the hop opener after the hops before it are opened), a NUL, or a
+ *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads io), invalid (a relative path, a "." or ".." leaf, a ".." in any other component (a "." in the middle is refused by the hop opener after the hops before it are opened, unless the judged path is under a refused mount: then it is `mount_refused`), a NUL, or a
  *            kernel EINVAL), io. On macOS the read runs
  *            with dataless materialisation switched OFF for the worker thread, from before the open until after
  *            the read; when that cannot be done the chunk is `refused` and nothing is opened.
