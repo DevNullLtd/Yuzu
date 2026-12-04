@@ -285,12 +285,14 @@ struct WipeOnExit {
     ~WipeOnExit() { wipe(s); }
 };
 
-// Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced.
+// Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
+// replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),
+// so a row a parser retains would still hold the whole token.
 inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& scope) {
     if (field.size() <= max)
         return false;
     const auto bytes = field.size();
-    field = "-";
+    std::string("-").swap(field);
     scope += ";";
     scope += name;
     scope += "_bytes=" + std::to_string(bytes);

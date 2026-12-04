@@ -305,13 +305,15 @@ TEST_CASE("protocols servers: a pending nginx binding is bounded before it is ke
     const auto r = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(text, f, st, out, inc)); });
     REQUIRE(st.server.has_value());
     REQUIRE(st.server->refs.size() == 63);
+    // Memory is capacity, not size: assigning `-` to a heap string keeps its buffer, so the sum is of what
+    // each retained string has allocated (one token is over 16 KiB; a bounded binding is far under 1 KiB).
     std::size_t held = 0;
     for (const auto& b : st.server->refs) {
         CHECK(b.ref == "-");
         CHECK(b.scope.find(";ref_bytes=") != std::string::npos);
-        held += b.ref.size() + b.scope.size() + b.locator.size();
+        held += b.ref.capacity() + b.scope.capacity() + b.locator.capacity() + b.endpoint.capacity();
     }
-    CHECK(held < 63 * 200);
+    CHECK(held < 63 * 1024);
     CHECK(r.end.state == CoverageState::partial);
     CHECK(r.end.reason == reason::value_over_bound);
 
