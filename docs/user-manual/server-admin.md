@@ -5111,7 +5111,7 @@ The check repeats every hour while its picture is settled (the last conclusive v
 **Inventory-query result sets with a parent.** This producer checks the collation on its
 own database connection in the same transaction as the membership read. Different versions,
 a missing actual version for a recorded version, or an invalid index in `result_set_store`
-when the versions agree return `RESULT_SET_ORDERING_UNAVAILABLE`. SQLSTATE 42501 returns
+when the versions agree return `RESULT_SET_ORDERING_UNAVAILABLE`. A catalog read denied with SQLSTATE 42501 returns
 `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. Restore the Yuzu PostgreSQL
 role’s access to read `pg_catalog.pg_attribute`, `pg_database`, `pg_index`, `pg_class`
 and `pg_namespace`, and to execute `pg_catalog.pg_database_collation_actual_version(oid)`.
@@ -5125,17 +5125,26 @@ below for a failed concurrent rebuild and verify every affected index is valid.
 A version refresh records the version only. Sorting can change while the reported version
 stays the same, in which case this check can pass before the indexes have been repaired.
 
-If the maintenance sequence was missed, suspend scope use of potentially affected sets,
-including `NOT from_result_set` exclusions. From `result_set_store.result_sets`, inspect
-`created_at`, `source_kind` and `parent_id` to identify parented inventory-query sets
-created between the locale change and completion of the rebuild. Follow `parent_id`
-through subsequent children too, even those created after the repair. Use
-`result_set.create` audit records to identify the operators involved. After index repair,
-recreate the queries in parent-first order using verified parents. Compare the full device
-ID lists for the stored and recreated sets under the same authorized visibility. Live
-inventory can have changed since the original query. If the original membership cannot be
-verified, switch dependent scopes, exclusions and schedules to the verified replacement
-sets before resuming use.
+If maintenance was missed, disable schedules that use potentially affected sets and pause
+ad hoc use of their IDs, including in `NOT from_result_set` exclusions. Use host package
+or image deployment history to bound the interval from the first possible locale change
+until the last affected index was rebuilt. If the start is unknown, include all earlier
+retained sets. Before expiry or deletion, export set metadata and member lists. In
+`result_set_store.result_sets`, `created_at` is Unix epoch seconds and
+`source_kind = 'inventory_query'` identifies inventory queries. Include query sets created
+in that interval and follow `parent_id` through all subsequent children, including children
+created after repair. A deleted or expired parent clears its children's `parent_id`.
+An empty parent field cannot establish that a set was independent. Where lineage is
+incomplete, treat every later set whose independence cannot be established as suspect.
+Use `result_set.create` audit events to identify the operators involved.
+
+After repair, recreate queries from verified inputs in dependency order. With the same
+owner and visibility, follow every page of `GET /api/v1/result-sets/{id}/members` for the
+old and replacement IDs and compare the complete lists. A missing set, a failed page or
+a change in visibility prevents historical verification. Inventory may also have changed.
+For unverifiable results, use a freshly verified replacement for subsequent work. Update
+ad hoc exclusions and scopes and recreate dependent schedules with the replacement IDs
+before enabling them.
 
 **What a mismatch pauses and refuses (the collation gate).** Each replica keeps one lock-free value, the collation gate, that every check sets from the last CONCLUSIVE verdict (a match, "not applicable" or a mismatch), never from the latest verdict alone, so a check that cannot run does not change it. It has three states:
 
