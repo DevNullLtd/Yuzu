@@ -22,10 +22,10 @@
 /// Three row kinds, three tables, one schema:
 ///   - `configs`       — plain `<plugin>.<key>` -> value. Freely readable.
 ///   - `secrets`       — sealed `<plugin>.<key>` -> `SecretCodec` envelope.
-///     WRITE-ONLY: no method on this store, anywhere, returns a secret's
-///     plaintext — `set_secret`'s own return value is metadata
-///     (`SecretMeta`, which structurally has no value field), never an echo
-///     of what it just sealed.
+///     WRITE-ONLY on the REST and MCP surface: `set_secret`'s own return value
+///     is metadata (`SecretMeta`, which structurally has no value field), never
+///     an echo of what it just sealed. The ONE method that returns plaintext is
+///     `open_secret_for_dispatch`, for the dispatch chokepoint alone (ADR-3011).
 ///   - `kill_switches` — `<plugin>[.<action>][@<os>]` -> enabled +
 ///     reason + who. Absence of a row means "enabled" (not killed) — a row
 ///     is written only once an operator has explicitly flipped the switch.
@@ -62,7 +62,7 @@
 ///
 /// See `docs/adr/3005-plugin-config-store.md` for the full record: schema,
 /// posture, secret handling, KEK enrolment, and the open agent-side secret-
-/// delivery gap this package deliberately leaves unclosed.
+/// delivery gap, since closed by ADR-3011 (`open_secret_for_dispatch`).
 
 #include <cstdint>
 #include <expected>
@@ -71,6 +71,8 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
+
+#include "secure_buffer.hpp" // open_secret_for_dispatch returns the plaintext in one
 
 namespace yuzu::server::pg {
 class PgPool;
@@ -167,7 +169,7 @@ public:
     [[nodiscard]] std::expected<void, Error> delete_config(std::string_view plugin,
                                                             std::string_view key);
 
-    // ── Secrets (sealed, write-only) ────────────────────────────────────
+    // ── Secrets (sealed; write-only but for open_secret_for_dispatch) ────────────────────────────────────
 
     /// Encrypts `plaintext_value` under a FRESH DEK (a DEK encrypts exactly
     /// one value exactly once — an update mints a new DEK, never reuse) and
@@ -186,6 +188,18 @@ public:
                                                                std::string_view updated_by);
     [[nodiscard]] std::expected<void, Error> delete_secret(std::string_view plugin,
                                                             std::string_view key);
+
+    /// The ONE reader of a secret's plaintext (ADR-3011): the dispatch chokepoint opens
+    /// `(plugin, key)` to attach it to the one command that names it. Its only production caller
+    /// is `ServerImpl::build_classified_command` (pinned by
+    /// `tests/test_secret_delivery_wiring_lexical.py`); the REST and MCP surface stays write-only.
+    /// The plaintext lives only in the returned `SecureBuffer`.
+    ///   * `NotFound`          no such secret (the only definitive absence);
+    ///   * `Unavailable`       store closed, lease timeout or a failed statement: NEVER NotFound;
+    ///   * `SecretUnavailable` the row exists but its blob is empty, malformed or does not
+    ///                         decrypt (the codec audits and counts a decrypt failure).
+    [[nodiscard]] std::expected<SecureBuffer, Error>
+    open_secret_for_dispatch(std::string_view plugin, std::string_view key) const;
 
     // ── Kill switch ──────────────────────────────────────────────────────
 
