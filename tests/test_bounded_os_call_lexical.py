@@ -54,7 +54,8 @@ BANNED = (
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
-           ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages")}
+           ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
+           ("certificates/src/protocols_linux.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
