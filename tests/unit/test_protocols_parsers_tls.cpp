@@ -74,8 +74,8 @@ TEST_CASE("protocols model: every token is spelled as the contract says", "[prot
     CHECK(token(Family::ipsec) == "ipsec");
     CHECK(token(Role::unknown) == "unknown");
     CHECK(token(Origin::default_) == "default");
-    CHECK(token(RefKind::keychain_label) == "keychain_label");
-    CHECK(token(Resolve::not_a_certificate) == "not_a_certificate");
+    CHECK(token(RefKind::sha1) == "sha1");
+    CHECK(token(Resolve::unsupported_ref) == "unsupported_ref");
     CHECK(token(CoverageState::inaccessible) == "inaccessible");
     CHECK(coverage_row("win.rdp", "registry", CoverageState::partial, reason::value_over_bound, 3) ==
           "coverage|win.rdp|registry|partial|value_over_bound|rows=3");

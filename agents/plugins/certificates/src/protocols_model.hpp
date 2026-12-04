@@ -44,8 +44,8 @@ inline constexpr std::size_t kMaxProtoRowBytes = 2 * (kMaxProtoValueBytes + 3 * 
 enum class Family { tls, ssh, ipsec };
 enum class Role { client, server, both, unknown };
 enum class Origin { explicit_, default_, unknown };
-enum class RefKind { sha1, path, keychain_label, none };
-enum class Resolve { resolved, not_found, unreadable, not_a_certificate, unsupported_ref, not_attempted };
+enum class RefKind { sha1, path, none };
+enum class Resolve { unsupported_ref, not_attempted };
 
 [[nodiscard]] constexpr std::string_view token(Family f) {
     switch (f) {
@@ -88,8 +88,6 @@ enum class Resolve { resolved, not_found, unreadable, not_a_certificate, unsuppo
         return "sha1";
     case RefKind::path:
         return "path";
-    case RefKind::keychain_label:
-        return "keychain_label";
     case RefKind::none:
         return "none";
     }
@@ -97,14 +95,6 @@ enum class Resolve { resolved, not_found, unreadable, not_a_certificate, unsuppo
 }
 [[nodiscard]] constexpr std::string_view token(Resolve r) {
     switch (r) {
-    case Resolve::resolved:
-        return "resolved";
-    case Resolve::not_found:
-        return "not_found";
-    case Resolve::unreadable:
-        return "unreadable";
-    case Resolve::not_a_certificate:
-        return "not_a_certificate";
     case Resolve::unsupported_ref:
         return "unsupported_ref";
     case Resolve::not_attempted:
