@@ -20567,7 +20567,7 @@ void RestApiV1::register_routes(
             live::kLiveCeilingNoVerdictMetric,
             "Per-device live reads refused because the service-token ceiling reached no verdict "
             "(the ceiling function is unwired, or the kind has no pair), by surface (dashboard, "
-            "rest or mcp); counted nowhere else and carries no per-request label",
+            "rest or mcp); carries no per-request label",
             "counter");
         metrics_registry->describe(
             live::kLiveRecordLookupDegradedMetric,
@@ -20744,9 +20744,10 @@ void RestApiV1::register_routes(
                     // misconfiguration, not an outage: the same non-retryable 500 an unwired
                     // scope gate answers. A ceiling that could not be READ stays a retryable 503.
                     outcome = live::LiveOutcome::kNotConfigured;
-                    // The refusal writes no audit row and `not_configured` also counts an unwired
-                    // authenticator, so this counter names the ceiling cause alone. Surface only:
-                    // nothing the caller chose is a label.
+                    // `not_configured` also counts an unwired authenticator, so this counter names
+                    // the ceiling cause alone. (The first-decision refusal writes no audit row; the
+                    // rare re-decision refusal after the `requested` row does write a failure row.)
+                    // Surface only: nothing the caller chose is a label.
                     if (metrics_registry != nullptr) {
                         try {
                             metrics_registry

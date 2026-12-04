@@ -49,7 +49,8 @@ inline constexpr char kLiveInFlightMetric[] = "yuzu_server_live_in_flight";
 /// carries a command id, device id or session label, and neither moves on a genuine miss.
 ///   `kLiveCeilingNoVerdictMetric{surface}`: the service-token ceiling reached NO verdict
 ///     (`LiveCeilingDecision::Result::kNoVerdict`: the ceiling function is unwired, or the kind has
-///     no pair), so a service-scoped session was refused and nothing else recorded it.
+///     no pair), so a service-scoped session was refused. On the dashboard nothing else records it; REST and MCP
+///     also book it as `not_configured` in `kLiveRequestsMetric`, which has other causes.
 ///   `kLiveRecordLookupDegradedMetric{reason}`: the dashboard result poll's dispatch-record read
 ///     degraded (it fails closed and reads no stored row). A miss or a mismatch is NOT counted: a
 ///     counter of those would signal which command ids exist.

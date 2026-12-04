@@ -16180,6 +16180,10 @@ TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at 
         CHECK(f.probe.calls == 0);
         CHECK(live_domain_rows(f.ts).empty());
         CHECK(mcp_live_count(f.metrics, "arp", "gate_unreadable") == 1.0);
+        // #9221: a ceiling that could not be READ is a verdict, never the no-verdict counter.
+        CHECK(f.metrics
+                  .counter(yuzu::server::live::kLiveCeilingNoVerdictMetric, {{"surface", "mcp"}})
+                  .value() == 0.0);
         CHECK(mcp_lease_returned(f));
     }
     SECTION("at the re-decision: a retryable gate_unreadable envelope with a retry hint, a failure row") {
@@ -16198,6 +16202,9 @@ TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at 
         CHECK(f.probe.calls == 0);
         CHECK(live_domain_rows(f.ts) ==
               std::vector<std::string>{"device.live.arp|requested", "device.live.arp|failure"});
+        CHECK(f.metrics
+                  .counter(yuzu::server::live::kLiveCeilingNoVerdictMetric, {{"surface", "mcp"}})
+                  .value() == 0.0);
         CHECK(mcp_lease_returned(f));
     }
     SECTION("no ceiling function wired: a service-scoped session is refused with the non-retryable internal error an unwired scope gate gives, never admitted") {

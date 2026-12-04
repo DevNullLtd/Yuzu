@@ -929,6 +929,30 @@ TEST_CASE("device live result: a degraded dispatch-record read is counted by rea
         REQUIRE(h.sink.Get(url));
         CHECK(total(h) == 0.0);
     }
+    SECTION("a command id with a byte outside letters, digits, _ and - is refused 400 and never reads the record") {
+        // A NUL or invalid UTF-8 byte makes the record read fail inside PostgreSQL, which would count
+        // as a degraded store while the store is healthy; the id is refused before the lookup.
+        for (const std::string bad : {"echo-te.st", "echo-te st", "echo-te;st"}) {
+            LiveHarness h;
+            seed(h);
+            h.record_degraded.insert(bad);
+            const std::string bad_url = "/fragments/device/live/result?command_id=" + bad +
+                                        "&agent_id=a-1&kind=capture_sources&n=1";
+            INFO(bad);
+            const auto r = h.sink.Get(bad_url);
+            REQUIRE(r);
+            CHECK(r->status == 400);
+            CHECK(total(h) == 0.0);
+        }
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("network_diag-te.st");
+        const auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                                  "&command_id2=network_diag-te.st&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->status == 400); // the secondary id is held to the same shape
+        CHECK(total(h) == 0.0);
+    }
     SECTION("process_tree: a degraded secondary read counts once, the bound primary counts nothing") {
         LiveHarness h;
         h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};

@@ -61,6 +61,14 @@ void count_live_signal(yuzu::MetricsRegistry* metrics, const char* metric, const
     }
 }
 
+// True when every byte of a command id is in [A-Za-z0-9_-] (the shape the server mints).
+bool command_id_chars_ok(const std::string& id) noexcept {
+    for (const unsigned char c : id)
+        if (!(std::isalnum(c) || c == '_' || c == '-'))
+            return false;
+    return true;
+}
+
 // An htmx out-of-band swap that fills a card count-badge / KPI tile already in the DOM.
 // `cls` matches the placeholder element's class so styling survives the swap.
 std::string oob(const std::string& id, const std::string& cls, const std::string& text) {
@@ -651,11 +659,15 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // Only THIS kind's plugin commands are pollable here, only for the named
         // agent — narrows what a guessed/stolen command_id can read via this route.
         // The optional secondary id must match the kind's secondary plugin prefix.
-        if (id.empty() || command_id.size() > 64 || !command_id.starts_with(lk->plugin + "-")) {
+        // A command id is `<plugin>-<hex>`: only [A-Za-z0-9_-]. A NUL or invalid UTF-8 byte would
+        // make the record read fail inside PostgreSQL and count as a degraded store, so it is
+        // refused here (the existing 400) before any lookup.
+        if (id.empty() || command_id.size() > 64 || !command_id_chars_ok(command_id) ||
+            !command_id.starts_with(lk->plugin + "-")) {
             res.status = 400; res.set_content("bad request", "text/plain"); return;
         }
         if (!command_id2.empty() &&
-            (lk->plugin2.empty() || command_id2.size() > 64 ||
+            (lk->plugin2.empty() || command_id2.size() > 64 || !command_id_chars_ok(command_id2) ||
              !command_id2.starts_with(lk->plugin2 + "-"))) {
             res.status = 400; res.set_content("bad request", "text/plain"); return;
         }

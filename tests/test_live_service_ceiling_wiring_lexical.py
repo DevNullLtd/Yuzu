@@ -85,7 +85,19 @@ def server_problems(src: str) -> list[str]:
             if reg < 0:
                 out.append(f"{recv}->set_service_ceiling_fn must precede {before}")
     out += record_wiring_problems(t)
+    out += metrics_wiring_problems(t)
     return out
+
+
+def metrics_wiring_problems(t: str) -> list[str]:
+    """#9221: the dashboard card's two counters count only if the registry is handed to the routes,
+    once, before they are registered (the unit tests set it themselves, so only this pin sees it)."""
+    calls = list(re.finditer(r"device_routes_->set_metrics\(&metrics_\)", t))
+    if len(calls) != 1:
+        return [f"expected exactly one device_routes_->set_metrics(&metrics_) in server.cpp, found {len(calls)}"]
+    if t.find("device_routes_->register_routes(", calls[0].end()) < 0:
+        return ["device_routes_->set_metrics(&metrics_) must precede device_routes_->register_routes("]
+    return []
 
 
 def record_wiring_problems(t: str) -> list[str]:
@@ -331,6 +343,19 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
         stmt_end = server.find("});", at) + 3
         moved = server[:at] + server[stmt_end:reg_end + 1] + " " + server[at:stmt_end] + server[reg_end + 1:]
         expect_fail("a record wiring moved after register_routes", server_problems, moved)
+    metrics_setter = "device_routes_->set_metrics(&metrics_)"
+    if metrics_setter not in server:
+        errs.append("self-test: the dashboard metrics wiring is not in server.cpp")
+    else:
+        expect_fail("a removed dashboard metrics wiring", server_problems,
+                    server.replace(metrics_setter, "(void)0", 1))
+        m_at = server.find(metrics_setter)
+        m_reg = server.find("device_routes_->register_routes(", m_at)
+        m_reg_end = server.find(";", m_reg)
+        m_end = server.find(";", m_at) + 1
+        expect_fail("a dashboard metrics wiring moved after register_routes", server_problems,
+                    server[:m_at] + server[m_end:m_reg_end + 1] + " " + server[m_at:m_end] +
+                    server[m_reg_end + 1:])
     return errs
 
 
