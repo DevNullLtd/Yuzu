@@ -195,7 +195,7 @@ inline IncludeSpec expand_include_pattern(std::string_view arg, const IncludeCon
     const auto slash = full.rfind('/');
     if (slash == std::string::npos)
         return out;
-    const bool drive_root = slash == 2 && full.size() > 2 && full[1] == ':';
+    const bool drive_root = ctx.windows_paths && slash == 2 && full.size() > 2 && full[1] == ':';
     std::string dir = full.substr(0, (slash == 0 || drive_root) ? slash + 1 : slash);
     std::string leaf = full.substr(slash + 1);
     const auto wild = [](std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; };

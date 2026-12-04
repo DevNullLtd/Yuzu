@@ -114,4 +114,13 @@ TEST_CASE("sshd lex: a backslash is still refused in the POSIX context", "[sshd_
     CHECK(lex::expand_include_pattern("a\\*.conf", kMac).kind == K::unsupported);
     // A drive letter is just a relative name there.
     CHECK(lex::expand_include_pattern("C:/x.conf", kLinux).path == "/etc/ssh/C:/x.conf");
+    // The drive-root rule is a Windows rule: on POSIX `/:/x` is a directory named `:` under `/`, so its
+    // dir is `/:` (no trailing slash), as before the lexer was shared.
+    for (const auto& ctx : {kLinux, kMac}) {
+        const auto colon = lex::expand_include_pattern("/:/x.conf", ctx);
+        CHECK(colon.kind == K::single);
+        CHECK(colon.dir == "/:");
+        CHECK(colon.leaf == "x.conf");
+        CHECK(colon.path == "/:/x.conf");
+    }
 }
