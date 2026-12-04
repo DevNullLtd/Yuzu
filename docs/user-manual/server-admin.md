@@ -5125,14 +5125,19 @@ below for a failed concurrent rebuild and verify every affected index is valid.
 A version refresh records the version only. Sorting can change while the reported version
 stays the same, in which case this check can pass before the indexes have been repaired.
 
-If maintenance was missed, preserve the potentially affected sets before pausing use.
-Unpinned sets expire by default one hour after last use. Pin retained sets as their owner
-(up to 50 per owner) and prevent deletion during the comparison, or immediately take a
-consistent PostgreSQL backup of both `result_sets` and `result_set_members` and compare
-from that snapshot. Use the backup when there are too many sets to pin or deletion cannot
-be excluded. Keep exported membership under the same access and retention controls as the
-source data. Disable schedules that use potentially affected sets and pause ad hoc use
-of their IDs, including in `NOT from_result_set` exclusions. Bound the interval using
+If maintenance was missed, have the database administrator start a consistent backup using
+[Backing up PostgreSQL state](#backing-up-postgresql-state). In parallel, have the schedule
+owners disable dependent schedules and pause ad hoc use, including `NOT from_result_set` exclusions. Do this for references by name
+as well as ID. An alias resolves to the newest set with that name. Take these actions
+without waiting for owners to pin or export sets. The default expiry for an unpinned
+set is one hour after last use. Keep both `result_set_store.result_sets` and
+`result_set_store.result_set_members` in the same snapshot; verify the backup before
+using it. Restore only to an isolated scratch database from the same deployment. Restrict
+the dump and scratch database to authorized backup administrators. The dump includes
+other owners’ records and source payloads. Provide the set owner only the device IDs
+they are authorized to see. Apply production retention controls and remove the scratch
+database after verification. A set absent from the snapshot is unverifiable from it.
+Bound the interval using
 the PostgreSQL server hosts' libc or ICU package/image histories, including every host
 that served the database after failover. For a managed service use its database
 maintenance and failover records. Start at the first possible locale change and end at
@@ -5144,18 +5149,19 @@ in that interval and follow `parent_id` through all subsequent children, includi
 created after repair. A deleted or expired parent clears its children's `parent_id`.
 An empty parent field cannot establish that a set was independent. Where lineage is
 incomplete, treat every later set whose independence cannot be established as suspect.
-Use `result_set.create` audit events to identify the operators involved.
+Use `result_set.create` audit events to identify the operators involved. For retained
+sets whose audit events have expired, consult `owner_principal` in the snapshot.
 
-After repair, recreate queries from verified inputs in dependency order. For sets kept
-pinned and protected from deletion, have the owner follow every page of
-`GET /api/v1/result-sets/{id}/members` for both the old and replacement IDs with the
-same visibility, then compare the complete lists. Deletion during a page request
-can produce a successful empty final page. If deletion cannot be ruled out, use the
-consistent backup for the old membership or treat it as unverifiable. A missing set, a failed page or
-a change in visibility prevents historical verification. Inventory may also have changed.
-For unverifiable results, use a freshly verified replacement for subsequent work. Update
-ad hoc exclusions and scopes and recreate dependent schedules with the replacement IDs
-before enabling them.
+After repair, recreate queries from verified inputs in dependency order. Compare the old
+set's complete stored IDs from the restored snapshot with the replacement's complete
+membership under the same authorization. Only the owner can page its live membership via
+`GET /api/v1/result-sets/{id}/members`; visibility is checked on every page. A live set
+deleted during a read can return a successful empty page. Use the snapshot for historical
+membership. Missing data, incomplete visibility or a failed page prevents historical
+verification. Inventory can also have changed. Replace unverified IDs and every alias
+reference in ad hoc scopes and exclusions. Recreate dependent schedules with explicit
+verified replacement IDs before enabling them. Retire old aliases and dispose of suspect
+sets only after preserving the evidence and checking every dependent scope.
 
 **What a mismatch pauses and refuses (the collation gate).** Each replica keeps one lock-free value, the collation gate, that every check sets from the last CONCLUSIVE verdict (a match, "not applicable" or a mismatch), never from the latest verdict alone, so a check that cannot run does not change it. It has three states:
 
