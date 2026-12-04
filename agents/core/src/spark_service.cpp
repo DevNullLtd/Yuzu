@@ -103,7 +103,8 @@ std::string err_str(int e) { return std::generic_category().message(e); }
 /// The bus daemon's answer when the destination (org.freedesktop.systemd1) has no owner (#8985).
 /// On a live connection that is the systemd1 owner going away (a daemon-reexec, a systemd that
 /// died), a BUS fault, never the absence of a unit. The shared systemd_error_name_is_absence
-/// still lists it, for guard_systemd.cpp, so this file checks it first.
+/// still names it, so each caller carves it out (guard_systemd.cpp via
+/// systemd_unit_error_is_absence, guardian_state_reader.cpp, and here).
 bool is_destination_ownerless(const char* error_name) {
     return error_name != nullptr &&
            std::string_view{error_name} == "org.freedesktop.DBus.Error.ServiceUnknown";
@@ -582,7 +583,8 @@ private:
 
     // nullopt only on a TRANSPORT failure (bus gone, or the systemd1 destination has no owner:
     // ServiceUnknown, #8985) — never on a genuine Absent, which is a real terminal state
-    // (mirrors guard_systemd.cpp, except that ServiceUnknown is a bus fault here).
+    // (mirrors guard_systemd.cpp: both read a ServiceUnknown from systemd1 as a transport
+    // fault, #8985).
     std::optional<SystemdState> read_state(sd_bus* bus, UnitWatch& uw) {
         if (uw.path.empty())
             return SystemdState::Absent;

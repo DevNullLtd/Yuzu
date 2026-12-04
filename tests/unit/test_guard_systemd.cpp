@@ -56,8 +56,8 @@ TEST_CASE("systemd_unit_error_is_absence: ServiceUnknown is an unavailable desti
           "absent unit (#8985)",
           "[guardian][guard][systemd][absence][8985]") {
     // On a call addressed to org.freedesktop.systemd1, ServiceUnknown means the destination has
-    // no owner (a reachable bus with no systemd). Reading it as Absent would falsely satisfy a
-    // service-stopped rule, so the guard's classifier refuses it...
+    // no owner (a reachable bus with no systemd). Reading it as Absent would fabricate a false
+    // drift for a service-running rule, so the guard's classifier refuses it...
     CHECK_FALSE(systemd_unit_error_is_absence("org.freedesktop.DBus.Error.ServiceUnknown"));
     // ...while the shared list keeps it (the Spark mechanism and reader build on that list).
     CHECK(systemd_error_name_is_absence("org.freedesktop.DBus.Error.ServiceUnknown"));

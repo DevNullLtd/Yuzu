@@ -82,7 +82,9 @@ YUZU_EXPORT SystemdState parse_active_state(std::string_view active_state);
 /// …) and an empty/unset name (a bare transport failure) are transient and must
 /// NOT read as absence — otherwise a permission or timeout blip fabricates a false
 /// "stopped" drift (a false-compliant for a `service-stopped` rule). Pure +
-/// cross-platform-tested; the caller passes `sd_bus_error.name`.
+/// cross-platform-tested; the caller passes `sd_bus_error.name`. For a call addressed to
+/// org.freedesktop.systemd1 use systemd_unit_error_is_absence below instead: there
+/// ServiceUnknown means the destination has no owner, not that the unit is gone (#8985).
 YUZU_EXPORT bool systemd_error_name_is_absence(std::string_view error_name);
 
 /// The classifier the guard applies to a failed call addressed to the
@@ -90,8 +92,8 @@ YUZU_EXPORT bool systemd_error_name_is_absence(std::string_view error_name);
 /// systemd_error_name_is_absence EXCEPT for `org.freedesktop.DBus.Error.ServiceUnknown`:
 /// on a call to that destination it means the DESTINATION has no owner (a reachable bus
 /// with no systemd), not that the unit is gone, so it is NOT absence here: the guard
-/// reopens instead of fabricating Absent, which would falsely satisfy a `service-stopped`
-/// rule (#8985). The genuine unit-gone names (NoSuchUnit / UnknownObject / FileNotFound)
+/// reopens instead of fabricating Absent, which would read as a false drift for a
+/// `service-running` rule (#8985). The genuine unit-gone names (NoSuchUnit / UnknownObject / FileNotFound)
 /// still count. Pure + cross-platform-tested; the caller passes `sd_bus_error.name`.
 YUZU_EXPORT bool systemd_unit_error_is_absence(std::string_view error_name);
 

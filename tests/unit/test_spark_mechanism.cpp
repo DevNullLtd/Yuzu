@@ -6241,8 +6241,8 @@ TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 o
 // SystemdServiceGuard (the legacy `service` guard, still the production path while prefer_spark_
 // is false) classified org.freedesktop.DBus.Error.ServiceUnknown as unit ABSENCE through the
 // shared systemd_error_name_is_absence(). On a reachable bus where org.freedesktop.systemd1 has no
-// owner that name means the DESTINATION is unavailable, so the guard fabricated Absent and a
-// `service-stopped` rule was falsely satisfied. The guard now uses systemd_unit_error_is_absence
+// owner that name means the DESTINATION is unavailable, so the guard fabricated Absent (a false
+// drift for a `service-running` rule). The guard now uses systemd_unit_error_is_absence
 // (the pure case is in test_guard_systemd.cpp) at both sites: the LoadUnit resolve and the
 // ActiveState read. These cases run the REAL guard in a hidden child against a private daemon.
 //

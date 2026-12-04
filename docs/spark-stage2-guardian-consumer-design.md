@@ -184,8 +184,8 @@ history:
     A systemd1 owner that disappears on a live connection answers `ServiceUnknown` to the next unit
     lookup; that is now a bus fault too, not the unit's absence (the legacy `guard_systemd.cpp` reads it the
     same way: a transient fault that reopens the bus, never Absent). The 90 s bound on a daemon that
-    never authenticates applies to the worker's first check, below the 180 s stall deadline, and not to `start()`. Consequence for
-    R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
+    never authenticates applies to the worker's first check, below the 180 s stall deadline, and not
+    to `start()`. Consequence for R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
     `service`, and Guardian does NOT reclassify its rules Unsupported (the mechanism is not boot-inert, so
     the rule stays supported); the watch is ACCEPTED, not refused, and reads faulted (`system bus lost`)
     until a systemd1 owner appears (a refusal happens only after the worker has died). At the flip
@@ -195,7 +195,7 @@ history:
     in the same spirit, never as the unit's absence: `guardian_state_reader.cpp` reads it as Unknown, the
     Spark Service mechanism reads it as a bus fault, and the legacy `guard_systemd.cpp` reads it as a
     transient fault and reopens the bus (`systemd_unit_error_is_absence`, #8985; it used to read Absent,
-    which let a reachable bus with no systemd satisfy a `service-stopped` rule). The shared
+    a false drift for a `service-running` rule on a reachable bus with no systemd). The shared
     `systemd_error_name_is_absence` still lists `ServiceUnknown`; only a call addressed to
     `org.freedesktop.systemd1` is carved out.
 ---

@@ -61,7 +61,9 @@ bool systemd_error_name_is_absence(std::string_view name) {
     // Disconnected, …) is transient and must NOT read as absence — otherwise a
     // permission or timeout blip fabricates a false "stopped" drift / false-compliant
     // (fjarvis review #2 / UP-4). An empty name is a bare transport failure → not
-    // absence (the caller reopens).
+    // absence (the caller reopens). For a call addressed to org.freedesktop.systemd1 use
+    // systemd_unit_error_is_absence below instead: there ServiceUnknown means the
+    // destination has no owner, not that the unit is gone (#8985).
     return name == "org.freedesktop.systemd1.NoSuchUnit" ||
            name == "org.freedesktop.DBus.Error.UnknownObject" ||
            name == "org.freedesktop.DBus.Error.ServiceUnknown" ||
@@ -71,10 +73,10 @@ bool systemd_error_name_is_absence(std::string_view name) {
 bool systemd_unit_error_is_absence(std::string_view name) {
     // The shared list folds ServiceUnknown into absence. For a call addressed to
     // org.freedesktop.systemd1 that name means the DESTINATION has no owner (a bus with
-    // no systemd), not that the unit is gone: reading it as Absent would let a reachable
-    // bus with no systemd satisfy a `service-stopped` rule. Same split as the Spark
-    // reader's unit_error_is_absence (guardian_state_reader.cpp) and
-    // is_destination_ownerless (spark_service.cpp). #8985.
+    // no systemd), not that the unit is gone: reading it as Absent would fabricate a false
+    // drift for a `service-running` rule. Same split as the Spark reader's
+    // unit_error_is_absence (guardian_state_reader.cpp) and is_destination_ownerless
+    // (spark_service.cpp). #8985.
     if (name == "org.freedesktop.DBus.Error.ServiceUnknown")
         return false;
     return systemd_error_name_is_absence(name);
