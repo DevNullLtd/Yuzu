@@ -310,7 +310,8 @@ public:
     /// Cheap, lock-only (mu_), no I/O.
     ///
     /// `coverage` is overlaid to None while the type's mechanism reports itself
-    /// inert - either reason, boot-inert OR runtime-degraded (whatever it last
+    /// inert - any cause, boot-inert or runtime (a File/Registry failed-pass episode, or a
+    /// Service worker that is dead, has lost its bus or is stalled; whatever it last
     /// reported); `established_at` is never touched. The result is a conservative
     /// snapshot, not a coherent one: inert is an atomic read beside the mu_-guarded
     /// cache, so it can disagree with a newer report.
