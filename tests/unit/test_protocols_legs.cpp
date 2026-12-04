@@ -566,3 +566,18 @@ TEST_CASE("protocols legs: a shell with no argv runner reports the profiles sour
     CHECK(end.state == CoverageState::inaccessible);
     CHECK(end.reason == reason::profiles_not_readable);
 }
+
+TEST_CASE("protocols legs: candidates that are not there do not spend the file bound", "[protocols][legs]") {
+    Fake f;
+    for (int i = 0; i < 40; ++i) { // 80 candidate paths (conf and lib forms), one file present
+        char name[16];
+        std::snprintf(name, sizeof name, "jdk-%02d", i);
+        f.subdirs["/usr/lib/jvm"].push_back(name);
+    }
+    f.files["/usr/lib/jvm/jdk-39/conf/security/java.security"] = "jdk.tls.disabledAlgorithms=SSLv3\n";
+    const auto g = collect(find(plan_linux(), "linux.java"), f);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.reason.empty());
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("jdk.tls.disabledalgorithms|SSLv3") != std::string::npos);
+}
