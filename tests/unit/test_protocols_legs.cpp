@@ -837,16 +837,6 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and n
     CHECK(got.skipped[2].name == "fifo");
     CHECK(got.skipped[2].why == reason::not_regular);
 
-    // a refused mount is answered before the reader or the walker is asked
-    listed.clear();
-    dir_reader.paths.clear();
-    const RefusedMounts nfs = std::vector<std::string>{"/mnt/nfs"};
-    got = list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, nfs, dir_reader.fn());
-    CHECK(got.status == ListStatus::refused_mount);
-    CHECK(listed.empty());
-    CHECK(dir_reader.paths.empty());
-    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, nfs, dir_reader.fn()).status == ListStatus::ok); // component boundary
-
     // a listing that fails AFTER the typing passed is unreadable, never absent
     canned = {};
     canned.error = true;
@@ -913,6 +903,75 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         CHECK(got.answer == how);
         CHECK(listed == 0);
     }
+}
+
+TEST_CASE("protocols legs: a directory's mount is judged by the reader on the spelling it is given, never by the plugin",
+          "[protocols][legs][boundary]") {
+    // A reader that judges as the real one does: components, so `//` collapses, and a `.` component is refused.
+    const auto judge = [](const std::string& path, const std::vector<std::string>& mounts) {
+        std::vector<std::string> parts;
+        bool dot = false;
+        for (std::size_t i = 0; i <= path.size();) {
+            const auto j = path.find('/', i);
+            const auto part = path.substr(i, j == std::string::npos ? std::string::npos : j - i);
+            dot |= part == ".";
+            if (!part.empty())
+                parts.push_back(part);
+            if (j == std::string::npos)
+                break;
+            i = j + 1;
+        }
+        std::string joined;
+        for (const auto& p : parts)
+            joined += "/" + p;
+        fr::ReadStatus s = fr::ReadStatus::not_regular; // a directory
+        for (const auto& m : mounts)
+            if (joined == m || joined.starts_with(m + "/"))
+                s = fr::ReadStatus::mount_refused;
+        return dot ? fr::ReadStatus::invalid : s;
+    };
+    std::vector<std::string> paths_seen;
+    const ReaderFn reader = [&](const std::string& path, const std::vector<std::string>& mounts, std::uint64_t, std::size_t) {
+        paths_seen.push_back(path);
+        ReaderCall c;
+        c.call = Bounded::Completed;
+        c.chunk.status = judge(path, mounts);
+        return c;
+    };
+    fsw::FsOps ops;
+    int listed = 0;
+    ops.list = [&](const std::string&, std::size_t) {
+        ++listed;
+        return fsw::ListResult{};
+    };
+    const RefusedMounts nfs = std::vector<std::string>{"/mnt/nfs"};
+
+    // `//` under a mount: refused, as the canonical spelling is, and never read as `absent`
+    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::refused_mount);
+    CHECK(list_config_dir(ops, "/mnt//nfs/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::refused_mount);
+    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::ok); // component boundary
+    CHECK(listed == 1);
+    // a `.` in the middle is a refused spelling, not an absent directory
+    CHECK(list_config_dir(ops, "/etc/./conf.d", kMaxListEntries, nfs, reader).status == ListStatus::invalid);
+    CHECK(listed == 1);
+    // the spelling reached the reader exactly as the config gave it
+    REQUIRE(paths_seen.size() == 4);
+    CHECK(paths_seen[1] == "/mnt//nfs/conf.d");
+    CHECK(paths_seen[3] == "/etc/./conf.d");
+
+    // through the leg: the spellings end the source as refused_mount and as include_path_refused
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = nginx_with_include("/mnt//nfs/conf.d/*.conf");
+    Boundaries b = f.boundaries();
+    b.list_dir = [&](const std::string& dir, std::size_t max) { return list_config_dir(ops, dir, max, nfs, reader); };
+    const RowSink sink = [](const Row&) { return true; };
+    auto end = collect_source(find(plan_linux(), "linux.nginx"), b, sink);
+    CHECK(end.state == CoverageState::inaccessible);
+    CHECK(end.reason == reason::refused_mount);
+    f.files["/etc/nginx/nginx.conf"] = nginx_with_include("/etc/./conf.d/*.conf");
+    end = collect_source(find(plan_linux(), "linux.nginx"), b, sink);
+    CHECK(end.state == CoverageState::partial);
+    CHECK(end.reason == reason::include_path_refused);
 }
 
 TEST_CASE("protocols legs: a mount table that could not be read refuses every read and listing, with no call",

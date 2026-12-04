@@ -321,16 +321,9 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return out;
 }
 
-/// True when `path` is `mount` or lies below it, on the spelling given.
-[[nodiscard]] inline bool under_mount(std::string_view path, const std::vector<std::string>& mounts) {
-    for (const auto& m : mounts)
-        if (path == m || (path.starts_with(m) && path.size() > m.size() && (path[m.size()] == '/' || m == "/")))
-            return true;
-    return false;
-}
-
 /// One directory level. The directory is typed first by ONE bounded reader call on its path (one byte
-/// asked), so the reader's own judgement of the spelling and of the mount decides before anything is opened:
+/// asked), so the reader's own judgement of the spelling and of the mount decides before anything is opened
+/// (this code compares no path with a mount itself):
 /// not_found is `absent`; a refused mount, a link, a refused spelling and an unanswered call each answer
 /// as themselves; a regular file there is `absent` (its byte is discarded); not_regular (POSIX) or refused
 /// (Windows) means the directory exists and it is listed. Files and directories are returned; every other
@@ -344,10 +337,6 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     ListResult out;
     if (!refused_mounts) {
         out.status = ListStatus::mount_table_unreadable;
-        return out;
-    }
-    if (under_mount(dir, *refused_mounts)) {
-        out.status = ListStatus::refused_mount;
         return out;
     }
     auto typed = reader(dir, *refused_mounts, 0, 1);
