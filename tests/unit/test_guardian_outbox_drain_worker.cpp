@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <yuzu/agent/scoped_fd.hpp>
+
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -4979,15 +4982,24 @@ TEST_CASE("#5766 S1: stop() raced against the orphan probe with traffic on both 
 TEST_CASE("#5766 S1 watchdog: a forced hang ends the child with exit code 3 and names the call",
           "[spark][guardian][drain][5766][5766s1watchdog]") {
     REQUIRE(yuzu::test::wait_until_quiescent());
-    int fds[2] = {-1, -1};
-    REQUIRE(::pipe(fds) == 0);
+    int raw[2] = {-1, -1};
+    REQUIRE(::pipe(raw) == 0);
+    // Both ends are owned from here, so a REQUIRE below cannot leak them.
+    yuzu::agent::ScopedFd rd{raw[0]};
+    yuzu::agent::ScopedFd wr{raw[1]};
+    // The child ends through the watchdog's fflush(nullptr) + hard_exit(3); flush the parent's
+    // buffered stdout first so the child does not re-emit it into the test log.
+    std::cout.flush();
+    std::fflush(nullptr);
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        // ---- child ----: stderr goes to the pipe; the call below never returns on its own.
-        ::close(fds[0]);
-        if (::dup2(fds[1], STDERR_FILENO) < 0)
+        // ---- child ----: stderr goes to the pipe; the call below never returns on its own. The
+        // child ends with _exit/hard_exit, so no ScopedFd destructor runs here.
+        ::close(rd.get());
+        if (::dup2(wr.get(), STDERR_FILENO) < 0)
             ::_exit(90);
+        ::close(wr.get());
         yuzu::test::detail::must_return_within_ms(
             std::chrono::milliseconds{300}, "#5766 S1 watchdog forced hang",
             [] { std::this_thread::sleep_for(std::chrono::seconds{600}); },
@@ -4995,7 +5007,7 @@ TEST_CASE("#5766 S1 watchdog: a forced hang ends the child with exit code 3 and 
         ::_exit(91); // unreachable if the watchdog works; distinct from the expected 3
     }
     // ---- parent ----
-    ::close(fds[1]);
+    wr.reset();
     int status = 0;
     pid_t reaped = 0;
     const bool exited = spin_until(
@@ -5011,9 +5023,9 @@ TEST_CASE("#5766 S1 watchdog: a forced hang ends the child with exit code 3 and 
     std::string err;
     char buf[512];
     ssize_t n = 0;
-    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0)
+    while ((n = ::read(rd.get(), buf, sizeof(buf))) > 0)
         err.append(buf, static_cast<std::size_t>(n));
-    ::close(fds[0]);
+    rd.reset();
 
     INFO("child stderr: " << err);
     REQUIRE(exited);
