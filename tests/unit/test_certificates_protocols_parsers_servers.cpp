@@ -1,5 +1,5 @@
 /**
- * test_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
+ * test_certificates_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
  * Apache configuration (nested blocks, include), IIS applicationHost.config joined to HTTP.sys
  * records, and the HTTP.sys, RDP, WinRM and SQL Server registry records. Portable, no I/O.
  *

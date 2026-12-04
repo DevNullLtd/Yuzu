@@ -115,7 +115,7 @@ inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one i
 /// This list is the record of what still needs a spike, not a mark on every other source: no source has a
 /// capture behind its fixtures, and the four here are the ones whose own format or read is unproven. It has no
 /// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
-/// by test_protocols_legs.cpp.
+/// by test_certificates_protocols_legs.cpp.
 inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
                                                                        "mac.managed_prefs"};
 

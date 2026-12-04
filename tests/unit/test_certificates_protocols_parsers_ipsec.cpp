@@ -1,5 +1,5 @@
 /**
- * test_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
+ * test_certificates_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
  * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant, WLAN profile XML and the
  * macOS profile plist, each with a secret seeded in its fixture that must reach no row. Portable.
  *

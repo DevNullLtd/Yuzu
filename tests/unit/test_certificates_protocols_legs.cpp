@@ -1,5 +1,5 @@
 /**
- * test_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
+ * test_certificates_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
  * plans and collect_source over fake boundaries (file, directory, registry, command, clock). Every
  * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable.
  *
