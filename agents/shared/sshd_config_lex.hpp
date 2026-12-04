@@ -155,16 +155,48 @@ struct IncludeSpec {
     std::string leaf; ///< glob: the fnmatch pattern for the entry name; single: the file name
 };
 
+/// Where a relative Include argument resolves and how a path is spelled on this OS.
+/// `base_dir` is the directory OpenSSH prefixes (Linux `/etc/ssh/`, macOS `/private/etc/ssh/`,
+/// Windows the ProgramData ssh directory, resolved by the shell). With `windows_paths` a backslash
+/// is a separator (normalised to `/` before the split), a drive-letter form is absolute and there
+/// is no backslash escape.
+struct IncludeContext {
+    std::string base_dir;
+    bool windows_paths = false;
+};
+
 /// servconf.c prefixes an Include argument that does not start with '/' or '~' with SSHDIR
-/// (/etc/ssh/). `~` forms need a passwd lookup and are unsupported, as is a wildcard in any
-/// directory component or a backslash escape (glob(3) semantics beyond a leaf fnmatch).
-inline IncludeSpec expand_include_pattern(std::string_view arg) {
+/// (ctx.base_dir). `~` forms need a passwd lookup and are unsupported, as is a wildcard in any
+/// directory component or, without ctx.windows_paths, a backslash escape (glob(3) semantics beyond
+/// a leaf fnmatch). With ctx.windows_paths a drive-relative form (`C:x`) is unsupported too.
+inline IncludeSpec expand_include_pattern(std::string_view arg, const IncludeContext& ctx) {
     IncludeSpec out;
-    if (arg.empty() || arg[0] == '~' || arg.find('\\') != std::string_view::npos)
+    if (arg.empty() || arg[0] == '~')
         return out;
-    std::string full = arg[0] == '/' ? std::string(arg) : "/etc/ssh/" + std::string(arg);
+    std::string a(arg);
+    std::string base = ctx.base_dir;
+    if (ctx.windows_paths) {
+        for (auto& c : a)
+            if (c == '\\')
+                c = '/';
+        for (auto& c : base)
+            if (c == '\\')
+                c = '/';
+    } else if (a.find('\\') != std::string::npos) {
+        return out;
+    }
+    const bool drive = ctx.windows_paths && a.size() >= 2 && a[1] == ':' &&
+                       std::isalpha(static_cast<unsigned char>(a[0])) != 0;
+    if (drive && (a.size() < 3 || a[2] != '/'))
+        return out;
+    if (!base.empty() && base.back() != '/')
+        base += '/';
+    std::string full = (a[0] == '/' || drive) ? a : base + a;
     const auto slash = full.rfind('/');
-    std::string dir = full.substr(0, slash == 0 ? 1 : slash);
+    if (slash == std::string::npos)
+        return out;
+    const bool drive_root = slash == 2 && full.size() > 2 && full[1] == ':';
+    std::string dir = full.substr(0, (slash == 0 || drive_root) ? slash + 1 : slash);
     std::string leaf = full.substr(slash + 1);
     const auto wild = [](std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; };
     if (wild(dir) || leaf.empty())

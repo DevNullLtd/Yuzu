@@ -125,10 +125,15 @@ inline std::string wire_field(std::string_view v, bool& oversized) {
 // ---------------------------------------------------------------------------
 
 using yuzu::shared::sshd_lex::argv_split;
-using yuzu::shared::sshd_lex::expand_include_pattern;
+using yuzu::shared::sshd_lex::IncludeContext;
 using yuzu::shared::sshd_lex::IncludeSpec;
 using yuzu::shared::sshd_lex::split_sshd_line;
 using yuzu::shared::sshd_lex::SshdLine;
+
+/// The one-argument form this plugin has always had: Linux rules, `/etc/ssh/` as the base.
+inline IncludeSpec expand_include_pattern(std::string_view arg) {
+    return yuzu::shared::sshd_lex::expand_include_pattern(arg, IncludeContext{"/etc/ssh/", false});
+}
 
 // ---------------------------------------------------------------------------
 // sshd_config -> SshdConfigState
