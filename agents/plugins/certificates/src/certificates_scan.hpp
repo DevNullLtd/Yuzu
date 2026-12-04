@@ -28,9 +28,11 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace yuzu::certificates_scan {
 
@@ -117,23 +119,35 @@ using keystore::kKdfMaxTotalIterations;
 
 // ---- the parser ----
 
-/// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, or a
-/// DER PKCS#7. Every other format, and a file that is none of these, is `unsupported|format_unsupported`, never a
-/// silent clean answer. The caller wipes `bytes` (cd::parse_and_wipe).
-[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes) {
+namespace detail {
+
+[[nodiscard]] inline std::span<const unsigned char> as_bytes(const std::string& s) noexcept {
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+
+/// Sets `container.format` on every object of a parsed file.
+inline void set_format(cd::ParsedFile& file, std::string_view format) {
+    for (cd::FileObject& o : file.objects)
+        o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), format));
+}
+
+} // namespace detail
+
+/// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
+/// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
+/// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
+/// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
+/// The caller wipes `bytes` (cd::parse_and_wipe).
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
+                                                    std::string& scratch) {
     cd::ParsedFile out;
     const auto unsupported = [&] { cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"}); };
-    const auto format_of = [](cd::ParsedFile& file, std::string_view format) {
-        for (cd::FileObject& o : file.objects)
-            o.props.push_back({std::string(kContainerFormatKey), ::yuzu::shared::cert::FieldType::text,
-                               std::string(format), format.size(), false});
-    };
     switch (sniff_magic(bytes)) {
     case Magic::pem: {
         out = cd::parse_cert_file(name, bytes);
-        format_of(out, "pem");
+        detail::set_format(out, "pem");
         cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes);
-        format_of(p7, "pkcs7");
+        detail::set_format(p7, "pkcs7");
         for (cd::FileObject& o : p7.objects)
             out.objects.push_back(std::move(o));
         for (cd::SourceStatus& g : p7.gaps)
@@ -143,12 +157,16 @@ using keystore::kKdfMaxTotalIterations;
     case Magic::der: {
         out = cd::parse_cert_file(name, bytes);
         if (!out.objects.empty()) {
-            format_of(out, "der");
+            detail::set_format(out, "der");
             return out;
         }
         if (auto p7 = keystore::parse_pkcs7_der(bytes)) {
-            format_of(*p7, "pkcs7");
+            detail::set_format(*p7, "pkcs7");
             return std::move(*p7);
+        }
+        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch)) {
+            detail::set_format(*p12, "pkcs12");
+            return std::move(*p12);
         }
         unsupported();
         return out;
@@ -156,10 +174,25 @@ using keystore::kKdfMaxTotalIterations;
     case Magic::jks:
     case Magic::jceks:
     case Magic::sqlite:
-    case Magic::none: unsupported(); return out;
+    case Magic::none: break;
     }
     unsupported();
     return out;
+}
+
+/// The same, for one file with a fresh budget that asks `stop` before every derivation.
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
+                                                    const std::function<bool()>& stop = {}) {
+    KdfBudget budget(stop);
+    std::string scratch;
+    return parse_scan_file(name, bytes, budget, scratch);
+}
+
+/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate.
+[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop) {
+    return [stop = std::move(stop)](const std::string& name, std::string& bytes) {
+        return parse_scan_file(name, bytes, stop);
+    };
 }
 
 } // namespace yuzu::certificates_scan

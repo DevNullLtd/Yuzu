@@ -511,6 +511,7 @@ agent_test_exe = executable(
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
     'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_certificates_keystore_pkcs.cpp',  # cert scan: the PKCS#12 reader (real openssl fixtures, built safes) and the key-derivation work budget it spends
     'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)

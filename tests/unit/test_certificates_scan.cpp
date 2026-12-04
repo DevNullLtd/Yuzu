@@ -192,8 +192,9 @@ TEST_CASE("scan request: source_kinds is a closed vocabulary per action, never a
     CHECK(request_with({{"source_kinds", "file,machine"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
 }
 
-TEST_CASE("scan coverage: the four reasons a keystore read can give are in the closed table", "[certificates_scan][kinds]") {
-    for (const auto r : {"keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured"})
+TEST_CASE("scan coverage: the reasons a keystore read can give are in the closed table", "[certificates_scan][kinds]") {
+    for (const auto r : {"keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
+                         "legacy_cipher_unavailable"})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("keystore_locked "));
 }

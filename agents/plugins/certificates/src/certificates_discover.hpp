@@ -97,7 +97,7 @@ inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 29> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -127,6 +127,7 @@ inline constexpr std::array<std::string_view, 29> kCoverageReasons = {
     "format_unsupported",
     "kdf_over_bound",
     "user_dir_unmeasured",
+    "legacy_cipher_unavailable",
 };
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
