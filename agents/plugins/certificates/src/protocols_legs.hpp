@@ -546,11 +546,10 @@ public:
     ParseEnd& end() { return end_; }
     [[nodiscard]] bool windows() const { return windows_; }
 
-    /// The identity every row of this source carries; `family` and `impl` override the source's own
-    /// (crypto-policies spans several).
-    [[nodiscard]] FileCtx ctx(std::string path, std::optional<Family> family = std::nullopt,
-                              std::optional<std::string_view> impl = std::nullopt) const {
-        return FileCtx{spec_.id, impl.value_or(spec_.implementation), family.value_or(spec_.family), std::move(path)};
+    /// The identity every row of this source carries: the source's own id, implementation and family, so no
+    /// source can emit a row outside its own identity.
+    [[nodiscard]] FileCtx ctx(std::string path) const {
+        return FileCtx{spec_.id, spec_.implementation, spec_.family, std::move(path)};
     }
 
     /// A path a config names is host data. It is refused, with no boundary call, when it has a `..`
@@ -997,8 +996,9 @@ inline FileParse eap_xml_parse() {
     return [](Src& s, const std::string& path, std::string_view text) { return parse_eap_profile_xml(text, s.ctx(path), s.out()); };
 }
 
-/// crypto-policies: one parser per file, chosen by its name; the openssh and libreswan back-ends are
-/// other families. A fragment is not a whole configuration, so no default rows are added.
+/// crypto-policies, TLS: one parser per file, chosen by its name. A fragment is not a whole configuration, so no
+/// default rows are added. The openssh and libreswan back-ends are two sources of their own (one family and one
+/// implementation each, so a filter on either is exact).
 inline FileParse crypto_policies_parse() {
     return [](Src& s, const std::string& path, std::string_view text) {
         const auto name = path.substr(path.find_last_of('/') + 1);
@@ -1014,15 +1014,41 @@ inline FileParse crypto_policies_parse() {
             return parse_crypto_policy_nss(text, s.ctx(path), s.out());
         if (name == "java.config")
             return parse_java_security(text, s.ctx(path), s.out(), JavaSource::fragment);
-        if (name == "openssh.config" || name == "opensshserver.config") {
-            SshState st;
-            st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
-            return parse_ssh_config(text, s.ctx(path, Family::ssh, "openssh"), st, s.out(), nullptr);
-        }
-        if (name == "libreswan.config")
-            return parse_ipsec_conf(text, s.ctx(path, Family::ipsec, "libreswan"), s.out(), nullptr);
         return true;
     };
+}
+
+/// crypto-policies, SSH: the client and server back-ends, the dialect by file name.
+inline FileParse crypto_policies_ssh_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        SshState st;
+        st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
+        return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
+    };
+}
+
+/// crypto-policies, IPsec: the libreswan back-end.
+inline FileParse crypto_policies_ipsec_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
+    };
+}
+
+/// One crypto-policies source. Where crypto-policies is not installed there is no system policy file to read:
+/// the absent source is `not_attempted`, `no_system_policy_file`, not `complete`.
+[[nodiscard]] inline SourceSpec crypto_policies_source(std::string_view id, Family f, std::string_view impl,
+                                                       std::vector<std::string> patterns, FileParse parse) {
+    auto s = file_source(id, f, impl, std::move(patterns), std::move(parse));
+    s.collect = [inner = std::move(s.collect)](const Boundaries& b, const RowSink& sink) {
+        auto e = inner(b, sink);
+        if (e.state == CoverageState::complete && e.reason == reason::absent) {
+            e.state = CoverageState::not_attempted;
+            e.reason = reason::no_system_policy_file;
+        }
+        return e;
+    };
+    return s;
 }
 
 } // namespace detail
@@ -1294,24 +1320,20 @@ inline SourceSpec mac_managed_prefs() {
         std::vector<SourceSpec> p;
         p.push_back(file_source("linux.openssl", Family::tls, "openssl", {"/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf"},
                                 openssl_parse("/etc/ssl/")));
-        p.push_back(file_source("linux.crypto_policies", Family::tls, "crypto-policies",
-                                {"/etc/crypto-policies/config", "/etc/crypto-policies/state/current",
-                                 "/etc/crypto-policies/back-ends/opensslcnf.config",
-                                 "/etc/crypto-policies/back-ends/gnutls.config", "/etc/crypto-policies/back-ends/nss.config",
-                                 "/etc/crypto-policies/back-ends/openssh.config",
-                                 "/etc/crypto-policies/back-ends/opensshserver.config",
-                                 "/etc/crypto-policies/back-ends/libreswan.config",
-                                 "/etc/crypto-policies/back-ends/java.config"},
-                                crypto_policies_parse()));
-        // Where crypto-policies is not installed there is no system policy file to read.
-        p.back().collect = [inner = p.back().collect](const Boundaries& b, const RowSink& sink) {
-            auto e = inner(b, sink);
-            if (e.state == CoverageState::complete && e.reason == reason::absent) {
-                e.state = CoverageState::not_attempted;
-                e.reason = reason::no_system_policy_file;
-            }
-            return e;
-        };
+        p.push_back(crypto_policies_source("linux.crypto_policies", Family::tls, "crypto-policies",
+                                           {"/etc/crypto-policies/config", "/etc/crypto-policies/state/current",
+                                            "/etc/crypto-policies/back-ends/opensslcnf.config",
+                                            "/etc/crypto-policies/back-ends/gnutls.config",
+                                            "/etc/crypto-policies/back-ends/nss.config",
+                                            "/etc/crypto-policies/back-ends/java.config"},
+                                           crypto_policies_parse()));
+        p.push_back(crypto_policies_source("linux.crypto_policies_ssh", Family::ssh, "openssh",
+                                           {"/etc/crypto-policies/back-ends/openssh.config",
+                                            "/etc/crypto-policies/back-ends/opensshserver.config"},
+                                           crypto_policies_ssh_parse()));
+        p.push_back(crypto_policies_source("linux.crypto_policies_ipsec", Family::ipsec, "libreswan",
+                                           {"/etc/crypto-policies/back-ends/libreswan.config"},
+                                           crypto_policies_ipsec_parse()));
         p.push_back(file_source("linux.gnutls", Family::tls, "gnutls", {"/etc/gnutls/config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
                                     return parse_gnutls_config(text, s.ctx(path), "gnutls", s.out());

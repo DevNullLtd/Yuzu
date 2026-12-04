@@ -121,10 +121,17 @@ struct Got {
     SourceEnd end;
 };
 
+/// True when the row carries the family and implementation of the source that emitted it: a source never speaks
+/// for another identity, so a filter on either is exact.
+bool row_matches_spec(const Row& r, const SourceSpec& spec) {
+    return std::visit([&](const auto& x) { return x.family == spec.family && x.implementation == spec.implementation; }, r);
+}
+
 Got collect(const SourceSpec& spec, Fake& f, std::size_t stop_after_rows = static_cast<std::size_t>(-1)) {
     Got g;
     const auto b = f.boundaries();
     const RowSink sink = [&](const Row& r) {
+        REQUIRE(row_matches_spec(r, spec));
         g.rows.push_back(format_row(r));
         f.events.push_back('W');
         return g.rows.size() < stop_after_rows;
@@ -228,8 +235,8 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
         return out;
     };
     CHECK(ids(plan_linux()) ==
-          std::vector<std::string>{"linux.openssl", "linux.crypto_policies", "linux.gnutls", "linux.nginx", "linux.apache",
-                                   "linux.java", "linux.sshd", "linux.ssh", "linux.strongswan", "linux.ipsec_conf",
+          std::vector<std::string>{"linux.openssl", "linux.crypto_policies", "linux.crypto_policies_ssh",
+                                   "linux.crypto_policies_ipsec", "linux.gnutls", "linux.nginx", "linux.apache", "linux.java", "linux.sshd", "linux.ssh", "linux.strongswan", "linux.ipsec_conf",
                                    "linux.openvpn", "linux.networkmanager", "linux.wpa_supplicant"});
     CHECK(ids(plan_macos()) ==
           std::vector<std::string>{"mac.openssl", "mac.nginx", "mac.apache", "mac.java", "mac.sshd", "mac.ssh",
@@ -451,25 +458,68 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "list /etc/nginx/conf.d"});
 }
 
-TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
-    Fake f;
-    const auto g = collect(find(plan_linux(), "linux.crypto_policies"), f);
-    CHECK(g.end.state == CoverageState::not_attempted);
-    CHECK(g.end.reason == reason::no_system_policy_file);
+TEST_CASE("protocols legs: crypto-policies is three sources of one family and one implementation each",
+          "[protocols][legs]") {
+    const std::string tls = "linux.crypto_policies", ssh = "linux.crypto_policies_ssh", ipsec = "linux.crypto_policies_ipsec";
+    // absent everywhere: each is not attempted, with its own reason and no gap
+    for (const auto& id : {tls, ssh, ipsec}) {
+        Fake f;
+        const auto g = collect(find(plan_linux(), id), f);
+        INFO(id);
+        CHECK(g.end.state == CoverageState::not_attempted);
+        CHECK(g.end.reason == reason::no_system_policy_file);
+    }
 
+    Fake f;
     f.files["/etc/crypto-policies/config"] = "DEFAULT\n";
     f.files["/etc/crypto-policies/back-ends/openssh.config"] = "Ciphers aes256-ctr\n";
     f.files["/etc/crypto-policies/back-ends/opensshserver.config"] = "MACs hmac-sha2-256\n";
     f.files["/etc/crypto-policies/back-ends/libreswan.config"] = "conn %default\n  ike=aes256-sha2\n";
-    const auto h = collect(find(plan_linux(), "linux.crypto_policies"), f);
+    const auto t = collect(find(plan_linux(), tls), f);
+    CHECK(t.end.state == CoverageState::complete);
+    REQUIRE(t.rows.size() == 1); // only TLS rows: the other back-ends are other sources
+    CHECK(t.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
+
+    const auto h = collect(find(plan_linux(), ssh), f);
     CHECK(h.end.state == CoverageState::complete);
-    REQUIRE(h.rows.size() == 4);
-    CHECK(h.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
-    CHECK(h.rows[1].starts_with("proto|ssh|openssh|client|explicit|"));
-    CHECK(h.rows[1].find("|ciphers|aes256-ctr") != std::string::npos);
-    CHECK(h.rows[2].starts_with("proto|ssh|openssh|server|explicit|")); // the server dialect, chosen by the file name
-    CHECK(h.rows[2].find("|macs|hmac-sha2-256") != std::string::npos);
-    CHECK(h.rows[3].starts_with("proto|ipsec|libreswan|both|explicit|"));
+    REQUIRE(h.rows.size() == 2);
+    CHECK(h.rows[0].starts_with("proto|ssh|openssh|client|explicit|linux.crypto_policies_ssh|"));
+    CHECK(h.rows[0].find("|ciphers|aes256-ctr") != std::string::npos);
+    CHECK(h.rows[1].starts_with("proto|ssh|openssh|server|explicit|linux.crypto_policies_ssh|")); // dialect by file name
+    CHECK(h.rows[1].find("|macs|hmac-sha2-256") != std::string::npos);
+
+    const auto i = collect(find(plan_linux(), ipsec), f);
+    CHECK(i.end.state == CoverageState::complete);
+    REQUIRE(i.rows.size() == 1);
+    CHECK(i.rows[0].starts_with("proto|ipsec|libreswan|both|explicit|linux.crypto_policies_ipsec|"));
+
+    // a back-end that is a link is named, per source
+    for (const auto& [id, path] : {std::pair{tls, std::string("/etc/crypto-policies/back-ends/gnutls.config")},
+                                   std::pair{ssh, std::string("/etc/crypto-policies/back-ends/openssh.config")},
+                                   std::pair{ipsec, std::string("/etc/crypto-policies/back-ends/libreswan.config")}}) {
+        Fake link;
+        link.file_status[path] = ReadStatus::link;
+        const auto g = collect(find(plan_linux(), id), link);
+        INFO(id);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::link_not_followed);
+    }
+}
+
+TEST_CASE("protocols legs: the identity check can fail: a row of another family or implementation is refused",
+          "[protocols][legs]") {
+    const auto& ssh = find(plan_linux(), "linux.sshd");
+    Setting own;
+    own.family = ssh.family;
+    own.implementation = std::string(ssh.implementation);
+    CHECK(row_matches_spec(Row{own}, ssh));
+    Setting other_family = own;
+    other_family.family = Family::ipsec;
+    CHECK_FALSE(row_matches_spec(Row{other_family}, ssh)); // the control of collect()'s REQUIRE
+    Binding other_impl;
+    other_impl.family = ssh.family;
+    other_impl.implementation = "openssh";
+    CHECK_FALSE(row_matches_spec(Row{other_impl}, ssh));
 }
 
 TEST_CASE("protocols legs: permission_denied and changed end a file, a listing and a registry key with their own reason",
