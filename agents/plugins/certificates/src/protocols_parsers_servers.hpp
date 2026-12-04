@@ -547,6 +547,7 @@ struct HttpSysRecord {
     std::string app_id;
     bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
     bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
+    std::uint32_t key_error = 0; ///< the error its key answered when it was refused (else 0)
 };
 
 /// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
@@ -562,6 +563,7 @@ struct HttpSysRecord {
         r.endpoint = k.child;
         if (state == detail::ChildState::refused) {
             r.unreadable = true;
+            r.key_error = k.win_error;
             out.push_back(std::move(r));
             continue;
         }
@@ -607,7 +609,7 @@ inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std:
 inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {
     for (const auto& r : records) {
         if (r.unreadable) {
-            out.end().note(CoverageState::inaccessible, reason::unreadable);
+            out.end().note(CoverageState::inaccessible, detail::refusal_reason(r.key_error));
             continue;
         }
         auto b = detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +

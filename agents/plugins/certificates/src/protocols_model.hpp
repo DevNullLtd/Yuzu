@@ -31,6 +31,7 @@
 #include <wire_utf8.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <functional>
@@ -235,7 +236,37 @@ inline constexpr std::string_view implicit_certificate_selection = "implicit_cer
 inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
 inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
 inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
+inline constexpr std::string_view permission_denied = "permission_denied";
+inline constexpr std::string_view changed = "changed";
 } // namespace reason
+
+/// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
+/// call did not answer ends with one of these.
+namespace bounded_reason {
+inline constexpr std::string_view deadline_exceeded = "deadline_exceeded";
+inline constexpr std::string_view call_in_progress = "call_in_progress";
+inline constexpr std::string_view abandoned_call_pending = "abandoned_call_pending";
+} // namespace bounded_reason
+
+/// EVERY reason token a coverage row can carry, the one table the definition, the README and the tests are
+/// pinned to. A reason added to `reason::` or `bounded_reason::` is added here in the same change.
+inline constexpr std::array kProtocolReasons = {
+    reason::absent, reason::unreadable, reason::refused_mount, reason::mount_table_unreadable,
+    reason::link_not_followed, reason::not_regular, reason::config_over_parse_bound, reason::value_over_bound,
+    reason::include_depth, reason::include_files, reason::include_entries, reason::include_unsupported,
+    reason::include_path_refused, reason::unsupported_layout, reason::named_file_absent,
+    reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
+    reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
+    reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
+    reason::profiles_not_readable, reason::permission_denied, reason::changed, bounded_reason::deadline_exceeded,
+    bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
+
+[[nodiscard]] constexpr bool known_reason(std::string_view r) {
+    for (const auto k : kProtocolReasons)
+        if (k == r)
+            return true;
+    return false;
+}
 
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.
 struct ParseEnd {

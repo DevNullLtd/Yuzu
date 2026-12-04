@@ -44,6 +44,15 @@ inline constexpr std::uint32_t kRegQword = 11;  ///< REG_QWORD
 inline constexpr std::uint32_t kErrorFileNotFound = 2;
 /// ERROR_PATH_NOT_FOUND: the key itself is missing (an empty answer, as with ERROR_FILE_NOT_FOUND).
 inline constexpr std::uint32_t kErrorPathNotFound = 3;
+/// ERROR_ACCESS_DENIED: the agent may not read the key. A key or child that answers it ends the source with
+/// `permission_denied` rather than `unreadable`. (A VALUE's error is not carried, so a refused value stays
+/// `unreadable`.)
+inline constexpr std::uint32_t kErrorAccessDenied = 5;
+
+/// The coverage reason of a registry key or child that answered `win_error` (never 0, 2 or 3).
+[[nodiscard]] inline std::string_view refusal_reason(std::uint32_t win_error) {
+    return win_error == kErrorAccessDenied ? reason::permission_denied : reason::unreadable;
+}
 
 inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -140,8 +149,8 @@ enum class ChildState { read, gone, refused };
 /// A key whose value could not be read: origin unknown, value `unreadable`, and the source says so (it is never
 /// complete, and no default row stands in for what could not be read).
 [[nodiscard]] inline bool emit_unreadable(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
-                                          std::string key) {
-    out.end().note(CoverageState::inaccessible, reason::unreadable);
+                                          std::string key, std::uint32_t win_error = 0) {
+    out.end().note(CoverageState::inaccessible, refusal_reason(win_error));
     return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::move(key), "unreadable"));
 }
 
@@ -201,7 +210,7 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
         if (state == detail::ChildState::refused) {
             for (const std::string_view key : {"enabled", "disabled_by_default"})
                 if (!detail::emit_unreadable(out, detail::value_where(f, k, key == "enabled" ? "Enabled" : "DisabledByDefault"),
-                                             *role, scope, std::string(key)))
+                                             *role, scope, std::string(key), k.win_error))
                     return false;
             continue;
         }
@@ -230,7 +239,8 @@ inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
         any = true;
         const std::string scope = std::string(kind) + "=" + k.child;
         if (state == detail::ChildState::refused) {
-            if (!detail::emit_unreadable(out, detail::value_where(f, k, "Enabled"), Role::both, scope, "enabled"))
+            if (!detail::emit_unreadable(out, detail::value_where(f, k, "Enabled"), Role::both, scope, "enabled",
+                                         k.win_error))
                 return false;
         } else if (!detail::emit_yes_no(out, f, Role::both, scope, k, "Enabled", "enabled")) {
             return false;

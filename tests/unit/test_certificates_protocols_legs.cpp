@@ -472,6 +472,80 @@ TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted wi
     CHECK(h.rows[3].starts_with("proto|ipsec|libreswan|both|explicit|"));
 }
 
+TEST_CASE("protocols legs: permission_denied and changed end a file, a listing and a registry key with their own reason",
+          "[protocols][legs]") {
+    const auto& sshd = find(plan_linux(), "linux.sshd");
+    for (const auto& [status, token] : {std::pair{ReadStatus::permission_denied, reason::permission_denied},
+                                        std::pair{ReadStatus::changed, reason::changed}}) {
+        INFO(token);
+        Fake f;
+        f.file_status["/etc/ssh/sshd_config"] = status;
+        const auto g = collect(sshd, f);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == token);
+        CHECK(g.rows.empty());
+    }
+    Fake whole; // the control: the same source read whole is complete
+    whole.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
+    CHECK(collect(sshd, whole).end.state == CoverageState::complete);
+
+    Fake d; // a listing the OS refused to the agent
+    d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    d.dir_status["/etc/nginx/conf.d"] = ListStatus::permission_denied;
+    auto g = collect(find(plan_linux(), "linux.nginx"), d);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::permission_denied);
+    Fake listed; // the control: the listing answers
+    listed.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    listed.dirs["/etc/nginx/conf.d"] = {};
+    CHECK(collect(find(plan_linux(), "linux.nginx"), listed).end.state == CoverageState::complete);
+
+    const std::string ciphers = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers";
+    Fake r; // a registry KEY the agent may not read
+    r.regs[ciphers] = reg_children({});
+    r.regs[ciphers].win_error = 5;
+    g = collect(find(plan_windows(), "win.schannel.ciphers"), r);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::permission_denied);
+    Fake other; // any other error on the key stays unreadable
+    other.regs[ciphers] = reg_children({});
+    other.regs[ciphers].win_error = 1117;
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), other).end.reason == reason::unreadable);
+    Fake ok; // the control: the key reads
+    ok.regs[ciphers] = reg_children({child("RC4 128/128", {dword("Enabled", 0)})});
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), ok).end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: every reason a source ends with is in kProtocolReasons, a table with no duplicate",
+          "[protocols][legs]") {
+    for (std::size_t i = 0; i < kProtocolReasons.size(); ++i)
+        for (std::size_t j = i + 1; j < kProtocolReasons.size(); ++j)
+            CHECK(kProtocolReasons[i] != kProtocolReasons[j]);
+    CHECK(known_reason("permission_denied"));
+    CHECK(known_reason("abandoned_call_pending"));
+    CHECK_FALSE(known_reason("made_up"));
+
+    // every plan, over boundaries that fail in each way this file can feed, ends only with a table reason
+    for (const auto plan : {plan_linux(), plan_windows(), plan_macos()}) {
+        for (const auto status : {ReadStatus::absent, ReadStatus::unreadable, ReadStatus::permission_denied,
+                                  ReadStatus::changed, ReadStatus::refused_mount, ReadStatus::link, ReadStatus::over_bound,
+                                  ReadStatus::mount_table_unreadable, ReadStatus::invalid}) {
+            for (const auto& spec : plan) {
+                Fake f;
+                Boundaries denied = f.boundaries();
+                denied.read_file = [status](const std::string&) {
+                    FileRead r;
+                    r.status = status;
+                    return r;
+                };
+                const auto end = collect_source(spec, denied, [](const Row&) { return true; });
+                INFO(spec.id);
+                CHECK((end.reason.empty() || known_reason(end.reason)));
+            }
+        }
+    }
+}
+
 TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
           "[protocols][legs]") {
     // an unanswered call keeps its own cause and stops the source: no second call is made
@@ -517,7 +591,7 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     c.regs[tls10] = reg_children({refused, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), c);
     CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::unreadable);
+    CHECK(g.end.reason == reason::permission_denied); // ERROR_ACCESS_DENIED names itself
     std::size_t defaults = 0;
     for (const auto& row : g.rows)
         if (row.find("|TLS 1.0\\Client") != std::string::npos && row.find("|default|") != std::string::npos)
@@ -610,7 +684,7 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
     REQUIRE(h.rows.size() == 1);
     CHECK(h.rows[0].find("instance=MSSQL16.B|force_encryption|no") != std::string::npos);
     CHECK(h.end.state == CoverageState::inaccessible);
-    CHECK(h.end.reason == reason::unreadable);
+    CHECK(h.end.reason == reason::permission_denied);
     CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg " + netlib("MSSQL15.A"), "reg " + netlib("MSSQL16.B")});
 
     // Once the slice has ended no further instance call is made.
@@ -1427,10 +1501,10 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
 
     const std::pair<S, ReadStatus> rows[] = {
         {S::not_found, ReadStatus::absent},         {S::mount_refused, ReadStatus::refused_mount},
-        {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::unreadable},
+        {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::permission_denied},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
-        {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::invalid},
+        {S::changed, ReadStatus::changed},          {S::invalid, ReadStatus::invalid},
     };
     for (const auto& [chunk, leg] : rows) {
         FakeReader r;
@@ -1540,7 +1614,7 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         {S::mount_refused, ListStatus::refused_mount, false},
         {S::link, ListStatus::link, false},
         {S::invalid, ListStatus::invalid, false},           // a `.` component, a filesystem root
-        {S::permission_denied, ListStatus::unreadable, false},
+        {S::permission_denied, ListStatus::permission_denied, false},
         {S::placeholder, ListStatus::unreadable, false},
         {S::io, ListStatus::unreadable, false},
         {S::changed, ListStatus::unreadable, false},

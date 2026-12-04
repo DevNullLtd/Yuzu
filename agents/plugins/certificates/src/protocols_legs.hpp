@@ -123,12 +123,15 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // The injected boundaries
 // ---------------------------------------------------------------------------
 
+/// `permission_denied`: the OS refused the read (the agent may not read the file). `changed`: the file's stamp
+/// moved while it was read, so none of it is used. Both are read failures, never an absent file.
 /// `link`: the path is a link (or a link lies on it), which the reader never follows.
 /// `invalid`: a spelling the reader refuses (a `.` component, a filesystem root).
 /// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
 enum class ReadStatus {
-    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time,
+    permission_denied, changed
 };
 
 struct FileRead {
@@ -142,7 +145,9 @@ using ReadFileFn = std::function<FileRead(const std::string& path)>;
 /// A directory answers in the reader's words too, from the call that types it before it is listed:
 /// `link` (the path is or lies under a link), `invalid` (a spelling the reader refuses: a `.` component, a
 /// filesystem root) and `unanswered` (ListResult::answer says how the call ended).
-enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered };
+enum class ListStatus {
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered, permission_denied
+};
 /// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
@@ -394,6 +399,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
                      : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
                      : r.status == fr::ReadStatus::link          ? ReadStatus::link
                      : r.status == fr::ReadStatus::invalid       ? ReadStatus::invalid
+                     : r.status == fr::ReadStatus::permission_denied ? ReadStatus::permission_denied
+                     : r.status == fr::ReadStatus::changed       ? ReadStatus::changed
                      : r.status == fr::ReadStatus::unanswered && last_call != yuzu::agent::BoundedStatus::Completed
                          ? ReadStatus::unanswered
                          : ReadStatus::unreadable;
@@ -452,6 +459,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStatus::refused:
         break;
     case fr::ReadStatus::permission_denied:
+        out.status = ListStatus::permission_denied;
+        return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
     case fr::ReadStatus::unanswered:
@@ -589,6 +598,12 @@ public:
         case ReadStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
             return true;
+        case ReadStatus::permission_denied:
+            end_.note(CoverageState::inaccessible, reason::permission_denied);
+            return true;
+        case ReadStatus::changed:
+            end_.note(CoverageState::inaccessible, reason::changed);
+            return true;
         case ReadStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
             return true;
@@ -651,6 +666,9 @@ public:
             return std::nullopt;
         case ListStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
+            return std::nullopt;
+        case ListStatus::permission_denied:
+            end_.note(CoverageState::inaccessible, reason::permission_denied);
             return std::nullopt;
         case ListStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
@@ -780,7 +798,7 @@ public:
         if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
             return yuzu::agent::win::RegRead{yuzu::agent::BoundedStatus::Completed, 0, false, {}};
         if (r.win_error != 0) {
-            end_.note(CoverageState::inaccessible, reason::unreadable);
+            end_.note(CoverageState::inaccessible, detail::refusal_reason(r.win_error));
             return std::nullopt;
         }
         if (r.truncated)
