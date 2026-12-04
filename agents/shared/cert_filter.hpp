@@ -417,22 +417,29 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
     return out;
 }
 
-/// One text a request's predicates can be hashed over: stable for equal predicates.
+/// One text a request's predicates can be hashed over: stable for equal predicates, and different for any two
+/// different ones. Every key, value and list element is length-prefixed, so no value can end another's field or
+/// forge a predicate boundary (a decoded `%2C` in an `in` element, a decoded `%0A` in a value).
 [[nodiscard]] inline std::string canonical_form(std::span<const Predicate> preds) {
     std::string out;
+    const auto put = [&out](std::string_view s) {
+        out += std::to_string(s.size());
+        out += ':';
+        out += s;
+    };
     for (const Predicate& p : preds) {
-        out += p.key;
+        put(p.key);
         out += ' ';
         out += op_name(p.op);
         out += ' ';
         if (p.op == Op::in) {
-            for (std::size_t i = 0; i < p.list.size(); ++i) {
-                if (i != 0)
-                    out += ',';
-                out += p.list[i];
-            }
+            out += std::to_string(p.list.size());
+            out += '[';
+            for (const std::string& e : p.list)
+                put(e);
+            out += ']';
         } else {
-            out += p.value;
+            put(p.value);
         }
         out += '\n';
     }

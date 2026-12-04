@@ -558,6 +558,29 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
     CHECK_FALSE(hit("t.int eq notanumber"));
 }
 
+TEST_CASE("cert_filter: two different requests never share a canonical form", "[cert_filter]") {
+    const auto form = [](const std::string& where) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::canonical_form(p.predicates);
+    };
+    // a comma inside an element (%2C) is not a second element
+    CHECK(form("occ.alias in a%2Cb") != form("occ.alias in a,b"));
+    // a newline inside a value (%0A) is not a second predicate
+    CHECK(form("occ.alias eq a%0Aocc.user eq b") != form("occ.alias eq a;occ.user eq b"));
+    // a value that spells the next predicate's key and operator
+    CHECK(form("occ.alias eq a%0A1:x") != form("occ.alias eq a"));
+    // where an element ends and the list ends
+    CHECK(form("occ.alias in a,b;occ.user eq c") != form("occ.alias in a;occ.user eq b%2Cc"));
+    CHECK(form("occ.alias in ab") != form("occ.alias in a,b"));
+    // equal predicates give equal text, whatever the spelling of an escape
+    CHECK(form("occ.alias in a,b") == form("occ.alias in a,b"));
+    CHECK(form("occ.alias eq %61") == form("occ.alias eq a"));
+    // the operator is part of the form
+    CHECK(form("occ.alias eq a") != form("occ.alias contains a"));
+    CHECK(form("occ.alias exists") != form("occ.alias absent"));
+}
+
 TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",
           "[cert_filter]") {
     CHECK(cert::parse_where("x509.subject_name lt a").error == "operator_not_for_type");

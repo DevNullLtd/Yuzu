@@ -241,6 +241,11 @@ TEST_CASE("discover request: parameters, convenience filters and the closed refu
     CHECK(a.query_hash != c.query_hash);
     CHECK(a.query_hash != request_of({{"issuer", "x"}, {"source_kinds", "file"}}).query_hash);
     CHECK(a.query_hash != request_of({{"issuer", "x"}, {"as_of", "1"}}).query_hash);
+    // two different requests never share a hash, so a cursor issued for one is bad_cursor under the other:
+    // a decoded comma in an `in` element is not a second element, a decoded newline is not a second predicate
+    CHECK(request_of({{"where", "occ.alias in a%2Cb"}}).query_hash != request_of({{"where", "occ.alias in a,b"}}).query_hash);
+    CHECK(request_of({{"where", "occ.alias eq a%0Aocc.user eq b"}}).query_hash !=
+          request_of({{"where", "occ.alias eq a;occ.user eq b"}}).query_hash);
 }
 
 TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, another key or a long token is refused",
