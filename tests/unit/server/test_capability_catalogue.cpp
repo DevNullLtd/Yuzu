@@ -50,6 +50,7 @@
 #include "capability_decls/plugin_action_catalogue_virtualization.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
@@ -183,6 +184,7 @@ struct LabeledSpan {
         {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
+        {"certificates", capdecls::plugin_action_catalogue_certificates(), false},
         {"core", capdecls::core_dispatch_capabilities(), true},
     };
 }
@@ -191,7 +193,7 @@ struct LabeledSpan {
     // CommandCapabilityRegistry's constructor only accepts a brace-enclosed
     // std::initializer_list (see command_capability.hpp), so this can't be
     // built from the vector programmatically — it mirrors all_labeled_sources()
-    // literally, thirty-four sources exactly as a live composition site would use.
+    // literally, thirty-five sources exactly as a live composition site would use.
     return CommandCapabilityRegistry{
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
@@ -226,6 +228,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_file_search(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::core_dispatch_capabilities(),
     };
 }
