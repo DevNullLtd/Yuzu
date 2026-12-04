@@ -336,6 +336,30 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "read /etc/nginx/a.conf"});
 }
 
+TEST_CASE("protocols legs: a read the slice clock cut interrupts the source and changes no coverage",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssh/sshd_config"] = "Include a.conf b.conf c.conf\n";
+    f.files["/etc/ssh/a.conf"] = "Ciphers a\n";
+    f.files["/etc/ssh/b.conf"] = "MACs b\n";
+    f.files["/etc/ssh/c.conf"] = "KexAlgorithms c\n";
+    f.file_status["/etc/ssh/b.conf"] = ReadStatus::out_of_time; // the read of the LAST boundary call of the slice
+    const auto g = collect(find(plan_linux(), "linux.sshd"), f);
+    CHECK(g.end.interrupted);
+    CHECK(g.end.state == CoverageState::complete); // no gap: the source is resumed, not closed
+    CHECK(g.end.reason.empty());
+    CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
+
+    // a single-file source cut mid-read is interrupted too, never `absent` and never a gap
+    Fake one;
+    one.file_status["/etc/ssh/sshd_config"] = ReadStatus::out_of_time;
+    const auto h = collect(find(plan_linux(), "linux.sshd"), one);
+    CHECK(h.end.interrupted);
+    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.reason.empty());
+    CHECK(h.rows.empty());
+}
+
 TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
     Fake f;
     const auto g = collect(find(plan_linux(), "linux.crypto_policies"), f);
@@ -687,13 +711,21 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
     CHECK(got.status == ReadStatus::over_bound);
     CHECK(got.text.empty());
 
-    // the slice clock: no byte of a read it cut is kept
+    // the slice clock: no byte of a read it cut is kept, before the first chunk or between two
     FakeReader late;
     late.bytes = "Ciphers a\n";
     got = read(late, TimePoint{}); // the deadline has passed before the first chunk
-    CHECK(got.status == ReadStatus::unreadable);
+    CHECK(got.status == ReadStatus::out_of_time);
     CHECK(got.text.empty());
     CHECK(late.paths.empty());
+    FakeReader mid;
+    mid.bytes.assign(600 * 1024, 'x');
+    int asks = 0;
+    const Clock ticking = [&] { return asks++ < 2 ? TimePoint{} : TimePoint{} + std::chrono::seconds(10); };
+    got = read(mid, TimePoint{} + std::chrono::seconds(5), ticking); // out of time before the third chunk
+    CHECK(got.status == ReadStatus::out_of_time);
+    CHECK(got.text.empty());
+    CHECK(mid.paths.size() == 2);
 }
 
 TEST_CASE("protocols legs: a directory listing keeps files and directories and says why it failed",

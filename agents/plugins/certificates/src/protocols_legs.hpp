@@ -75,7 +75,8 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // ---------------------------------------------------------------------------
 
 /// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
-enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, unanswered };
+/// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
+enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, unanswered, out_of_time };
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
@@ -297,8 +298,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
             out.answer = last_call;
         break;
     case fr::ReadStop::budget_time:
-    case fr::ReadStop::stopped:
-        out.status = ReadStatus::unreadable; // the slice clock ran out: the leg's next call sees it
+    case fr::ReadStop::stopped: // no stop hook is passed: only the slice clock can end a read here
+        out.status = ReadStatus::out_of_time;
         break;
     }
     detail::wipe(r.bytes); // a partial read never leaves its bytes behind
@@ -438,6 +439,9 @@ public:
         case ReadStatus::unanswered:
             files_dead_ = true; // a dead mount or a held slot answers the next file the same way
             end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(fr.answer));
+            return false;
+        case ReadStatus::out_of_time: // the slice ended mid-file: no coverage change, the source resumes later
+            end_.interrupted = true;
             return false;
         case ReadStatus::ok:
             break;
