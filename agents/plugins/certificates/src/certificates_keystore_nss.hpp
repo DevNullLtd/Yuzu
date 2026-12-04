@@ -9,10 +9,11 @@
 // read such an image at all: then nothing is read and that is the whole answer.
 //
 // UNTRUSTED DATABASE POSTURE (the one pkgdb_read.hpp uses for a foreign SQLite file): defensive mode, no trusted
-// schema, a length limit on every value, `cell_size_check`, and a progress handler that stops a statement when the
-// action's stop predicate turns true or the read's own time budget is spent. The handler cannot throw (a C
-// callback): a predicate that throws counts as a stop. The stop predicate is also asked between two rows, since a
-// small table never reaches the handler's step interval.
+// schema, no views and no triggers, a length limit on every value, `cell_size_check`, and a progress handler that
+// stops a statement when the action's stop predicate turns true or the read's own time budget is spent. The handler
+// cannot throw (a C callback): a predicate that throws counts as a stop. The stop predicate is also asked between
+// two rows, since a small table never reaches the handler's step interval. `nssPublic` must be a plain table in the
+// image's own schema, never a view or a virtual table.
 //
 // WHAT IS READ. The certificate rows (CKA_CLASS CKO_CERTIFICATE: the DER in `a11`, the nickname in `a3`) and the
 // trust rows (`a62c` server, `a62d` client, `a62e` code signing, `a62f` e-mail), joined by issuer and serial. Key
@@ -21,12 +22,17 @@
 // certutil's `SSL,email,object-signing` flags (C, P, p, and T for a trusted client CA). The `c` (valid CA) and
 // `u` (user) flags are not carried by these columns and are never invented.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates and as many trust rows are kept; a value over the length
-// limit ends that row as a gap. SQLite's own memory is bounded by the length limit and the image's size.
+// BOUNDS. At most cd::kMaxCertsPerContainer certificates and as many trust rows are kept: one more of either ends the
+// read `over_cap`. What the read retains (every DER, nickname and identity column it copies) is charged against a
+// budget of the image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a
+// table whose values are computed (a generated column, a function) cannot make the agent hold more, and the read
+// ends `over_cap` when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
+// the whole read `unreadable`.
 #pragma once
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -94,6 +100,17 @@ struct Budget {
     return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), static_cast<std::size_t>(n)) : std::string{};
 }
 
+/// `blob_of`, charged against `left` BEFORE the copy: nullopt, and nothing copied, when the value is larger than
+/// what the retained-byte budget has left.
+[[nodiscard]] inline std::optional<std::string> charged_blob_of(sqlite3_stmt* s, int col, std::size_t& left) {
+    const void* p = sqlite3_column_blob(s, col);
+    const std::size_t n = static_cast<std::size_t>(std::max(sqlite3_column_bytes(s, col), 0));
+    if (n > left)
+        return std::nullopt;
+    left -= n;
+    return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), n) : std::string{};
+}
+
 [[nodiscard]] inline std::uint32_t be32(const std::string& b) {
     std::uint32_t v = 0;
     for (const char c : b)
@@ -152,6 +169,8 @@ struct Budget {
     };
     if (sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
         sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
         sqlite3_exec(db.get(), "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK) {
         out.end = NssEnd::unreadable;
         return out;
@@ -159,6 +178,18 @@ struct Budget {
     sqlite3_progress_handler(
         db.get(), kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const nss_detail::Budget*>(p)->expired() ? 1 : 0; },
         &budget);
+
+    // nssPublic is a table of the image's own schema, never a view or a virtual table
+    sqlite3_stmt* raw_check = nullptr;
+    const bool prepared = sqlite3_prepare_v2(db.get(),
+                                             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nssPublic' "
+                                             "AND sql NOT LIKE 'CREATE VIRTUAL%'",
+                                             -1, &raw_check, nullptr) == SQLITE_OK;
+    const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> check(raw_check);
+    if (!prepared || sqlite3_step(check.get()) != SQLITE_ROW) {
+        out.end = NssEnd::unreadable; // not an NSS certificate database
+        return out;
+    }
 
     // certificates (class 1) and trust records (class 0x0b) only: a key row is never selected
     sqlite3_stmt* raw_stmt = nullptr;
@@ -173,6 +204,7 @@ struct Budget {
     const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> stmt(raw_stmt);
     std::vector<std::pair<std::string, std::size_t>> keys; // issuer+serial of each certificate, by index in out.certs
     std::unordered_map<std::string, std::string> trust;    // issuer+serial -> flags
+    std::size_t retained_left = bytes.size(); // charged before every copy: no honest image holds more than its own size
     for (;;) {
         if (budget.expired()) {
             fail(NssEnd::stopped);
@@ -186,20 +218,33 @@ struct Budget {
             break;
         }
         const std::uint32_t klass = nss_detail::be32(nss_detail::blob_of(stmt.get(), 0));
-        const std::string identity = nss_detail::blob_of(stmt.get(), 3) + '\0' + nss_detail::blob_of(stmt.get(), 4);
+        const auto issuer = nss_detail::charged_blob_of(stmt.get(), 3, retained_left);
+        const auto serial = nss_detail::charged_blob_of(stmt.get(), 4, retained_left);
+        if (!issuer || !serial) {
+            fail(NssEnd::over_cap);
+            break;
+        }
+        const std::string identity = *issuer + '\0' + *serial;
         if (klass == 1) {
             if (out.certs.size() >= max_certs) {
                 fail(NssEnd::over_cap);
                 break;
             }
-            NssCert c;
-            c.nickname = nss_detail::blob_of(stmt.get(), 1);
-            c.der = nss_detail::blob_of(stmt.get(), 2);
-            if (c.der.empty())
+            auto nickname = nss_detail::charged_blob_of(stmt.get(), 1, retained_left);
+            auto der = nss_detail::charged_blob_of(stmt.get(), 2, retained_left);
+            if (!nickname || !der) {
+                fail(NssEnd::over_cap);
+                break;
+            }
+            if (der->empty())
                 continue; // a certificate row with no value is not a certificate
             keys.emplace_back(identity, out.certs.size());
-            out.certs.push_back(std::move(c));
-        } else if (klass == 0x0b && trust.size() < max_certs) {
+            out.certs.push_back({std::move(*der), std::move(*nickname), {}});
+        } else if (klass == 0x0b) {
+            if (trust.size() >= max_certs) { // a trust row dropped silently could hide a distrust record
+                fail(NssEnd::over_cap);
+                break;
+            }
             const auto col = [&](int i) { return nss_detail::be32(nss_detail::blob_of(stmt.get(), i)); };
             trust.emplace(identity, nss_detail::trust_flags(col(5), col(6), col(7), col(8)));
         }

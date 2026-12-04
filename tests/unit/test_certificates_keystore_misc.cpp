@@ -10,8 +10,9 @@
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - cert9: a certificate or nickname not read, a trust flag mapped wrongly, a trust record joined to the wrong
  *    certificate, or a WAL-mode header read as a clean file fails [cert9].
- *  - bounds: a corrupt or cut image that reads as complete, a stop predicate that is not asked, or more
- *    certificates than the cap that are delivered fails [cert9][bounds].
+ *  - bounds: a corrupt or cut image that reads as complete, a stop predicate that is not asked, more
+ *    certificates (or trust rows) than the cap that are delivered or dropped silently, a view or a computed value
+ *    that makes the reader retain more than the image's own size fails [cert9][bounds].
  *  - recognised: a name that is parsed instead of reported, or an SST file read as certificates, fails
  *    [unsupported].
  */
@@ -54,6 +55,32 @@ bool has_gap(const cd::ParsedFile& f, std::string_view reason) {
 const std::string& cert9() {
     static const std::string bytes = fx::kCert9;
     return bytes;
+}
+
+/// A SQLite image built from `sql` (test code only): a small hostile or honest nssPublic made in memory, never a file.
+std::string image_of(const char* sql) {
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_int64 size = 0;
+    unsigned char* image = sqlite3_serialize(db, "main", &size, 0);
+    REQUIRE(image != nullptr);
+    std::string out(reinterpret_cast<char*>(image), static_cast<std::size_t>(size));
+    sqlite3_free(image);
+    sqlite3_close(db);
+    return out;
+}
+
+/// The columns the reader selects; a11 is the certificate value, a0 the class (1 certificate, 0x0b trust).
+constexpr const char* kNssPublic =
+    "CREATE TABLE nssPublic (id INTEGER PRIMARY KEY, a0 BLOB, a3 BLOB, a11 BLOB, a81 BLOB, a82 BLOB, "
+    "a62c BLOB, a62d BLOB, a62e BLOB, a62f BLOB); ";
+
+/// `n` certificate rows with a tiny value each.
+std::string certificate_rows(int n) {
+    return std::string(kNssPublic) +
+           "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < " + std::to_string(n) +
+           ") INSERT INTO nssPublic SELECT i, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL FROM n;";
 }
 
 } // namespace
@@ -167,6 +194,81 @@ TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file 
     CHECK(no.objects.empty());
     REQUIRE(no.gaps.size() == 1);
     CHECK(no.gaps[0].reason == "format_unsupported");
+}
+
+TEST_CASE("cert9: a view over a computed table is refused and no value it would compute is copied", "[certificates_keystore][cert9][bounds]") {
+    // the control: the same rows as a plain table read clean
+    const std::string honest = image_of(certificate_rows(64).c_str());
+    const auto ok = ks::read_cert9(honest, cd::kMaxCertsPerContainer);
+    REQUIRE(ok.has_value());
+    CHECK(ok->certs.size() == 64);
+    CHECK(ok->end == ks::NssEnd::complete);
+    // the negative: a small image whose nssPublic is a view over a recursive query returning 1 MiB per row
+    const std::string view = image_of(
+        "CREATE VIEW nssPublic AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64) "
+        "SELECT i AS id, x'00000001' AS a0, x'6e' AS a3, zeroblob(1048576) AS a11, x'aa' AS a81, x'bb' AS a82, "
+        "NULL AS a62c, NULL AS a62d, NULL AS a62e, NULL AS a62f FROM n;");
+    CHECK(view.size() < 64 * 1024);
+    const auto got = ks::read_cert9(view, cd::kMaxCertsPerContainer);
+    REQUIRE(got.has_value());
+    CHECK(got->certs.empty());
+    CHECK(got->end == ks::NssEnd::unreadable);
+    std::string bytes = view;
+    const auto parsed = scan::parse_scan_file("cert9.db", bytes);
+    CHECK(parsed.objects.empty());
+    CHECK(has_gap(parsed, "unreadable_file")); // a gap, never "no certificates"
+}
+
+TEST_CASE("cert9: values larger than the image itself end the read over_cap with nothing retained",
+          "[certificates_keystore][cert9][bounds]") {
+    // a plain table whose certificate column is COMPUTED (a generated column): the image stays small, every row would
+    // be 1 MiB. The retained-byte budget (the image's own size) ends the read at the first value past it.
+    const auto hostile = [](const char* size) {
+        return image_of((std::string("CREATE TABLE nssPublic (id INTEGER PRIMARY KEY, a0 BLOB, a3 BLOB, "
+                                     "a11 BLOB GENERATED ALWAYS AS (zeroblob(") +
+                         size + ")), a81 BLOB, a82 BLOB, a62c BLOB, a62d BLOB, a62e BLOB, a62f BLOB); " +
+                         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8) "
+                         "INSERT INTO nssPublic (id, a0, a3, a81, a82) SELECT i, x'00000001', x'6e', x'aa', x'bb' FROM n;")
+                            .c_str());
+    };
+    const std::string big = hostile("1048576");
+    CHECK(big.size() < 64 * 1024);
+    const auto got = ks::read_cert9(big, cd::kMaxCertsPerContainer);
+    REQUIRE(got.has_value());
+    CHECK(got->end == ks::NssEnd::over_cap);
+    CHECK(got->certs.empty()); // not one 1 MiB value was copied
+    std::string bytes = big;
+    CHECK(has_gap(scan::parse_scan_file("cert9.db", bytes), "walk_budget"));
+    // the control: the same table with small computed values reads in full
+    const std::string small = hostile("16");
+    const auto fine = ks::read_cert9(small, cd::kMaxCertsPerContainer);
+    REQUIRE(fine.has_value());
+    CHECK(fine->end == ks::NssEnd::complete);
+    CHECK(fine->certs.size() == 8);
+}
+
+TEST_CASE("cert9: certificates and trust rows past the cap end the read over_cap through the scan parser",
+          "[certificates_keystore][cert9][bounds]") {
+    const int cap = static_cast<int>(cd::kMaxCertsPerContainer);
+    std::string exact = image_of(certificate_rows(cap).c_str());
+    const auto at_cap = scan::parse_scan_file("cert9.db", exact);
+    CHECK(at_cap.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(at_cap.gaps.empty()); // the control: exactly the cap is complete
+    std::string over = image_of(certificate_rows(cap + 1).c_str());
+    const auto past = scan::parse_scan_file("cert9.db", over);
+    CHECK(past.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(has_gap(past, "walk_budget"));
+    // a trust row past the cap is no silent drop: it could be the row that distrusts a certificate
+    const std::string trust_rows = std::string(kNssPublic) +
+                                   "INSERT INTO nssPublic VALUES (1, x'0000000b', NULL, NULL, x'01', x'01', x'00000002', "
+                                   "x'00000004', x'00000004', x'00000004'), (2, x'0000000b', NULL, NULL, x'02', x'02', "
+                                   "x'00000002', x'00000004', x'00000004', x'00000004'), (3, x'0000000b', NULL, NULL, "
+                                   "x'03', x'03', x'00000002', x'00000004', x'00000004', x'00000004');";
+    const std::string trust = image_of(trust_rows.c_str());
+    const auto capped = ks::read_cert9(trust, 2);
+    REQUIRE(capped.has_value());
+    CHECK(capped->end == ks::NssEnd::over_cap);
+    CHECK(ks::read_cert9(trust, 3)->end == ks::NssEnd::complete); // the control: room for all three
 }
 
 TEST_CASE("unsupported formats: recognised by name and reported without a read, on every OS", "[certificates_keystore][unsupported]") {
