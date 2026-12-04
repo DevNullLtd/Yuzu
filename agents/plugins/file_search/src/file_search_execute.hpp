@@ -36,7 +36,7 @@
 #include "file_search_request.hpp"
 
 #if !defined(_WIN32)
-#include "component_legs.hpp" // ci::AroundLookup
+#include <fs_walk_posix.hpp> // fsw::AroundLookup
 #endif
 
 #include <algorithm>
@@ -80,11 +80,14 @@ inline void report_status(yuzu::CommandContext& ctx, const SliceResult& r) {
 
 /// Dispatch, validation and the single ABI containment. `semantics` yields the name rule of this OS (the
 /// pattern is compiled with it); `provenance_on_throw` is the typed status provenance when the body throws;
-/// `normalise` is the OS's root normaliser (the POSIX rule by default).
+/// `normalise` is the OS's root normaliser (the POSIX rule by default). `version` and `product` are the filter
+/// parameters ("" is none) and `product_supported` says whether this OS can answer a product filter.
 inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, std::string_view root,
                           std::string_view pattern, std::string_view kinds, std::string_view cursor,
                           const SemanticsFn& semantics, const SliceFn& run, const AfterSliceFn& after,
-                          std::string_view provenance_on_throw, RootNormaliser normalise = &normalise_root) {
+                          std::string_view provenance_on_throw, RootNormaliser normalise = &normalise_root,
+                          std::string_view version = {}, std::string_view product = {},
+                          bool product_supported = false) {
     try {
         if (action != kSearchAction) {
             std::string a{action};
@@ -92,7 +95,8 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
             ctx.write_output("unknown action: " + yuzu::util::safe_output_field(a));
             return 1;
         }
-        const auto req = parse_request(root, pattern, kinds, cursor, semantics(), normalise);
+        const auto req = parse_request(root, pattern, kinds, cursor, semantics(), normalise, version, product,
+                                       product_supported);
         if (!req) {
             const std::string reason = to_token(req.error());
             ctx.write_output(format_search_row({.status = Status::invalid, .reason = reason}));
@@ -162,7 +166,7 @@ void clear_stop() noexcept;
 /// The hook the search leg wraps around every lookup that may need a capability. Linux: raises
 /// CAP_DAC_READ_SEARCH on the calling thread for the lookup and drops it after; macOS: empty. Exported so
 /// the shell test runs the hook the plugin runs.
-[[nodiscard]] ci::AroundLookup around_lookup_hook();
+[[nodiscard]] fsw::AroundLookup around_lookup_hook();
 
 #if defined(__APPLE__)
 /// The canonical form macOS names are compared in: ASCII folded inline; any other well-formed UTF-8

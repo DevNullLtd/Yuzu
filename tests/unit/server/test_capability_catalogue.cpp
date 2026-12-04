@@ -50,6 +50,7 @@
 #include "capability_decls/plugin_action_catalogue_virtualization.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
@@ -183,6 +184,7 @@ struct LabeledSpan {
         {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
+        {"certificates", capdecls::plugin_action_catalogue_certificates(), false},
         {"core", capdecls::core_dispatch_capabilities(), true},
     };
 }
@@ -191,7 +193,7 @@ struct LabeledSpan {
     // CommandCapabilityRegistry's constructor only accepts a brace-enclosed
     // std::initializer_list (see command_capability.hpp), so this can't be
     // built from the vector programmatically — it mirrors all_labeled_sources()
-    // literally, thirty-four sources exactly as a live composition site would use.
+    // literally, thirty-five sources exactly as a live composition site would use.
     return CommandCapabilityRegistry{
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
@@ -226,6 +228,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_file_search(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::core_dispatch_capabilities(),
     };
 }
@@ -314,12 +317,12 @@ TEST_CASE("capability catalogue: every Destructive row is Irreversible unless ex
     }
 }
 
-/// Exact-row pin for `system_hardening.posture` (Wave 8), the only row of its fragment.
+/// Exact-row pin for `system_hardening.posture` (Wave 8), the first of its fragment's two rows.
 /// `Security`, the antivirus/bitlocker/firewall/autoruns class: a security-control posture read, not an inventory one.
 TEST_CASE("capability catalogue: system_hardening.posture pins its exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_system_hardening();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 2);
     const auto& row = rows[0];
     CHECK(row.plugin == "system_hardening");
     CHECK(row.action == "posture");
@@ -439,6 +442,45 @@ TEST_CASE("capability catalogue: app_control.wdac_policy and app_control.applock
 TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::None, ExecuteGate::None and "
           "on its recorded securable",
           "[server][dispatch][capability][live]") {
+    // The pairs the SERVICE-TOKEN CEILING reads come from `live::kind_grant_pairs` (live_model.cpp),
+    // not from this catalogue. This test is what keeps the two one fact: every table kind's pair is
+    // the catalogue row of the (plugin, action) the kind dispatches, on the same securable and
+    // operation, and process_tree's second pair is the connections kind's. A hand-kept securable
+    // that drifted would check the ceiling against the wrong pair and fail open without a sound.
+    const auto tokens = yuzu::server::live::dashboard_kind_tokens();
+    CHECK(tokens.size() == 22);
+    auto registry = build_registry(all_labeled_sources());
+    const auto check_pair = [&](std::string_view plugin, std::string_view action,
+                                const yuzu::server::live::LiveGrantPair& pair) {
+        INFO(plugin << "/" << action);
+        const auto row = registry.classify(plugin, action);
+        REQUIRE(row.has_value());
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(pair.operation == "Read");
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->securable == pair.securable);
+    };
+    for (const auto& token : tokens) {
+        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        INFO(token);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        check_pair(lk->plugin, lk->action, pairs[0]);
+        if (!lk->plugin2.empty()) {
+            // process_tree's secondary dispatch is a pair of its own.
+            REQUIRE(pairs.size() == 2);
+            check_pair(lk->plugin2, lk->action2, pairs[1]);
+        } else {
+            CHECK(pairs.size() == 1);
+        }
+    }
+    // The securables themselves, spelled out: a change here is a security decision (the ceiling and
+    // the grant the dispatch chokepoint decides both move with it).
     const std::vector<std::pair<std::string, std::string>> expected_securable{
         {"uptime", "Inventory"},          {"processes", "Inventory"},
         {"process_tree", "Inventory"},    {"services", "Infrastructure"},
@@ -451,29 +493,20 @@ TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::N
         {"battery", "Inventory"},         {"thermal", "Inventory"},
         {"smart", "Inventory"},           {"volumes", "Inventory"},
         {"adapters", "Infrastructure"},   {"wifi", "Infrastructure"}};
-    CHECK(expected_securable.size() == yuzu::server::live::dashboard_kind_tokens().size());
-    auto registry = build_registry(all_labeled_sources());
-    const auto check_pair = [&](std::string_view plugin, std::string_view action,
-                                std::string_view securable) {
-        INFO(plugin << "/" << action);
-        const auto row = registry.classify(plugin, action);
-        REQUIRE(row.has_value());
-        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
-        CHECK(row->mutability == Mutability::None);
-        CHECK(row->execute_gate == ExecuteGate::None);
-        CHECK(row->operation == authz::Operation::Read);
-        CHECK(row->risk_tier == authz::RiskTier::Low);
-        CHECK_FALSE(row->system_reserved);
-        CHECK(row->securable == securable);
-    };
+    CHECK(expected_securable.size() == tokens.size());
     for (const auto& [token, securable] : expected_securable) {
-        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
-        REQUIRE(lk);
         INFO(token);
-        check_pair(lk->plugin, lk->action, securable);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        CHECK(pairs[0].securable == securable);
     }
-    // process_tree's secondary dispatch (network_diag/connections) is the connections kind's pair.
-    check_pair("network_diag", "connections", "Infrastructure");
+    // process_tree's second pair is the connections kind's own pair, which is its catalogue row.
+    const auto conns = yuzu::server::live::kind_grant_pairs("connections");
+    const auto tree = yuzu::server::live::kind_grant_pairs("process_tree");
+    REQUIRE(conns.size() == 1);
+    REQUIRE(tree.size() == 2);
+    CHECK(tree[1] == conns[0]);
+    check_pair("network_diag", "connections", conns[0]);
 }
 
 TEST_CASE("capability catalogue: system_reserved is true only for core_dispatch_capabilities.hpp "
@@ -600,6 +633,32 @@ TEST_CASE("capability catalogue: virtualization.wsl pins its exact classificatio
     CHECK(classified->execute_gate == ExecuteGate::AdminOrApproval);
 }
 
+/// Exact-row pin for `system_hardening.trace_sessions`: a Windows-only read of the host's ETW
+/// session state (allowlisted names, counts for the rest) under `Security`:Read with no execute
+/// gate (owner decision 2026-11-28), checked on the fragment AND as the composed registry
+/// classifies it so neither a fragment edit nor a composition change can move it silently.
+TEST_CASE("capability catalogue: system_hardening.trace_sessions pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_system_hardening();
+    REQUIRE(rows.size() == 2);
+    const auto& row = rows[1];
+    CHECK(row.plugin == "system_hardening");
+    CHECK(row.action == "trace_sessions");
+    CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(row.mutability == Mutability::None);
+    CHECK(row.securable == "Security");
+    CHECK(row.operation == authz::Operation::Read);
+    CHECK(row.risk_tier == authz::RiskTier::Low);
+    CHECK(row.system_reserved == false);
+    CHECK(row.execute_gate == ExecuteGate::None);
+
+    const auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("system_hardening", "trace_sessions");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable == "Security");
+    CHECK(classified->execute_gate == ExecuteGate::None);
+}
+
 /// Exact-row pin for `virtualization.runtime_posture`. Linux-only container-runtime posture read
 /// (an opt-in, operator-provided read-only socket; four fixed GET requests) under `Security`:Read
 /// like `system_hardening`, no execute gate (owner decision 2026-11-08), checked on the fragment
@@ -711,6 +770,45 @@ TEST_CASE("capability catalogue: file_search.search pins its exact classificatio
     const auto classified = registry.classify("file_search", "search");
     REQUIRE(classified.has_value());
     check_row(*classified);
+}
+
+/// Exact-row pin for the certificates rows: every one is on the existing `Security` securable at
+/// its own gate and every one carries the Forensics read flag, because the tier is per plugin. `discover`
+/// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
+/// cursor is the agent's, never retained by the server).
+/// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
+/// row would only surface as a boot refusal.
+TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
+          "[server][dispatch][capability][forensics]") {
+    const auto rows = capdecls::plugin_action_catalogue_certificates();
+    REQUIRE(rows.size() == 4);
+    const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
+                              Mutability m, authz::Operation op, authz::RiskTier risk,
+                              ExecuteGate gate) {
+        INFO("action=" << action);
+        CHECK(r.plugin == "certificates");
+        CHECK(r.action == action);
+        CHECK(r.dispatch_class == dc);
+        CHECK(r.mutability == m);
+        CHECK(r.securable == "Security");
+        CHECK(r.operation == op);
+        CHECK(r.risk_tier == risk);
+        CHECK(r.execute_gate == gate);
+        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK(r.continuation_param.empty());
+        CHECK_FALSE(r.system_reserved);
+    };
+    auto registry = build_registry(all_labeled_sources());
+    for (const auto& r : rows) {
+        const auto classified = registry.classify(r.plugin, r.action);
+        REQUIRE(classified.has_value());
+        if (r.action == "list" || r.action == "details" || r.action == "discover")
+            check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
+                      authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
+        else
+            check_row(*classified, r.action, DispatchClass::Destructive, Mutability::Irreversible,
+                      authz::Operation::Delete, authz::RiskTier::High, ExecuteGate::AdminOrApproval);
+    }
 }
 
 /// The continuation declaration is an authority: a row that declares one lets a single approval
@@ -905,8 +1003,8 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
 /// Exact-row pin for `component_inventory.scan`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
-/// re-typing. `native` ships off through an action-level kill-switch seed, so its gate stays None:
-/// a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
+/// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
+/// stays None: a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
 TEST_CASE("capability catalogue: component_inventory's four rows pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_component_inventory();
@@ -1069,9 +1167,11 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search` is Forensics-tier through the stored-row flag on its row (its dispatch securable
-    // is FileRetrieval, so it is not one of the `forensics_rows` counted above).
-    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory",
+    // `file_search` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are FileRetrieval and Security, so they are not among the
+    // `forensics_rows` counted above). Every certificates result, already stored ones included, is
+    // read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
                                                    "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
@@ -1093,7 +1193,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 1);
+    CHECK(flagged_rows == 5); // file_search.search and the four certificates rows
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

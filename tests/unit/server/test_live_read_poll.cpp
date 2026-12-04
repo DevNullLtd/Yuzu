@@ -11,6 +11,7 @@
 #include "live_result_json.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
+#include "rest_api_v1.hpp" // detail::live_pair_grace_ms: the handlers' shared grace knob
 #include "utf8_clamp.hpp"
 #include "test_forensics_tier_fixture.hpp"
 
@@ -858,6 +859,21 @@ TEST_CASE("poll_live_output: the stop predicate abandons the poll with shutting_
     }
 }
 
+// Q-S1: the pair defaults are pinned beside the single-command ones. A handler builds its pair limits
+// from `LivePairLimits{}` and the grace knob; an edit to either default changes how long a slot is
+// held for a join, so it is a ruling, not a tuning.
+TEST_CASE("poll_live_pair: the default pair limits are a 3 s grace and a 1 MiB refusal cap", "[live][poll][pair]") {
+    const live::LivePairLimits l;
+    CHECK(l.secondary_grace == std::chrono::milliseconds(3000));
+    CHECK(l.secondary_max_output_bytes == 1u * 1024u * 1024u);
+    // The primary's budget is the single-command default.
+    CHECK(l.primary.max_polls == live::LivePollLimits{}.max_polls);
+    CHECK(l.primary.interval == live::LivePollLimits{}.interval);
+    CHECK(l.primary.deadline == live::LivePollLimits{}.deadline);
+    // The handlers' grace knob (REST and MCP read the same one) defaults to the same 3 s.
+    CHECK(yuzu::server::detail::live_pair_grace_ms().load() == 3000);
+}
+
 TEST_CASE("poll_live_output: the default limits are the ruled 40 x 500 ms, 25 s and 4 MiB refusal", "[live][poll]") {
     const live::LivePollLimits l;
     CHECK(l.max_polls == 40);
@@ -944,6 +960,36 @@ TEST_CASE("poll_live_output [pg]: a Forensics-plugin row and a null plugin set b
           live::LiveOutcome::kTimeout);
 }
 
+TEST_CASE("poll_live_pair [pg]: the secondary's no-answer line says it is the secondary (SRE-5)",
+          "[live][poll][pg][pair][2146]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr)
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    yuzu::test::PostgresTestDb db{live_poll_tpl};
+    REQUIRE(db.available());
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    ResponseStore store{pool};
+    REQUIRE(store.is_open());
+    // The primary answers; the secondary never does: an `ok` tree and a late connections command.
+    seed(store, "cmd-tree", "agent-1", 1, "proc|1|0|init\n");
+    yuzu::test::LogCapture capture;
+    live::LivePairLimits limits;
+    limits.primary = fast_limits(3);
+    limits.secondary_grace = std::chrono::milliseconds(0);
+    const auto pair = live::poll_live_pair(store, "cmd-tree", "cmd-conns", "agent-1",
+                                           &yuzu::server::test::forensics_plugin_set(), limits,
+                                           [](std::chrono::milliseconds) {});
+    capture.stop();
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(pair.secondary.has_value());
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+    const auto text = capture.text();
+    CHECK(text.find("[warning] live read: timeout role=secondary command_id=cmd-conns agent_id=agent-1") !=
+          std::string::npos);
+    // The primary answered: it wrote no line, so the secondary's cannot be read as a failed tree.
+    CHECK(text.find("role=primary") == std::string::npos);
+}
+
 TEST_CASE("poll_live_output [pg]: a no-answer outcome logs the command_id and agent_id, an answer logs nothing",
           "[live][poll][pg][2146]") {
     if (yuzu::test::pg_admin_dsn_env() == nullptr)
@@ -986,11 +1032,11 @@ TEST_CASE("poll_live_output [pg]: a no-answer outcome logs the command_id and ag
     // Only the no-answer outcomes write a line, and each is a warning, except a shutdown, which is
     // an expected operator action and logs at info. The answered read above wrote none: the three
     // lines below are the only "live read:" lines, so a count of the marker pins that.
-    CHECK(text.find("[warning] live read: timeout command_id=cmd-none agent_id=agent-1") !=
+    CHECK(text.find("[warning] live read: timeout role=primary command_id=cmd-none agent_id=agent-1") !=
           std::string::npos);
-    CHECK(text.find("[warning] live read: incomplete command_id=cmd-run agent_id=agent-1") !=
+    CHECK(text.find("[warning] live read: incomplete role=primary command_id=cmd-run agent_id=agent-1") !=
           std::string::npos);
-    CHECK(text.find("[info] live read: shutting_down command_id=cmd-ok agent_id=agent-1") !=
+    CHECK(text.find("[info] live read: shutting_down role=primary command_id=cmd-ok agent_id=agent-1") !=
           std::string::npos);
     std::size_t lines = 0;
     for (auto at = text.find("live read:"); at != std::string::npos; at = text.find("live read:", at + 1))
@@ -1012,7 +1058,7 @@ TEST_CASE("poll_live_output: a store that is not open answers store_degraded and
     CHECK(live::poll_live_output(store, "cmd-degraded", "agent-1", plugins, fast_limits(2), sleep).outcome ==
           live::LiveOutcome::kStoreDegraded);
     capture.stop();
-    CHECK(capture.text().find("[warning] live read: store_degraded command_id=cmd-degraded agent_id=agent-1") !=
+    CHECK(capture.text().find("[warning] live read: store_degraded role=primary command_id=cmd-degraded agent_id=agent-1") !=
           std::string::npos);
 }
 
@@ -1612,22 +1658,28 @@ TEST_CASE("live_read_incomplete_retry_ms: processes is priced at its run budget,
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::live_read_timeout_retry_ms("processes"));
 }
 
-TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the eight hardware and disk kinds), uptime and disk are quick, and all three hints follow the class",
+TEST_CASE("live_kind_class: thirteen kinds are slow (processes, process_tree, the eight hardware and disk kinds, dns_cache, wifi and services), the rest are quick, and all three hints follow the class",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
     // The eight hardware and disk kinds are slow by owner decision (2026-11-28): a conservative
     // price, not a measured budget, so one rule covers every hardware and disk read. Only
     // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s (WMI) on Windows; smart
     // and volumes have no deadline there, and battery and thermal are fast there.
+    // dns_cache, wifi and services are slow by the C2 default (not measured): the Linux Wi-Fi ladder is
+    // D-Bus, then nmcli, then iwconfig (up to about 40 s of tool deadlines), the Linux DNS cache leg
+    // runs two 15 s tools, the Windows DNS cache read has no deadline, the macOS services leg runs two
+    // `launchctl` calls of up to 20 s each and the Windows service-control walk has no deadline.
     for (const char* k : {"processes", "process_tree", "hw_disks", "hw_memory", "hw_processors",
-                          "hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+                          "hw_drivers", "battery", "thermal", "smart", "volumes", "dns_cache", "wifi",
+                          "services"}) {
         CAPTURE(k);
         CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kSlow);
         CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(mcp::live_read_incomplete_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(mcp::live_read_store_degraded_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
     }
-    for (const char* k : {"uptime", "disk", ""}) {
+    for (const char* k : {"uptime", "disk", "users", "netconfig", "arp", "listening", "connections",
+                          "adapters", "capture_sources", ""}) {
         CAPTURE(k);
         CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
         CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kMcpLiveReadDeviceTimeoutRetryMs);
@@ -1640,7 +1692,7 @@ TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the 
 }
 
 // The class is DERIVED from the kind table's `slow` flag, never typed twice: for every table row the
-// class follows the flag, and the three hints follow the class. Today exactly ten rows are slow.
+// class follows the flag, and the three hints follow the class. Today exactly thirteen rows are slow.
 TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every table row",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
@@ -1662,16 +1714,17 @@ TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every t
         if (lk->slow)
             slow.insert(token);
     }
-    // Ten kinds are marked slow: the two under the processes plugin's 120 s action budget, and the
+    // Thirteen kinds are marked slow: the two under the processes plugin's 120 s action budget, the
     // eight hardware and disk kinds (hw_disks, hw_memory, hw_processors, hw_drivers, battery,
     // thermal, smart and volumes), marked by owner decision (2026-11-28) as one conservative class:
     // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows
     // (above the 25 s poll), smart and volumes have no deadline at all there, and battery and
-    // thermal are fast there. The 120 s price for those eight is conservative, not measured. Only disk and uptime are
-    // quick. Marking or unmarking a kind is a recorded decision that changes this set.
+    // thermal are fast there. The 120 s price for those eight is conservative, not measured. dns_cache,
+    // wifi and services are the C2 default (not measured). Marking or unmarking a kind is a recorded decision
+    // that changes this set.
     CHECK(slow == std::set<std::string>{"processes", "process_tree", "hw_disks", "hw_memory",
                                         "hw_processors", "hw_drivers", "battery", "thermal",
-                                        "smart", "volumes"});
+                                        "smart", "volumes", "dns_cache", "wifi", "services"});
     // A token that is not a table row is quick, whatever it looks like.
     for (const char* k : {"", "Processes", "processes ", "unknown", "hw_"}) {
         CAPTURE(k);
@@ -1703,4 +1756,387 @@ TEST_CASE("utf8_clean_clamp: invalid bytes become U+FFFD, then the text is cut w
     CHECK(utf8_clean_clamp(std::string(199, 'a') + "\xc3\xa9\xc3\xa9", 200) == std::string(199, 'a'));
     // A zero bound is empty.
     CHECK(utf8_clean_clamp("abc", 0).empty());
+}
+
+// ── the pair loop: two commands, one loop, one deadline (process_tree) ──────────────────────────────
+
+namespace {
+// A simulated steady clock the sleep advances, so the deadline and the grace are measured without
+// sleeping. `reads_*` count the reads of each command.
+struct PairClock {
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    std::chrono::steady_clock::time_point now() const { return t; }
+};
+
+live::LivePairLimits pair_limits(int polls = 40, std::chrono::milliseconds grace = std::chrono::milliseconds(3000)) {
+    live::LivePairLimits l;
+    l.primary = fast_limits(polls);
+    l.secondary_grace = grace;
+    return l;
+}
+
+std::vector<StoredResponse> done(const std::string& out) { return {row(1, 1, 1, out)}; }
+std::vector<StoredResponse> partial_rows(const std::string& out) { return {row(1, 1, 0, out)}; }
+std::vector<StoredResponse> nothing() { return {}; }
+} // namespace
+
+TEST_CASE("poll_live_pair: both commands answered on the first read decide in one iteration, nothing sleeps",
+          "[live][poll][pair]") {
+    int rp = 0, rs = 0, sleeps = 0;
+    const auto pair = live::poll_live_pair(
+        [&]() -> Rows { ++rp; return done("proc|1|0|a\n"); },
+        [&]() -> Rows { ++rs; return done("conn|tcp|1|2|3|4|1\n"); }, "agent-1", pair_limits(),
+        [&](std::chrono::milliseconds) { ++sleeps; });
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    CHECK(pair.primary.output == "proc|1|0|a\n");
+    REQUIRE(pair.secondary);
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kOk);
+    CHECK(pair.secondary->output == "conn|tcp|1|2|3|4|1\n");
+    CHECK(rp == 1);
+    CHECK(rs == 1);
+    CHECK(sleeps == 0);
+}
+
+TEST_CASE("poll_live_pair: a secondary decided before the primary is not read again", "[live][poll][pair]") {
+    int rp = 0, rs = 0;
+    const auto pair = live::poll_live_pair(
+        [&]() -> Rows { return ++rp < 3 ? Rows{nothing()} : Rows{done("proc|1|0|a\n")}; },
+        [&]() -> Rows { ++rs; return done("conn|x\n"); }, "agent-1", pair_limits(), no_sleep);
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(pair.secondary);
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kOk);
+    CHECK(rp == 3);
+    CHECK(rs == 1); // decided in the first iteration: the loop spent no further read on it
+}
+
+TEST_CASE("poll_live_pair: an ok primary keeps reading the secondary for the grace, then reports it late",
+          "[live][poll][pair]") {
+    PairClock clk;
+    const auto sleep = [&](std::chrono::milliseconds d) { clk.t += d; };
+    const auto now = [&]() { return clk.now(); };
+    SECTION("a secondary that lands inside the grace is joined") {
+        int rs = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return done("proc|1|0|a\n"); },
+            [&]() -> Rows { return ++rs < 4 ? Rows{nothing()} : Rows{done("conn|x\n")}; }, "agent-1",
+            pair_limits(), sleep, {}, now);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kOk);
+        CHECK(rs == 4); // 1.5 s after the tree
+    }
+    SECTION("a secondary with no row at the end of the grace is a timeout, after exactly the grace") {
+        int rs = 0;
+        const auto start = clk.now();
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return done("proc|1|0|a\n"); }, [&]() -> Rows { ++rs; return nothing(); },
+            "agent-1", pair_limits(), sleep, {}, now);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+        // Reads at 0, 0.5 ... 3.0 s: the iteration that would start at 3.0 s breaks before sleeping.
+        CHECK(rs == 7);
+        CHECK(clk.now() - start == std::chrono::milliseconds(3000));
+    }
+    SECTION("output with no terminal row at the end of the grace is incomplete, never joined") {
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return done("proc|1|0|a\n"); },
+            [&]() -> Rows { return partial_rows("conn|tcp|1|2|3|4|1\n"); }, "agent-1", pair_limits(),
+            sleep, {}, now);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kIncomplete);
+        CHECK(pair.secondary->output.empty());
+        CHECK(pair.secondary->detail == live::kLiveIncompleteDetail);
+    }
+    SECTION("a zero grace decides the secondary in the primary's iteration or not at all") {
+        int rs = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return done("proc|1|0|a\n"); }, [&]() -> Rows { ++rs; return nothing(); },
+            "agent-1", pair_limits(40, std::chrono::milliseconds(0)), sleep, {}, now);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+        CHECK(rs == 1);
+    }
+    SECTION("the grace never runs past the one wall deadline") {
+        // Each read costs 10 s; the grace asks for 60 s but only 15 s of the 25 s budget remain.
+        int rs = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { clk.t += std::chrono::seconds(10); return done("proc|1|0|a\n"); },
+            [&]() -> Rows { ++rs; clk.t += std::chrono::seconds(10); return nothing(); }, "agent-1",
+            pair_limits(40, std::chrono::seconds(60)), sleep, {}, now);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+        CHECK(rs == 2); // the second read lands past the deadline, which ends the loop
+    }
+}
+
+TEST_CASE("poll_live_pair: the secondary read never starts past the wall deadline", "[live][poll][pair]") {
+    PairClock clk;
+    const auto sleep = [&](std::chrono::milliseconds d) { clk.t += d; };
+    const auto now = [&]() { return clk.now(); };
+    // The first iteration answers nothing for either command. In the second the primary read is slow:
+    // it answers, but only after the 25 s budget is spent, so the secondary must not be read again.
+    int rp = 0, rs = 0;
+    const auto pair = live::poll_live_pair(
+        [&]() -> Rows {
+            if (++rp == 1)
+                return nothing();
+            clk.t += std::chrono::seconds(30);
+            return done("proc|1|0|a\n");
+        },
+        [&]() -> Rows { ++rs; return nothing(); }, "agent-1", pair_limits(), sleep, {}, now);
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(pair.secondary);
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+    CHECK(rp == 2);
+    CHECK(rs == 1);
+}
+
+TEST_CASE("poll_live_pair: the secondary's own failures are its outcome and never the request's",
+          "[live][poll][pair]") {
+    const auto tree = [&]() -> Rows { return done("proc|1|0|a\n"); };
+    SECTION("a failed row") {
+        const auto pair = live::poll_live_pair(tree, [&]() -> Rows { return std::vector<StoredResponse>{row(1, 1, 2, "", "agent-1", "boom")}; },
+                                               "agent-1", pair_limits(), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(pair.secondary->detail == "boom");
+    }
+    SECTION("an error| answer") {
+        const auto pair = live::poll_live_pair(tree, [&]() -> Rows { return done("error|no access\n"); },
+                                               "agent-1", pair_limits(), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kDeviceError);
+    }
+    SECTION("an answer over the secondary's own byte cap is refused, never cut and joined") {
+        auto limits = pair_limits();
+        limits.secondary_max_output_bytes = 16;
+        const auto pair = live::poll_live_pair(tree, [&]() -> Rows { return done(std::string(40, 'x') + "\n"); },
+                                               "agent-1", limits, no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kOutputTooLarge);
+        CHECK(pair.secondary->output.empty());
+        CHECK_FALSE(pair.secondary->truncated);
+    }
+    SECTION("the secondary's cap is its own: the primary's cap does not apply to it") {
+        auto limits = pair_limits();
+        limits.primary.max_output_bytes = 16;
+        limits.primary.over_cap = live::OverCapPolicy::kTruncateAtNewline;
+        const auto pair = live::poll_live_pair(tree, [&]() -> Rows { return done(std::string(40, 'x') + "\n"); },
+                                               "agent-1", limits, no_sleep);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kOk); // 41 bytes < the 1 MiB default
+    }
+    SECTION("every secondary read degraded is store_degraded; one degrade then an answer is ok") {
+        const auto bad = live::poll_live_pair(tree, [&]() -> Rows { return std::nullopt; }, "agent-1",
+                                              pair_limits(), no_sleep);
+        CHECK(bad.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(bad.secondary);
+        CHECK(bad.secondary->outcome == live::LiveOutcome::kStoreDegraded);
+        int rs = 0;
+        const auto good = live::poll_live_pair(
+            tree, [&]() -> Rows { return ++rs == 1 ? Rows{std::nullopt} : Rows{done("c\n")}; },
+            "agent-1", pair_limits(), no_sleep);
+        REQUIRE(good.secondary);
+        CHECK(good.secondary->outcome == live::LiveOutcome::kOk);
+    }
+    SECTION("another agent's secondary rows are ignored") {
+        const auto pair = live::poll_live_pair(
+            tree, [&]() -> Rows { return std::vector<StoredResponse>{row(1, 1, 1, "conn|foreign\n", "agent-2")}; },
+            "agent-1", pair_limits(5), no_sleep);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+    }
+    SECTION("the secondary's typed status rides with its answer") {
+        auto r = row(1, 1, 1, "conn|x\n");
+        r.plugin_result_status = 4; // constrained
+        const auto pair = live::poll_live_pair(tree, [&]() -> Rows { return std::vector<StoredResponse>{r}; },
+                                               "agent-1", pair_limits(), no_sleep);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->result_status == live::LiveResultStatus::kConstrained);
+        CHECK(pair.primary.result_status == live::LiveResultStatus::kUndeclared);
+    }
+}
+
+TEST_CASE("poll_live_pair: the primary governs the request exactly as it would alone",
+          "[live][poll][pair]") {
+    const auto conn_ok = [&]() -> Rows { return done("conn|x\n"); };
+    SECTION("a failed primary wins, the secondary is dropped and not read again") {
+        int rs = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return std::vector<StoredResponse>{row(1, 1, 2, "", "agent-1", "tree broke")}; },
+            [&]() -> Rows { ++rs; return done("conn|x\n"); }, "agent-1", pair_limits(), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kDeviceFailed);
+        CHECK(pair.primary.detail == "tree broke");
+        CHECK_FALSE(pair.secondary);
+        CHECK(rs == 0); // the failing read returned before the secondary was read
+    }
+    SECTION("a primary error| is the request's device_error") {
+        const auto pair = live::poll_live_pair([&]() -> Rows { return done("error|no\n"); }, conn_ok,
+                                               "agent-1", pair_limits(), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kDeviceError);
+        CHECK_FALSE(pair.secondary);
+    }
+    SECTION("a primary over its cap is refused whatever the secondary says") {
+        auto limits = pair_limits();
+        limits.primary.max_output_bytes = 8;
+        const auto pair = live::poll_live_pair([&]() -> Rows { return done(std::string(40, 'x') + "\n"); },
+                                               conn_ok, "agent-1", limits, no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOutputTooLarge);
+        CHECK_FALSE(pair.secondary);
+    }
+    SECTION("no primary row for the whole budget is a timeout, with the secondary's answer unused") {
+        int rp = 0;
+        const auto pair = live::poll_live_pair([&]() -> Rows { ++rp; return nothing(); }, conn_ok,
+                                               "agent-1", pair_limits(6), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kTimeout);
+        CHECK_FALSE(pair.secondary);
+        CHECK(rp == 6);
+    }
+    SECTION("primary output with no terminal row is incomplete") {
+        const auto pair = live::poll_live_pair([&]() -> Rows { return partial_rows("proc|1|0|a\n"); },
+                                               conn_ok, "agent-1", pair_limits(4), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kIncomplete);
+        CHECK_FALSE(pair.secondary);
+    }
+    SECTION("every primary read degraded is store_degraded, whatever the secondary read") {
+        const auto pair = live::poll_live_pair([&]() -> Rows { return std::nullopt; }, conn_ok, "agent-1",
+                                               pair_limits(4), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kStoreDegraded);
+        CHECK_FALSE(pair.secondary);
+    }
+    SECTION("a degraded secondary beside a healthy primary is the secondary's degrade only") {
+        const auto pair = live::poll_live_pair([&]() -> Rows { return done("proc|1|0|a\n"); },
+                                               [&]() -> Rows { return std::nullopt; }, "agent-1",
+                                               pair_limits(4), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kStoreDegraded);
+    }
+    SECTION("an unwired seam degrades rather than crashing") {
+        const auto pair = live::poll_live_pair({}, {}, "agent-1", pair_limits(2), no_sleep);
+        CHECK(pair.primary.outcome == live::LiveOutcome::kStoreDegraded);
+    }
+}
+
+TEST_CASE("poll_live_pair: one wall deadline and one poll count cover both commands", "[live][poll][pair]") {
+    PairClock clk;
+    int rp = 0, rs = 0;
+    const auto sleep = [&](std::chrono::milliseconds d) { clk.t += d; };
+    const auto now = [&]() { return clk.now(); };
+    // Each read of either command costs 10 s: the 25 s deadline ends the single loop in the second
+    // iteration (the secondary is then not read: a read never starts past the deadline), so a
+    // command never gets a budget of its own.
+    const auto pair = live::poll_live_pair(
+        [&]() -> Rows { ++rp; clk.t += std::chrono::seconds(10); return nothing(); },
+        [&]() -> Rows { ++rs; clk.t += std::chrono::seconds(10); return nothing(); }, "agent-1",
+        pair_limits(), sleep, {}, now);
+    CHECK(pair.primary.outcome == live::LiveOutcome::kTimeout);
+    CHECK(rp == 2);
+    // The second iteration's primary read ends past the deadline, so the secondary is not read again
+    // (a read never STARTS past the wall deadline; #9164 review).
+    CHECK(rs == 1);
+    // The poll count is shared too: max_polls bounds iterations, not reads per command.
+    int a = 0, b = 0;
+    (void)live::poll_live_pair([&]() -> Rows { ++a; return nothing(); },
+                               [&]() -> Rows { ++b; return nothing(); }, "agent-1", pair_limits(5),
+                               no_sleep);
+    CHECK(a == 5);
+    CHECK(b == 5);
+}
+
+TEST_CASE("poll_live_pair: the stop predicate ends the loop, and an ok tree keeps its shutdown outcome on the secondary",
+          "[live][poll][pair]") {
+    SECTION("before any read: shutting_down, no secondary") {
+        int reads = 0;
+        const auto pair = live::poll_live_pair([&]() -> Rows { ++reads; return nothing(); },
+                                               [&]() -> Rows { ++reads; return nothing(); }, "agent-1",
+                                               pair_limits(), no_sleep, []() { return true; });
+        CHECK(pair.primary.outcome == live::LiveOutcome::kShuttingDown);
+        CHECK_FALSE(pair.secondary);
+        CHECK(reads == 0);
+    }
+    SECTION("during the grace of an ok tree: the tree is kept, the secondary is shutting_down") {
+        bool stop = false;
+        int rs = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { return done("proc|1|0|a\n"); },
+            [&]() -> Rows { if (++rs == 2) stop = true; return nothing(); }, "agent-1", pair_limits(),
+            no_sleep, [&]() { return stop; });
+        CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+        CHECK(pair.primary.output == "proc|1|0|a\n");
+        REQUIRE(pair.secondary);
+        CHECK(pair.secondary->outcome == live::LiveOutcome::kShuttingDown);
+    }
+    SECTION("before the tree is decided: the request is shutting_down") {
+        bool stop = false;
+        int rp = 0;
+        const auto pair = live::poll_live_pair(
+            [&]() -> Rows { if (++rp == 2) stop = true; return nothing(); },
+            [&]() -> Rows { return done("c\n"); }, "agent-1", pair_limits(), no_sleep,
+            [&]() { return stop; });
+        CHECK(pair.primary.outcome == live::LiveOutcome::kShuttingDown);
+        CHECK_FALSE(pair.secondary);
+    }
+}
+
+TEST_CASE("connections_read_from_poll: an ok secondary joins, any other outcome is an omission by its token",
+          "[live][poll][pair]") {
+    live::LivePollOutcome ok;
+    ok.outcome = live::LiveOutcome::kOk;
+    ok.output = "conn|x\n";
+    ok.result_status = live::LiveResultStatus::kConstrained;
+    const auto joined = live::connections_read_from_poll(ok);
+    CHECK(joined.omitted_reason.empty());
+    CHECK(joined.output == "conn|x\n");
+    CHECK(joined.result_status == live::LiveResultStatus::kConstrained);
+    for (const auto o : {live::LiveOutcome::kTimeout, live::LiveOutcome::kIncomplete,
+                         live::LiveOutcome::kDeviceFailed, live::LiveOutcome::kDeviceError,
+                         live::LiveOutcome::kOutputTooLarge, live::LiveOutcome::kStoreDegraded,
+                         live::LiveOutcome::kShuttingDown}) {
+        live::LivePollOutcome p;
+        p.outcome = o;
+        p.output = "conn|must-not-join\n";
+        const auto r = live::connections_read_from_poll(p);
+        CHECK(r.omitted_reason == live::to_token(o));
+        CHECK(r.output.empty());
+    }
+}
+
+TEST_CASE("poll_live_pair [pg]: each command is read scoped to the agent, under its own command id",
+          "[live][poll][pair][pg]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr)
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    yuzu::test::PostgresTestDb db{live_poll_tpl};
+    REQUIRE(db.available());
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    ResponseStore store{pool};
+    REQUIRE(store.is_open());
+    seed(store, "tree-1", "agent-1", 1, "proc|1|0|a|h|p\n", "processes");
+    seed(store, "tree-1", "agent-2", 1, "proc|99|0|foreign|h|p\n", "processes");
+    seed(store, "conn-1", "agent-2", 1, "conn|tcp|1|2|3|4|99\n", "network_diag");
+    seed(store, "conn-1", "agent-1", 1, "conn|tcp|1|2|3|4|1\n", "network_diag");
+    seed(store, "tree-other", "agent-1", 1, "proc|7|0|other|h|p\n", "processes");
+    const auto pair = live::poll_live_pair(store, "tree-1", "conn-1", "agent-1",
+                                           &yuzu::server::test::forensics_plugin_set(), pair_limits(1),
+                                           [](std::chrono::milliseconds) {});
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    CHECK(pair.primary.output.find("foreign") == std::string::npos);
+    CHECK(pair.primary.output.find("proc|1|0|a") != std::string::npos);
+    REQUIRE(pair.secondary);
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kOk);
+    CHECK(pair.secondary->output == "conn|tcp|1|2|3|4|1\n");
+    // A secondary command id that holds no row for the agent is a timeout, not the tree's rows.
+    const auto none = live::poll_live_pair(store, "tree-1", "conn-missing", "agent-1",
+                                           &yuzu::server::test::forensics_plugin_set(), pair_limits(1),
+                                           [](std::chrono::milliseconds) {});
+    CHECK(none.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(none.secondary);
+    CHECK(none.secondary->outcome == live::LiveOutcome::kTimeout);
 }

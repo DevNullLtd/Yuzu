@@ -1,0 +1,1 @@
+- **Breaking —** Native library collection is on by default. The `component_inventory` `native` action no longer ships switched off: no `component_inventory.native` row exists unless an operator sets one. To keep native libraries off, set the kill switch with `action=native` on the server before any agent of this build connects.

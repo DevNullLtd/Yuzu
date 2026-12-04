@@ -25,6 +25,7 @@
 #include <yuzu/plugin.hpp>
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -35,6 +36,7 @@
 
 #include <host_arg.hpp>
 #include <icmp_probe.hpp>
+#include <outbound_destination.hpp> // #8277: resolve-once, judge-all destination guard
 
 #include "wol_check_plan.hpp"
 
@@ -56,6 +58,17 @@
 #endif
 
 namespace {
+
+// The endpoint-wide loopback opt-in (`agent.allow_loopback_destinations`), read ONCE in init().
+std::atomic<bool> g_allow_loopback{false};
+
+yuzu::shared::Resolved to_icmp_resolved(const yuzu::shared::outbound::VettedSock& v) {
+    yuzu::shared::Resolved r;
+    r.addr = v.addr;
+    r.addr_len = v.addr_len;
+    r.family = v.family;
+    return r;
+}
 
 // ── MAC address parsing ────────────────────────────────────────────────────
 
@@ -301,9 +314,24 @@ int do_check(yuzu::CommandContext& ctx, yuzu::Params params) {
     constexpr auto kInterSampleGap = std::chrono::milliseconds(200);
     yuzu::wol::ProbeOutcome outcome{};
 
+    // ── Destination guard (#8277): resolve ONCE, judge EVERY answer, probe only judged
+    //    addresses. Refused is an error row with a closed token (no address, no latency, no
+    //    reachability verdict: this must not be a probe oracle for loopback / link-local /
+    //    metadata). An unresolvable name stays on the honest "unavailable" path below.
+    namespace ob = yuzu::shared::outbound;
+    const auto vetted = ob::vet_destination(
+        host_str, ob::DestinationPolicy::never_probeable_tier(
+                      g_allow_loopback.load(std::memory_order_relaxed)));
+    if (vetted.status == ob::DestStatus::refused) {
+        ctx.write_output(std::format("check|error|{}", ob::kCauseRefused));
+        return 1;
+    }
+
     // ── ICMP echo (primary mechanism, IPv4 only — matches netprobe's own
     //    icmp action scope; IPv6 is a tracked follow-up on that header) ────
-    auto icmp_dst = yuzu::shared::resolve_first(host_str, AF_INET);
+    std::optional<yuzu::shared::Resolved> icmp_dst;
+    if (const auto* v4 = vetted.first_of(AF_INET))
+        icmp_dst = to_icmp_resolved(*v4);
     outcome.icmp_resolved = icmp_dst.has_value();
 
     yuzu::shared::IcmpSession session;
@@ -330,7 +358,9 @@ int do_check(yuzu::CommandContext& ctx, yuzu::Params params) {
     // ICMP reply skips this entirely. AF_UNSPEC (unlike the ICMP probe
     // above) so an IPv6-only host still gets a real reachability check.
     if (!outcome.icmp_replied) {
-        auto tcp_dst = yuzu::shared::resolve_first(host_str, AF_UNSPEC);
+        std::optional<yuzu::shared::Resolved> tcp_dst; // the SAME vetted answers, IPv4 first
+        if (vetted.status == ob::DestStatus::ok && !vetted.addrs.empty())
+            tcp_dst = to_icmp_resolved(vetted.addrs.front());
         outcome.tcp_resolved = tcp_dst.has_value();
         if (tcp_dst) {
             yuzu::shared::set_port(*tcp_dst, yuzu::wol::kFallbackTcpPort);
@@ -423,7 +453,12 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        g_allow_loopback.store(yuzu::shared::outbound::loopback_opt_in(
+                                   ctx.get_config("agent.allow_loopback_destinations")),
+                               std::memory_order_relaxed);
+        return {};
+    }
 
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 

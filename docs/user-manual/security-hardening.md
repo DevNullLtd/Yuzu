@@ -800,6 +800,8 @@ unenforced or unreadable.
 | `refused`, `rolled_back`, `update_failed` | Nothing was changed, the first apply was undone, or an update failed | Read the reason token |
 | `busy` | Another containment change held the serialization gate for 2 seconds | Retry |
 
+A quarantined Windows host whose agent store was moved aside stays contained with no record: `quarantine_status` reads `degraded|state_missing_rules_present` and a re-apply is `refused`; see the `kv_store.db` entry in [Upgrading](upgrading.md) before you release it.
+
 Linux on the **packaged systemd unit** (`NoNewPrivileges`, no sudoers grant) refuses every mutating
 action `refused|privilege_unavailable`: `sudo` cannot elevate there, so a record on such a host stays
 unconfirmed and cannot be released from the server except by a forced end (below). A `quarantine`
@@ -1146,6 +1148,14 @@ The `certificates` plugin enumerates certificates in system stores for complianc
 ### Listing Certificates
 
 Execute the `certificates.list` action to get all certificates with subject, issuer, thumbprint, and expiry date. Use `certificates.details` with a thumbprint parameter for full certificate details including key usage, serial number, and chain information.
+
+### Discovering Certificates
+
+Execute `certificates.discover` (the `security.certificates.discover` instruction) to read every certificate a device holds, from every store, keychain and trust directory the operating system has, instead of one store: the decoded data points of each certificate, every place it was found, the store's own properties and its exact bytes. It opens no private key and returns no key material; a key is reported only as the store's metadata says (`present`, `none` or `unknown`). Filters (`source_kinds`, `where` and the convenience parameters such as `issuer`, `key_bits_below` and `expires_within_days`) run on the device, and a long answer is continued with the `cursor` row. Every answer carries a `coverage` row per source and ends with a `discover` row, so an empty answer is never confusable with an unread one. The action is dispatched under `Security:Read` with no approval and ships on; an operator can turn it off with the plugin-config kill switch (`PUT /api/v1/plugin-config/certificates/kill-switch?action=discover {"enabled":false}`, `PluginConfig:Write`). See the [plugin README](../../agents/plugins/certificates/README.md) and [ADR-3010](../adr/3010-on-demand-certificate-discovery.md).
+
+### Who can read the results
+
+The stored results of every `certificates` action are in the Forensics read tier: they are served only to a caller who holds a global `Forensics:Read` as well as `Response:Read` (Administrator, and `ForensicsAnalyst` for read-only access; Administrator only while RBAC is off). Dispatching an action is unchanged. See "Behaviour change: the results of every certificates action are read only with global `Forensics:Read`" in the [upgrade guide](upgrading.md).
 
 ### Certificate Deletion
 

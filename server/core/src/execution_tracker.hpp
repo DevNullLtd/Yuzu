@@ -1138,9 +1138,10 @@ public:
     /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
     /// cursor, and why the batch cap is a compile-time floor.
     ///
-    /// Returns the count of events re-published this pass (0 on an empty window /
-    /// no bus attached / closed store / the first init pass), or `unexpected` on
-    /// a pool-acquire timeout or query failure. A failed window read does NOT advance the
+    /// Returns the count of events re-published this pass: the late send's count plus the
+    /// window's (so a pass with an empty window can return a positive count; 0 when neither
+    /// published anything, and 0 with no bus attached / closed store / the first init pass), or
+    /// `unexpected` on a failed connection or query. A failed window read does NOT advance the
     /// horizon, so the window is re-read next pass (a duplicate, not a gap, unless the
     /// failures outlast the outbox's 24 h retention). One gap remains: if the
     /// construction-time cursor read failed, rows that settle before a later first-pass read

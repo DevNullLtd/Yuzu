@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 12fa059e66fa
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash f9a4be0a217c
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
@@ -17,13 +17,11 @@ C=TR, L=Gebze - Kocaeli, O=Turkiye Bilimsel ve Teknolojik Arastirma Kurumu - TUB
 C=US, O=Google Trust Services LLC, CN=GTS Root R3|C=US, O=Google Trust Services LLC, CN=GTS Root R3|EDE571802BC892B95B833CD232683F09CDA01E46|2016-06-22|2036-06-22|0203E5B882EB20F825276D3D66|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA|C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA|07E032E020B72C3F192F0628A2593A19A70F069E|2008-10-22|2029-12-31|0444C0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Certainly, CN=Certainly Root E1|C=US, O=Certainly, CN=Certainly Root E1|F9E16DDC0189CFD58245633EC5377DC2EB936F2B|2021-04-01|2046-04-01|062533B1470333275CF98D9AB9BFCCF8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=RO, O=certSIGN, OU=certSIGN ROOT CA|C=RO, O=certSIGN, OU=certSIGN ROOT CA|FAB7EE36972662FB2DB02AF6BF03FDE87C4B2F9B|2006-07-04|2031-07-04|200605167002|SystemRootCertificates.keychain|Digital Signature, Non Repudiation, Certificate Sign, CRL Sign
 C=CH, O=SwissSign AG, CN=SwissSign Gold CA - G2|C=CH, O=SwissSign AG, CN=SwissSign Gold CA - G2|D8C5388AB7301B1B6ED47AE645253A6F9F1A2761|2006-10-25|2036-10-25|BB401C43F55E4FB0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 2|C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 2|590D2D7D884F402E617EA562321765CF17D894E9|2008-10-01|2033-10-01|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 O=Entrust.net, OU=www.entrust.net/CPS_2048 incorp. by ref. (limits liab.), OU=(c) 1999 Entrust.net Limited, CN=Entrust.net Certification Authority (2048)|O=Entrust.net, OU=www.entrust.net/CPS_2048 incorp. by ref. (limits liab.), OU=(c) 1999 Entrust.net Limited, CN=Entrust.net Certification Authority (2048)|503006091D97D4F5AE39F7CBE7927D7D652D3431|1999-12-24|2029-07-24|3863DEF8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 2009|C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 2009|58E8ABB0361533FB80F79B1B6D29D3FF8D5F00F0|2009-11-05|2029-11-05|0983F3|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G2|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G2|A14B48D943EE0A0E40904F3CE0A4C09193515D3F|2013-08-01|2038-01-15|0B931C3AD63967EA6723BFC3AF9AF44B|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=TW, O=Chunghwa Telecom Co., Ltd., OU=ePKI Root Certification Authority|C=TW, O=Chunghwa Telecom Co., Ltd., OU=ePKI Root Certification Authority|67650DF17E8E7E5B8240A4F4564BCFE23D69C6F0|2004-12-20|2034-12-20|15C8BD65475CAFB897005EE406D2BC9D|SystemRootCertificates.keychain|(none)
 C=US, O=GeoTrust Inc., OU=(c) 2007 GeoTrust Inc. - For authorized use only, CN=GeoTrust Primary Certification Authority - G2|C=US, O=GeoTrust Inc., OU=(c) 2007 GeoTrust Inc. - For authorized use only, CN=GeoTrust Primary Certification Authority - G2|8D1784D537F3037DEC70FE578B519A99E610D7B0|2007-11-05|2038-01-18|3CB2F4480A00E2FEEB243B5E603EC36B|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 OU=GlobalSign Root CA - R3, O=GlobalSign, CN=GlobalSign|OU=GlobalSign Root CA - R3, O=GlobalSign, CN=GlobalSign|D69B561148F01C77C54578C10926DF5B856976AD|2009-03-18|2029-03-18|04000000000121585308A2|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=New Jersey, L=Jersey City, O=The USERTRUST Network, CN=USERTrust RSA Certification Authority|C=US, ST=New Jersey, L=Jersey City, O=The USERTRUST Network, CN=USERTrust RSA Certification Authority|2B8F1B57330DBBA2D07A6C51F70EE90DDAB9AD8E|2010-02-01|2038-01-18|01FD6D30FCA3CA51A81BBC640E35032D|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -68,7 +66,6 @@ C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global Ce
 C=GB, O=Sectigo Limited, CN=Sectigo Public Email Protection Root E46|C=GB, O=Sectigo Limited, CN=Sectigo Public Email Protection Root E46|3AC5C378345BE1829246ED1786B393917B51F214|2021-03-22|2046-03-21|6EF5D3A7418EA05940A7306BD2406556|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 3|C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 3|55A6723ECBF2ECCDC3237470199D2ABE11E381D1|2008-10-01|2033-10-01|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 CN=Apple Root CA - G3, OU=Apple Certification Authority, O=Apple Inc., C=US|CN=Apple Root CA - G3, OU=Apple Certification Authority, O=Apple Inc., C=US|B52CB02FD567E0359FE8FA4D4C41037970FE01B0|2014-04-30|2039-04-30|2DC5FC88D2C54B95|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2|CA3AFBCF1240364B44B216208880483919937CF7|2006-11-24|2031-11-24|0509|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Microsoft Corporation, CN=Microsoft RSA Root Certificate Authority 2017|C=US, O=Microsoft Corporation, CN=Microsoft RSA Root Certificate Authority 2017|73A5E64A3BFF8316FF0EDCCC618A906E4EAE4D74|2019-12-18|2042-07-18|1ED397095FD8B4B347701EAABE7F45B3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=SSL Corporation, CN=SSL.com Client ECC Root CA 2022|C=US, O=SSL Corporation, CN=SSL.com Client ECC Root CA 2022|807B1D9D65723DC756F9ECC5008349F6F2ACF486|2022-08-25|2046-08-19|76F8481EAEF03C701FE03F25540183D5|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=BE, O=GlobalSign nv-sa, OU=Root CA, CN=GlobalSign Root CA|C=BE, O=GlobalSign nv-sa, OU=Root CA, CN=GlobalSign Root CA|B1BC968BD4F49D622AA89A81F2150152A41D829C|1998-09-01|2028-01-28|040000000001154B5AC394|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -87,7 +84,6 @@ C=GB, ST=Greater Manchester, L=Salford, O=Comodo CA Limited, CN=AAA Certificate 
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root G2|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root G2|DF3C24F9BFD666761B268073FE06D1CC8D4F82A4|2013-08-01|2038-01-15|033AF1E6A711A9A0BB2864B11D09FAE5|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=BE, O=GlobalSign nv-sa, CN=GlobalSign Secure Mail Root R45|C=BE, O=GlobalSign nv-sa, CN=GlobalSign Secure Mail Root R45|7618D1F380243D5240C6116AAD5777097D8130A0|2020-03-18|2045-03-18|7653FEA84C50AB9F8D32B51D038F57DC|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|B49082DD450CBE8B5BB166D3E2A40826CDED42CF|2017-08-23|2042-08-23|0D6A5F083F285C3E5195DF5D|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 3|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 3|1F4914F7D874951DDDAE02C0BEFD3A2D82755185|2006-11-24|2031-11-24|05C6|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Global Chambersign Root - 2008|C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Global Chambersign Root - 2008|4ABDEEEC950D359C89AEC752A12C5B29F6D6AA0C|2008-08-01|2038-07-31|C9CDD3E9D57D23CE|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA Root Certification Authority|C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA Root Certification Authority|CF9E876DD3EBFC422697A3B5A37AA076A9062348|2008-08-28|2030-12-31|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Chambers of Commerce Root - 2008|C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Chambers of Commerce Root - 2008|786A74AC76AB147F9C6A3050BA9EA87EFE9ACE3C|2008-08-01|2038-07-31|A3DA427EA4B1AEDA|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -97,7 +93,6 @@ C=GR, L=Athens, O=Hellenic Academic and Research Institutions Cert. Authority, C
 C=JP, O=SECOM Trust Systems CO.,LTD., OU=Security Communication RootCA2|C=JP, O=SECOM Trust Systems CO.,LTD., OU=Security Communication RootCA2|5F3B8CF2F810B37D78B4CEEC1919C37334B9C774|2009-05-29|2029-05-29|00|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=Arizona, L=Scottsdale, O=Starfield Technologies, Inc., CN=Starfield Services Root Certificate Authority - G2|C=US, ST=Arizona, L=Scottsdale, O=Starfield Technologies, Inc., CN=Starfield Services Root Certificate Authority - G2|925A8F8D2C6D04E0665F596AFF22D863E8256F3F|2009-09-01|2037-12-31|00|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com Root Certification Authority RSA|C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com Root Certification Authority RSA|B7AB3308D1EA4477BA1480125A6FBDA936490CBB|2016-02-12|2041-02-12|7B2C9BD316803299|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=CH, O=SwissSign AG, CN=SwissSign Silver CA - G2|C=CH, O=SwissSign AG, CN=SwissSign Silver CA - G2|9BAAE59F56EE21CB435ABE2593DFA7F040D11DCB|2006-10-25|2036-10-25|4F1BD42F54BB2F4B|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G3|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G3|F517A24F9A48C6C9F8A200269FDC0F482CAB3089|2013-08-01|2038-01-15|0BA15AFA1DDFA0B54944AFCD24A06CEC|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 OU=GlobalSign Root CA - R6, O=GlobalSign, CN=GlobalSign|OU=GlobalSign Root CA - R6, O=GlobalSign, CN=GlobalSign|8094640EB5A7A1CA119C1FDDD59F810263A7FBD1|2014-12-10|2034-12-10|45E6BB038333C3856548E6FF4551|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Google Trust Services LLC, CN=GTS Root R2|C=US, O=Google Trust Services LLC, CN=GTS Root R2|9A44497632DBDEFAD0BCFB5A7B17BD9E56092494|2016-06-22|2036-06-22|0203E5AEC58D04251AAB1125AA|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
@@ -107,7 +102,6 @@ C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global EC
 CN=Atos TrustedRoot Root CA RSA TLS 2021, O=Atos, C=DE|CN=Atos TrustedRoot Root CA RSA TLS 2021, O=Atos, C=DE|18523B0D0637E4D63ADF23E498FB5B16FB867448|2021-04-22|2041-04-17|53D5CFE619930BFB2B0512D8C22AA2A4|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=AffirmTrust, CN=AffirmTrust Commercial|C=US, O=AffirmTrust, CN=AffirmTrust Commercial|F9B5B632455F9CBEEC575F80DCE96E2CC7B278B7|2010-01-29|2030-12-31|7777062726A9B17C|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root E46|C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root E46|EC8A396C40F02EBC4275D49FAB1C1A5B67BED29A|2021-03-22|2046-03-21|42F2CCDA1B6937445F15FE752810B8F4|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=US, O=SecureTrust Corporation, CN=SecureTrust CA|C=US, O=SecureTrust Corporation, CN=SecureTrust CA|8782C6C304353BCFD29692D2593E7D44D934FF11|2006-11-07|2029-12-31|0CF08E5C0816A5AD427FF0EB271859D0|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform TLS ECC Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform TLS ECC Root CA - G1|FEFDCA08C6021E06692D5AF11697268533AD74C8|2024-12-13|2049-12-08|4D8A74FC4872EC07EB890A2EE0389D90|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=HU, L=Budapest, O=Microsec Ltd., CN=Microsec e-Szigno Root CA 2009, emailAddress=info@e-szigno.hu|C=HU, L=Budapest, O=Microsec Ltd., CN=Microsec e-Szigno Root CA 2009, emailAddress=info@e-szigno.hu|89DF74FE5CF40F4A80F9E3377D54DA91E101318E|2009-06-16|2029-12-30|C27E43044E473F19|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Apple Inc., OU=Apple Certification Authority, CN=Apple Root CA|C=US, O=Apple Inc., OU=Apple Certification Authority, CN=Apple Root CA|611E5B662C593A08FF58D14AE22452D198DF6C60|2006-04-25|2035-02-09|02|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -137,7 +131,6 @@ C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root R46|C=GB, 
 C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 EV 2009|C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 EV 2009|96C91B0B95B4109842FAD0D82279FE60FAB91683|2009-11-05|2029-11-05|0983F4|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1|C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1|8AC7AD8F73AC4EC1B5754DA540F4FCCF7CB58E8C|2018-02-18|2043-02-18|31F5E4620C6C58EDD6D8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=AT, O=e-commerce monitoring GmbH, CN=GLOBALTRUST 2020|C=AT, O=e-commerce monitoring GmbH, CN=GLOBALTRUST 2020|D067C11351010CAAD0C76A65373116264F5371A2|2020-02-10|2040-06-10|5A4BBD5AFB4F8A5BFA65E5|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root CA|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root CA|0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43|2006-11-10|2031-11-10|0CE7E0E517D846FE8FE560FC1BF03039|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform Code Signing RSA Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform Code Signing RSA Root CA - G1|0F1A0FAE886131C02F2CC2AB006D8F05BA542EA7|2024-12-13|2049-12-08|054AA58B4889AAFBAA01549D7B848D3E|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root CA|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root CA|A8985D3A65E5E5C4B2D7D66D40C6DD2FB19C5436|2006-11-10|2031-11-10|083BE056904246B1A1756AC95991C74A|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
@@ -161,12 +154,80 @@ C=US, O=Entrust, Inc., OU=See www.entrust.net/legal-terms, OU=(c) 2015 Entrust, 
 C=DE, O=Atos, CN=Atos TrustedRoot Root CA ECC G2 2020|C=DE, O=Atos, CN=Atos TrustedRoot Root CA ECC G2 2020|612556DA6294E5AEB33CF811BDB1DCF8A5D8B3E4|2020-12-15|2040-12-10|0B7328111874301CEF6F0884|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=RO, O=CERTSIGN SA, OU=certSIGN ROOT CA G2|C=RO, O=CERTSIGN SA, OU=certSIGN ROOT CA G2|26F993B4ED3D2827B0B94BA7E9151DA38D92E532|2017-02-06|2042-02-06|110034B64EC6362D36|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform Bootstrap ECC Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform Bootstrap ECC Root CA - G1|5C27A451BD37843CAA5BF537606BBE5214D0774B|2024-12-13|2054-12-09|2E1530A50431087EF0EFCB0A3E2FE042|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-not_available|login keychain read failed
+not_available|login keychain read failed (exit 1)
 [result_status] CONSTRAINED / PARTIAL / login-keychain
 
-== action=details thumbprint=0C24DA5DE02640D8924F5C7BCB7D5F734815228D
+== action=details thumbprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
+C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|17F3DE5E9F0F19E98EF61F32266E20C407AE30EE|2021-01-15|2046-01-14|09E09365ACF7D9C8B93E1C0B042A2EF3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=discover fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
+occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|trust|mac:/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|||DigiCert TLS ECC P384 Root G5|0|-
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|mac.label|text|DigiCert TLS ECC P384 Root G5|29
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.association|text|none|4
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.exportable|text|unknown|7
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.note|text|key_may_since_have_been_deleted|31
+cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.tbs_sig_alg|oid|1.2.840.10045.4.3.3|35|8
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.issuer_name|text|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|45|78
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_before|time|2021-01-15T00:00:00Z|127|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_before.encoding|text|utctime|127|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_before.raw|text|210115000000Z|127|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_after|time|2046-01-14T23:59:59Z|142|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_after.encoding|text|utctime|142|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_after.raw|text|460114235959Z|142|13
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.subject_name|text|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|157|78
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.alg_oid|oid|1.2.840.10045.2.1|241|7
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.params|bytes|06052b81040022|248|7
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.alg|text|ecPublicKey|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.public|bytes|04c144a1cf1197509ade23823507cdd0cb189dd2f17f77354f3bdd947252edc23bf8ecfa7b6b5820ec99aec9fc68b375b9db09ecc813f54ec60a1d66304cbb1f470a3c611042297ca5080ee022e9d33568ce9b639f84b5994d58a08ef554e795c9|258|97
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.ec.explicit|bool|false|248|7
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.ec.point|bytes|04c144a1cf1197509ade23823507cdd0cb189dd2f17f77354f3bdd947252edc23bf8ecfa7b6b5820ec99aec9fc68b375b9db09ecc813f54ec60a1d66304cbb1f470a3c611042297ca5080ee022e9d33568ce9b639f84b5994d58a08ef554e795c9|258|97
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.ec.curve_oid|oid|1.3.132.0.34|250|5
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.ec.curve|text|secp384r1|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.key.bits|int|384|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.ext.ski|bytes|c151455059ab3ee72c5afa2022120780887c116a|370|20
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.ext.key_usage|text|digital_signature|404|2
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.ext.key_usage|text|key_cert_sign|404|2
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.ext.key_usage|text|crl_sign|404|2
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.ext.basic_constraints.ca|bool|true|422|1
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.sig_alg|oid|1.2.840.10045.4.3.3|427|8
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.sig_alg.name|text|ecdsa-with-SHA384|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.signature|bytes|3065023100896a8d47e7ecfc6e5503d9676c264e83c6fdc9fb2b13bcb77a8cb465d269696313633b26502e01a17906919d48bfc2be023047c3157bb1a091994993a83c7ce846068b2cf23100949d62c889bd198414e9a5fb01b80d76438c2e53cb7cdf0c179650|438|103
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.tbs_sha256|text|d81b2b69d32a8de60ebe51d972cc99f8ad6331c7f9b9b3f7d448c331164378fc|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.spki_sha256|text|a02fafa192c8cb81cb1341554f9c05b71cca2a890b0d1298d683647c961efbdf|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.sha256|text|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.sha1|text|17f3de5e9f0f19e98ef61f32266e20c407ae30ee|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.md5|text|d371046a431cdba659e1a8a3aac571ed|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.subject_hash|text|9846683b|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.issuer_hash|text|9846683b|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.validity_days|int|9130|-|-
+field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.self_signed|bool|true|-|-
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|issuer|0|0|2.5.4.6|printable|US|56|2
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|issuer|1|0|2.5.4.10|printable|DigiCert, Inc.|69|14
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|issuer|2|0|2.5.4.3|printable|DigiCert TLS ECC P384 Root G5|94|29
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|subject|0|0|2.5.4.6|printable|US|168|2
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|subject|1|0|2.5.4.10|printable|DigiCert, Inc.|181|14
+name|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|subject|2|0|2.5.4.3|printable|DigiCert TLS ECC P384 Root G5|206|29
+ext|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|0|2.5.29.14|false|ok|22|0414c151455059ab3ee72c5afa2022120780887c116a|368
+ext|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|1|2.5.29.15|true|ok|4|03020186|402
+ext|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|2|2.5.29.19|true|ok|5|30030101ff|418
+bytes|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|0|541|MIICGTCCAZ+gAwIBAgIQCeCTZaz32ci5PhwLBCou8zAKBggqhkjOPQQDAzBOMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xJjAkBgNVBAMTHURpZ2lDZXJ0IFRMUyBFQ0MgUDM4NCBSb290IEc1MB4XDTIxMDExNTAwMDAwMFoXDTQ2MDExNDIzNTk1OVowTjELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMSYwJAYDVQQDEx1EaWdpQ2VydCBUTFMgRUNDIFAzODQgUm9vdCBHNTB2MBAGByqGSM49AgEGBSuBBAAiA2IABMFEoc8Rl1Ca3iOCNQfN0MsYndLxf3c1TzvdlHJS7cI7+Oz6e2tYIOyZrsn8aLN1udsJ7MgT9U7GCh1mMEy7H0cKPGEQQil8pQgO4CLp0zVozptjn4S1mU1YoI71VOeVyaNCMEAwHQYDVR0OBBYEFMFRRVBZqz7nLFr6ICISB4CIfBFqMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMDA2gAMGUCMQCJao1H5+z8blUD2WdsJk6Dxv3J+ysTvLd6jLRl0mlpYxNjOyZQLgGheQaRnUi/wr4CMEfDFXuxoJGZSZOoPHzoRgaLLPIxAJSdYsiJvRmEFOml+wG4DXZDjC5Ty3zfDBeWUA==
+occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|c8b8b7913b874674d087634d2b9797af|trust|mac:trust:system|TrustSettings\system|TrustSettings\system||||0|-
+prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|c8b8b7913b874674d087634d2b9797af|mac.trust.system|text|trusted_for_all|15
+coverage|mac:/Library/Keychains/System.keychain|machine|complete|-|objects=0
+coverage|mac:/System/Library/Keychains/SystemRootCertificates.keychain|trust|complete|-|objects=1
+coverage|mac:/Library/Keychains/apsd.keychain|machine|complete|-|objects=0
+coverage|mac:login|user|inaccessible|read_failed|objects=0
+coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|objects=0
+coverage|mac:trust:system|trust|complete|-|objects=1
+coverage|mac:trust:admin|trust|complete|-|objects=0
+coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0
+discover|ok|-|seq=1|q=dddc1b02|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=delete

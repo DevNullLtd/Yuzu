@@ -16,6 +16,9 @@
 #include "../../server/core/src/inventory_blob_v3.hpp"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1086,4 +1089,670 @@ TEST_CASE("the acked value round-trips and anything torn reads as no acked set",
         over += kEmptyHash;
     CHECK_FALSE(acked_decode(over).has_value());
     CHECK(acked_decode(over.substr(0, over.size() - 64)).has_value()); // exactly kV3MaxRows reads
+}
+
+// ── The component_inventory planner (plan_component_section) ─────────────────────────────
+
+namespace {
+
+SwComponent comp(std::string name, std::string path, std::string version = "1.0") {
+    return {"java", std::move(name), std::move(version), "filename", std::move(path), 10, 5, ""};
+}
+
+// `n` distinct rows under /opt/app, one (kind, path) each.
+std::vector<SwComponent> comp_rows(std::size_t n, std::string_view prefix = "n") {
+    std::vector<SwComponent> rows;
+    rows.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string id = std::string(prefix) + std::to_string(i);
+        rows.push_back(comp(id, "/opt/app/" + id + ".jar"));
+    }
+    return rows;
+}
+
+// The server's side over the `comp` rows ITS parser produced from the wire (the recipe of
+// SoftwareInventoryStore::canonical_component_section_hash, restated test-locally).
+std::string srv_comp_record(const srv::V3Component& c) {
+    return c.kind + '\x1f' + c.name + '\x1f' + c.version + '\x1f' + c.version_source + '\x1f' +
+           c.path + '\x1f' + std::to_string(c.size) + '\x1f' + std::to_string(c.mtime) + '\x1f' +
+           c.anchor_app + '\x1e';
+}
+
+bool srv_comp_less(const srv::V3Component& a, const srv::V3Component& b) {
+    return std::tie(a.kind, a.name, a.version, a.version_source, a.path, a.size, a.mtime,
+                    a.anchor_app) < std::tie(b.kind, b.name, b.version, b.version_source, b.path,
+                                             b.size, b.mtime, b.anchor_app);
+}
+
+std::string srv_comp_section_hash(std::vector<srv::V3Component> rows) {
+    std::sort(rows.begin(), rows.end(), srv_comp_less);
+    rows.erase(std::unique(rows.begin(), rows.end(),
+                           [](const auto& a, const auto& b) {
+                               return !srv_comp_less(a, b) && !srv_comp_less(b, a);
+                           }),
+               rows.end());
+    std::string canon;
+    for (const auto& c : rows)
+        canon += srv_comp_record(c);
+    return sha256_hex(canon);
+}
+
+std::vector<std::string> srv_comp_hashes(const std::vector<srv::V3Component>& rows) {
+    std::vector<std::string> out;
+    for (const auto& c : rows)
+        out.push_back(sha256_hex(srv_comp_record(c)));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+srv::V3Section comp_on_wire(const ComponentPlan& cp) {
+    return server_section(write_v3_blob({cp.plan}).blob);
+}
+
+// A server applying a delta: delete by row hash (each must be held), insert, hash the result.
+std::string apply_comp_delta(const srv::V3Section& held, const srv::V3Section& delta) {
+    const auto held_hashes = srv_comp_hashes(held.components);
+    for (const auto& d : delta.deletions)
+        CHECK(std::binary_search(held_hashes.begin(), held_hashes.end(), d));
+    std::vector<srv::V3Component> out;
+    for (const auto& c : held.components) {
+        const std::string h = sha256_hex(srv_comp_record(c));
+        if (std::find(delta.deletions.begin(), delta.deletions.end(), h) == delta.deletions.end())
+            out.push_back(c);
+    }
+    out.insert(out.end(), delta.components.begin(), delta.components.end());
+    return srv_comp_section_hash(out);
+}
+
+// Rows whose FULL form is ~2 KiB each: 2000 of them are past the 3 MiB section budget.
+std::vector<SwComponent> fat_comp_rows(std::size_t n) {
+    std::vector<SwComponent> rows = comp_rows(n);
+    for (auto& r : rows) {
+        r.name += std::string(900, 'n');
+        r.version = std::string(1000, 'v');
+    }
+    return rows;
+}
+
+const std::optional<AckedSet> kNoAcked;
+const std::optional<std::string> kNoToken;
+
+} // namespace
+
+TEST_CASE("v3_component_wire_form: the machine-root allowlist, one folder name, the closed set",
+          "[v3][components][privacy]") {
+    // A path is canonicalised by machine_install_location: one spelling, or the row is refused.
+    CHECK(v3_component_wire_form(comp("a", "C:/Program Files/X/a.jar"))->path ==
+          "C:\\Program Files\\X\\a.jar");
+    CHECK(v3_component_wire_form(comp("a", "/opt//x/./y/../a.jar"))->path == "/opt/x/a.jar");
+    for (const char* p : {"C:\\Users\\x\\a.jar", "/home/x/a.jar", "/Users/x/a.jar", "", "a.jar",
+                          "\\\\host\\share\\a.jar", "/opt/../home/x/a.jar"}) {
+        CAPTURE(p);
+        CHECK_FALSE(v3_component_wire_form(comp("a", p)).has_value());
+    }
+    // anchor_app is one folder name, never a path.
+    SwComponent c = comp("a", "/opt/app/a.jar");
+    c.anchor_app = "Acme";
+    CHECK(v3_component_wire_form(c)->anchor_app == "Acme");
+    for (const char* a : {"Acme/App", "Acme\\App", "/home/alice", "C:\\Users\\alice"}) {
+        c.anchor_app = a;
+        CAPTURE(a);
+        CHECK(v3_component_wire_form(c)->anchor_app.empty());
+    }
+    // The normal form of v3_component_record: clamp, the closed version_source set, no negatives.
+    SwComponent odd = comp("a", "/opt/app/a.jar");
+    odd.version_source = "invented";
+    odd.size = -3;
+    odd.mtime = 0;
+    odd.version = std::string(2000, 'v');
+    const auto w = v3_component_wire_form(odd);
+    REQUIRE(w.has_value());
+    CHECK(w->version_source == "unreadable");
+    CHECK(w->size == 0);
+    CHECK(w->version.size() == kV3MaxFieldLen);
+    CHECK(v3_component_record(*w) == v3_component_record(odd));
+    // A row the server would refuse is refused here.
+    SwComponent nameless = comp("\x1f\x1e", "/opt/app/a.jar");
+    CHECK_FALSE(v3_component_wire_form(nameless).has_value());
+    SwComponent kindless = comp("a", "/opt/app/a.jar");
+    kindless.kind.clear();
+    CHECK_FALSE(v3_component_wire_form(kindless).has_value());
+    // The fixed point: a wire form is its own wire form.
+    CHECK(v3_component_record(*v3_component_wire_form(*w)) == v3_component_record(*w));
+}
+
+TEST_CASE("v3_component_wire_form: a nested path keeps a plain member name byte for byte and "
+          "cannot be moved by it",
+          "[v3][components][privacy]") {
+    // `<archive>!<member>`: the allowlist applies to the archive half, the member name is the
+    // archive's own text, kept as given on every shape.
+    const std::pair<const char*, const char*> kept[] = {
+        {"/opt/app/x.war!WEB-INF/lib/y.jar", "/opt/app/x.war!WEB-INF/lib/y.jar"},
+        {"C:/Program Files/App/x.war!WEB-INF/lib/y.jar",
+         "C:\\Program Files\\App\\x.war!WEB-INF/lib/y.jar"},
+        {"c:\\Program Files\\App\\x.war!WEB-INF/lib/y.jar",
+         "C:\\Program Files\\App\\x.war!WEB-INF/lib/y.jar"},
+        {"C:/Program Files/App/boot.jar!BOOT-INF/lib/log4j-core-2.17.1.jar",
+         "C:\\Program Files\\App\\boot.jar!BOOT-INF/lib/log4j-core-2.17.1.jar"},
+        {"/opt/app/x.jar!lib/a!b.jar", "/opt/app/x.jar!lib/a!b.jar"},
+        {"/opt//app/./x.war!WEB-INF/lib/y.jar", "/opt/app/x.war!WEB-INF/lib/y.jar"},
+        {"/System/Volumes/Data/Applications/A.app/Contents/Java/x.jar!lib/y.jar",
+         "/Applications/A.app/Contents/Java/x.jar!lib/y.jar"},
+        {"C:/Program Files/Tools!/app/x.war!WEB-INF/lib/y.jar",
+         "C:\\Program Files\\Tools!\\app\\x.war!WEB-INF/lib/y.jar"},
+        {"C:/Program Files/Tools!/app/x.jar", "C:\\Program Files\\Tools!\\app\\x.jar"},
+        {"C:/Program Files/!Tools/app/x.jar", "C:\\Program Files\\!Tools\\app\\x.jar"},
+        {"/opt/!tools/x.war!WEB-INF/lib/y.jar", "/opt/!tools/x.war!WEB-INF/lib/y.jar"},
+        {"C:/Program Files/App/x.jar!y.class", "C:\\Program Files\\App\\x.jar!y.class"},
+        {"C:\\Program Files\\App\\x.jar!y.class", "C:\\Program Files\\App\\x.jar!y.class"},
+        // A `!` that ends a name is a location, not an archive separator.
+        {"/opt/app/x.war!/WEB-INF/lib/y.jar", "/opt/app/x.war!/WEB-INF/lib/y.jar"},
+        {"C:/Program Files/App/x.war!/WEB-INF/lib/y.jar",
+         "C:\\Program Files\\App\\x.war!\\WEB-INF\\lib\\y.jar"},
+        // The known limit, pinned: a name holding `!` is read as an archive from there on.
+        {"C:/Program Files/Big! Tool/lib/x.jar", "C:\\Program Files\\Big! Tool/lib/x.jar"},
+        {"/Applications/Big! Tool.app/Contents/Java/x.jar",
+         "/Applications/Big! Tool.app/Contents/Java/x.jar"},
+    };
+    for (const auto& [in, stored] : kept) {
+        CAPTURE(in);
+        const SwComponent row = comp("y", in);
+        const auto w = v3_component_wire_form(row);
+        REQUIRE(w.has_value());
+        CHECK(w->path == stored);
+        // The fixed point: the stored form is its own wire form.
+        const auto again = v3_component_wire_form(*w);
+        REQUIRE(again.has_value());
+        CHECK(v3_component_record(*again) == v3_component_record(*w));
+    }
+
+    // Refused: a member name that is not plain, an archive half outside the roots, a whole path
+    // that reads as one location outside them.
+    for (const char* in : {
+             "C:/Program Files/App/x.jar!lib/..\\..\\Users\\a.jar",
+             "C:/ProgramData/x/evil.jar!lib/..\\..\\..\\Program Files\\V\\lib\\log4j-core-2.14.1.jar",
+             "C:/Program Files/App/x.jar!lib/..\\..\\Users\\a!b.jar",
+             "C:/Program Files/App/x.jar!lib/a\\b.jar",
+             "/opt/app/x.jar!lib/a\\b.jar",
+             "/opt/app/x.jar!../../etc/x",
+             "/opt/app/x.jar!lib/./a.jar",
+             "/opt/app/x.jar!lib//a.jar",
+             "/opt/app/x.jar!lib/a.jar/",
+             "C:/Program Files/App/x.jar!META-INF/./a..b/c. ",
+             "/opt/app/x.war!WEB-INF/lib/y\x01.jar",
+             "/opt!x/y.jar",
+             "C:/Program Files!x/y.jar",
+             "/home/x/a.war!WEB-INF/lib/y.jar",
+             "C:/Users/x/a.war!WEB-INF/lib/y.jar",
+             "/opt/app/../../home/x/a.war!WEB-INF/lib/y.jar",
+             "C:\\Program Files\\Big! Tool\\lib\\x.jar", // the known limit, pinned
+         }) {
+        CAPTURE(in);
+        CHECK_FALSE(v3_component_wire_form(comp("y", in)).has_value());
+    }
+
+    // The field step runs first: the 1,024-byte clamp cuts the first path just after `lib/`, which
+    // leaves an empty last segment in the member name; the second path is kept at the clamp.
+    CHECK_FALSE(v3_component_wire_form(
+                    comp("y", "/opt/" + std::string(1000, 'a') + "/x.war!WEB-INF/lib/y.jar"))
+                    .has_value());
+    const auto longp = v3_component_wire_form(
+        comp("y", "/opt/app/x.war!WEB-INF/lib/" + std::string(2000, 'y') + ".jar"));
+    REQUIRE(longp.has_value());
+    CHECK(longp->path.size() == kV3MaxFieldLen);
+    CHECK(v3_component_record(*v3_component_wire_form(*longp)) == v3_component_record(*longp));
+}
+
+TEST_CASE("plan_component_section: no plan holds a row outside a machine root; path_refused counts them",
+          "[v3][components][privacy]") {
+    std::vector<SwComponent> rows;
+    std::set<std::string> kept_paths;
+    std::size_t refused = 0;
+    std::size_t kept = 0;
+    const auto feed = [&](const std::string& path, bool keep) {
+        rows.push_back(comp("n" + std::to_string(rows.size()), path));
+        if (keep) {
+            ++kept;
+            kept_paths.insert(machine_install_location(path));
+        } else {
+            ++refused;
+        }
+    };
+    for (const auto& path : kBlankedSpellings)
+        feed(path, false);
+    for (const auto& path : kJunkBlanked)
+        feed(path, false);
+    for (const auto& [path, canonical] : kKeptSpellings)
+        feed(path, true);
+    const ComponentPlan cp = plan_component_section(rows, kNoAcked, false, "", kNoToken);
+    CHECK(cp.path_refused == refused);
+    // Different spellings of one location collapse to one (kind, path): the rest are counted.
+    CHECK(cp.plan.components.size() == kept_paths.size());
+    CHECK(cp.duplicate_path == kept - kept_paths.size());
+    for (const auto& c : cp.plan.components) {
+        CAPTURE(c.path);
+        CHECK(!c.path.empty());
+        // The fixed point: a planned row is its own wire form.
+        const auto w = v3_component_wire_form(c);
+        REQUIRE(w.has_value());
+        CHECK(v3_component_record(*w) == v3_component_record(c));
+    }
+}
+
+TEST_CASE("plan_component_section: two spellings of one path are one row", "[v3][components]") {
+    // Forward slashes, a lower-case drive letter and a trailing separator: one canonical spelling.
+    SwComponent a = comp("log4j", "C:/Program Files/App/log4j.jar");
+    SwComponent b = comp("log4j", "c:\\Program Files\\App\\log4j.jar\\");
+    // Identical after normalisation: a whole-record duplicate, one row.
+    ComponentPlan cp = plan_component_section({a, b}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.components.size() == 1);
+    CHECK(cp.plan.components[0].path == "C:\\Program Files\\App\\log4j.jar");
+    CHECK(cp.duplicate_path == 0);
+    // The same file seen with another mtime: two records, one (kind, path); the first sorted wins.
+    b.mtime = 6;
+    cp = plan_component_section({b, a}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.components.size() == 1);
+    CHECK(cp.plan.components[0].mtime == 5);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.section_hash == v3_component_section_hash({*v3_component_wire_form(a)}));
+}
+
+TEST_CASE("plan_component_section: a member name cannot move a row; distinct members stay distinct",
+          "[v3][components][privacy][planner]") {
+    // Canonicalising the whole path would turn the nested row's path into the real library's (its
+    // member name climbs out with backslashes). The member name is refused instead, so the real
+    // row is kept and is the only one.
+    SwComponent real = comp("log4j-core", "C:/Program Files/V/lib/log4j-core-2.14.1.jar");
+    SwComponent evil = comp("aaa-evil",
+                            "C:/ProgramData/x/evil.jar!lib/..\\..\\..\\Program Files\\V\\lib\\"
+                            "log4j-core-2.14.1.jar");
+    ComponentPlan cp = plan_component_section({evil, real}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.components.size() == 1);
+    CHECK(cp.plan.components[0].path == "C:\\Program Files\\V\\lib\\log4j-core-2.14.1.jar");
+    CHECK(cp.plan.components[0].name == "log4j-core");
+    CHECK(cp.path_refused == 1);
+    CHECK(cp.duplicate_path == 0);
+
+    // An archive and two of its members are three (kind, path) pairs.
+    cp = plan_component_section({comp("x", "C:/Program Files/App/x.war"),
+                                 comp("a", "C:/Program Files/App/x.war!WEB-INF/lib/a.jar"),
+                                 comp("b", "C:/Program Files/App/x.war!WEB-INF/lib/b.jar")},
+                                kNoAcked, false, "", kNoToken);
+    CHECK(cp.plan.components.size() == 3);
+    CHECK(cp.path_refused == 0);
+    CHECK(cp.duplicate_path == 0);
+
+    // Two spellings of one nested row: one record; seen at another mtime, one (kind, path) twice.
+    SwComponent a = comp("a", "C:/Program Files/App/x.war!WEB-INF/lib/a.jar");
+    SwComponent b = comp("a", "c:\\Program Files\\App\\x.war!WEB-INF/lib/a.jar");
+    cp = plan_component_section({a, b}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.components.size() == 1);
+    CHECK(cp.plan.components[0].path == "C:\\Program Files\\App\\x.war!WEB-INF/lib/a.jar");
+    CHECK(cp.duplicate_path == 0);
+    b.mtime = 6;
+    cp = plan_component_section({b, a}, kNoAcked, false, "", kNoToken);
+    CHECK(cp.plan.components.size() == 1);
+    CHECK(cp.duplicate_path == 1);
+}
+
+TEST_CASE("plan_component_section: a kind whose rows share a path is marked partial",
+          "[v3][components][planner]") {
+    // The same path seen at two mtimes: one (kind, path) twice. The first sorted row is kept, and
+    // the kind's list is not complete, so the section says so.
+    const SwComponent a = comp("a", "/opt/app/a.jar");
+    SwComponent a2 = a;
+    a2.mtime = 6;
+    ComponentPlan cp = plan_component_section({a, a2}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.status == V3Status::full);
+    CHECK(cp.plan.components.size() == 1);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "java=part");
+    CHECK(comp_on_wire(cp).token == "java=part");
+
+    // The kinds are named in sorted order, after the caller's own markers; a clean kind is not.
+    SwComponent n = a;
+    n.kind = "native";
+    SwComponent n2 = n;
+    n2.mtime = 6;
+    SwComponent p = a;
+    p.kind = "python";
+    cp = plan_component_section({p, n2, a2, n, a}, kNoAcked, false, "lim=1", kNoToken);
+    CHECK(cp.duplicate_path == 2);
+    CHECK(cp.plan.token == "lim=1,java=part,native=part");
+
+    // The same rows again against what the server holds: the token is part of the state, so it is
+    // the same, and nothing is sent.
+    const ComponentPlan next =
+        plan_component_section({p, n2, a2, n, a}, acked_of(cp.plan), false, "lim=1", cp.plan.token);
+    CHECK(next.plan.unchanged);
+    CHECK(next.plan.token == cp.plan.token);
+
+    // Rows that share a path but not a kind are not a repeat.
+    cp = plan_component_section({a, n}, kNoAcked, false, "", kNoToken);
+    CHECK(cp.duplicate_path == 0);
+    CHECK(cp.plan.token.empty());
+}
+
+TEST_CASE("plan_component_section: a kind already partial gets one marker",
+          "[v3][components][planner]") {
+    const SwComponent a = comp("a", "/opt/app/a.jar");
+    SwComponent a2 = a;
+    a2.mtime = 6;
+    ComponentPlan cp =
+        plan_component_section({a, a2}, kNoAcked, false, "java=part,lim=1", kNoToken);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "java=part,lim=1");
+
+    // A cut section keeps the order: the caller's markers, the partial kinds, then `cut=`.
+    std::vector<SwComponent> rows = comp_rows(kV3MaxComponents + 1);
+    SwComponent repeat = rows[0];
+    repeat.mtime = 6;
+    rows.push_back(repeat);
+    cp = plan_component_section(rows, kNoAcked, false, "lim=1", kNoToken);
+    REQUIRE(cp.cut == ComponentPlan::Cut::rows);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "lim=1,java=part,cut=rows");
+    cp = plan_component_section(rows, kNoAcked, false, "java=part", kNoToken);
+    CHECK(cp.plan.token == "java=part,cut=rows");
+}
+
+TEST_CASE("plan_component_section: an empty set plans an empty full section", "[v3][components][planner]") {
+    const ComponentPlan cp = plan_component_section({}, kNoAcked, false, "", kNoToken);
+    CHECK(cp.plan.facet == "component_inventory");
+    CHECK(cp.plan.status == V3Status::full);
+    CHECK(cp.plan.components.empty());
+    CHECK(cp.plan.section_hash == kEmptyHash);
+    CHECK(cp.cut == ComponentPlan::Cut::none);
+    CHECK(comp_on_wire(cp).components.empty());
+}
+
+TEST_CASE("plan_component_section: the planned records are the wire records, full and delta",
+          "[v3][components][planner][hash]") {
+    // A row with a separator in every text field, a row that needs the closed set and one clamp,
+    // and a nested row on each shape (a `!`, a `\` and a `/` read back byte for byte).
+    std::vector<SwComponent> before = comp_rows(5);
+    before[1].name = std::string("lo\x1f" "g\x1e" "4j", 7);
+    before[2].version_source = "invented";
+    before[3].version = std::string(1500, 'v');
+    before[4].anchor_app = "Acme/App";
+    before.push_back(comp("war1", "/opt/app/x.war!WEB-INF/lib/y.jar"));
+    before.push_back(comp("war2", "C:/Program Files/App/x.war!WEB-INF/lib/y.jar"));
+    const ComponentPlan full = plan_component_section(before, kNoAcked, false, "java=part", kNoToken);
+    REQUIRE(full.plan.status == V3Status::full);
+    REQUIRE(full.plan.components.size() == 7);
+    const srv::V3Section held = comp_on_wire(full);
+    REQUIRE(held.components.size() == 7);
+    std::set<std::string> held_paths;
+    for (const auto& c : held.components)
+        held_paths.insert(c.path);
+    CHECK(held_paths.count("/opt/app/x.war!WEB-INF/lib/y.jar") == 1);
+    CHECK(held_paths.count("C:\\Program Files\\App\\x.war!WEB-INF/lib/y.jar") == 1);
+    CHECK(srv_comp_section_hash(held.components) == full.plan.section_hash);
+    CHECK(srv_comp_hashes(held.components) == full.plan.row_hashes);
+    CHECK(held.token == "java=part");
+    CHECK(full.plan.section_hash == v3_component_section_hash(full.plan.components));
+    for (const auto& c : held.components) {
+        CHECK(c.version_source != "invented");
+        CHECK(c.anchor_app.find('/') == std::string::npos);
+    }
+
+    // Change one row's version, drop one, add one: a delta the server applies to `expect`.
+    std::vector<SwComponent> after = before;
+    after[0].version = "2.0";
+    after.erase(after.begin() + 2);
+    after.push_back(comp("fresh", "/opt/app/fresh.jar"));
+    const ComponentPlan delta =
+        plan_component_section(after, acked_of(full.plan), false, "java=part", std::string("java=part"));
+    REQUIRE(delta.plan.status == V3Status::delta);
+    CHECK(delta.plan.base == full.plan.section_hash);
+    CHECK(delta.plan.deletes.size() == 2);    // the old version of [0] and the dropped [2]
+    CHECK(delta.plan.components.size() == 2); // the new version of [0] and `fresh`
+    const srv::V3Section wire = comp_on_wire(delta);
+    REQUIRE(wire.status == srv::V3Status::kDelta);
+    CHECK(wire.base == full.plan.section_hash);
+    CHECK(wire.expect == delta.plan.expect);
+    CHECK(apply_comp_delta(held, wire) == wire.expect);
+    CHECK(apply_comp_delta(held, wire) ==
+          plan_component_section(after, kNoAcked, false, "java=part", kNoToken).plan.section_hash);
+    for (const auto& c : wire.components)
+        CHECK(std::binary_search(delta.plan.row_hashes.begin(), delta.plan.row_hashes.end(),
+                                 sha256_hex(srv_comp_record(c))));
+}
+
+TEST_CASE("plan_component_section: a changed version at one (kind, path) is one `-` and one `comp`",
+          "[v3][components][planner]") {
+    std::vector<SwComponent> rows = comp_rows(4);
+    const ComponentPlan first = plan_component_section(rows, kNoAcked, false, "", kNoToken);
+    rows[2].version = "9.9";
+    const ComponentPlan next =
+        plan_component_section(rows, acked_of(first.plan), false, "", std::string());
+    REQUIRE(next.plan.status == V3Status::delta);
+    CHECK(next.plan.deletes.size() == 1);
+    CHECK(next.plan.components.size() == 1);
+    CHECK(next.plan.components[0].version == "9.9");
+    CHECK(next.duplicate_path == 0);
+}
+
+TEST_CASE("plan_component_section: 20,001 rows keep 20,000 and say so; a cut set is not re-sent",
+          "[v3][components][planner]") {
+    const std::vector<SwComponent> rows = comp_rows(kV3MaxComponents + 1);
+    const ComponentPlan cp = plan_component_section(rows, kNoAcked, false, "", kNoToken);
+    CHECK(cp.plan.status == V3Status::full); // never oversize
+    CHECK(cp.plan.components.size() == kV3MaxComponents);
+    CHECK(cp.cut == ComponentPlan::Cut::rows);
+    CHECK(cp.plan.token == "cut=rows");
+    const ComponentPlan with_caller =
+        plan_component_section(rows, kNoAcked, false, "java=part,lim=1", kNoToken);
+    CHECK(with_caller.plan.token == "java=part,lim=1,cut=rows");
+    // The kept rows are the head of the sorted set, and the hash is over exactly them.
+    CHECK(cp.plan.section_hash == v3_component_section_hash(cp.plan.components));
+    CHECK(cp.plan.row_hashes.size() == kV3MaxComponents);
+    const auto parsed = parse_like_server(write_v3_blob({cp.plan}).blob);
+    REQUIRE(parsed.sections.size() == 1);
+    CHECK(parsed.sections[0].comps == kV3MaxComponents);
+
+    // Acknowledged with the planned token, then planned again unchanged: nothing, not a second
+    // empty delta.
+    const ComponentPlan again =
+        plan_component_section(rows, acked_of(cp.plan), false, "", cp.plan.token);
+    CHECK(again.plan.unchanged);
+    CHECK(again.plan.token == cp.plan.token);
+    CHECK(again.cut == ComponentPlan::Cut::rows);
+    // A set that fell back under the cap drops the marker: the token changed, an empty delta says so.
+    const ComponentPlan fits = plan_component_section(cp.plan.components, acked_of(cp.plan), false,
+                                                      "", cp.plan.token);
+    CHECK(fits.cut == ComponentPlan::Cut::none);
+    CHECK(fits.plan.token.empty());
+    CHECK(fits.plan.status == V3Status::delta);
+    CHECK(fits.plan.base == fits.plan.expect);
+}
+
+TEST_CASE("plan_component_section: rows past the byte budget are cut to fit; a byte cut is not re-sent",
+          "[v3][components][planner]") {
+    const std::vector<SwComponent> rows = fat_comp_rows(2000);
+    const ComponentPlan cp = plan_component_section(rows, kNoAcked, false, "", kNoToken);
+    CHECK(cp.plan.status == V3Status::full);
+    CHECK(cp.cut == ComponentPlan::Cut::bytes);
+    CHECK(cp.plan.token == "cut=bytes");
+    CHECK(!cp.plan.components.empty());
+    CHECK(cp.plan.components.size() < rows.size());
+    CHECK(cp.plan.full_bytes <= kV3SectionByteBudget);
+    // The serialised section (header included, real counters) is within the budget, and one more
+    // row would not have been.
+    const std::string blob = write_v3_blob({cp.plan}).blob;
+    CHECK(blob.size() - kV3Header.size() <= kV3SectionByteBudget);
+    CHECK(server_section(blob).components.size() == cp.plan.components.size());
+    CHECK(cp.plan.full_bytes + 1000 > kV3SectionByteBudget - 2200);
+
+    const ComponentPlan again =
+        plan_component_section(rows, acked_of(cp.plan), false, "", cp.plan.token);
+    CHECK(again.plan.unchanged);
+    CHECK(again.cut == ComponentPlan::Cut::bytes);
+}
+
+TEST_CASE("plan_component_section: the longest token the grammar allows survives the writer",
+          "[v3][components][planner]") {
+    const std::string caller = "java=part,python=part,node=part,native=part,lim=1";
+    const ComponentPlan cp = plan_component_section(fat_comp_rows(2000), kNoAcked, false, caller, kNoToken);
+    REQUIRE(cp.cut == ComponentPlan::Cut::bytes);
+    CHECK(cp.plan.token == "java=part,python=part,node=part,native=part,lim=1,cut=bytes");
+    CHECK(cp.plan.token.size() == 59);
+    // The S record carries the token as planned (the sanitiser alphabet holds, 64 bytes is the cap).
+    const auto parsed = parse_like_server(write_v3_blob({cp.plan}).blob);
+    REQUIRE(parsed.sections.size() == 1);
+    CHECK(parsed.sections[0].header[4] == cp.plan.token);
+    CHECK(comp_on_wire(cp).token == cp.plan.token);
+}
+
+TEST_CASE("plan_component_section: the token decides unchanged against an empty delta",
+          "[v3][components][planner]") {
+    const std::vector<SwComponent> rows = comp_rows(6);
+    const ComponentPlan first = plan_component_section(rows, kNoAcked, false, "java=part", kNoToken);
+    const AckedSet acked = acked_of(first.plan);
+
+    // The server holds this exact token: nothing to send.
+    ComponentPlan cp = plan_component_section(rows, acked, false, "java=part", std::string("java=part"));
+    CHECK(cp.plan.unchanged);
+    CHECK(cp.plan.token == "java=part");
+
+    // A different final token: an empty delta that carries it.
+    cp = plan_component_section(rows, acked, false, "java=full", std::string("java=part"));
+    REQUIRE_FALSE(cp.plan.unchanged);
+    REQUIRE(cp.plan.status == V3Status::delta);
+    CHECK(cp.plan.base == acked.section_hash);
+    CHECK(cp.plan.expect == acked.section_hash);
+    CHECK(cp.plan.components.empty());
+    CHECK(cp.plan.deletes.empty());
+    CHECK(cp.plan.token == "java=full");
+    const srv::V3Section wire = comp_on_wire(cp);
+    CHECK(wire.status == srv::V3Status::kDelta);
+    CHECK(wire.token == "java=full");
+    CHECK(wire.base == wire.expect);
+
+    // The server's token is not known: never `unchanged`, whatever the final token is.
+    for (const char* caller : {"java=part", "java=full", ""}) {
+        CAPTURE(caller);
+        cp = plan_component_section(rows, acked, false, caller, kNoToken);
+        CHECK_FALSE(cp.plan.unchanged);
+        CHECK(cp.plan.status == V3Status::delta);
+        CHECK(cp.plan.base == acked.section_hash);
+        CHECK(cp.plan.expect == acked.section_hash);
+        CHECK(cp.plan.components.empty());
+        CHECK(cp.plan.deletes.empty());
+        CHECK(cp.plan.token == caller);
+    }
+    // An empty known token against an empty final token is a known match.
+    const ComponentPlan bare = plan_component_section(rows, acked, false, "", kNoToken);
+    cp = plan_component_section(rows, acked_of(bare.plan), false, "", std::string());
+    CHECK(cp.plan.unchanged);
+}
+
+TEST_CASE("plan_component_section: an acked hash that is not the new one is a resync, never an empty delta",
+          "[v3][components][planner]") {
+    const std::vector<SwComponent> rows = comp_rows(4);
+    const ComponentPlan first = plan_component_section(rows, kNoAcked, false, "java=part", kNoToken);
+    AckedSet bad = acked_of(first.plan);
+    bad.section_hash = std::string(64, 'a'); // the same rows under a hash the server does not hold
+    for (const char* held_token : {"java=part", "java=full"}) {
+        CAPTURE(held_token);
+        const ComponentPlan cp =
+            plan_component_section(rows, bad, false, "java=part", std::string(held_token));
+        CHECK_FALSE(cp.plan.unchanged);
+        CHECK(cp.plan.status == V3Status::full);
+        CHECK(cp.plan.base.empty());
+        CHECK(cp.plan.expect.empty());
+        CHECK(cp.plan.components.size() == rows.size());
+    }
+    // need_full is a full whatever is acknowledged.
+    const ComponentPlan nack =
+        plan_component_section(rows, acked_of(first.plan), true, "java=part", std::string("java=part"));
+    CHECK(nack.plan.status == V3Status::full);
+    CHECK(nack.plan.components.size() == rows.size());
+}
+
+TEST_CASE("plan_component_section: a delta past the byte budget falls back to full",
+          "[v3][components][planner]") {
+    // Every row replaced: the delta is the whole new set plus a `-` per old row, past the budget
+    // while the full form still fits.
+    const auto fat = [](const char* prefix) {
+        std::vector<SwComponent> rows = comp_rows(1600, prefix);
+        for (auto& r : rows) {
+            r.name += std::string(900, 'n');
+            r.version = std::string(1000, 'v');
+        }
+        return rows;
+    };
+    const ComponentPlan first = plan_component_section(fat("old"), kNoAcked, false, "", kNoToken);
+    REQUIRE(first.cut == ComponentPlan::Cut::none);
+    const ComponentPlan next =
+        plan_component_section(fat("new"), acked_of(first.plan), false, "", std::string());
+    CHECK(next.plan.status == V3Status::full);
+    CHECK(next.plan.base.empty());
+    CHECK(next.plan.deletes.empty());
+}
+
+namespace {
+
+// The `comp` rows of a committed plugin sample (the plugin's REAL CAPTURE under
+// agents/plugins/component_inventory/docs/samples), read through the plugins' source root the
+// suite already defines for its capture tests. Split test-locally: an unescaped pipe, nine
+// fields (`comp`, then the eight of an SwComponent).
+std::vector<SwComponent> sample_comp_rows(const char* sample) {
+    namespace fs = std::filesystem;
+    const fs::path p =
+        fs::path(YUZU_PLUGIN_SRC_DIR) / "component_inventory" / "docs" / "samples" / sample;
+    REQUIRE(fs::exists(p));
+    std::ifstream in(p);
+    std::vector<SwComponent> rows;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.starts_with("comp|"))
+            continue;
+        const auto f = split(line, '|');
+        REQUIRE(f.size() == 9);
+        rows.push_back({f[1], f[2], f[3], f[4], f[5], std::stoll(f[6]), std::stoll(f[7]), f[8]});
+    }
+    REQUIRE_FALSE(rows.empty());
+    return rows;
+}
+
+} // namespace
+
+TEST_CASE("plan_component_section: the committed plugin samples plan whole, every row kept",
+          "[v3][components][planner][sample]") {
+    // A repeated (kind, path) is dropped, counted, and marks its kind partial. The macOS capture
+    // repeats twenty pairs, all native and all in one bundle, inside its native section. The rows
+    // differ only in mtime, by one second, because the capture's redaction writes every
+    // application-bundle library path as one template whatever folder of the bundle held the file;
+    // the sweep section holds each path once. The planner keeps the first sorted row, counts the
+    // rest and marks the kind partial.
+    // No sample row holds a `!`: the nested form is pinned by the literal vectors above.
+    const std::tuple<const char*, std::size_t, const char*> samples[] = {
+        {"linux.txt", 0, ""}, {"macos.txt", 20, "native=part"}, {"windows.txt", 0, ""}};
+    for (const auto& [sample, repeated_paths, token] : samples) {
+        CAPTURE(sample);
+        const std::vector<SwComponent> rows = sample_comp_rows(sample);
+        std::set<std::string> distinct;
+        for (const auto& r : rows)
+            distinct.insert(v3_component_record(r));
+        const ComponentPlan cp = plan_component_section(rows, kNoAcked, false, "", kNoToken);
+        INFO("rows fed " << rows.size() << ", kept " << cp.plan.components.size()
+                         << ", path_refused " << cp.path_refused << ", duplicate_path "
+                         << cp.duplicate_path << ", full_bytes " << cp.plan.full_bytes);
+        CHECK(cp.path_refused == 0);
+        CHECK(cp.duplicate_path == repeated_paths);
+        CHECK(cp.plan.token == token);
+        CHECK(cp.cut == ComponentPlan::Cut::none);
+        CHECK(cp.plan.status == V3Status::full);
+        // Rows repeated across the sample's actions are whole-record duplicates: one row each.
+        CHECK(cp.plan.components.size() == distinct.size() - repeated_paths);
+        const srv::V3Section held = comp_on_wire(cp);
+        CHECK(srv_comp_section_hash(held.components) == cp.plan.section_hash);
+        for (const auto& c : cp.plan.components) {
+            CAPTURE(c.path);
+            const auto w = v3_component_wire_form(c);
+            REQUIRE(w.has_value());
+            CHECK(v3_component_record(*w) == v3_component_record(c));
+        }
+    }
 }
