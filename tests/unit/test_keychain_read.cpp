@@ -371,3 +371,330 @@ TEST_CASE("keychain-probe: manual read of YUZU_KEYCHAIN_PROBE_PATH", "[.][keycha
 }
 
 #endif
+
+// =====================================================================================================
+// The reads of the certificates plugin's discover action (ADR-3010): read_keychain_page_bounded,
+// read_keychain_search_list_bounded and read_trust_settings_page_bounded. Each is one exported function on
+// the single-flight driver with a process-wide slot of its own; the injected-reader cases below share those
+// slots, so each one that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover.
+//
+// MUTATION NOTES (each case FAILS if the named rule is removed):
+//  - page plan: a floor that is inclusive, a run of equal ids split across pages, a first item dropped for
+//    the byte cap, or an empty page that does not say `more` fails the plan cases.
+//  - slots: two reads that share a slot, a read that starts a worker while another of its kind is blocked, or
+//    a slot that does not recover when the first call returns fails the driver cases.
+//  - trust text: keys not in alphabetical order, an unescaped separator, an empty settings array that is not
+//    `trusted_for_all`, or a text over the bound fails the flatten cases.
+// =====================================================================================================
+
+#include <future>
+#include <set>
+
+#include <sha256.hpp>
+
+namespace {
+
+using yuzu::agent::KeychainItem;
+using yuzu::agent::KeychainList;
+using yuzu::agent::KeychainPage;
+using yuzu::agent::TrustSettingsRead;
+using yuzu::agent::detail::PageCandidate;
+using yuzu::agent::detail::plan_page;
+
+std::vector<PageCandidate> candidates_of(std::initializer_list<const char*> ids, std::uint64_t len = 100) {
+    std::vector<PageCandidate> out;
+    std::size_t i = 0;
+    for (const char* id : ids)
+        out.push_back({id, len, i++});
+    return out;
+}
+
+template <typename Result, typename Read>
+void check_slot_cycle(Read read) {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release}; // a failing REQUIRE must not leave a worker wedged
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const std::function<Result()> stalled = [opened = gate.get_future().share(), entered, calls] {
+        if (++*calls == 1)
+            entered->set_value();
+        opened.wait();
+        return Result{};
+    };
+    const auto first = read(200ms, stalled);
+    CHECK(first.status == yuzu::agent::BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    const auto second = read(5000ms, stalled);
+    CHECK(second.status == yuzu::agent::BoundedStatus::Abandoned);
+    CHECK(calls->load() == 1); // the second call started no worker
+    release();
+    CHECK(yuzu::test::spin_until([&] {
+        return read(5000ms, [] {
+                   Result r;
+                   return r;
+               }).status == yuzu::agent::BoundedStatus::Completed;
+    }));
+}
+
+} // namespace
+
+TEST_CASE("keychain page plan: ids above an exclusive floor, in order, whole runs, capped by items and bytes",
+          "[keychain][agent][cert_store]") {
+    const auto ids = [](const yuzu::agent::detail::PagePlan& p, const std::vector<PageCandidate>& c) {
+        std::vector<std::string> out;
+        for (const std::size_t i : p.selected)
+            out.push_back(c[i].id);
+        return out;
+    };
+    const auto c = candidates_of({"d", "a", "c", "b", "e"});
+    // the whole keychain in id order
+    auto all = plan_page(c, "", 10, 1u << 20);
+    CHECK(ids(all, c) == std::vector<std::string>{"a", "b", "c", "d", "e"});
+    CHECK_FALSE(all.more);
+    // the floor is exclusive
+    auto above_b = plan_page(c, "b", 10, 1u << 20);
+    CHECK(ids(above_b, c) == std::vector<std::string>{"c", "d", "e"});
+    // a cap of items: the next page starts above the last id of this one, so pages are disjoint and cover
+    auto p1 = plan_page(c, "", 2, 1u << 20);
+    CHECK(ids(p1, c) == std::vector<std::string>{"a", "b"});
+    CHECK(p1.more);
+    auto p2 = plan_page(c, "b", 2, 1u << 20);
+    CHECK(ids(p2, c) == std::vector<std::string>{"c", "d"});
+    CHECK(p2.more);
+    auto p3 = plan_page(c, "d", 2, 1u << 20);
+    CHECK(ids(p3, c) == std::vector<std::string>{"e"});
+    CHECK_FALSE(p3.more);
+    // above the last id: empty and complete
+    auto none = plan_page(c, "e", 2, 1u << 20);
+    CHECK(none.selected.empty());
+    CHECK_FALSE(none.more);
+    // max_items of 0 reads one
+    CHECK(plan_page(c, "", 0, 1u << 20).selected.size() == 1);
+    // the byte cap keeps the first item whatever it weighs and then stops
+    const auto heavy = candidates_of({"a", "b", "c"}, 5000);
+    auto by_bytes = plan_page(heavy, "", 10, 100);
+    CHECK(by_bytes.selected.size() == 1);
+    CHECK(by_bytes.more);
+    auto fits = plan_page(heavy, "", 10, 10000);
+    CHECK(fits.selected.size() == 2);
+    CHECK(fits.more);
+}
+
+TEST_CASE("keychain page plan: identical certificates are one run, never split, and a run over the page is reported",
+          "[keychain][agent][cert_store]") {
+    const auto c = candidates_of({"b", "a", "a", "c", "a"});
+    // three of "a" in result order: dup indexes 0, 1, 2
+    auto plan = plan_page(c, "", 10, 1u << 20);
+    REQUIRE(plan.selected.size() == 5);
+    CHECK(plan.dup == std::vector<std::uint32_t>{0, 1, 2, 0, 0});
+    CHECK(plan.selected[0] == 1); // the first "a" in result order
+    CHECK(plan.selected[1] == 2);
+    CHECK(plan.selected[2] == 4);
+    // a cap of 2 would end inside the run of three: the whole run waits for the next page
+    auto cut = plan_page(c, "", 2, 1u << 20);
+    CHECK(cut.selected.empty());
+    CHECK(cut.more); // a run longer than the page: an empty page that says there is more
+    auto cap3 = plan_page(c, "", 3, 1u << 20);
+    CHECK(cap3.selected.size() == 3);
+    CHECK(cap3.more);
+    auto after = plan_page(c, "a", 3, 1u << 20);
+    CHECK(after.selected.size() == 2); // b, c
+    CHECK_FALSE(after.more);
+}
+
+TEST_CASE("the discover reads return the injected answer", "[keychain][agent][cert_store]") {
+    const auto page = yuzu::agent::read_keychain_page_bounded_for_test(5000ms, [] {
+        KeychainPage p;
+        p.status = yuzu::agent::BoundedStatus::Completed;
+        p.keychain = KeychainReadStatus::Completed;
+        p.more = true;
+        KeychainItem it;
+        it.id = "x";
+        it.label = "Label";
+        it.key_association = yuzu::agent::KeychainKeyAssociation::present;
+        p.items.push_back(it);
+        return p;
+    });
+    REQUIRE(page.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(page.more);
+    REQUIRE(page.items.size() == 1);
+    CHECK(page.items[0].label == "Label");
+    const auto list = yuzu::agent::read_keychain_search_list_bounded_for_test(5000ms, [] {
+        KeychainList l;
+        l.status = yuzu::agent::BoundedStatus::Completed;
+        l.paths = {"/Library/Keychains/System.keychain"};
+        return l;
+    });
+    CHECK(list.paths.size() == 1);
+    const auto trust = yuzu::agent::read_trust_settings_page_bounded_for_test(5000ms, [] {
+        TrustSettingsRead t;
+        t.status = yuzu::agent::BoundedStatus::Completed;
+        t.items.push_back({});
+        return t;
+    });
+    CHECK(trust.items.size() == 1);
+}
+
+TEST_CASE("a never-returning keychain page read times out, then Abandoned without a worker, then recovers",
+          "[keychain][agent][cert_store]") {
+    check_slot_cycle<KeychainPage>([](std::chrono::milliseconds d, const std::function<KeychainPage()>& f) {
+        return yuzu::agent::read_keychain_page_bounded_for_test(d, f);
+    });
+}
+
+TEST_CASE("a never-returning keychain search list read times out, then Abandoned without a worker, then recovers",
+          "[keychain][agent][cert_store]") {
+    check_slot_cycle<KeychainList>([](std::chrono::milliseconds d, const std::function<KeychainList()>& f) {
+        return yuzu::agent::read_keychain_search_list_bounded_for_test(d, f);
+    });
+}
+
+TEST_CASE("a never-returning trust settings read times out, then Abandoned without a worker, then recovers",
+          "[keychain][agent][cert_store]") {
+    check_slot_cycle<TrustSettingsRead>([](std::chrono::milliseconds d, const std::function<TrustSettingsRead()>& f) {
+        return yuzu::agent::read_trust_settings_page_bounded_for_test(d, f);
+    });
+}
+
+TEST_CASE("a hung keychain page read does not change what the search list and trust settings reads answer",
+          "[keychain][agent][cert_store]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    const std::function<KeychainPage()> stalled = [opened = gate.get_future().share(), entered] {
+        entered->set_value();
+        opened.wait();
+        return KeychainPage{};
+    };
+    CHECK(yuzu::agent::read_keychain_page_bounded_for_test(200ms, stalled).status ==
+          yuzu::agent::BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    // the page slot is abandoned; the other two slots answer their own readers
+    const auto list = yuzu::agent::read_keychain_search_list_bounded_for_test(5000ms, [] {
+        KeychainList l;
+        l.status = yuzu::agent::BoundedStatus::Completed;
+        l.paths = {"p"};
+        return l;
+    });
+    CHECK(list.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(list.paths == std::vector<std::string>{"p"});
+    const auto trust = yuzu::agent::read_trust_settings_page_bounded_for_test(5000ms, [] {
+        TrustSettingsRead t;
+        t.status = yuzu::agent::BoundedStatus::Completed;
+        t.detail = "mine";
+        return t;
+    });
+    CHECK(trust.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(trust.detail == "mine");
+    CHECK(yuzu::agent::read_keychain_page_bounded_for_test(5000ms, [] { return KeychainPage{}; }).status ==
+          yuzu::agent::BoundedStatus::Abandoned);
+    release();
+    CHECK(yuzu::test::spin_until([] {
+        return yuzu::agent::read_keychain_page_bounded_for_test(5000ms, [] { return KeychainPage{}; }).status ==
+               yuzu::agent::BoundedStatus::Completed;
+    }));
+}
+
+TEST_CASE("a trust settings dictionary flattens to canonical text and an empty array is trusted for all",
+          "[keychain][agent][cert_store]") {
+    using KV = std::vector<std::pair<std::string, std::string>>;
+    using yuzu::agent::detail::flatten_trust_constraint;
+    using yuzu::agent::detail::flatten_trust_settings;
+    // alphabetical keys, whatever the order read
+    CHECK(flatten_trust_constraint(KV{{"result", "1"}, {"policy", "1.2.840.113635.100.1.3"}, {"key_usage", "2"}}) ==
+          "key_usage=2;policy=1.2.840.113635.100.1.3;result=1");
+    // the separators in a value are escaped, so the text reads back unambiguously
+    CHECK(flatten_trust_constraint(KV{{"policy_string", "a;b=c%d"}}) == "policy_string=a%3Bb%3Dc%25d");
+    CHECK(flatten_trust_constraint(KV{}) == "");
+    // one text per dictionary, in the order given; an empty array is trusted for all
+    const auto two = flatten_trust_settings({KV{{"result", "1"}}, KV{{"result", "3"}, {"allowed_error", "-67901"}}});
+    CHECK(two == std::vector<std::string>{"result=1", "allowed_error=-67901;result=3"});
+    CHECK(flatten_trust_settings({}) == std::vector<std::string>{"trusted_for_all"});
+    // a text over the bound is cut at a pair boundary and says so
+    bool cut = false;
+    KV big;
+    for (int i = 0; i < 40; ++i)
+        big.emplace_back("k" + std::string(i < 10 ? "0" : "") + std::to_string(i), std::string(2000, 'v'));
+    const std::string text = flatten_trust_constraint(big, &cut);
+    CHECK(cut);
+    CHECK(text.size() <= yuzu::agent::kMaxTrustConstraintBytes);
+    CHECK(text.starts_with("k00="));
+    CHECK(text.back() == 'v');
+}
+
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+
+TEST_CASE("the shipped macOS reads answer: the search list, a page of the system roots, the trust settings",
+          "[keychain][agent][cert_store]") {
+    const auto list = yuzu::agent::read_keychain_search_list_bounded(yuzu::agent::kKeychainListDeadline);
+    REQUIRE(list.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(list.os_status == 0);
+    CHECK(std::ranges::find(list.paths, "/Library/Keychains/System.keychain") != list.paths.end());
+
+    const std::string roots = "/System/Library/Keychains/SystemRootCertificates.keychain";
+    // read the whole keychain through small pages: disjoint, in order, every id the hash of its bytes
+    std::set<std::string> ids;
+    std::string floor;
+    std::size_t pages = 0;
+    for (;;) {
+        const auto page = yuzu::agent::read_keychain_page_bounded(roots, floor, 40, 1u << 24,
+                                                                  yuzu::agent::kKeychainPageDeadline);
+        REQUIRE(page.status == yuzu::agent::BoundedStatus::Completed);
+        REQUIRE(page.keychain == KeychainReadStatus::Completed);
+        REQUIRE_FALSE(page.items.empty());
+        CHECK(page.items.size() <= 40);
+        ++pages;
+        for (const auto& it : page.items) {
+            CHECK(it.id > floor);
+            CHECK(ids.insert(it.id).second);
+            REQUIRE_FALSE(it.der.empty());
+            CHECK(it.id == yuzu::shared::sha256_hex(std::string_view(reinterpret_cast<const char*>(it.der.data()),
+                                                                     it.der.size())));
+            CHECK(it.der_len == it.der.size());
+            // the system root store holds no private keys: attributes say none, and nothing opened a key
+            CHECK(it.key_association == yuzu::agent::KeychainKeyAssociation::none);
+        }
+        floor = page.items.back().id;
+        if (!page.more)
+            break;
+    }
+    CHECK(ids.size() > 40);
+    CHECK(pages >= 2);
+
+    // a keychain path that does not exist is an open failure, never an empty success
+    const auto missing = yuzu::agent::read_keychain_page_bounded("/nonexistent/yuzu_test_missing.keychain", "", 40,
+                                                                 1u << 20, yuzu::agent::kKeychainPageDeadline);
+    CHECK(missing.status == yuzu::agent::BoundedStatus::Completed);
+    CHECK(missing.keychain != KeychainReadStatus::Completed);
+    CHECK(missing.items.empty());
+
+    for (const auto domain : {yuzu::agent::TrustDomain::System, yuzu::agent::TrustDomain::Admin}) {
+        const auto trust =
+            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, yuzu::agent::kTrustSettingsDeadline);
+        REQUIRE(trust.status == yuzu::agent::BoundedStatus::Completed);
+        CHECK(trust.os_status == 0);
+        for (const auto& it : trust.items) {
+            CHECK_FALSE(it.der.empty());
+            if (!it.settings_unreadable)
+                CHECK_FALSE(it.constraints.empty());
+        }
+    }
+}
+
+#endif

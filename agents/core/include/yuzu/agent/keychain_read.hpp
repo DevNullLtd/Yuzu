@@ -63,13 +63,18 @@
  * measurement, not as a closed question.
  */
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared) -- detail::bounded_keychain_call below is built on it
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
 namespace yuzu::agent {
@@ -209,5 +214,219 @@ YUZU_EXPORT KeychainReadResult read_keychain_bounded(const std::string& keychain
 YUZU_EXPORT KeychainReadResult read_keychain_bounded_for_test(const std::string& keychain_path,
                                                                std::chrono::milliseconds timeout,
                                                                const KeychainReadFn& read);
+
+// =====================================================================================================
+// The reads of the certificates plugin's `discover` action (ADR-3010): a keychain page, the keychain
+// search list and the trust settings of a domain. They are NOT built on read_keychain_bounded or
+// bounded_call_ex: each is one exported function on detail::bounded_single_flight with a slot and a
+// deadline of its own (ADR-3008 D1, D2), through the shell win_bounded_run.hpp provides, so at most one
+// worker of each is ever abandoned and none takes a slot of the shared bounded_call ceiling. The worker owns
+// every CoreFoundation object; the caller gets copies. Every field of a result but `status` is meaningful
+// only when status == Completed. The reads above, their driver and their 2000 cap are not touched.
+// =====================================================================================================
+
+inline constexpr std::chrono::milliseconds kKeychainPageDeadline{15000};
+inline constexpr std::chrono::milliseconds kKeychainListDeadline{5000};
+inline constexpr std::chrono::milliseconds kTrustSettingsDeadline{15000};
+
+/// The most certificates one page read looks at in a keychain or a trust domain; past it the read says so.
+inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
+/// The most bytes one trust-constraint text is kept at (kMaxPropBytes of the row layer).
+inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
+/// The most keychains the search-list read names.
+inline constexpr std::size_t kMaxKeychainListPaths = 64;
+/// An object over this many bytes is returned with its id and length and no bytes (kMaxObjectBytes).
+inline constexpr std::size_t kMaxKeychainObjectBytes = 4u * 1024 * 1024;
+
+/// Whether a private key with the certificate's public key hash is in the keychain, read from attributes
+/// only: the key itself is never read.
+enum class KeychainKeyAssociation { present, none, unknown };
+
+struct KeychainItem {
+    std::string id;                     ///< SHA-256 of the DER, 64 lowercase hex digits
+    std::vector<unsigned char> der;     ///< empty when over_object_bound
+    std::uint64_t der_len = 0;
+    bool over_object_bound = false;
+    std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
+    std::string label;                  ///< kSecAttrLabel, UTF-8
+    std::optional<std::int64_t> created;  ///< kSecAttrCreationDate, Unix seconds
+    std::optional<std::int64_t> modified; ///< kSecAttrModificationDate, Unix seconds
+    KeychainKeyAssociation key_association = KeychainKeyAssociation::unknown;
+};
+
+struct KeychainPage {
+    BoundedStatus status = BoundedStatus::Rejected;
+    /// How the keychain itself answered when the call completed: Completed (readable, items follow),
+    /// NotReadable, or OpenFailed. Truncated is not used: see `capped`.
+    KeychainReadStatus keychain = KeychainReadStatus::OpenFailed;
+    std::string detail;
+    bool more = false;   ///< certificates remain above this page
+    bool capped = false; ///< the keychain holds more than kMaxKeychainPageCerts; the rest were not looked at
+    std::vector<KeychainItem> items; ///< in id order, a run of identical ids in dup_index order
+};
+
+struct KeychainList {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::int32_t os_status = 0;   ///< a failed domain read
+    bool truncated = false;       ///< stopped at kMaxKeychainListPaths
+    std::vector<std::string> paths; ///< the system and common domains' keychains, each once, in order
+};
+
+enum class TrustDomain { System, Admin };
+
+[[nodiscard]] constexpr const char* trust_domain_name(TrustDomain d) noexcept {
+    return d == TrustDomain::System ? "system" : "admin";
+}
+
+struct TrustSettingsItem {
+    std::string id;
+    std::vector<unsigned char> der;
+    std::uint64_t der_len = 0;
+    bool over_object_bound = false;
+    std::uint32_t dup_index = 0;
+    /// One canonical `key=value;...` text per constraint dictionary; an empty settings array is the single
+    /// text `trusted_for_all`.
+    std::vector<std::string> constraints;
+    bool settings_unreadable = false; ///< the settings of this certificate could not be copied
+    bool constraint_over_bound = false; ///< a constraint text was cut at kMaxTrustConstraintBytes
+};
+
+struct TrustSettingsRead {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::int32_t os_status = 0;  ///< a failed read of the domain's certificates (not "no trust settings")
+    std::string detail;
+    bool more = false;
+    bool capped = false;
+    std::vector<TrustSettingsItem> items;
+};
+
+/// One page of `keychain_path`'s certificates (attributes included) with ids above `floor_id` (empty: from
+/// the start), at most `max_items` and, past the first, about `max_bytes` of DER. `max_items` of 0 reads one.
+/// Off macOS, or without the Security framework: Completed with keychain OpenFailed.
+YUZU_EXPORT KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const std::string& floor_id,
+                                                    std::size_t max_items, std::size_t max_bytes,
+                                                    std::chrono::milliseconds deadline);
+
+/// The keychains of the system and common search-list domains.
+YUZU_EXPORT KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline);
+
+/// One page of the certificates that carry trust settings in `domain`, each with its constraints.
+YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
+                                                               std::size_t max_items,
+                                                               std::chrono::milliseconds deadline);
+
+/// Test seams: same driver and process-wide slot of the read, injected reader. The reader must own
+/// everything it touches. No default arguments (see above).
+YUZU_EXPORT KeychainPage read_keychain_page_bounded_for_test(std::chrono::milliseconds deadline,
+                                                             const std::function<KeychainPage()>& reader);
+YUZU_EXPORT KeychainList read_keychain_search_list_bounded_for_test(std::chrono::milliseconds deadline,
+                                                                    const std::function<KeychainList()>& reader);
+YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded_for_test(
+    std::chrono::milliseconds deadline, const std::function<TrustSettingsRead()>& reader);
+
+namespace detail {
+
+/// One certificate as the page plan sees it: its id, its DER length and where it sits in the result.
+struct PageCandidate {
+    std::string id;
+    std::uint64_t der_len = 0;
+    std::size_t index = 0;
+};
+
+/// The page of a snapshot: the indexes (into the candidates' `index`) of the certificates above `floor_id`
+/// in id order, whole runs of equal ids only, at most `max_items` of them and, past the first run, about
+/// `max_bytes`. `dup[i]` is the position of selected[i] in its run. `more` is set when a candidate above the
+/// floor was left for the next page. A run longer than `max_items` yields an empty page with `more` set
+/// (the caller reports duplicate_run_over_page). Pure.
+struct PagePlan {
+    std::vector<std::size_t> selected;
+    std::vector<std::uint32_t> dup;
+    bool more = false;
+};
+
+[[nodiscard]] inline PagePlan plan_page(std::vector<PageCandidate> candidates, const std::string& floor_id,
+                                        std::size_t max_items, std::size_t max_bytes) {
+    PagePlan plan;
+    if (max_items == 0)
+        max_items = 1;
+    std::ranges::sort(candidates, [](const PageCandidate& a, const PageCandidate& b) {
+        return a.id != b.id ? a.id < b.id : a.index < b.index;
+    });
+    std::size_t at = 0;
+    while (at < candidates.size() && candidates[at].id <= floor_id)
+        ++at;
+    std::size_t bytes = 0;
+    while (at < candidates.size()) {
+        std::size_t end = at, run_bytes = 0;
+        while (end < candidates.size() && candidates[end].id == candidates[at].id) {
+            run_bytes += static_cast<std::size_t>(candidates[end].der_len);
+            ++end;
+        }
+        const std::size_t run = end - at;
+        if (plan.selected.size() + run > max_items || (!plan.selected.empty() && bytes + run_bytes > max_bytes)) {
+            plan.more = true;
+            break;
+        }
+        for (std::size_t k = at; k < end; ++k) {
+            plan.selected.push_back(candidates[k].index);
+            plan.dup.push_back(static_cast<std::uint32_t>(k - at));
+        }
+        bytes += run_bytes;
+        at = end;
+    }
+    return plan;
+}
+
+/// A trust-constraint value with the three separators escaped (`%`, `;`, `=`), so one `key=value;...` text
+/// reads back unambiguously.
+[[nodiscard]] inline std::string escape_trust_value(const std::string& v) {
+    std::string out;
+    for (const char c : v) {
+        if (c == '%')
+            out += "%25";
+        else if (c == ';')
+            out += "%3B";
+        else if (c == '=')
+            out += "%3D";
+        else
+            out += c;
+    }
+    return out;
+}
+
+/// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
+/// at most kMaxTrustConstraintBytes (cut at a pair boundary; `cut` says so).
+[[nodiscard]] inline std::string flatten_trust_constraint(std::vector<std::pair<std::string, std::string>> kv,
+                                                          bool* cut = nullptr) {
+    std::ranges::sort(kv, [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string out;
+    for (const auto& [k, v] : kv) {
+        const std::string pair = k + "=" + escape_trust_value(v);
+        if (out.size() + pair.size() + 1 > kMaxTrustConstraintBytes) {
+            if (cut)
+                *cut = true;
+            break;
+        }
+        if (!out.empty())
+            out += ';';
+        out += pair;
+    }
+    return out;
+}
+
+/// The constraint texts of one certificate's settings array: one per dictionary, an empty array is
+/// `trusted_for_all`.
+[[nodiscard]] inline std::vector<std::string>
+flatten_trust_settings(const std::vector<std::vector<std::pair<std::string, std::string>>>& dictionaries,
+                       bool* cut = nullptr) {
+    if (dictionaries.empty())
+        return {"trusted_for_all"};
+    std::vector<std::string> out;
+    for (const auto& d : dictionaries)
+        out.push_back(flatten_trust_constraint(d, cut));
+    return out;
+}
+
+} // namespace detail
 
 } // namespace yuzu::agent

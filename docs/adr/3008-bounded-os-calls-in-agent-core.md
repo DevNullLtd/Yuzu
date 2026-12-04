@@ -157,6 +157,18 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+| `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
+| `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
+
+Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_keychain_page_bounded` | `kKeychainPageDeadline` | 15000 ms | `g_keychain_page_slot` | the open and status of one keychain, the certificate query with attributes, the attributes-only query of its private keys (a public key hash each, no key read), and the copy of one page, up to 20,000 certificates looked at |
+| `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
+| `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
+
+The measured worst healthy time that sets each constant is reported in the pull request that adds the function, as D6 requires; each constant is to be at least four times it.
 
 `read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
 
