@@ -106,20 +106,27 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
                 "before this call can dispatch"};
     case Reason::SecretNotConfigured:
         // ADR-3011: a caller mistake, so the invalid-parameters class (REST 400). The reference
-        // the caller named is NOT echoed back; the message names only the plugin.action.
+        // the caller named is NOT echoed back; the message names only the plugin.action. This
+        // reason also answers a stored secret that holds a NUL byte (it exists but is not
+        // deliverable as a string), so the wording says "deliverable" and the remediation names
+        // that case: "no secret is configured" would be false for it.
         return {cls,
-                "dispatch refused: no secret is configured for the reference named in this "
-                "dispatch of " + plugin + "." + action,
+                "dispatch refused: no deliverable secret is configured for the reference named in "
+                "this dispatch of " + plugin + "." + action,
                 "check the secret reference parameter against the secrets configured for this "
-                "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), then re-call"};
+                "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), then re-call; a stored "
+                "secret whose value holds a NUL byte cannot be delivered as a string and must be "
+                "set again as text"};
     case Reason::SecretUnavailable:
-        // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault.
+        // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault. It also
+        // answers a delivery whose evidence row could not be stored (nothing is sent without it),
+        // so the audit store is named beside the secret store.
         return {cls,
                 "dispatch refused: the secret for " + plugin + "." + action +
-                    " could not be read",
+                    " could not be read, or its delivery could not be recorded",
                 "retry shortly; if it persists, an administrator should check the server's "
-                "secret store (see the yuzu_server_dispatch_denied_total{reason=\"secret_"
-                "unavailable\"} alert)"};
+                "secret store and audit store (see the yuzu_server_dispatch_denied_total{reason="
+                "\"secret_unavailable\"} alert)"};
     }
     // No default: arm -- so a future reason is a -Werror=switch build
     // failure here, not a silent generic fallback.

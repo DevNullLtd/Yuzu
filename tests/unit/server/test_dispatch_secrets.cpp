@@ -19,6 +19,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "agent.pb.h"
 
@@ -207,6 +208,21 @@ TEST_CASE("[dispatch_secrets] no opener, or a malformed row, fails closed (class
     CHECK(op.calls == 0);
 }
 
+TEST_CASE("[dispatch_secrets] a switched-off action is refused KillSwitched and never opens the "
+          "secret store (the opener is last)",
+          "[server][dispatch_secrets]") {
+    Opener op;
+    // `nullopt` is the injected "killed (or degraded)" answer, which the production binder
+    // produces for a switched-off action and for a degraded store alike.
+    const KillSwitchFn killed = [](std::string_view, std::string_view)
+        -> std::optional<std::unordered_set<std::string>> { return std::nullopt; };
+    auto r = finalize_classified_command(kSecretRow, killed, "example", "secret_check", "cmd-1",
+                                         {{"secret_ref", "it_a"}}, {}, 0, 0, {}, {}, op.fn());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().reason == DispatchDenialReason::KillSwitched);
+    CHECK(op.calls == 0); // a caller refused earlier learns nothing about whether a secret exists
+}
+
 TEST_CASE("[dispatch_secrets] a bad reference or a value holding NUL is not configured",
           "[server][dispatch_secrets]") {
     Opener op;
@@ -288,6 +304,11 @@ TEST_CASE("[dispatch_secrets] both new reasons have a label and an operator-read
     CHECK(t1.cls == DispatchDenialClass::kInvalidParams);
     CHECK(t1.message.find("permission denied") == std::string::npos);
     CHECK(t1.message.find("example.secret_check") != std::string::npos);
+    // GOV-M9: it also answers a stored secret that holds a NUL byte, so it never claims that no
+    // secret exists, and it tells the operator how to fix that case.
+    CHECK(t1.message.find("no secret is configured") == std::string::npos);
+    CHECK(t1.message.find("deliverable") != std::string::npos);
+    CHECK(t1.remediation.find("NUL byte") != std::string::npos);
 
     const DispatchDenial un{DispatchDenialReason::SecretUnavailable, "PluginSecret",
                             authz::Operation::Read};
@@ -296,6 +317,9 @@ TEST_CASE("[dispatch_secrets] both new reasons have a label and an operator-read
     CHECK(t2.cls == DispatchDenialClass::kInternal);
     CHECK_FALSE(t2.remediation.empty());
     CHECK(t2.message.find("permission denied") == std::string::npos);
+    // GOV-M9: it also answers a delivery whose evidence row could not be stored (UP-11).
+    CHECK(t2.message.find("could not be recorded") != std::string::npos);
+    CHECK(t2.remediation.find("audit store") != std::string::npos);
 }
 
 TEST_CASE("[dispatch_secrets] the wording helper and the zero-reach answer read ONE class per reason",
