@@ -144,9 +144,9 @@ out-of-band dispatch already takes, and a response labelled `~unverified`
 (it is withheld from callers without `Forensics:Read`; see the Forensics
 section below).
 
-### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`)
+### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`, `fsjob-`)
 
-`notify_exec_tracker` skips four server-minted correlation-id prefixes that ride
+`notify_exec_tracker` skips five server-minted correlation-id prefixes that ride
 the `execution_id` column on `responses` (so their rows are retrievable via
 `ResponseStore::query_by_execution`) but are **NOT operator executions** —
 creating a tracker row for them would publish a phantom `agent-transition` SSE
@@ -173,6 +173,10 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `preflight-` checks, the execute phase MUTATES — but that safety lives in the
   store's claim-before-dispatch CAS, not here; this ladder only keeps the phantom
   tracker rows out.)
+- **`fsjob-`** — minted by `FileSearchJobRunner` as `fsjob-<job_id>-<agent_id>-<slice>`; the
+  one-device slices of a fleet file search job. The runner reads each slice's rows back via
+  `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
+  completion authority, deliberately outside this ladder.
 
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
@@ -284,7 +288,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `file_search` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -295,12 +299,16 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers that used to read the store unfiltered now apply the tier
-through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of these plugins has an
-execute gate; the policy shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of seven of these
+plugins has an execute gate and the policy shows `blocked`; a `certificates` check is dispatched and shows `unknown`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
+The file search job tick, which has no request, resolves the job creator's authority with
+`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
+`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+`file_search_job_store.job_match`, which has no reader.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 
@@ -611,8 +619,10 @@ rather than re-implementing the envelope.
 ring-buffer loss and per-connection backpressure to the client rather
 than letting them go silent.
 
-- **Replay-gap signal.** If the bus's ring buffer has already evicted
-  events with id ≤ `since_id`, the handler emits a synthetic
+- **Replay-gap signal.** If the request carries a valid cursor above 0 (a malformed
+  `Last-Event-ID` makes it live-only) and the bus's ring buffer, which is not empty, has
+  already evicted events NEWER than that cursor (its oldest buffered id is above
+  `since_id + 1`), the handler emits a synthetic
   `replay-gap` envelope as the first frame
   (`{execution_id, type:"replay-gap", missing_from, missing_to}`) so the
   worker knows state may be inconsistent rather than silently observing
@@ -675,7 +685,13 @@ than letting them go silent.
   Nothing else is re-sent (progress and `running` updates): this publish is
   late and a subscriber applies what arrives last. The device result is checked
   just before the publish, so the run can finish in between and the result then
-  arrives after the completion. The memory is per process and bounded (1024 ids, oldest forgotten
+  arrives after the completion. Each poll pass runs this late send FIRST (not on the
+  pass that only sets the cursor), on a pool connection of its own: it reads everything on
+  that connection, releases it, and only then publishes; the pass takes its own connection
+  for the window read afterwards. If the late send cannot get a connection or its read fails, it publishes
+  nothing and the ids stay remembered for the next pass; it does not hold back the window
+  read, which is still delivered, and the pass then returns the failure (counted in
+  `yuzu_exec_outbox_store_degrade_total`). The memory is per process and bounded (1024 ids, oldest forgotten
   with an error log), so a restart forgets it, and rows past the 24 h retention
   are forgotten without a message.
 - **Failover and restore (#3844).** If the database's xmin is below the cursor (a

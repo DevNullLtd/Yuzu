@@ -6,6 +6,9 @@
  * file_search::encode_name, so a column never holds the delimiter):
  *   match|<path>|<file|directory>|<dev:id>|<size|->|<mtime|->|<system|user>
  *   extents|<dev:id>|<state>|<total>|<list>              (file_search_extents.hpp)
+ *   version|<dev:id>|<source>|<version|->|<product version|->|<product name|->|signature=not_checked
+ *                                                        (only with a version or product filter, after the
+ *                                                        match and extents rows of the file it names)
  *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
@@ -14,7 +17,8 @@
  *   cursor|<token>
  *   search|<status>|<reason>|<semantics id>|seq=<n>|q=<8 hex>|links_skipped=<n>
  * A match row's directory entries carry no size or time (the search never opens a directory), and a
- * file whose leaf could not be opened carries "-" for both.
+ * file whose leaf could not be opened carries "-" for both. A version row's values are what the file's own
+ * header DECLARES: nothing about them is verified, which the row says in its last column.
  *
  * BUDGETS. The slice's answer must fit under the server's per-pair frame cap (response_store.hpp,
  * agent.cpp), so every part of it is bounded by a named constant and the bounds are checked at compile
@@ -24,6 +28,7 @@
  */
 #pragma once
 
+#include <binary_version.hpp>
 #include <file_search_coverage.hpp>
 #include <file_search_cursor.hpp>
 #include <file_search_names.hpp>
@@ -37,6 +42,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace yuzu::file_search {
 
@@ -49,8 +55,8 @@ enum class Os { linux_os, macos, windows };
 
 /// A search ends, with its own reason, when its next cursor would reach this sequence number.
 inline constexpr std::uint64_t kMaxSlices = 5'000;
-/// How long past the slice time (and the load check's measuring window, when there is one) the pool thread
-/// waits for the worker before it abandons it.
+/// How long past the slice time (and the load check's measuring window, when there is one, and one header read's
+/// time limit when the search carries a filter) the pool thread waits for the worker before it abandons it.
 inline constexpr std::chrono::milliseconds kSliceGrace{5'000};
 /// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
 inline constexpr std::size_t kMaxVolumes = 64;
@@ -72,6 +78,14 @@ inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
 static_assert(3 * (kMaxRootBytes + (fsr::kMaxPositionDepth + 1) * (fsr::kMaxNameBytes + 1)) + 512 <=
                   kMaxMatchRowBytes,
               "a match row must fit kMaxMatchRowBytes for every path a walk can reach");
+
+/// The most bytes one version row can take: the identity, the source token, two versions of five components
+/// of ten digits, a product name of the cap with every byte escaped, and the fixed columns.
+inline constexpr std::size_t kMaxVersionRowBytes = 1'024;
+static_assert(8 + 33 + 12 + 2 * (5 * 10 + 4) + 3 * yuzu::shared::binary_version::kMaxProductNameBytes + 21 + 6 <=
+                  kMaxVersionRowBytes,
+              "a version row must fit kMaxVersionRowBytes for every value the reader keeps");
+static_assert(kMaxVersionRowBytes <= kMaxMatchRowBytes, "a version row is never longer than a match row's bound");
 
 /// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer. The
 /// coverage row, its load columns included (under 80 bytes), and the trailer sit in the 1,024 bytes of slack.
@@ -205,6 +219,28 @@ struct MatchInfo {
     row += m.mtime ? std::to_string(*m.mtime) : "-";
     row += '|';
     row += to_token(m.scope);
+    return row;
+}
+
+// ---- version row ----
+
+/// `version|<dev:id>|<source>|<version or ->|<product version or ->|<product name or ->|signature=not_checked`.
+/// The name is escaped like a path (a column never holds the delimiter, a control byte or invalid UTF-8; a
+/// bidirectional control passes and is isolated on display). Every value is declared by the file and none is
+/// verified.
+[[nodiscard]] inline std::string format_version_row(fsr::FileIdentity id,
+                                                    const yuzu::shared::binary_version::BinaryVersionFacts& f) {
+    const auto join = [](const std::vector<std::uint32_t>& v) {
+        std::string out;
+        for (const std::uint32_t part : v)
+            out += (out.empty() ? "" : ".") + std::to_string(part);
+        return out.empty() ? std::string{"-"} : out;
+    };
+    std::string row = "version|" + fsr::format_file_identity(id) + "|" +
+                      std::string{yuzu::shared::binary_version::to_token(f.source)} + "|" + join(f.version) + "|" +
+                      join(f.product_version) + "|";
+    row += f.product_name.empty() ? std::string{"-"} : fsr::encode_name(f.product_name);
+    row += "|signature=not_checked";
     return row;
 }
 

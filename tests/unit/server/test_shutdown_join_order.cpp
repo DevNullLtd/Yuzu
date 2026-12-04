@@ -6,8 +6,9 @@
  * containment reconciler, schedule tick).
  *
  * WHY THIS GUARD EXISTS. All four of those threads synchronously call into
- * a gRPC stream write with no bound of its own -- it can stall indefinitely
- * on an HTTP/2 flow-control window. `agent_server_->Shutdown(deadline)` is
+ * a gRPC stream write that can block on an HTTP/2 flow-control window until
+ * the registry's write deadline (stream_write_deadline, up to 32 minutes),
+ * far past stop()'s budget. `agent_server_->Shutdown(deadline)` is
  * the ONLY thing in `stop()` that forcibly cancels such a write. Before
  * #3495, Shutdown(deadline) ran AFTER the joins, so a thread blocked
  * inside a write had no path to unblock: a normal SIGTERM had no in-process

@@ -163,6 +163,27 @@ struct DispatchCaller {
     /// against this stated list, not a silent addition — if you are adding
     /// one, update this comment too.
     ApprovalProvenance approval_provenance = ApprovalProvenance::None;
+
+    /// #9162: true when the caller's session is a SERVICE-SCOPED API token. The dispatch chokepoint
+    /// decides a pair on the MINTER's grant (`principal`) and cannot see the token's scope, so this
+    /// field tells the injected permission binders to hold the pair to the ITServiceOwner ceiling too
+    /// (`visibility::dispatch_permission_for_caller`). Stamped by `ServerImpl::derive_dispatch_caller` for
+    /// every caller derived from a session (and again by the MCP `execute_bundle` handler), so ANY
+    /// dispatch a service-scoped session reaches through the shared chokepoint is held to the
+    /// ceiling; the bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) are where that
+    /// was missing (the live device reads also decide the ceiling explicitly, before and after their
+    /// dispatch). A dispatch from a caller that is NOT derived from the session (see below) is not held
+    /// to it: the REST quarantine routes, the REST echo retention-paused purge, REST result-set create and
+    /// the deployment routes decide a service-scoped token by the scoped-permission gate's service
+    /// confinement on the minter's grant alone. It is threaded
+    /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
+    /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
+    /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
+    /// `caller_from_session` helpers, `DeploymentRoutes::caller_from_session`, headless and
+    /// `system` callers do not stamp it; MCP `quarantine_caller` DOES, from the session's
+    /// `token_scope_service`): a new surface that dispatches caller-chosen pairs on a
+    /// service-scoped token's behalf must stamp it. Not an approval field: it only narrows.
+    bool service_scoped = false;
 };
 
 /// Build the `DispatchCaller` for a STORED username with no live session —

@@ -526,6 +526,13 @@ int main(int argc, char* argv[]) {
                    "plugin refuses those and reports why.")
         ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
 
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
@@ -549,14 +556,17 @@ int main(int argc, char* argv[]) {
         ->envname("YUZU_AGENT_SPARK_DISABLE");
 
     app.add_option("--spark-file-path-verify-interval", cfg.spark_file_path_verify_interval_s,
-                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
-                   "File spark re-opens each idle watched directory by path to confirm it is "
-                   "still the directory the watch follows (otherwise a directory renamed, "
-                   "moved or replaced stays healthy with no fault reported). Default 5. 0 = OFF: "
-                   "no verification of any kind, so a renamed, moved or replaced watched "
-                   "directory is not detected and a directory that cannot be verified is not "
-                   "faulted; the setting covers every File watch on this agent. Each check "
-                   "opens every idle watched directory by path, and on a directory with an "
+                   "Windows only (accepted and ignored elsewhere; the File spark is not "
+                   "enabled in production): how often, in seconds, the File spark re-opens "
+                   "each idle watched directory by path to confirm it is still the directory "
+                   "the watch follows. Default 5. 0 switches off the periodic check only; the "
+                   "parent-directory watch has no setting, opens each watched directory's "
+                   "parent at any interval including 0 (Security-log audit cost unmeasured), "
+                   "and only --spark-disable removes it; where the parent watch is not armed "
+                   "(more causes than a network share or a parent the agent may not list) "
+                   "nothing but the periodic check (which needs a directory file id) applies, "
+                   "and a shelter has only a 300 s re-confirmation. The setting covers every File watch on this agent. Each "
+                   "check opens every idle watched directory by path, and on a directory with an "
                    "auditing SACL an open can write a Security-log event. 1..4 is raised to 5; "
                    "maximum 86400; refused otherwise, also with --spark-disable. Boot-time "
                    "only; rollback is to set it back or unset it and restart (nothing "
@@ -894,6 +904,10 @@ int main(int argc, char* argv[]) {
     // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

@@ -134,7 +134,7 @@ are in the same --risks they are still sent to every agent (the run says so on s
 given with no destructive or forensic class selected are ignored, with a warning. A server-internal
 definition is never sent a target: it names no agent plugin, so if selected it is broadcast and the
 dispatch chokepoint denies it. A definition the server boot-seeds kill-switched (an action-level
-default-off seed, today crossplatform.components.native) is classed default-off: the server refuses it
+default-off seed; no definition is one today) is classed default-off: the server refuses it
 until an operator enables its kill switch, so it runs only with --risks default-off, broadcast like a
 safe row, on a stack where that has been done. A server.* row that the risk table classes destructive is skipped in
 a targeted run for the same reason, as is testing.chargen.start (it streams until stopped; start and
@@ -418,6 +418,9 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # echo.configure's `db_budget_bytes`: any valid value is a real write of the agent's Echo budget
 # (the documented default included, which would lower or raise a non-default budget and, when
 # lowering, delete history for good), so that row is skipped by name instead (_UNSAFE_TO_SYNTHESISE).
+# `source_kinds` (certificates.discover) is a closed vocabulary (machine, user, service, policy, enterprise,
+# trust) and the plugin refuses any other value with `bad_source_kinds`; `trust` is the read-only kind every
+# OS answers.
 
 
 def _contract_string(name: str) -> str | None:
@@ -425,6 +428,8 @@ def _contract_string(name: str) -> str | None:
         return "0"
     if name == "to":
         return str(int(time.time()))
+    if name == "source_kinds":
+        return "trust"
     return None
 
 

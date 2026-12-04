@@ -1,14 +1,15 @@
 # Resource Ledger: component_inventory plugin (Java archive scan, Linux and macOS legs)
 
-New owned resources introduced by `agents/plugins/component_inventory/` (`component_fs_posix.cpp`,
-`component_scan.hpp`, `component_inventory_plugin.cpp`) and the shared `ScopedFile` owner and
-`openat_retry` helper in `agents/shared/posix_secure_read.hpp`. Every path (normal return, early
+New owned resources introduced by `agents/plugins/component_inventory/` (`component_scan.hpp`,
+`component_inventory_plugin.cpp`), the POSIX leg it walks through (`PosixFs`, now in
+`agents/shared/fs_walk_posix.hpp`) and the shared `ScopedFile` owner and `openat_retry` helper in
+`agents/shared/posix_secure_read.hpp`. Every path (normal return, early
 return, `bad_alloc` unwind) releases exactly the resource listed.
 
 ## Resources
 
 ### Directory descriptor and `DIR*`
-- **Site:** `PosixFs::acquire` and `PosixFs::list` (`component_fs_posix.cpp`), one open per path
+- **Site:** `PosixFs::acquire` and `PosixFs::list` (`agents/shared/fs_walk_posix.hpp`), one open per path
   component, from "/" down, no link followed.
 - **Allocated by:** `yuzu::shared::open_dir_no_follow_at` (`openat` with `O_NOFOLLOW|O_DIRECTORY`,
   retried on `EINTR` by `detail::openat_retry`, then `fdopendir`).
@@ -18,7 +19,7 @@ return, `bad_alloc` unwind) releases exactly the resource listed.
 - **Transfer:** move-only.
 
 ### Archive file descriptor
-- **Site:** `PosixFs::open_file`, once per candidate archive; every later read goes through that one
+- **Site:** `PosixFs::open_file` (`agents/shared/fs_walk_posix.hpp`), once per candidate archive; every later read goes through that one
   `FileView`.
 - **Allocated by:** `yuzu::shared::open_file_no_follow_at` (`openat`, same `EINTR` retry; the
   descriptor is `fstat`ed for "regular file", size and mtime).

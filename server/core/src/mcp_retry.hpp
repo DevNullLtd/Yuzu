@@ -121,13 +121,13 @@ inline constexpr std::int64_t kMcpApprovalPollRetryMs = 30000;
 /// by REST parity, not by shared derivation: they are free to diverge.
 inline constexpr std::int64_t kMcpLiveReadCapRetryMs = 2000;
 
-/// `retry_after_ms` for a live read of a QUICK kind (any kind the table does not flag `slow`: only
-/// `disk` and `uptime` today) when the device was reached but did not answer inside the poll
+/// `retry_after_ms` for a live read of a QUICK kind (any kind the table does not flag `slow`: `disk`,
+/// `uptime`, `users`, `netconfig`, `arp`, `listening`, `connections`, `adapters` and `capture_sources` among the served kinds) when the device was reached but did not answer inside the poll
 /// budget. Anchor: the REST twin's 504 `retry_after_ms: 3000`. A quick kind that has not answered
 /// in 25 s is most plausibly not running at all, so the next attempt is worth making soon; 3 s is
 /// the REST route's own pricing of that trade, kept identical so the two surfaces agree. That
-/// premise holds for `disk` and `uptime` only: the ten slow kinds (`processes`, `process_tree`
-/// and the eight hardware and disk kinds, named below; see `live_read_timeout_retry_ms`) can still be running, so they do not
+/// premise holds for the quick kinds only: the thirteen slow kinds (`processes`, `process_tree`,
+/// the eight hardware and disk kinds, `dns_cache`, `wifi` and `services`, named below; see `live_read_timeout_retry_ms`) can still be running, so they do not
 /// get this hint.
 inline constexpr std::int64_t kMcpLiveReadDeviceTimeoutRetryMs = 3000;
 
@@ -152,11 +152,12 @@ enum class LiveKindClass : unsigned char { kQuick, kSlow };
 
 /// The class of the allowlist-resolved kind token, read from the kind table's `slow` flag
 /// (live_model.hpp `LiveKind::slow`): the table is the ONE place that names the slow kinds, and
-/// every retry hint below follows it. Ten kinds are marked: `processes` and `process_tree` (budget
+/// every retry hint below follows it. Thirteen kinds are marked: `processes` and `process_tree` (budget
 /// `kActionBudget`, pinned to `kLiveReadProcessesTimeoutRetryMs` by
-/// tests/test_live_retry_budget_lexical.py; `process_tree` is unserved) and the eight hardware and
+/// tests/test_live_retry_budget_lexical.py; `process_tree` is a two-command read, and a late second command is an omission, not a retry), the eight hardware and
 /// disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes
-/// (a conservative price, see above). A token that is not a table row is QUICK.
+/// (a conservative price, see above), and `dns_cache`, `wifi` and `services` (tool ladders above the poll
+/// or no deadline at all; the same conservative price). A token that is not a table row is QUICK.
 [[nodiscard]] inline LiveKindClass live_kind_class(std::string_view kind) {
     return live::kind_is_slow(kind) ? LiveKindClass::kSlow : LiveKindClass::kQuick;
 }

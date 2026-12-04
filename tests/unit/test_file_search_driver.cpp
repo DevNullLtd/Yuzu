@@ -41,11 +41,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
+#include "fs_walk_fixture_tree.hpp"
 #include "file_search_driver.hpp"
 #include "file_search_test_support.hpp"
 
 #include <base64.hpp>
+#include <binary_version.hpp>
 #include <bounded_wait.hpp>
 #include <file_search_names.hpp>
 
@@ -64,12 +65,13 @@
 #include <vector>
 
 using namespace yuzu::file_search;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
-using Type = yuzu::component_inventory::DirEntry::Type;
-using yuzu::component_inventory::DirEntry;
-using yuzu::component_inventory::ListResult;
+namespace bv = yuzu::shared::binary_version;
+using Type = yuzu::shared::fs_walk::DirEntry::Type;
+using yuzu::shared::fs_walk::DirEntry;
+using yuzu::shared::fs_walk::ListResult;
 
 namespace {
 
@@ -110,6 +112,11 @@ struct Rig {
     // Replaces the leg's facts for an entry (extents state, notes); sees the listed entry like the real leg.
     std::function<FileFacts(const std::string& dir, const DirEntry& entry)> facts_override;
     std::map<std::string, std::uint64_t> hints_seen; // path -> the leg_hint facts() was handed
+    // The header read of a name match: what the leg answers for a path (default: a file that is no binary),
+    // every path it was asked about and the identity it was handed.
+    std::function<VersionFacts(const std::string& path)> version_override;
+    std::vector<std::string> version_calls;
+    std::map<std::string, fsr::FileIdentity> version_ids;
     std::function<std::vector<std::string>(const Unit&)> user_roots_fn;
     int user_root_reads{0};
     bool bump_root_identity{false};
@@ -175,18 +182,18 @@ struct Rig {
             r.dev = dev;
             r.file_id = bump_root_identity && d == "/r" ? ++bump : id_of(d);
             std::erase_if(r.entries, [&](const DirEntry& e) {
-                const std::string p = yuzu::component_inventory::walk_detail::join(d, e.name);
+                const std::string p = yuzu::shared::fs_walk::walk_detail::join(d, e.name);
                 if (!prune.contains(p))
                     return false;
                 pruned_erased.insert(p);
                 return true;
             });
             for (auto& e : r.entries)
-                e.file_id = id_of(yuzu::component_inventory::walk_detail::join(d, e.name));
+                e.file_id = id_of(yuzu::shared::fs_walk::walk_detail::join(d, e.name));
             return r;
         };
         l.facts = [this](const std::string& dir, const DirEntry& entry) {
-            const std::string p = yuzu::component_inventory::walk_detail::join(dir, entry.name);
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
             facts_calls.push_back(p);
             hints_seen[p] = entry.leg_hint;
             if (facts_hook)
@@ -206,14 +213,22 @@ struct Rig {
             f.extents.add({0, 4096, 4096, 0});
             return f;
         };
+        l.version = [this](const std::string& dir, const DirEntry& entry, fsr::FileIdentity id) {
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
+            version_calls.push_back(p);
+            version_ids[p] = id;
+            if (version_override)
+                return version_override(p);
+            return VersionFacts{true, {.outcome = bv::Outcome::not_binary}};
+        };
         l.root_state = [this](const std::string& path) {
             if (link_paths.contains(path))
-                return yuzu::component_inventory::RootState::is_link;
+                return yuzu::shared::fs_walk::RootState::is_link;
             if (fs.dirs.contains(path))
-                return yuzu::component_inventory::RootState::ok;
+                return yuzu::shared::fs_walk::RootState::ok;
             if (fs.files.contains(path))
-                return yuzu::component_inventory::RootState::not_a_directory;
-            return yuzu::component_inventory::RootState::not_found;
+                return yuzu::shared::fs_walk::RootState::not_a_directory;
+            return yuzu::shared::fs_walk::RootState::not_found;
         };
         return l;
     }
@@ -243,6 +258,28 @@ Request make_request(const std::string& pattern, const std::string& root = "/r",
     auto r = parse_request(root, pattern, kinds, cursor, sem);
     REQUIRE(r.has_value());
     return std::move(*r);
+}
+
+/// A request with a version and/or product filter (kinds files; a product is answerable on this OS).
+Request make_filtered(const std::string& pattern, const std::string& version, const std::string& product = "",
+                      const std::string& root = "/r", const std::string& cursor = "") {
+    auto r = parse_request(root, pattern, "files", cursor, fsr::byte_exact(), &normalise_root, version, product, true);
+    REQUIRE(r.has_value());
+    return std::move(*r);
+}
+
+/// What a leg answers for a file whose header declares `version` and `product`.
+VersionFacts declares(std::vector<std::uint32_t> version, std::string product = "") {
+    VersionFacts v{true, {.outcome = bv::Outcome::ok}};
+    v.facts.source = !version.empty() ? bv::VersionSource::pe_fixed
+                                      : (!product.empty() ? bv::VersionSource::pe_strings : bv::VersionSource::none);
+    v.facts.version = std::move(version);
+    v.facts.product_name = std::move(product);
+    return v;
+}
+
+VersionFacts answers(bv::Outcome o) {
+    return {true, {.outcome = o}};
 }
 
 /// Every driver answer has one shape, whatever happened: matches and the coverage block first, one
@@ -280,6 +317,21 @@ Run search(Rig& rig, const std::string& pattern, const std::string& root = "/r",
         if (before)
             before(run.slices.size());
         SliceResult r = checked_slice(make_request(pattern, root, kinds, cursor), rig.b);
+        cursor = r.cursor;
+        run.slices.push_back(std::move(r));
+        if (run.last().status != Status::ok || cursor.empty())
+            break;
+    }
+    return run;
+}
+
+/// `search` for a request with filters: the same loop over cursors.
+Run search_filtered(Rig& rig, const std::string& pattern, const std::string& version, const std::string& product = "",
+                    const std::string& root = "/r", std::size_t max_slices = 400) {
+    Run run;
+    std::string cursor;
+    while (run.slices.size() < max_slices) {
+        SliceResult r = checked_slice(make_filtered(pattern, version, product, root, cursor), rig.b);
         cursor = r.cursor;
         run.slices.push_back(std::move(r));
         if (run.last().status != Status::ok || cursor.empty())
@@ -601,6 +653,7 @@ TEST_CASE("file_search driver: the governor limits map to the walk limits in one
     const auto w = walk_limits_for(defaults);
     CHECK(w.max_depth == fsr::kMaxPositionDepth);
     CHECK(w.max_dir_entries == 50000); // the per-directory listing cap the plan fixes: the mapping leaves it alone
+    CHECK_FALSE(w.paged_dirs);         // the paged directory mode is opt-in: file_search keeps the dir_truncated gap
     fsr::GovernorLimits small;
     small.max_entries = 7;
     small.max_rows = 3;
@@ -948,12 +1001,21 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     const std::string key0 = plan.units[0].key();
 
     rig.mode = Rig::Mode::timeout;
+    rig.b.header_read_limit = std::chrono::milliseconds{2'000}; // set, and no part of an unfiltered slice's bound
     const SliceResult t = checked_slice(make_request(kCtl), rig.b);
     CHECK(t.status == Status::failed);
     CHECK(t.reason == "timed_out");
     CHECK(t.cursor.empty());
     CHECK(t.counters.timed_out == 1);
     CHECK(rig.last_timeout == rig.b.limits.slice + kSliceGrace);
+    Rig filtered; // a filtered slice's bound adds that limit, and an unset limit adds nothing
+    static_cast<void>(checked_slice(make_filtered(kCtl, ">=1"), filtered.b));
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + kSliceGrace);
+    filtered.b.header_read_limit = rig.b.header_read_limit;
+    static_cast<void>(checked_slice(make_filtered(kCtl, ">=1"), filtered.b));
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
+    static_cast<void>(checked_slice(make_filtered(kCtl, "", "YUZU fixture"), filtered.b)); // a product alone too
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key0));
     CHECK_FALSE(rig.slot.load());
@@ -1218,7 +1280,7 @@ TEST_CASE("file_search driver: a position no cursor can spell is never progress 
     rig.mode = Rig::Mode::replace;
     rig.replacement = [] {
         WorkResult w;
-        w.walk.stop = yuzu::component_inventory::Stop::budget_time;
+        w.walk.stop = yuzu::shared::fs_walk::Stop::budget_time;
         w.walk.advanced = true;
         w.walk.position.after = std::string(fsr::kMaxNameBytes + 1, 'a'); // longer than a name can be: not a valid position
         return w;
@@ -2255,6 +2317,297 @@ TEST_CASE("file_search driver: a leg factory that blocks is a timed-out slice, t
     release->set_value(); // the test lets the factory go before it ends
 }
 
+// ---- the version and product filters ----
+
+namespace {
+
+std::vector<std::string> rows_with(const Run& run, const std::string& prefix) {
+    std::vector<std::string> out;
+    for (const auto& s : run.slices)
+        for (const auto& row : s.rows)
+            if (starts(row, prefix))
+                out.push_back(row);
+    return out;
+}
+
+/// The refusal token of a request with filters, or "" when it parses.
+std::string filter_error(const std::string& kinds, const std::string& version, const std::string& product,
+                         bool product_supported = true) {
+    const auto r = parse_request("/r", "abc*", kinds, "", fsr::byte_exact(), &normalise_root, version, product,
+                                 product_supported);
+    return r ? std::string{} : std::string(to_token(r.error()));
+}
+
+} // namespace
+
+TEST_CASE("file_search request: a filter the grammar refuses is a closed token before any slice",
+          "[file_search][file_search_driver][request]") {
+    CHECK(filter_error("files", "", "") == "");
+    CHECK(filter_error("files", ">=10.0", "") == "");
+    CHECK(filter_error("files", "", "Microsoft Windows") == "");
+    CHECK(filter_error("files", "1.2.3.4.5.6", "") == "bad_version");
+    CHECK(filter_error("files", "==1", "") == "bad_version");
+    CHECK(filter_error("files", "1.x", "") == "bad_version");
+    CHECK(filter_error("files", "", std::string(129, 'p')) == "bad_product");
+    CHECK(filter_error("files", "", "a\tb") == "bad_product");
+    CHECK(filter_error("files", "", "Windows", false) == "product_unsupported"); // Linux and macOS: never a silent no-match
+    CHECK(filter_error("files", "10.0", "", false) == ""); // a version filter works everywhere
+    CHECK(filter_error("directories", "10.0", "") == "filter_kinds");
+    CHECK(filter_error("both", "", "Windows") == "filter_kinds");
+    CHECK(filter_error("both", "", "") == "");                 // no filter, no restriction
+    CHECK(filter_error("bogus", "10.0", "") == "bad_kinds");   // the older refusal stands first
+    CHECK(filter_error("files", "bad", "a\tb") == "bad_version"); // version is judged before product
+    // a valid filter lands in the query, the product folded
+    const auto ok = parse_request("/r", "abc*", "files", "", fsr::byte_exact(), &normalise_root, "<=10.0", "MiXed", true);
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->query.version.has_value());
+    CHECK(ok->query.version->canonical() == "<=10.0");
+    CHECK(ok->query.product == "mixed");
+    CHECK(ok->query.has_filter());
+}
+
+TEST_CASE("file_search driver: no filter reads no header and emits no version row", "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/d/yuzu-fs-control-2.bin", "");
+    const Run run = search(rig, kCtl);
+    CHECK(found(run).size() == 2);
+    CHECK(rig.version_calls.empty()); // the leg's version callable is never called
+    CHECK(count_rows(run, "version|") == 0);
+    CHECK(count_rows(run, "extents|") == 2);
+    CHECK(complete(run));
+    // the trailer's q= is the unfiltered query's, whatever the filter parameters say when they are empty
+    const std::string q = "|q=" + query_prefix(fsr::query_hash(make_request(kCtl).query)) + "|";
+    CHECK(row_of(run.last(), "search|").find(q) != std::string::npos);
+}
+
+TEST_CASE("file_search driver: a satisfying file emits its match, extents and version rows in that order",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/d/yuzu-fs-control-1.bin", "");
+    rig.version_override = [](const std::string&) { return declares({1, 2, 3, 4}, "Yuzu Fixture"); };
+    const Run run = search_filtered(rig, kCtl, ">=1.2");
+    REQUIRE(run.last().status == Status::ok);
+    const auto& rows = run.slices[0].rows;
+    const auto at = std::ranges::find_if(rows, [](const std::string& r) { return starts(r, "match|"); });
+    REQUIRE(at != rows.end());
+    REQUIRE(std::distance(at, rows.end()) > 3);
+    const std::string& match = *at;
+    const std::string& extents = *(at + 1);
+    const std::string& version = *(at + 2);
+    CHECK(starts(extents, "extents|"));
+    CHECK(starts(version, "version|"));
+    const auto cols = split(version);
+    REQUIRE(cols.size() == 7);
+    CHECK(cols[1] == split(match)[3]); // the identity the match row carries
+    CHECK(cols[2] == "pe_fixed");
+    CHECK(cols[3] == "1.2.3.4");
+    CHECK(cols[4] == "-");
+    CHECK(cols[5] == "Yuzu Fixture");
+    CHECK(cols[6] == "signature=not_checked");
+    CHECK(rig.version_calls == Strs{"/r/d/yuzu-fs-control-1.bin"});
+    CHECK(rig.version_ids.at("/r/d/yuzu-fs-control-1.bin").file_id != 0); // the listing's identity reached the leg
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a product filter alone reports a file that declares the product and no version",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.version_override = [](const std::string&) { return declares({}, "Yuzu Fixture"); };
+    const Run run = search_filtered(rig, kCtl, "", "YUZU fixture");
+    CHECK(found(run).size() == 1);
+    const auto cols = split(rows_with(run, "version|").at(0));
+    CHECK(cols[2] == "pe_strings");
+    CHECK(cols[3] == "-");
+    CHECK(cols[5] == "Yuzu Fixture");
+    // a version filter alone judges the SAME file by its own field: it declares none, so it is a clean non-match
+    Rig other;
+    other.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    other.version_override = [](const std::string&) { return declares({}, "Yuzu Fixture"); };
+    const Run none = search_filtered(other, kCtl, ">=0.0.1");
+    CHECK(found(none).empty());
+    CHECK(count_rows(none, "version|") == 0);
+    CHECK(count_rows(none, "gap|") == 0);
+    CHECK(complete(none));
+}
+
+TEST_CASE("file_search driver: both filters must hold, each against its own field", "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-a.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-b.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-c.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-d.bin", "");
+    rig.version_override = [](const std::string& p) {
+        if (p.ends_with("-a.bin"))
+            return declares({10, 0, 1}, "Windows");
+        if (p.ends_with("-b.bin"))
+            return declares({10, 0, 1}, "Other");
+        if (p.ends_with("-c.bin"))
+            return declares({9, 0, 1}, "Windows");
+        return declares({10, 0, 1}); // no product
+    };
+    const Run run = search_filtered(rig, kCtl, "=10.0", "windows");
+    CHECK(found(run) == Strs{"/r/yuzu-fs-control-a.bin"});
+    CHECK(count_rows(run, "version|") == 1);
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a non-satisfying file, a file that declares nothing and a file that is no binary "
+          "emit nothing and coverage stays complete",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-other.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-none.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-text.bin", "");
+    rig.version_override = [](const std::string& p) {
+        if (p.ends_with("-other.bin"))
+            return declares({2, 0});
+        if (p.ends_with("-none.bin"))
+            return declares({});
+        return answers(bv::Outcome::not_binary);
+    };
+    const Run run = search_filtered(rig, kCtl, "=1.0");
+    CHECK(rig.version_calls.size() == 3);
+    CHECK(found(run).empty());
+    CHECK(count_rows(run, "version|") == 0);
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a file whose header gave no verdict is a version_unreadable gap, never a silent miss",
+          "[file_search][file_search_driver]") {
+    using O = bv::Outcome;
+    for (const O outcome : {O::unreadable, O::changed, O::placeholder, O::limit_exceeded, O::malformed, O::denied,
+                            O::absent, O::not_regular}) {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        rig.version_override = [outcome](const std::string&) { return answers(outcome); };
+        const Run run = search_filtered(rig, kCtl, "=1");
+        INFO(static_cast<int>(outcome));
+        CHECK(found(run).empty());
+        CHECK(count_rows(run, "version|") == 0);
+        CHECK(count_rows(run, "gap|/r/yuzu-fs-control-1.bin|version_unreadable") == 1);
+        CHECK_FALSE(complete(run));
+    }
+}
+
+TEST_CASE("file_search driver: a header read that did not complete is a version_unreadable gap",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    // the fields of a read that did not complete are not meaningful, even when they look like a match
+    rig.version_override = [](const std::string&) {
+        VersionFacts v = declares({1, 0}, "Windows");
+        v.completed = false;
+        return v;
+    };
+    const Run run = search_filtered(rig, kCtl, "=1", "windows");
+    CHECK(found(run).empty());
+    CHECK(count_rows(run, "gap|/r/yuzu-fs-control-1.bin|version_unreadable") == 1);
+    CHECK_FALSE(complete(run));
+}
+
+TEST_CASE("file_search driver: the per-directory match cap counts reported matches only", "[file_search][file_search_driver]") {
+    Rig rig;
+    constexpr int kSkipped = 700, kReported = 100; // 800 name matches in one directory, over the cap of 500
+    for (int i = 0; i < kSkipped + kReported; ++i)
+        rig.bulk_file("/r", "yuzu-fs-control-" + std::to_string(1000 + i) + ".bin");
+    rig.version_override = [](const std::string& p) {
+        const int n = std::stoi(p.substr(p.size() - 8, 4));
+        return n < 1000 + 700 ? declares({2}) : declares({1});
+    };
+    rig.b.limits.max_rows = 100'000;
+    const Run run = search_filtered(rig, kCtl, "=1");
+    CHECK(found(run).size() == static_cast<std::size_t>(kReported));
+    CHECK(count_rows(run, "gap|/r|match_cap") == 0); // non-reported name matches never reach the cap
+    CHECK(complete(run));
+
+    // and when more than the cap IS reported, the cap stops the READS too: the 501st is a gap, not a call
+    Rig capped;
+    for (int i = 0; i < 600; ++i)
+        capped.bulk_file("/r", "yuzu-fs-control-" + std::to_string(1000 + i) + ".bin");
+    capped.version_override = [](const std::string&) { return declares({1}); };
+    capped.b.limits.max_rows = 100'000;
+    const Run all = search_filtered(capped, kCtl, "=1");
+    CHECK(found(all).size() == kMaxMatchesPerDirectory);
+    CHECK(capped.version_calls.size() == kMaxMatchesPerDirectory);
+    CHECK(count_rows(all, "gap|/r|match_cap") == 1);
+    CHECK_FALSE(complete(all));
+}
+
+TEST_CASE("file_search driver: with a filter the slice reserves a third row, ends before one would overflow and drops none",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    std::string base = "/r";
+    for (int i = 0; i < 8; ++i)
+        base += "/" + std::string(200, static_cast<char>('a' + i));
+    constexpr int kDirs = 8, kPerDir = 450, kFiles = kDirs * kPerDir;
+    for (int d = 0; d < kDirs; ++d) {
+        const std::string dir = base + "/e" + std::to_string(d);
+        rig.fs.add_dir(dir);
+        for (int i = 0; i < kPerDir; ++i)
+            rig.bulk_file(dir, "yuzu-" + std::to_string(1000 + i) + std::string(90, 'x') + ".bin");
+    }
+    rig.version_override = [](const std::string&) { return declares({3, 1}, "Yuzu Fixture"); };
+    rig.b.limits.max_rows = 1'000'000;
+    const Run run = search_filtered(rig, "yuzu-*.bin", ">=3");
+    REQUIRE(run.slices.size() >= 2);
+    const SliceResult& first = run.slices[0];
+    CHECK(first.status == Status::ok);
+    CHECK(first.reason == "budget_rows");
+    std::size_t bytes = 0;
+    for (const auto& r : first.rows)
+        bytes += r.size() + 1;
+    CHECK(bytes < kSliceRowBytes);
+    CHECK(bytes > kMatchRowBudget - 3 * kMaxMatchRowBytes - 4096); // it used what it had, with a third row reserved
+    const auto all = found(run);
+    CHECK(all.size() == static_cast<std::size_t>(kFiles)); // nothing dropped, nothing twice
+    CHECK(std::set<std::string>(all.begin(), all.end()).size() == static_cast<std::size_t>(kFiles));
+    CHECK(count_rows(run, "version|") == static_cast<std::size_t>(kFiles));
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a cursor is bound to the filter it was issued under", "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-2.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-3.bin", "");
+    rig.version_override = [](const std::string&) { return declares({5}, "Windows"); };
+    rig.b.limits.max_rows = 1; // one match per slice, so the first slice issues a cursor
+    const SliceResult first = checked_slice(make_filtered(kCtl, ">=5"), rig.b);
+    REQUIRE(first.status == Status::ok);
+    REQUIRE_FALSE(first.cursor.empty());
+
+    const auto reason_with = [&](const std::string& version, const std::string& product) {
+        const auto req =
+            parse_request("/r", kCtl, "files", first.cursor, fsr::byte_exact(), &normalise_root, version, product, true);
+        REQUIRE(req.has_value());
+        return checked_slice(*req, rig.b);
+    };
+    const SliceResult same = reason_with(">=5", "");
+    CHECK(same.status == Status::ok); // the control: the same filter continues the search
+    const SliceResult other_version = reason_with(">=6", "");
+    CHECK(other_version.status == Status::invalid);
+    CHECK(other_version.reason == "bad_cursor");
+    CHECK(reason_with(">5", "").reason == "bad_cursor");         // another operator
+    CHECK(reason_with("", "windows").reason == "bad_cursor");     // a product in place of the version
+    CHECK(reason_with(">=5", "windows").reason == "bad_cursor");  // a filter more
+    CHECK(reason_with("", "").reason == "bad_cursor");            // the filter removed
+
+    // and a cursor of an unfiltered search is refused once a filter is added
+    Rig plain;
+    plain.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    plain.fs.add_file("/r/yuzu-fs-control-2.bin", "");
+    plain.b.limits.max_rows = 1;
+    const SliceResult unfiltered = checked_slice(make_request(kCtl), plain.b);
+    REQUIRE_FALSE(unfiltered.cursor.empty());
+    const auto added = parse_request("/r", kCtl, "files", unfiltered.cursor, fsr::byte_exact(), &normalise_root, ">=5", "", true);
+    REQUIRE(added.has_value());
+    CHECK(checked_slice(*added, plain.b).reason == "bad_cursor");
+}
+
 // ---- the device load check ----
 
 namespace {
@@ -2352,6 +2705,7 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
     Load load{[](int) { return load_at(100); }};
     load.attach(rig);
+    rig.b.header_read_limit = std::chrono::milliseconds{2'000};
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     check_device_busy(r);
     CHECK(r.load.refused);
@@ -2362,6 +2716,12 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     CHECK_FALSE(rig.slot.load());
     // with a load check the measuring window is waited for on top of the grace, never taken out of it
     CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
+    // and a filtered slice adds the header read's limit to the same sum
+    check_device_busy(checked_slice(make_filtered(kCtl, ">=1"), rig.b));
+    CHECK(rig.last_timeout ==
+          rig.b.limits.slice + rig.b.limits.load.precheck_window + rig.b.header_read_limit + kSliceGrace);
+    CHECK(rig.legs.empty()); // refused too: no leg, and no header read
+    CHECK(rig.version_calls.empty());
 }
 
 TEST_CASE("file_search driver: refused attempts keep the cursor and its sequence and record no stall",
@@ -2424,6 +2784,57 @@ TEST_CASE("file_search driver: a device that stays busy ends the slice early, re
         all.slices.push_back(checked_slice(make_request(kCtl, "/r", "files", all.last().cursor), rig.b));
     CHECK(found(all) == found(unpaced));
     CHECK(complete(all));
+}
+
+TEST_CASE("file_search driver: with a filter a slice the load check ends early drops no row",
+          "[file_search][file_search_driver]") {
+    // every file declares the version but one, whose header gives no verdict
+    const std::string unread = "/r/d11/yuzu-fs-control-11.bin";
+    const auto header = [unread](const std::string& p) {
+        return p == unread ? answers(bv::Outcome::unreadable) : declares({3, 1});
+    };
+    Rig reference;
+    add_control_dirs(reference);
+    reference.version_override = header;
+    const Run unpaced = search_filtered(reference, kCtl, ">=3");
+    REQUIRE(found(unpaced).size() == 19);
+
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    rig.version_override = header;
+    bool busy = true;
+    Load load{[&busy](int n) { return load_at(busy && n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult first = checked_slice(make_filtered(kCtl, ">=3"), rig.b);
+    CHECK(first.status == Status::ok);
+    CHECK(first.reason == "device_busy");
+    CHECK(first.load.yielded);
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(coverage_says(first, "|load_busy=cpu|load_unchecked=none"));
+    const std::size_t matches = count_rows(Run{{first}}, "match|");
+    REQUIRE(matches > 0);
+    CHECK(matches < found(unpaced).size());
+    for (std::size_t i = 0; i < first.rows.size(); ++i)
+        if (starts(first.rows[i], "match|")) { // each match keeps its extents and version rows, in order
+            REQUIRE(i + 2 < first.rows.size());
+            const std::string id = split(first.rows[i])[3];
+            CHECK(starts(first.rows[i + 1], "extents|" + id + "|"));
+            CHECK(starts(first.rows[i + 2], "version|" + id + "|"));
+        }
+    CHECK(count_rows(Run{{first}}, "extents|") == matches);
+    CHECK(count_rows(Run{{first}}, "version|") == matches);
+    CHECK(count_rows(Run{{first}}, "gap|" + unread + "|version_unreadable") == 1);
+
+    busy = false;
+    Run all{{first}};
+    while (!all.last().cursor.empty() && all.slices.size() < 50)
+        all.slices.push_back(checked_slice(make_filtered(kCtl, ">=3", "", "/r", all.last().cursor), rig.b));
+    CHECK(all.last().cursor.empty());    // the search ended, not the loop's cap
+    CHECK(found(all) == found(unpaced)); // every satisfying file, once
+    CHECK(count_rows(all, "version|") == count_rows(all, "match|"));
+    CHECK(count_rows(all, "gap|") == 1);
+    CHECK_FALSE(complete(all));
 }
 
 TEST_CASE("file_search driver: a device that stays busy ends a slice still re-reading its resume path",
@@ -2789,4 +3200,21 @@ TEST_CASE("file_search driver: a worker blocked in a listing after clear load re
 
     hang.release(); // the listing returns: the worker was given up on, so it lists nothing further
     CHECK(asked.size() == 2); // the root and the directory it was blocked in
+}
+
+TEST_CASE("file_search driver: a worker given up on while opening a file's facts starts no header read",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-2.bin", "");
+    Hang hang;
+    rig.facts_hook = [&hang](const std::string&) { hang.hang(); };
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    rig.b.run_bounded = hang.runner();
+    const SliceResult r = checked_slice(make_filtered(kCtl, ">=1"), rig.b);
+    CHECK(r.reason == "timed_out");
+
+    hang.release(); // the facts open returns: nobody reads this result, so no header is read for it
+    CHECK(rig.facts_calls.size() == 1); // and the walk ends before the next entry
+    CHECK(rig.version_calls.empty());
 }
