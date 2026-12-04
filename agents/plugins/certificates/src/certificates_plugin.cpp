@@ -42,6 +42,7 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -2246,26 +2247,17 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 // two objects with a cursor.
 constexpr std::chrono::seconds kDiscoverActionBudget{60};
 
-struct DiscoverKey {
-    yuzu::shared::sealed_token::Key key{};
-    bool ok = false;
-};
-
-DiscoverKey& discover_key() {
-    static DiscoverKey holder; // never destroyed before the last use: a function-local static of the plugin image
-    return holder;
-}
-
-bool draw_discover_key() noexcept {
-    DiscoverKey& k = discover_key();
-    if (k.ok)
-        return true;
-    if (RAND_bytes(k.key.data(), static_cast<int>(k.key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(k.key)) {
-        k.key = {};
-        return false; // all zero is refused: init fails rather than seal under no key
-    }
-    k.ok = true;
-    return true;
+/// The cursor key: drawn once for the process, and drawn again after a failed draw. Dispatches run on any thread,
+/// so the draw and every copy of the key sit under one lock; the key stays all zero (refused by the driver as
+/// `key_unavailable`) until a draw succeeds.
+yuzu::shared::sealed_token::Key discover_key() noexcept {
+    static std::mutex mu;
+    static yuzu::shared::sealed_token::Key key{}; // never destroyed before the last use: a static of the plugin image
+    const std::lock_guard lock(mu);
+    if (!yuzu::shared::sealed_token::key_is_set(key) &&
+        (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(key)))
+        key = {}; // a failed or all-zero draw is no key: never seal under it
+    return key;
 }
 
 /// One reading, no baseline: memory and battery are judged, the rates need a second reading and are
@@ -2322,8 +2314,7 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [platform] { return cd::build_platform_plan(platform); };
-    (void)draw_discover_key(); // a no-op once drawn; a draw that failed at init is tried again
-    env.key = discover_key().key;
+    env.key = discover_key(); // a draw that failed at init is tried again here
     env.device_busy = [] { return discover_device_busy(); };
     env.stop = platform.stop;
     env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
@@ -2446,7 +2437,7 @@ public:
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
         // A failed draw does not fail the plugin: list, details and delete need no key. `discover` retries the
         // draw on each call and answers internal_error/key_unavailable while there is none.
-        (void)draw_discover_key();
+        (void)discover_key();
         return {};
     }
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
