@@ -3692,9 +3692,11 @@ struct SendForwardRig {
     /// `stall_threshold`, when set, is handed to the engine seam only if positive, matching what a
     /// caller that has a value to apply would do. `pre_wire` runs after start_local() and before
     /// wire_spark_engine() (the only window in which the engine seams are read), so a case can call
-    /// the setters directly, with any value and in any order.
+    /// the setters directly, with any value and in any order. `post_wire` runs right after
+    /// wire_spark_engine() returns, so a case can call a setter AFTER the worker was built.
     explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false,
-                            const std::function<void(GuardianEngine&)>& pre_wire = {}) {
+                            const std::function<void(GuardianEngine&)>& pre_wire = {},
+                            const std::function<void(GuardianEngine&)>& post_wire = {}) {
         gate->throw_after_open = throw_after_open;
         auto opened = KvStore::open(db.path);
         REQUIRE(opened.has_value());
@@ -3720,6 +3722,8 @@ struct SendForwardRig {
                                   });
         worker = engine->drain_worker_for_test();
         REQUIRE(worker != nullptr);
+        if (post_wire)
+            post_wire(*engine);
     }
     /// The send executor that owns `d`'s lane. Both lanes carry their own executor, and the engine
     /// forwards (and the threshold seam) must reach both, so the F cases run over both domains.
@@ -3839,9 +3843,11 @@ TEST_CASE("#5766 F2 setter contract: zero and negative keep the production thres
     // contract names. A guard weakened to `!= 0` hands -1 ms to the executor, which then counts
     // every in-flight send as stalled at once: remaining_to_stall reads 0, not about 5 s.
     const auto bad = GENERATE(0ms, -1ms);
+    // Both lanes: the engine hands the threshold to each lane's own executor.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
     SendForwardRig rig{{}, false, [&](GuardianEngine& e) { e.set_drain_worker_send_stall_threshold_for_test(bad); }};
-    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
-    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
     REQUIRE(snap.running);
     // One-sided on each side: strictly positive distinguishes the correctly installed threshold
     // (about 5 s remaining) from the 0 a stalled-at-once (negative threshold) reading gives; at most
@@ -3869,6 +3875,42 @@ TEST_CASE("#5766 F2 setter contract: the timing setter cannot reset the stall th
     const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
     REQUIRE(snap.running);
     CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: a call after wire_spark_engine() is silently inert",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // The setter's comment says the threshold is read ONCE, when wire_spark_engine() builds the
+    // worker, and that a later call is silently inert. Two observable consequences, both with a
+    // bound that a re-read or a late install cannot satisfy:
+    //   late_only:  no value before the wire, 60 s after it. The executors keep the production
+    //               5 s, so the remaining time stays AT MOST the production constant (a late
+    //               install would read about 60 s).
+    //   reread:     60 s before the wire, 1 ms after it. The executors keep the 60 s read at
+    //               wiring, so the remaining time stays ABOVE the production constant (a re-read
+    //               would read at most 1 ms, i.e. the send would be counted as stalled at once).
+    const bool reread = GENERATE(false, true);
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    CAPTURE(reread);
+    SendForwardRig rig{{},
+                       false,
+                       [&](GuardianEngine& e) {
+                           if (reread)
+                               e.set_drain_worker_send_stall_threshold_for_test(60s);
+                       },
+                       [&](GuardianEngine& e) {
+                           e.set_drain_worker_send_stall_threshold_for_test(reread ? 1ms : 60s);
+                       }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    if (reread) {
+        CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+        CHECK(rig.engine->journal_stats().send_stalls == 0);
+    } else {
+        CHECK(snap.remaining_to_stall > 0ms);
+        CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
+    }
 }
 
 // ---------------------------------------------------------------------------
