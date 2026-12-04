@@ -42,7 +42,7 @@ The skill runs on both **Linux** (CI, WSL2) and **macOS** (operator dev box). Th
 **What skips on macOS without a running Docker daemon:**
 - Phase 1 docker-image-build → SKIP (operator can build locally only what they need)
 - Phase 2 upgrade-test → SKIP via `test-upgrade-stack.sh`'s `docker_available` early-out, gate row records SKIP with operator-readable note
-- Phase 2 with docker running but the keychain unreadable (any non-Terminal session) → the ghcr.io pull FAILS unless `GHCR_TOKEN` is set (see "Registry credentials" under Phase 2)
+- Phase 2 with docker running but the keychain unreadable (any non-Terminal session) → still pulls: every Phase 2 docker call goes through a throwaway config with no credential store (see "Registry credentials" under Phase 2)
 - Phase 6 sanitizers → still dispatches to the `yuzu-bigtam-linux` self-hosted pool, unaffected by local Docker availability
 
 Everything else (Phase 0 preflight, Phase 0b tooling, Phase 1 C++ + Erlang build, Phase 5 unit/EUnit/dialyzer, Phase 7a perf, Phase 8 teardown) runs natively on macOS. Phase 4 (native stack) and the live-stack Phase 5 gates (integration, e2e, synthetic-UAT, puppeteer, browser-smoke, and the CT real-upstream gate) need a native `yuzu-server`, which macOS no longer builds (ADR-0035 step 3), so on macOS they fail loudly until step 5: run them on the Linux stack. Phase 7b coverage is Linux-only: on macOS the gate refuses with a WARN row (#6187).
@@ -378,32 +378,52 @@ bash scripts/test/test-upgrade-stack.sh \
     --test-dir "$TEST_DIR"
 ```
 
-**Registry credentials: `GHCR_TOKEN`.** The previous-release image comes from
-ghcr.io. On macOS the docker config usually has `"credsStore": "osxkeychain"`,
-and a session with no GUI login (Claude Code, ssh, launchd) cannot read the
-keychain: the pull fails with `current session does not allow user
-interaction`, and the script then prints a one-line hint naming `GHCR_TOKEN`.
-To run Phase 2 from such a session, set `GHCR_TOKEN` in the environment that
-launches it (optional `GHCR_USER`, default `ghcr-token`; ghcr.io accepts any
-username with a token). The token needs only the `read:packages` scope:
+**Registry credentials.** The previous-release image comes from ghcr.io and
+is public. On macOS the docker config usually has `"credsStore": "osxkeychain"`
+(often beside an empty `"auths": {"ghcr.io": {}}` entry), so docker asks the
+keychain even for a public image, and a session with no GUI login (Claude
+Code, ssh, launchd) cannot read it: `current session does not allow user
+interaction`. Phase 2 therefore runs every docker call through a throwaway
+owner-only `DOCKER_CONFIG` that names no credential store
+(`scripts/test/_ghcr_auth.sh`: `mktemp -d`, mode 700, `config.json` 600,
+removed by the script's EXIT trap, which also runs on INT, TERM and HUP).
+Your current context's engine endpoint is carried over as `DOCKER_HOST` and
+your `cli-plugins/` are linked in; the engine ID seen through the throwaway
+config must match the one seen through yours. That needs no secret: the
+public pull just works. If the throwaway config cannot be built (a context
+with TLS material, compose not reachable through it, ...), Phase 2 prints a
+`ghcr-auth: warning` and pulls through your own config, as before. Your
+`~/.docker/config.json` is never written. Supported on macOS and Linux.
 
-```bash
-gh auth refresh -h github.com -s read:packages   # once, interactive, in your own Terminal
-GHCR_TOKEN="$(gh auth token)" claude              # or export it before running /test
-```
+**`GHCR_TOKEN` (optional).** Only for a private image or the anonymous rate
+limit. Set it in the environment that launches `/test` (optional
+`GHCR_USERNAME`, default `ghcr-token`; ghcr.io accepts any username with a
+token). Its credential is written straight into the throwaway `config.json`
+as `base64(user:token)`: there is no `docker login` (on macOS it would try to
+SAVE into the keychain and fail the same way). The helper copies the token
+into a local and unsets `GHCR_TOKEN` before any command runs, so no Phase 2
+child process inherits it; the token is expanded only by the `printf`
+builtin into a pipe and a file, never into an argv; xtrace is suspended
+while it is in scope; it is never written to the log or the test-runs DB.
+The EXIT trap scrubs the credential first and removes the directory last.
+With `GHCR_TOKEN` set, any setup failure stops Phase 2 instead of falling
+back. A pull that ghcr.io refuses prints a hint naming `read:packages` (an
+invalid token is refused even for the public image).
 
-With it set, `scripts/test/_ghcr_auth.sh` logs in to ghcr.io into a throwaway
-owner-only `DOCKER_CONFIG` (`mktemp -d`, mode 700, removed by the script's
-EXIT trap, including on INT/TERM/HUP) and runs every Phase 2 docker call with
-it. The token goes to `docker login --password-stdin` on a pipe, never argv;
-xtrace is suspended while it is in scope; `GHCR_TOKEN` is unset from the
-script's environment right after the login; it is never written to the
-log, the test-runs DB or `~/.docker/config.json`. The current docker
-context (e.g. OrbStack) and `cli-plugins/` are carried into the throwaway
-config, and the login is refused if the engine ID seen through it differs
-from the one seen through your own config. Without `GHCR_TOKEN` nothing
-changes. Do not put the token in a committed `.claude/settings.json` `env`
-block. Tests: `bash tests/shell/test_ghcr_auth.sh`.
+The token needs only the `read:packages` scope. Least privilege is a classic
+PAT with just `read:packages`, exported only for the `/test` run. The
+shortcut `GHCR_TOKEN="$(gh auth token)"` works once
+`gh auth refresh -h github.com -s read:packages` has added the scope, but it
+hands over gh's whole OAuth token (`repo`, `workflow`, ...), not a
+read-only one. Phase 2 can only scrub its own process: the variable stays
+set in the shell or Claude Code session you exported it in, and every tool
+that session runs inherits it, so prefer setting it per run
+(`GHCR_TOKEN=... bash scripts/test/test-upgrade-stack.sh ...` or around
+`/test`) over launching a whole session with it, and never in a shell
+profile, `.claude/settings.json`, or `settings.local.json` (gitignored, but
+plaintext at rest). A SIGKILL skips every trap and leaves the directory, with
+the credential in it, under `${TMPDIR:-/tmp}/yuzu-ghcr-auth.*`; delete it by
+hand. Tests: `bash tests/shell/test_ghcr_auth.sh`.
 
 `--old-version` is omitted so the script resolves it from GitHub's current
 "Latest release" at runtime (`gh api repos/DevNullLtd/Yuzu/releases/latest`).
