@@ -1813,7 +1813,16 @@
       "agents/plugins/certificates/src/certificates_scan_linux.cpp",
       "agents/plugins/certificates/src/certificates_scan_macos.cpp",
       "agents/plugins/certificates/src/certificates_scan_win.cpp",
-      "agents/plugins/certificates/src/certificates_win_blob.hpp"
+      "agents/plugins/certificates/src/certificates_win_blob.hpp",
+      "agents/plugins/certificates/src/protocols_legs.hpp",
+      "agents/plugins/certificates/src/protocols_linux.cpp",
+      "agents/plugins/certificates/src/protocols_macos.cpp",
+      "agents/plugins/certificates/src/protocols_model.hpp",
+      "agents/plugins/certificates/src/protocols_parsers_ipsec.hpp",
+      "agents/plugins/certificates/src/protocols_parsers_servers.hpp",
+      "agents/plugins/certificates/src/protocols_parsers_ssh.hpp",
+      "agents/plugins/certificates/src/protocols_parsers_tls.hpp",
+      "agents/plugins/certificates/src/protocols_win.cpp"
     ],
     "privilege_row": true,
     "tests": [
