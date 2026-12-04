@@ -108,14 +108,12 @@
 using namespace yuzu::certificates_linux;
 #endif
 
-#if defined(__linux__) || defined(__APPLE__)
-// yuzu::certificates_x509 -- in-process libcrypto PEM/DER parsing (WP-B).
-// Backs the Linux PEM-file read entirely and the macOS System.keychain/
-// SystemRootCertificates.keychain SecItem read's DER decode; the macOS
-// login-keychain path stays on the PEM-block parse in
-// certificates_macos_parsers.hpp / parse_pem_block_macos below, untouched.
+// yuzu::certificates_x509 -- in-process libcrypto PEM/DER parsing (WP-B). Backs the Linux PEM-file read
+// entirely and the macOS System.keychain/SystemRootCertificates.keychain SecItem read's DER decode; the macOS
+// login-keychain path stays on the PEM-block parse in certificates_macos_parsers.hpp / parse_pem_block_macos
+// below, untouched. The `discover` action decodes with decode_x509 on EVERY OS, so the header is included on
+// every OS (the Windows leg links libcrypto for it).
 #include "cert_x509.hpp"
-#endif
 
 // The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
 // builds it (the Windows leg links libcrypto for the same extractor).
@@ -2324,6 +2322,7 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [platform] { return cd::build_platform_plan(platform); };
+    (void)draw_discover_key(); // a no-op once drawn; a draw that failed at init is tried again
     env.key = discover_key().key;
     env.device_busy = [] { return discover_device_busy(); };
     env.stop = platform.stop;
@@ -2445,8 +2444,9 @@ public:
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
-        if (!draw_discover_key())
-            return std::unexpected(yuzu::PluginError{1, "certificates: the discover cursor key could not be drawn"});
+        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` retries the
+        // draw on each call and answers internal_error/key_unavailable while there is none.
+        (void)draw_discover_key();
         return {};
     }
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
