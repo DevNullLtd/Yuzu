@@ -10,8 +10,11 @@
 #include "protocols_legs.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::certificates_protocols;
@@ -149,6 +152,59 @@ win::RegRead reg_children(std::vector<win::RegKeyValues> kids, bool truncated = 
 
 std::string nginx_with_include(const std::string& inc) {
     return "http { include " + inc + "; }\n";
+}
+
+namespace fr = yuzu::shared::fs_read;
+namespace fsw = yuzu::shared::fs_walk;
+using Bounded = yuzu::agent::BoundedStatus;
+using TimePoint = std::chrono::steady_clock::time_point;
+
+/// The bounded content reader as the shell binds it, over one file's bytes served in the chunks asked, or
+/// over one fixed refusal. Records every call: path, refused mounts, offset and bytes asked.
+struct FakeReader {
+    std::string bytes;
+    fr::ReadStatus status = fr::ReadStatus::ok;
+    Bounded call = Bounded::Completed;
+    bool endless = false; ///< never reaches end of file
+    std::vector<std::string> paths;
+    std::vector<std::vector<std::string>> mounts_seen;
+    std::vector<std::pair<std::uint64_t, std::size_t>> asked;
+
+    [[nodiscard]] ReaderFn fn() {
+        return [this](const std::string& path, const std::vector<std::string>& mounts, std::uint64_t offset,
+                      std::size_t max) {
+            paths.push_back(path);
+            mounts_seen.push_back(mounts);
+            asked.emplace_back(offset, max);
+            ReaderCall c;
+            c.call = call;
+            if (call != Bounded::Completed) {
+                c.chunk.status = fr::ReadStatus::unanswered; // what chunk_of makes of a call that did not complete
+                return c;
+            }
+            c.chunk.status = status;
+            if (status != fr::ReadStatus::ok)
+                return c;
+            c.chunk.stamp.size = bytes.size();
+            if (endless) {
+                c.chunk.bytes.assign(max, 'x');
+                return c;
+            }
+            c.chunk.bytes = bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max);
+            c.chunk.eof = c.chunk.bytes.size() < max;
+            return c;
+        };
+    }
+};
+
+const Clock kFrozenClock = [] { return TimePoint{}; };
+const TimePoint kNever = TimePoint::max();
+
+fsw::DirEntry entry(std::string name, fsw::DirEntry::Type type) {
+    fsw::DirEntry e;
+    e.name = std::move(name);
+    e.type = type;
+    return e;
 }
 
 } // namespace
@@ -519,6 +575,96 @@ TEST_CASE("protocols legs: the macOS profiles command and the managed preference
     CHECK(h.end.reason == reason::binary_plist_unsupported);
     REQUIRE(h.rows.size() == 1);
     CHECK(h.rows[0].find("|com.example|") != std::string::npos);
+}
+
+TEST_CASE("protocols legs: a file read maps every reader answer to one leg status", "[protocols][legs][boundary]") {
+    using S = fr::ReadStatus;
+    const auto read = [](FakeReader& r, TimePoint deadline = kNever, const Clock& now = kFrozenClock) {
+        return read_config_file("/etc/ssh/sshd_config", {}, deadline, r.fn(), now);
+    };
+
+    FakeReader whole;
+    whole.bytes = "Ciphers a\n";
+    auto got = read(whole);
+    CHECK(got.status == ReadStatus::ok);
+    CHECK(got.text == "Ciphers a\n");
+
+    const std::pair<S, ReadStatus> rows[] = {
+        {S::not_found, ReadStatus::absent},         {S::mount_refused, ReadStatus::refused_mount},
+        {S::link, ReadStatus::unreadable},          {S::permission_denied, ReadStatus::unreadable},
+        {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
+        {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
+        {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::unreadable},
+    };
+    for (const auto& [chunk, leg] : rows) {
+        FakeReader r;
+        r.status = chunk;
+        got = read(r);
+        INFO(fr::to_token(chunk));
+        CHECK(got.status == leg);
+        CHECK(got.text.empty());
+    }
+    FakeReader unanswered;
+    unanswered.call = Bounded::TimedOut;
+    CHECK(read(unanswered).status == ReadStatus::unreadable);
+
+    // over the bound: by the byte budget, and by a file that ends one byte past it
+    FakeReader endless;
+    endless.endless = true;
+    CHECK(read(endless).status == ReadStatus::over_bound);
+    FakeReader exact;
+    exact.bytes.assign(kMaxConfigBytes, 'x');
+    CHECK(read(exact).status == ReadStatus::ok);
+    FakeReader over;
+    over.bytes.assign(kMaxConfigBytes + 1, 'x');
+    got = read(over);
+    CHECK(got.status == ReadStatus::over_bound);
+    CHECK(got.text.empty());
+
+    // the slice clock: no byte of a read it cut is kept
+    FakeReader late;
+    late.bytes = "Ciphers a\n";
+    got = read(late, TimePoint{}); // the deadline has passed before the first chunk
+    CHECK(got.status == ReadStatus::unreadable);
+    CHECK(got.text.empty());
+    CHECK(late.paths.empty());
+}
+
+TEST_CASE("protocols legs: a directory listing keeps files and directories and says why it failed",
+          "[protocols][legs][boundary]") {
+    using T = fsw::DirEntry::Type;
+    fsw::FsOps ops;
+    fsw::ListResult canned;
+    std::vector<std::string> listed;
+    ops.list = [&](const std::string& dir, std::size_t) {
+        listed.push_back(dir);
+        return canned;
+    };
+
+    canned.entries = {entry("a.conf", T::file), entry("sub", T::dir), entry("l.conf", T::link),
+                      entry("m", T::network_mount), entry("fifo", T::other)};
+    canned.truncated = true;
+    auto got = list_config_dir(ops, "/etc/nginx/conf.d", kMaxListEntries, {});
+    CHECK(got.status == ListStatus::ok);
+    CHECK(got.truncated);
+    CHECK(got.names == std::vector<std::string>{"a.conf"});
+    CHECK(got.dirs == std::vector<std::string>{"sub"});
+
+    // a refused mount is answered before the walker is asked
+    listed.clear();
+    got = list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, {"/mnt/nfs"});
+    CHECK(got.status == ListStatus::refused_mount);
+    CHECK(listed.empty());
+    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, {"/mnt/nfs"}).status == ListStatus::ok); // component boundary
+
+    canned = {};
+    canned.error = true;
+    canned.cause = fsw::ListError::permission_denied;
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::unreadable);
+    canned.cause = fsw::ListError::dataless;
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::unreadable);
+    canned.cause = fsw::ListError::unreadable;
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::absent);
 }
 
 TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[protocols][legs]") {

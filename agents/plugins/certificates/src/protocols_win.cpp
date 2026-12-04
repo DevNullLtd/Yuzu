@@ -45,7 +45,7 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     const std::vector<std::string> no_mounts; // Windows reads fixed local volumes only
     Boundaries b;
     b.read_file = [no_mounts, deadline](const std::string& path) {
-        return read_config_file(walk_form(path), no_mounts, deadline);
+        return read_config_file(walk_form(path), no_mounts, deadline, read_chunk_call, steady_now);
     };
     b.list_dir = [ops, no_mounts](const std::string& dir, std::size_t max) {
         return list_config_dir(*ops, walk_form(dir), max, no_mounts);
@@ -53,7 +53,7 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     b.read_reg = [](const yuzu::agent::win::RegRequest& req) {
         return yuzu::agent::win::read_hklm_values(req, yuzu::agent::win::kRegistryReadDeadline);
     };
-    b.out_of_time = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+    b.out_of_time = [deadline] { return steady_now() >= deadline; };
     b.windir = env_dir(L"windir");
     b.program_data = env_dir(L"ProgramData");
     b.program_files = env_dir(L"ProgramFiles");

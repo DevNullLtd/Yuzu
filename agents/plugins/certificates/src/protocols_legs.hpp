@@ -30,6 +30,7 @@
 #include "protocols_parsers_ssh.hpp"
 #include "protocols_parsers_tls.hpp"
 
+#include <fs_read.hpp>
 #include <fs_walk.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
@@ -41,6 +42,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -220,6 +222,97 @@ inline void wipe(std::string& s) {
 [[nodiscard]] inline bool has_wild(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
 
 } // namespace detail
+
+// ---------------------------------------------------------------------------
+// The file and directory reads: pure decisions over an injected reader
+// ---------------------------------------------------------------------------
+
+/// One call of the bounded content reader, as the shell made it: the chunk it answered (an `unanswered`
+/// chunk when the call did not complete) and how the call itself ended.
+struct ReaderCall {
+    yuzu::shared::fs_read::Chunk chunk;
+    yuzu::agent::BoundedStatus call = yuzu::agent::BoundedStatus::Rejected;
+};
+/// The reader the shells bind (read_chunk_call): path, refused mounts, offset, bytes asked.
+using ReaderFn = std::function<ReaderCall(const std::string& path, const std::vector<std::string>& refused_mounts,
+                                          std::uint64_t offset, std::size_t max_bytes)>;
+using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+/// One regular file, read whole through `reader` up to kMaxConfigBytes, every chunk against `deadline`;
+/// the bytes of a read that did not complete are wiped, never returned.
+[[nodiscard]] inline FileRead read_config_file(const std::string& path, const std::vector<std::string>& refused_mounts,
+                                               std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
+                                               const Clock& now) {
+    namespace fr = yuzu::shared::fs_read;
+    FileRead out;
+    const fr::ReadChunkFn chunk = [&](std::uint64_t offset, std::size_t max_bytes) {
+        return reader(path, refused_mounts, offset, max_bytes).chunk;
+    };
+    fr::ReadBudget budget;
+    budget.max_bytes = kMaxConfigBytes + 1; // one byte more than allowed: its arrival is the proof of over-size
+    budget.deadline = deadline;
+    auto r = fr::read_bounded(chunk, 0, budget, now);
+    switch (r.stop) {
+    case fr::ReadStop::complete:
+        if (r.bytes.size() > kMaxConfigBytes) {
+            out.status = ReadStatus::over_bound;
+        } else {
+            out.status = ReadStatus::ok;
+            out.text = std::move(r.bytes);
+        }
+        break;
+    case fr::ReadStop::budget_bytes:
+        out.status = ReadStatus::over_bound;
+        break;
+    case fr::ReadStop::failed:
+        out.status = r.status == fr::ReadStatus::not_found       ? ReadStatus::absent
+                     : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
+                                                                 : ReadStatus::unreadable;
+        break;
+    case fr::ReadStop::budget_time:
+    case fr::ReadStop::stopped:
+        out.status = ReadStatus::unreadable; // the slice clock ran out: the leg's next call sees it
+        break;
+    }
+    detail::wipe(r.bytes); // a partial read never leaves its bytes behind
+    return out;
+}
+
+/// True when `path` is `mount` or lies below it, on the spelling given.
+[[nodiscard]] inline bool under_mount(std::string_view path, const std::vector<std::string>& mounts) {
+    for (const auto& m : mounts)
+        if (path == m || (path.starts_with(m) && path.size() > m.size() && (path[m.size()] == '/' || m == "/")))
+            return true;
+    return false;
+}
+
+/// One directory level through the walker leg `ops`: files and directories only; a path at or under a
+/// refused mount is refused before any call.
+[[nodiscard]] inline ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
+                                                std::size_t max_entries, const std::vector<std::string>& refused_mounts) {
+    using yuzu::shared::fs_walk::DirEntry;
+    using yuzu::shared::fs_walk::ListError;
+    ListResult out;
+    if (under_mount(dir, refused_mounts)) {
+        out.status = ListStatus::refused_mount;
+        return out;
+    }
+    auto r = ops.list(dir, max_entries);
+    if (r.error) {
+        out.status = r.cause == ListError::permission_denied || r.cause == ListError::dataless ? ListStatus::unreadable
+                                                                                                 : ListStatus::absent;
+        return out;
+    }
+    out.status = ListStatus::ok;
+    out.truncated = r.truncated;
+    for (auto& e : r.entries) {
+        if (e.type == DirEntry::Type::file)
+            out.names.push_back(std::move(e.name));
+        else if (e.type == DirEntry::Type::dir)
+            out.dirs.push_back(std::move(e.name));
+    }
+    return out;
+}
 
 // ---------------------------------------------------------------------------
 // One source being collected
@@ -981,18 +1074,13 @@ inline SourceSpec mac_managed_prefs() {
 // The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp)
 // ---------------------------------------------------------------------------
 
-/// One regular file read whole through the bounded agent-core content reader: no link followed, no
-/// refused mount, no cloud placeholder, at most kMaxConfigBytes (a larger file is over_bound), the same
-/// deadline on every chunk. Defined once, in protocols_linux.cpp, for every OS.
-[[nodiscard]] FileRead read_config_file(const std::string& path, const std::vector<std::string>& refused_mounts,
-                                        std::chrono::steady_clock::time_point deadline);
+/// One call of the bounded agent-core content reader (ADR-3008), the only OS read the file and directory
+/// decisions above make. Defined once, in protocols_linux.cpp, for every OS.
+[[nodiscard]] ReaderCall read_chunk_call(const std::string& path, const std::vector<std::string>& refused_mounts,
+                                         std::uint64_t offset, std::size_t max_bytes);
 
-/// One directory level through the shared no-link walker leg: files and directories only (a link, a
-/// mount or any other entry is dropped), names as the filesystem reports them. The leg gives no
-/// not-found cause, so a failed open that is not a refusal reads as `absent` (README); a path at or
-/// under a refused mount is refused before any call. Defined once, in protocols_linux.cpp.
-[[nodiscard]] ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
-                                         std::size_t max_entries, const std::vector<std::string>& refused_mounts);
+/// The steady clock, for the shells: the pure functions above take it as a parameter.
+[[nodiscard]] inline std::chrono::steady_clock::time_point steady_now() { return std::chrono::steady_clock::now(); }
 
 /// The real boundaries of the OS this plugin is built for; `deadline` is the slice's work budget on
 /// the steady clock: out_of_time() and every file read's budget use it. Exactly one of the three

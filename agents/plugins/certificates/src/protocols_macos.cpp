@@ -20,9 +20,11 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     const auto mounts = yuzu::shared::read_macos_network_mounts().value_or(std::vector<std::string>{});
     const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(yuzu::shared::fs_walk::make_fs_ops(mounts));
     Boundaries b;
-    b.read_file = [mounts, deadline](const std::string& path) { return read_config_file(path, mounts, deadline); };
+    b.read_file = [mounts, deadline](const std::string& path) {
+        return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);
+    };
     b.list_dir = [ops, mounts](const std::string& dir, std::size_t max) { return list_config_dir(*ops, dir, max, mounts); };
-    b.out_of_time = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+    b.out_of_time = [deadline] { return steady_now() >= deadline; };
     return b;
 }
 
