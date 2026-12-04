@@ -124,6 +124,10 @@ SERVER_STAMP=""
 GATEWAY_STAMP=""
 AGENT_PIDS=()
 AGENT_STAMPS=()
+# The one direct agent of the secret-delivery phase (ADR-3011), kept out of AGENT_PIDS so the
+# tests that count or kill "the other agents" never see it. Empty until that phase starts it.
+SECRET_AGENT_PID=""
+SECRET_AGENT_STAMP=""
 
 # Port matrix — single-host layout that gives every binder its own port.
 # Server side uses 5005x, gateway side uses 5006x. Every port is
@@ -1060,6 +1064,7 @@ cleanup() {
         for idx in "${!AGENT_PIDS[@]}"; do
             signal_own TERM "${AGENT_PIDS[$idx]}" "${AGENT_STAMPS[$idx]:-}" || true
         done
+        signal_own TERM "$SECRET_AGENT_PID" "$SECRET_AGENT_STAMP" || true
         signal_own TERM "$GATEWAY_PID" "$GATEWAY_STAMP" || true
         signal_own TERM "$SERVER_PID" "$SERVER_STAMP" || true
         # The #7538 test seam's stranger, if a run died while it was up.
@@ -1070,6 +1075,7 @@ cleanup() {
         for idx in "${!AGENT_PIDS[@]}"; do
             signal_own KILL "${AGENT_PIDS[$idx]}" "${AGENT_STAMPS[$idx]:-}" || true
         done
+        signal_own KILL "$SECRET_AGENT_PID" "$SECRET_AGENT_STAMP" || true
         signal_own KILL "$GATEWAY_PID" "$GATEWAY_STAMP" || true
         signal_own KILL "$SERVER_PID" "$SERVER_STAMP" || true
     fi
@@ -2464,6 +2470,292 @@ if $USE_TLS && ! $REUSE_STACK; then
     else
         fail "A process of the stack died during the management traffic"
     fi
+fi
+
+# ══════════════════════════════════════════════════════════════════════
+# PHASE 5d: per-command secret delivery to a DIRECT, identity-bound agent (ADR-3011, #9310)
+# ══════════════════════════════════════════════════════════════════════
+# The integration agents above all connect through the gateway, which is exactly where a secret
+# must NOT go (D4). This phase therefore starts ONE more agent against the server's own agent
+# listener, with its own --cert-dir, and proves end to end that:
+#   - a secret set through the REST surface is read by the example plugin on that agent (the
+#     plugin reports only present|<length>, never the value) once its Subscribe stream presented
+#     its enrolled leaf, and a rotation is read at the next dispatch;
+#   - an unknown key and a deleted key are refused with reason secret_not_configured, worded as
+#     such and never as 'permission denied', and another plugin's key of the same name is never
+#     delivered;
+#   - the same dispatch to a gateway-routed agent is not sent, and the refusal is counted
+#     gateway_route;
+#   - no secret value appears in any log or in a data-only dump of the run database, and the
+#     audit table holds a plugin_secret.deliver row naming the key.
+# It runs only under --tls (the stream is identity-bound only over mutual TLS) and in an own
+# stack, and BEFORE Test 19a, which enrols TOTP on admin and so changes every later login. A
+# missing example plugin or a direct agent that never registers FAILS the run; nothing here skips.
+#
+# NOT covered here: an agent on a certificate-less session. The unit tests pin that refusal
+# (unbound_stream) and the rule that decides it (AgentServiceImpl::stream_identity_bound); this
+# rig has no way to start an enrolled agent that subscribes without its leaf on demand.
+if $USE_TLS && ! $REUSE_STACK; then
+    log ""
+    log "Test Category: per-command secret delivery (direct, identity-bound agent)"
+
+    SECRET_DRIVER="$WORK_DIR/secret_driver.py"
+    cat > "$SECRET_DRIVER" << 'SECRETPY'
+#!/usr/bin/env python3
+# REST driver for the secret-delivery phase. Stdlib only. Never prints a request body, and the
+# secret values it is handed are never written anywhere by it.
+#   secret_driver.py <web-port> <user> <password> put <plugin> <key> <value>
+#   secret_driver.py <web-port> <user> <password> delete <plugin> <key>
+#   secret_driver.py <web-port> <user> <password> wait-agent <agent-id> <seconds>
+#   secret_driver.py <web-port> <user> <password> dispatch <agent-id> <plugin> <action> [<secret_ref>]
+# Prints KEY=value lines (STATUS, REASON, MESSAGE, OUTPUT, AGENTS_REACHED); exits 0 whenever it
+# got an HTTP answer, 1 when it could not (login, connect).
+import http.client, json, sys, time, urllib.parse
+
+port, user, password, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+args = sys.argv[5:]
+ORIGIN = "http://127.0.0.1:%d" % port
+
+
+def connect():
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+
+def login():
+    c = connect()
+    c.request("POST", "/login",
+              body=urllib.parse.urlencode({"username": user, "password": password}),
+              headers={"Content-Type": "application/x-www-form-urlencoded"})
+    r = c.getresponse()
+    r.read()
+    cookies = [v.split(";", 1)[0] for k, v in r.getheaders() if k.lower() == "set-cookie"]
+    c.close()
+    if not any(x.startswith("yuzu_session=") for x in cookies):
+        print("FATAL=login returned no session cookie (HTTP %d)" % r.status)
+        sys.exit(1)
+    return "; ".join(cookies)
+
+
+COOKIE = login()
+
+
+def call(method, path, body=None):
+    c = connect()
+    headers = {"Cookie": COOKIE, "Origin": ORIGIN}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    c.request(method, path, body=body, headers=headers)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    try:
+        return r.status, json.loads(data), data
+    except ValueError:
+        return r.status, {}, data
+
+
+def flat(s):
+    return str(s).replace("\r", " ").replace("\n", " ")
+
+
+if cmd == "put":
+    status, _, _ = call("PUT", "/api/v1/plugin-config/%s/%s/secret" % (args[0], args[1]),
+                        json.dumps({"value": args[2]}))
+    print("STATUS=%d" % status)
+elif cmd == "delete":
+    status, _, _ = call("DELETE", "/api/v1/plugin-config/%s/%s/secret" % (args[0], args[1]))
+    print("STATUS=%d" % status)
+elif cmd == "wait-agent":
+    deadline = time.time() + int(args[1])
+    found = False
+    while time.time() < deadline and not found:
+        status, _, raw = call("GET", "/api/agents")
+        found = status == 200 and args[0].encode() in raw
+        if not found:
+            time.sleep(1)
+    print("FOUND=%s" % ("yes" if found else "no"))
+elif cmd == "dispatch":
+    agent, plugin, action = args[0], args[1], args[2]
+    body = {"plugin": plugin, "action": action, "agent_ids": [agent]}
+    if len(args) > 3:
+        body["params"] = {"secret_ref": args[3]}
+    status, resp, raw = call("POST", "/api/command", json.dumps(body))
+    print("STATUS=%d" % status)
+    err = resp.get("error", {}) if isinstance(resp, dict) else {}
+    print("REASON=%s" % flat(err.get("reason", "")))
+    print("MESSAGE=%s" % flat(err.get("message", ""))[:300])
+    print("AGENTS_REACHED=%s" % (resp.get("agents_reached", "") if isinstance(resp, dict) else ""))
+    cid = resp.get("command_id") if isinstance(resp, dict) else None
+    output = ""
+    if status == 200 and cid:
+        deadline = time.time() + 30
+        while time.time() < deadline and not output:
+            st, rj, _ = call("GET", "/api/responses/" + cid)
+            for x in rj.get("responses", []) if isinstance(rj, dict) else []:
+                if x.get("output"):
+                    output = x["output"]
+                    break
+            if not output:
+                time.sleep(0.2)
+    print("OUTPUT=%s" % flat(output)[:300])
+SECRETPY
+
+    sd() { python3 "$SECRET_DRIVER" "$SERVER_WEB_PORT" admin adminpassword1 "$@" 2>&1 || true; }
+    sd_field() { sed -n "s/^$1=//p" <<< "$2" | head -1; }
+    metric_sum() {   # metric_sum <name> <label-regex>: the sum of the matching series on the server
+        curl -sf --max-time 5 "http://127.0.0.1:$SERVER_WEB_PORT/metrics" 2>/dev/null \
+            | awk -v n="$1" -v l="$2" '$0 ~ "^"n"\\{" && $0 ~ l { sum += $NF } END { print sum + 0 }'
+    }
+
+    # The example plugin must be in the build under test: a missing one fails, never skips.
+    TESTS=$((TESTS + 1))
+    if [[ -f "$BUILDDIR/agents/plugins/example/example.so" || -f "$BUILDDIR/agents/plugins/example/example.dylib" \
+          || -f "$BUILDDIR/agents/plugins/example/example.dll" ]]; then
+        pass "The example plugin is built (the reference consumer of delivered secrets)"
+    else
+        fail "The example plugin is missing from $BUILDDIR/agents/plugins/example (secret delivery cannot be tested)"
+    fi
+
+    # Three secrets, through the real REST surface: two for example, one for status under a key
+    # NAME that example also uses (scoping). Random, fixed-length, hex.
+    SEC_A="$(openssl rand -hex 24 | cut -c1-37)"
+    SEC_B="$(openssl rand -hex 24 | cut -c1-41)"
+    SEC_S="$(openssl rand -hex 24 | cut -c1-23)"
+    SEC_A2="$(openssl rand -hex 24 | cut -c1-29)"
+    assert_eq "PUT secret example/it_a answers 200" "200" "$(sd_field STATUS "$(sd put example it_a "$SEC_A")")"
+    assert_eq "PUT secret example/it_b answers 200" "200" "$(sd_field STATUS "$(sd put example it_b "$SEC_B")")"
+    assert_eq "PUT secret status/it_a answers 200" "200" "$(sd_field STATUS "$(sd put status it_a "$SEC_S")")"
+
+    # The direct agent: the server's own agent listener, its own data and certificate directory,
+    # the same enrollment token and plugin directory as the others.
+    SECRET_AGENT_ID="integration-agent-direct"
+    SECRET_AGENT_DIR="$WORK_DIR/agent-direct"
+    mkdir -p "$SECRET_AGENT_DIR"
+    SECRET_PLUGIN_FLAGS=()
+    [[ -d "$BUILDDIR/agents/plugins" ]] && SECRET_PLUGIN_FLAGS=(--plugin-dir "$BUILDDIR/agents/plugins")
+    start_secret_agent() {
+        # shellcheck disable=SC2086
+        ( trap - EXIT TERM; exec "$BUILDDIR/agents/core/yuzu-agent" \
+            --server "127.0.0.1:$SERVER_AGENT_PORT" \
+            --agent-id "$SECRET_AGENT_ID" \
+            --data-dir "$SECRET_AGENT_DIR" \
+            --heartbeat 5 \
+            --enrollment-token "$ENROLL_TOKEN" \
+            ${SECRET_PLUGIN_FLAGS[@]+"${SECRET_PLUGIN_FLAGS[@]}"} \
+            --cert-dir "$SECRET_AGENT_DIR/certs" \
+            $TLS_AGENT_FLAGS \
+            >> "$WORK_DIR/agent-direct.log" 2>&1 ) &
+        SECRET_AGENT_PID=$!
+        SECRET_AGENT_STAMP="$(proc_stamp "$SECRET_AGENT_PID")"
+    }
+    stop_secret_agent() {
+        signal_own TERM "$SECRET_AGENT_PID" "$SECRET_AGENT_STAMP" || true
+        sleep 2
+        signal_own KILL "$SECRET_AGENT_PID" "$SECRET_AGENT_STAMP" || true
+        SECRET_AGENT_PID=""
+        SECRET_AGENT_STAMP=""
+    }
+    start_secret_agent
+    assert_eq "The direct agent registered with the server" "yes" \
+        "$(sd_field FOUND "$(sd wait-agent "$SECRET_AGENT_ID" 90)")"
+
+    # First delivery. If a first enrolment subscribed BEFORE it held its leaf, its stream is not
+    # identity-bound and the server refuses (counted unbound_stream): restart the agent once so
+    # it reconnects with the leaf it now holds, and record that it was needed.
+    UNBOUND_BEFORE="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="unbound_stream"')"
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+    if [[ "$(sd_field OUTPUT "$RESULT")" != *"|present|37" ]]; then
+        UNBOUND_AFTER="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="unbound_stream"')"
+        log "  First delivery was not made (unbound_stream refusals: $UNBOUND_BEFORE -> $UNBOUND_AFTER); restarting the direct agent once so it reconnects with its enrolled leaf"
+        stop_secret_agent
+        start_secret_agent
+        sd wait-agent "$SECRET_AGENT_ID" 90 > /dev/null
+        sleep 6   # one heartbeat: the new Subscribe stream is attached
+        RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+        log "  RESTART NEEDED for the first enrolment's stream to be identity-bound"
+    else
+        log "  No restart needed: the first enrolment's stream was identity-bound"
+    fi
+    assert_eq "example.secret_check example/it_a on the direct agent reports the 37-char secret" \
+        "secret_check|it_a|present|37" "$(sd_field OUTPUT "$RESULT")"
+
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_b)"
+    assert_eq "example/it_b reports the 41-char secret" \
+        "secret_check|it_b|present|41" "$(sd_field OUTPUT "$RESULT")"
+
+    assert_eq "Rotating example/it_a answers 200" "200" "$(sd_field STATUS "$(sd put example it_a "$SEC_A2")")"
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+    assert_eq "The rotated example/it_a is read at the next dispatch (29 chars)" \
+        "secret_check|it_a|present|29" "$(sd_field OUTPUT "$RESULT")"
+
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check no_such_key)"
+    assert_eq "An unknown key is refused with 400" "400" "$(sd_field STATUS "$RESULT")"
+    assert_eq "An unknown key carries reason secret_not_configured" "secret_not_configured" \
+        "$(sd_field REASON "$RESULT")"
+    TESTS=$((TESTS + 1))
+    if grep -qiF "permission denied" <<< "$RESULT"; then
+        fail "An unknown key is worded as 'permission denied' ($(sd_field MESSAGE "$RESULT"))"
+    else
+        pass "An unknown key is never worded as 'permission denied'"
+    fi
+
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check)"
+    assert_eq "A dispatch with no secret_ref runs without a secret (absent|0)" \
+        "secret_check||absent|0" "$(sd_field OUTPUT "$RESULT")"
+
+    # Scoping: status/it_a exists and example/it_a is deleted; the status secret is never
+    # delivered to an example dispatch.
+    assert_eq "DELETE secret example/it_a answers 2xx" "2" "$(sd_field STATUS "$(sd delete example it_a)" | cut -c1)"
+    RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check it_a)"
+    assert_eq "A deleted key is refused with 400" "400" "$(sd_field STATUS "$RESULT")"
+    assert_eq "A deleted key carries reason secret_not_configured (status/it_a is never delivered)" \
+        "secret_not_configured" "$(sd_field REASON "$RESULT")"
+
+    # The same dispatch to a gateway-routed agent: not sent, counted gateway_route.
+    GW_REFUSED_BEFORE="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="gateway_route"')"
+    RESULT="$(sd dispatch integration-agent-1 example secret_check it_b)"
+    TESTS=$((TESTS + 1))
+    if [[ "$(sd_field STATUS "$RESULT")" == "200" && "$(sd_field OUTPUT "$RESULT")" == *present* ]]; then
+        fail "A secret-bearing command was DELIVERED to a gateway-routed agent"
+    else
+        pass "A secret-bearing command is not delivered to a gateway-routed agent (HTTP $(sd_field STATUS "$RESULT"))"
+    fi
+    GW_REFUSED_AFTER="$(metric_sum yuzu_server_secret_delivery_refused_total 'reason="gateway_route"')"
+    assert_ge "The gateway-route refusal is counted (yuzu_server_secret_delivery_refused_total{reason=\"gateway_route\"})" \
+        "$((${GW_REFUSED_BEFORE%.*} + 1))" "${GW_REFUSED_AFTER%.*}"
+
+    # Non-disclosure: no value in any log, none in a data-only dump of the run database; the
+    # audit table holds a plugin_secret.deliver row that names the key.
+    stop_secret_agent
+    LEAKS=0
+    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
+        if grep -rqF -- "$v" "$WORK_DIR"/*.log 2>/dev/null; then LEAKS=$((LEAKS + 1)); fi
+    done
+    assert_eq "No secret value appears in the server, agent or gateway logs" "0" "$LEAKS"
+    TESTS=$((TESTS + 1))
+    if command -v pg_dump > /dev/null 2>&1; then
+        DUMP="$WORK_DIR/run-db-data.sql"
+        if PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" pg_dump --data-only --no-owner "$IT_DSN" > "$DUMP" 2>/dev/null; then
+            DB_LEAKS=0
+            for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2"; do
+                if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
+            done
+            if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then
+                pass "No secret value appears in a data-only dump of the run database"
+            else
+                fail "A secret value appears in the run database dump ($DB_LEAKS value(s)), or the dump is empty"
+            fi
+        else
+            fail "pg_dump of the run database failed (the data-only non-disclosure check cannot run)"
+        fi
+    else
+        fail "pg_dump is not on PATH (the data-only non-disclosure check cannot run)"
+    fi
+    AUDIT_SCHEMA="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
+        "SELECT table_schema FROM information_schema.tables WHERE table_name = 'audit_events' LIMIT 1" 2>/dev/null || true)"
+    AUDIT_ROWS="$(PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql "$IT_DSN" -qtAc \
+        "SELECT count(*) FROM ${AUDIT_SCHEMA:-public}.audit_events WHERE action = 'plugin_secret.deliver' AND detail LIKE '%key=it_a%'" 2>/dev/null || echo 0)"
+    assert_ge "The audit table holds plugin_secret.deliver rows naming the key (not the value)" 1 "${AUDIT_ROWS:-0}"
 fi
 
 # ── Test 19a: MFA step-up chokepoint refuses a session whose MFA proof is stale ──
