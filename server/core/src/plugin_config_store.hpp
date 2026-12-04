@@ -180,8 +180,8 @@ public:
     /// secret is never briefly represented by a placeholder/empty
     /// `sealed_value` row, and an existing row's metadata is never touched
     /// until the encrypted blob it will carry is already in hand. Returns
-    /// METADATA ONLY; see the `SecretMeta` doc comment — no method on this
-    /// store ever returns a secret's plaintext.
+    /// METADATA ONLY; see the `SecretMeta` doc comment — `set_secret` never
+    /// returns the plaintext; the store's one reader of it is `open_secret_for_dispatch`, below.
     [[nodiscard]] std::expected<SecretMeta, Error> set_secret(std::string_view plugin,
                                                                std::string_view key,
                                                                std::string_view plaintext_value,
