@@ -21,7 +21,8 @@
  *    function that is run, or a PBMAC1 MAC admitted by MacData's count instead of its own PBKDF2 count, fails
  *    [kdf_budget].
  *  - legacy: a safe that needs the legacy provider decrypted or silently skipped fails [legacy].
- *  - wipe: a scratch buffer left holding a decrypted safe fails [wipe]; each negative has its positive control.
+ *  - wipe: a scratch buffer left holding a decrypted safe, or the plaintext safes of a decoded file left holding
+ *    their octets when the stack is released, fails [wipe]; each negative has its positive control.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -427,6 +428,35 @@ TEST_CASE("pkcs12 wipe: the scratch buffer is zero after a normal exit and after
     }
     CHECK(thrown.size() == secret.size());
     CHECK(all_zero(thrown));
+}
+
+TEST_CASE("pkcs12 wipe: the safes stack cleanses every plaintext safe's octets whatever ended the walk",
+          "[certificates_keystore][wipe]") {
+    // a decoded file with one plaintext safe and one encrypted safe, as parse_pkcs12 holds it
+    const std::string bytes = build_p12("changeit", 2048, {{kLeaf, -1}, {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const unsigned char* in = reinterpret_cast<const unsigned char*>(bytes.data());
+    const std::unique_ptr<PKCS12, ks::detail::Pkcs12Deleter> p12(d2i_PKCS12(nullptr, &in, static_cast<long>(bytes.size())));
+    REQUIRE(p12 != nullptr);
+    STACK_OF(PKCS7)* raw = PKCS12_unpack_authsafes(p12.get());
+    REQUIRE(raw != nullptr);
+    const std::unique_ptr<STACK_OF(PKCS7), ks::detail::SafesDeleter> safes(raw);
+    std::vector<ASN1_OCTET_STRING*> plaintext;
+    for (int i = 0; i < sk_PKCS7_num(raw); ++i)
+        if (const PKCS7* safe = sk_PKCS7_value(raw, i); OBJ_obj2nid(safe->type) == NID_pkcs7_data)
+            plaintext.push_back(safe->d.data);
+    REQUIRE(plaintext.size() == 1);
+    const auto all_zero_octets = [](const ASN1_OCTET_STRING* o) {
+        return std::all_of(o->data, o->data + o->length, [](unsigned char c) { return c == 0; });
+    };
+    REQUIRE(plaintext[0]->length > 100);
+    CHECK_FALSE(all_zero_octets(plaintext[0])); // the control: the safe's plaintext is there
+    ks::detail::cleanse_safes(raw);             // what the deleter does before it frees, on every exit
+    CHECK(plaintext[0]->length > 100);
+    CHECK(all_zero_octets(plaintext[0]));
+    // a refused file ends before any safe is read: the same deleter still owns the cleanse
+    const Read refused = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
+    CHECK(has_gap(refused.file, "partial", "kdf_over_bound"));
+    CHECK(refused.file.objects.empty());
 }
 
 TEST_CASE("pkcs12 through the scan parser: the container format and a friendly name with | and a newline reach the object",

@@ -29,9 +29,10 @@
 // PKCS12_pbe_crypt_ex with the context passed.
 //
 // WIPE. The decrypted safe is held in the caller's `scratch` buffer, which is zero on every exit (a throw
-// included), and the OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of each plaintext
-// safe are cleansed before they are freed; every other internal copy (the decoded PKCS#12's own authenticated-safe
-// octets, whose structure OpenSSL does not expose) is freed, not wiped.
+// included), and the OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext
+// safe are cleansed by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
+// too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
+// not expose) is freed, not wiped.
 //
 // BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file; past it the file is partial with
 // `walk_budget`. Every length is judged by the DER reader against the bytes that remain, so nothing is allocated
@@ -340,8 +341,24 @@ namespace detail {
 struct Pkcs12Deleter {
     void operator()(PKCS12* p) const noexcept { PKCS12_free(p); }
 };
+/// The bytes OpenSSL kept of a plaintext safe, zeroed before the structure is freed.
+inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
+    if (o != nullptr && o->data != nullptr && o->length > 0)
+        OPENSSL_cleanse(o->data, static_cast<std::size_t>(o->length));
+}
+/// Zeroes the octets of every plaintext (type data) safe of the stack: the unencrypted safes hold the key bags too.
+inline void cleanse_safes(STACK_OF(PKCS7) * s) noexcept {
+    for (int i = 0; s != nullptr && i < sk_PKCS7_num(s); ++i)
+        if (const PKCS7* safe = sk_PKCS7_value(s, i); safe != nullptr && OBJ_obj2nid(safe->type) == NID_pkcs7_data)
+            cleanse_octets(safe->d.data);
+}
+/// Frees the safes, cleansing every plaintext one first: a refusal, the certificate cap and a throw all end the walk
+/// early, and none of them may leave a safe's octets behind.
 struct SafesDeleter {
-    void operator()(STACK_OF(PKCS7) * s) const noexcept { sk_PKCS7_pop_free(s, PKCS7_free); }
+    void operator()(STACK_OF(PKCS7) * s) const noexcept {
+        cleanse_safes(s);
+        sk_PKCS7_pop_free(s, PKCS7_free);
+    }
 };
 struct LibCtxDeleter {
     void operator()(OSSL_LIB_CTX* c) const noexcept { OSSL_LIB_CTX_free(c); }
@@ -632,12 +649,6 @@ struct PbeInfo {
     return verdict;
 }
 
-/// The bytes OpenSSL kept of a plaintext safe, zeroed before the structure is freed.
-inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
-    if (o != nullptr && o->data != nullptr && o->length > 0)
-        OPENSSL_cleanse(o->data, static_cast<std::size_t>(o->length));
-}
-
 } // namespace detail
 
 /// The certificates of a PKCS#12 file, or nullopt when `bytes` is not one. `scratch` holds each decrypted safe and is
@@ -712,7 +723,6 @@ inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
             const bool ok = detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)},
                                                        walk);
-            detail::cleanse_octets(safe->d.data);
             if (!ok) {
                 gap("partial", "unreadable_file");
                 all_read = false;
