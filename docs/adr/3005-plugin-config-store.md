@@ -47,9 +47,10 @@ Three tables, one schema:
 
 - **`configs`** — `(plugin, key)` unique, plain `value` TEXT. Freely readable.
 - **`secrets`** — `(plugin, key)` unique, `sealed_value` BYTEA (a `SecretCodec` v1 envelope).
-  **Write-only**: no method on `PluginConfigStore`, anywhere, returns a secret's plaintext.
+  **Write-only on the REST and MCP surface**: no route or tool returns a secret. One store method,
+  `open_secret_for_dispatch`, returns plaintext, to the dispatch chokepoint only (ADR-3011).
   `set_secret`'s own return value (`SecretMeta`) has no `value` field — the write-only contract
-  is structural, not a discipline every call site has to remember.
+  of the REST and MCP plane is structural, not a discipline every call site has to remember.
 - **`kill_switches`** — one row per `<plugin>` (whole-plugin) or `<plugin>.<action>` switch that
   an operator has EXPLICITLY flipped at least once, keyed by a canonical `scope_key` TEXT column.
   Absence of a row means "enabled" (not killed) — the table only grows when something is thrown.
@@ -451,8 +452,9 @@ validation failure never first burns an audit row it turns out not to need; `plu
 and `plugin_secret.delete` additionally treat "target already absent" specially — the config route
 pre-checks existence via `get_config` (a read, not a mutation) so a double-delete/retry still
 answers 404 with no audit row at all, matching the pre-reorder behaviour for that case exactly; the
-secret route has no equivalent existence check available (the secret plane is write-only by
-design, with no GET route or store method to ask "does this exist"), so a delete of an
+secret route has no equivalent existence check available (the REST and MCP secret plane is
+write-only by design, with no GET route to ask "does this exist"; the dispatch reader of ADR-3011
+is not an existence check a route may use), so a delete of an
 already-absent secret key records an audit row for the attempt before discovering that. The
 residual gap this reordering does NOT close: a mutation can still rarely fail *after* a successful
 pre-mutation audit (a lease timeout, a concurrent-delete race, an encrypt failure) — that gap is
