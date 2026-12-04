@@ -113,6 +113,18 @@ if host_machine.system() == 'darwin'
   # shared ES client in a later slice) compiles the same way core itself does.
   agent_test_native_deps += endpoint_security_deps
   agent_test_native_args += endpoint_security_args
+elif host_machine.system() == 'linux'
+  # test_spark_mechanism.cpp's private-bus harness (#8985) calls the real sd-bus API
+  # directly (a fake org.freedesktop.systemd1 owner and its parent-side probe), under
+  # the same YUZU_HAVE_LIBSYSTEMD gate that agent_platform_args carries. The yuzu_agent_core_dep
+  # above declares no `dependencies:`, so libsystemd never propagates to this exe either.
+  # Same shape as the echo tests' probe below and agents/core/meson.build: honours
+  # systemd_guard, so a build without libsystemd still configures when it is auto/disabled.
+  libsystemd_agent_test_dep = dependency('libsystemd', required: get_option('systemd_guard'),
+                                         include_type: 'system')
+  if libsystemd_agent_test_dep.found()
+    agent_test_native_deps += libsystemd_agent_test_dep
+  endif
 elif host_machine.system() == 'windows'
   # test_icmp_probe.cpp (Wave 2 WP-0): ws2_32 for WSAStartup/getaddrinfo/
   # htons, iphlpapi for IcmpCreateFile/IcmpCloseHandle -- icmp_probe.hpp's
@@ -351,6 +363,7 @@ agent_test_exe = executable(
     'unit/test_spark_mechanism.cpp',
     'unit/test_spark_registry_verdict.cpp', # #7877 R2: the pure verdict classifier (spark_registry_verdict.hpp), every platform
     'unit/test_spark_file_sentinel.cpp', # #7877 F2: the pure half of the File parent-directory watch (spark_file_sentinel.hpp), every platform
+    'unit/test_spark_worker_pulse.cpp', # #8985: SparkWorkerPulse (spark_worker_pulse.hpp), the one definition of "inside a pass", every platform
     'unit/test_guardian_spark_bridge.cpp',
     'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
@@ -4993,6 +5006,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
+# YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
+# its own mutation self-test.
+test('spark test-control export lexical gate (#8985)',
+  _python3_test,
+  args: [files('test_spark_test_control_export_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
