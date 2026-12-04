@@ -15,7 +15,9 @@
  *    and the distrust-after times fail the p11-kit case.
  *  - Windows mappings: a property id mapped to the wrong row, an over-bound property that carries a value or a
  *    second key answer fails the mapping case; a profile that gets no row, two rows or one id shared with another
- *    profile, or an unloaded profile that reads anything, fails the profile plan cases.
+ *    profile, or an unloaded profile that reads anything, fails the profile plan cases; a walk that ended on a
+ *    registry error and is read as a complete list (no `win:profiles` row, `coverage=complete`), or a rule that
+ *    accepts any end of the walk, fails the walk cases.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -945,6 +947,7 @@ namespace {
 win::ProfileFacts facts_of(std::vector<std::string> sids) {
     win::ProfileFacts f;
     f.list_ok = true;
+    f.walk_complete = true;
     for (auto& sid : sids)
         f.records.push_back({std::move(sid)});
     return f;
@@ -1060,6 +1063,56 @@ TEST_CASE("discover windows profile plan: two unloaded profiles are two rows wit
     CHECK(step_of(steps, std::string("win:profile:") + kSid2) != nullptr);
     CHECK(plan_rows(steps).size() == 3); // a coverage row each, and the trailer
 }
+TEST_CASE("discover windows profile walk: only a real end of the list is complete",
+          "[certificates_discover_legs][windows_blob]") {
+    CHECK(win::profile_walk_complete(259, 259)); // ERROR_NO_MORE_ITEMS under the cap
+    CHECK(win::profile_walk_complete(0, 259));   // stopped at the cap and the probe found nothing further
+    CHECK_FALSE(win::profile_walk_complete(5, 259));   // access denied mid-walk
+    CHECK_FALSE(win::profile_walk_complete(234, 259)); // ERROR_MORE_DATA mid-walk
+    CHECK_FALSE(win::profile_walk_complete(0, 5));     // the cap probe itself failed
+    CHECK_FALSE(win::profile_walk_complete(0, 0));     // the cap probe found another profile
+}
+
+TEST_CASE("discover windows profile plan: a walk that ended on an error is a row beside the profiles it read",
+          "[certificates_discover_legs][windows_blob]") {
+    auto f = facts_of({kSid1, kSid2});
+    f.walk_complete = false;
+    f.hku_names = {".DEFAULT"};
+    const auto steps = win::plan_profiles(f);
+    REQUIRE(steps.size() == 3);
+    const win::ProfileStep* list = step_of(steps, "win:profiles");
+    REQUIRE(list != nullptr);
+    CHECK(list->status.state == "inaccessible");
+    CHECK(list->status.reason == "read_failed");
+    CHECK(step_of(steps, std::string("win:profile:") + kSid1) != nullptr);
+    CHECK(step_of(steps, std::string("win:profile:") + kSid2) != nullptr);
+}
+
+TEST_CASE("discover windows profile plan: a failed walk is partial even when every profile it read is covered",
+          "[certificates_discover_legs][windows_blob]") {
+    auto f = facts_of({kSid1});
+    f.walk_complete = false;
+    f.hku_names = {kSid1};
+    f.users_store_sids = {kSid1}; // the profile read before the fault is covered: nothing else to report
+    const auto steps = win::plan_profiles(f);
+    REQUIRE(steps.size() == 1);
+    CHECK(steps[0].id == "win:profiles");
+    const auto rows = plan_rows(steps);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0] == "coverage|win:profiles|user|inaccessible|read_failed|objects=0");
+    CHECK(rows[1].ends_with("|coverage=partial"));
+}
+
+TEST_CASE("discover windows profile plan: a cut list is the names row alone, not also a failed walk",
+          "[certificates_discover_legs][windows_blob]") {
+    auto f = facts_of({});
+    f.walk_complete = false; // a cut list is what the cap leaves: last_rc 0 and a probe that found another
+    f.truncated = true;
+    const auto steps = win::plan_profiles(f);
+    REQUIRE(steps.size() == 1);
+    CHECK(steps[0].id == "win:profiles:names");
+}
+
 // ---- the macOS keychain mappings ----
 
 TEST_CASE("discover macos mapping: a keychain certificate carries its label, dates and key answer",

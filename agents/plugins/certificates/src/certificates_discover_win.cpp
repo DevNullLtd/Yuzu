@@ -131,6 +131,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx&) {
     // to the pure plan (certificates_win_blob.hpp), which decides what is reported.
     const auto listing = yuzu::win::enumerate_profile_list();
     facts.list_ok = listing.root_rc == ERROR_SUCCESS;
+    facts.walk_complete = yuzu::certificates_win::profile_walk_complete(listing.last_rc, listing.probe_rc);
     facts.truncated = listing.truncated;
     for (const auto& rec : listing.records)
         facts.records.push_back({rec.sid});

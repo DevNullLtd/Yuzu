@@ -194,10 +194,19 @@ struct StoreIdentity {
 
 // ---- the profile plan ----
 
+/// A ProfileList walk read every profile when it ended on ERROR_NO_MORE_ITEMS (259), or stopped at the cap
+/// (last_rc 0) and the one extra probe found nothing further (probe_rc 259). Any other end is a registry
+/// error mid-walk: the profiles after it were never listed. The echo plugin's rule without its root term,
+/// which `list_ok` already carries.
+[[nodiscard]] constexpr bool profile_walk_complete(long last_rc, long probe_rc) {
+    return last_rc == 259 || (last_rc == 0 && probe_rc == 259);
+}
+
 /// What the registry said about the profiles, as plain data.
 struct ProfileFacts {
-    bool list_ok = false;   ///< ProfileList opened
-    bool truncated = false; ///< the cap dropped a profile
+    bool list_ok = false;       ///< ProfileList opened
+    bool walk_complete = false; ///< the walk ended at the real end of the list (false fails closed)
+    bool truncated = false;     ///< the cap dropped a profile
     struct Record {
         std::string sid;
     };
@@ -218,7 +227,8 @@ struct ProfileStep {
 /// whose SID that location's names actually carry is skipped. Every other profile is ONE row, `win:profile:<sid>`,
 /// and nothing is read: a hive that is not loaded is `not_attempted` (no hive is mounted, so none of its stores
 /// is read), and a hive HKEY_USERS calls loaded that the Users listing did not carry (a logon between the two
-/// reads) is `partial`. A list that was cut or did not open is a row too: no silent skip.
+/// reads) is `partial`. A list that was cut, ended on a registry error or did not open is a row too: no silent
+/// skip.
 [[nodiscard]] inline std::vector<ProfileStep> plan_profiles(const ProfileFacts& f) {
     std::vector<ProfileStep> out;
     if (!f.list_ok) {
@@ -227,6 +237,8 @@ struct ProfileStep {
     }
     if (f.truncated)
         out.push_back({"win:profiles:names", {"partial", "walk_budget"}});
+    else if (!f.walk_complete) // an error ended the walk: the profiles after it were never listed
+        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
     for (const ProfileFacts::Record& rec : f.records) {
         if (yuzu::profiles::is_system_sid(rec.sid))
             continue; // a service account: the Services locations are its stores
