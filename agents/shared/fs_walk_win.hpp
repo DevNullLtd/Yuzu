@@ -491,6 +491,12 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
     return static_cast<std::int64_t>(filetime / 10000000u) - kSecondsFrom1601To1970;
 }
 
+/// The creation time of a file in whole Unix seconds, from the CreationTime ticks of its FileBasicInfo; absent for
+/// a zero, which is what a volume that keeps none reports. Never a stand-in such as the write time.
+[[nodiscard]] constexpr std::optional<std::int64_t> birth_seconds_from_filetime(std::uint64_t created) noexcept {
+    return created == 0 ? std::nullopt : std::optional<std::int64_t>{unix_seconds_from_filetime(created)};
+}
+
 /// The most one read_at call serves; a larger request is refused, never cut, because a short answer
 /// means end of file to the caller (the POSIX leg's bound).
 inline constexpr std::size_t kMaxReadAt = 16u * 1024 * 1024;
@@ -717,10 +723,7 @@ struct Stamp {
     const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
                                 info.ftLastWriteTime.dwLowDateTime;
     const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
-    const auto created = static_cast<std::uint64_t>(basic.CreationTime.QuadPart);
-    std::optional<std::int64_t> birth;
-    if (created != 0)
-        birth = unix_seconds_from_filetime(created);
+    const auto birth = birth_seconds_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
     return fs_read::FileStamp{info.dwVolumeSerialNumber,
                               (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
                               (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
