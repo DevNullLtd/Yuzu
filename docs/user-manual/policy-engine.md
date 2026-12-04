@@ -280,7 +280,7 @@ The policy engine tracks compliance status per agent per policy. Each
 | `unknown` | Not yet evaluated, status invalidated, or the agent did not respond to a check within the grace window |
 | `fixing` | Fix instruction is currently running |
 | `error` | Check or fix instruction failed to execute, **or the policy is misconfigured** (e.g. an empty compliance expression — a policy that checks nothing is reported as `error`, never `compliant`), **or the agent's response could not be evaluated** (output nested past the depth guard, an evaluation that threw, or a compliance expression that fails to evaluate, such as a division by zero; all three are counted in `yuzu_server_policy_unevaluable_responses_total{reason}`; a numeric JSON value is compared as text and is not an error; `reason="expression"` covers an expression that evaluates to no value: a division by zero, a type error, a timeout, or an expression that does not parse or is over-long. A `result.<field>` the response lacks reads as an empty string, which is false: the verdict is `non_compliant`, not `error`, and nothing is counted; only that device is affected) |
-| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs a Forensics-tier plugin shows `blocked` for this reason (`gated`). It counts as failing and clears when a later dispatch records a real result. |
+| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` action, which has no gate, reads `unknown` instead (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
 
 ### Action approval and the `blocked` status
 
@@ -365,8 +365,9 @@ What this means in use:
   plan and others. The mutating actions that remain usable as a policy fix are exactly four:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
-  check; a read-only action that carries a gate or is reserved (including every action of the
-  Forensics-tier plugins) is refused. A remediation policy that
+  check; a read-only action that carries a gate or is reserved (including every action of seven of
+  the eight Forensics-tier plugins; the read actions of `certificates` carry no gate, so a check on one is dispatched and reads
+  `unknown`) is refused. A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
   shown for a fix that will be refused: it is shown whenever the fragment has a fix.
@@ -415,18 +416,24 @@ Verdict semantics: a plugin failure / timeout / rejection / unevaluable response
 non-responder after the grace window → `unknown`; a successful response that
 fails the CEL → `non_compliant`; one that satisfies it → `compliant`.
 
-**A check that runs a Forensics-tier plugin is not dispatched.** Every action of the
-Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`,
-`file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the
-capability catalogue) carries an execute gate, so policy evaluation refuses such a check
-before anything is sent (see [Action approval and the `blocked`
-status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every
-agent, with reason `gated` and no check output; it does not show `unknown`. The evaluator
-also reads each check's stored response with every Forensics-tier plugin excluded, because the
-verdict and the first bytes of the check output are shown to readers who do not hold
-`Forensics:Read`; so the verdict and a stored copy of Forensics output are never produced for
-a policy, whichever way a row got there. A Forensics-tier plugin is not a suitable policy
-check.
+<a id="forensics-tier-plugins-as-policy-checks"></a>
+**A Forensics-tier plugin is not a suitable policy check.** The Forensics-tier plugins (`app_usage`,
+`browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `privacy_permissions`,
+`process_introspect`, `remote_access_audit`; the set is derived from the capability catalogue) fall into two
+groups for policy evaluation.
+
+- Every action of seven of them carries an execute gate, so policy evaluation refuses such a check before
+  anything is sent (see [Action approval and the `blocked`
+  status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
+  `gated` and no check output; it does not show `unknown`.
+- The read actions of `certificates` (`list`, `details`, `discover`) have no execute gate (they are on the
+  `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on a
+  certificates read action IS dispatched to the targets. The answer is withheld from the evaluator, and the policy
+  shows `unknown` for every target. Neither group gives a verdict.
+
+The evaluator also reads each check's stored response with every Forensics-tier plugin excluded, because the
+verdict and the first bytes of the check output are shown to readers who do not hold `Forensics:Read`; so the
+verdict and a stored copy of Forensics output are never produced for a policy, whichever way a row got there.
 
 This release stores no check output for such a policy, so there is nothing to
 clean up for it; deleting a policy (`DELETE /api/policies/{id}`, `Policy:Delete`)

@@ -95,6 +95,12 @@ fuzz_targets = {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
   },
+  # The pure closure of the certificate extractor: cert_der.hpp and cert_object.hpp (agents/shared, found
+  # through server_src_inc). No libcrypto: the container build has no OpenSSL.
+  'fuzz_cert_der': {
+    'sources': files('fuzz_cert_der.cpp'),
+    'deps': [],
+  },
 }
 
 foreach name, spec : fuzz_targets
