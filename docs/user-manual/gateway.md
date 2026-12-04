@@ -2053,16 +2053,21 @@ example `vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.
 gets no `.orig`. What the start script then does depends on how the gateway is started
 (relx 4.10.0 `extended_bin`):
 
-- *Container image.* `RELX_REPLACE_OS_VARS` is not set, so a plain file is used as it
-  is, with no substitution. Use the `.src` route below instead: mount your file as
+- *Container image* (the default Alpine image, `Dockerfile.gateway`).
+  `RELX_REPLACE_OS_VARS` is not set, so a plain file is used as it is, with no
+  substitution. Use the `.src` route below instead: mount your file as
   `<file>.src` with `-setcookie ${YUZU_GW_COOKIE:-}`, as the shipped file has, into a
   directory the gateway's user can write (the render writes `<file>` beside it), and
   set `VMARGS_PATH` to `<file>`. The entrypoint checks `YUZU_GW_COOKIE` before the VM
   starts (32 to 255 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
   `+`, not containing the published default) and refuses to start without a good one
   (the dev/CI override `YUZU_GW_ALLOW_DEFAULT_COOKIE=1` instead swaps an unset or
-  default value for a random per-boot one); the render then puts that same checked
-  value into the file. The render creates `<file>` under the container's umask, which
+  default value for a random per-boot one, and lets through a cookie that contains the
+  published default anywhere but at the start); the render then puts that same checked
+  value into the file. The chiselled image (`Dockerfile.gateway.chisel`) has no
+  entrypoint and so no check before the VM starts: there only the in-VM guard applies,
+  after distribution is listening (see "Distribution Cookie (Required in
+  Production)"). The render creates `<file>` under the container's umask, which
   leaves it readable by every account (`0644`): create it first as an empty file owned
   by the gateway's user with mode `0600` (the render keeps an existing file's mode), or
   keep the directory itself at `0700`. The entrypoint's check reads only the
