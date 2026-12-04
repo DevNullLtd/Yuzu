@@ -33,6 +33,11 @@
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
+ * With an interval above 0 the Registry mechanism also arms the ancestor event chain (#7877 R3
+ * PR-A): a NAME-only notification on every ancestor of a watched path (one open per level per
+ * arm), so a rename or delete above the key is an event, answered by one event verification per
+ * watch per 5 s at most. The interval is the one switch: 0 means no chain and no extra open.
+ * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT
  * impls are Windows-only (spark_file.cpp / spark_registry.cpp), but a test
@@ -1099,8 +1104,8 @@ struct RegistryMechanismTestControls {
     /// Overrides the SEED of the chain switch only (#7877 R3 PR-A): `false` pins the pre-chain
     /// behaviour, `true` lets the chain run where its structural conditions hold, unset leaves the
     /// seed. The seed is TRUE, and the structural terms (a non-HKCR root, a non-empty subkey, a
-    /// positive verification interval) hold under `true` too. Assigned (not "leave unchanged") on every control call, so a later call that leaves
-    /// it unset restores the seed.
+    /// positive verification interval) hold under `true` too. Assigned (not "leave unchanged") on
+    /// every control call, so a later call that leaves it unset restores the seed.
     std::optional<bool> chain{};
     /// The floor between two event verifications of one watch. Zero leaves the current value
     /// unchanged (kRegChainFloor in spark_registry_chain.hpp until a test sets one); a positive
@@ -1254,8 +1259,8 @@ struct RegistryMechanismDebugCounters {
     /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
     /// fire whose handler threw on an allocation failure before that point.
     std::uint64_t notifications_consumed{0};
-    /// Registry ancestor event chain (#7877 R3 PR-A), all test-only like the rest and zero until
-    /// the chain exists. Gauges: nodes armed across live watches; watches whose installed chain
+    /// Registry ancestor event chain (#7877 R3 PR-A), all test-only like the rest; they stay zero
+    /// while no chain is armed (an interval of 0 arms none). Gauges: nodes armed across live watches; watches whose installed chain
     /// is partial (is_partial(cause): neither complete, root nor off); watches with unsettled
     /// event debt.
     std::uint64_t chain_nodes_live{0};
@@ -1331,7 +1336,7 @@ registry_committed_name_for_test(const ISparkMechanism& mech, const std::string&
 /// load and NO lock: the one test read that does not go through the debug counters, which take
 /// the mechanism's lock (a test must be able to read it while a thread it parked holds that
 /// lock). `nullopt` if `mech` is not the Windows Registry mechanism, on every non-Windows
-/// platform included. Zero until a later commit introduces the callback.
+/// platform included. Zero while no chain is armed (an interval of 0 arms none).
 [[nodiscard]] YUZU_EXPORT std::optional<std::uint64_t>
 registry_chain_callbacks_entered_for_test(const ISparkMechanism& mech);
 

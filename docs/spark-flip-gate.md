@@ -1934,7 +1934,8 @@ flip, with a red-first test each:
       the watch Healthy and deaf. R1 detects it at the sampling bound with both compares (the held handle's name
       against the name recorded at commit, through a `DuplicateHandle` of the held `HKEY`, and the fresh open's name
       against the held one), only while the opt-in check is enabled (the default stays off until R3). The case where
-      the parent is renamed away and back inside one interval remains, and is R3's.
+      the parent is renamed away and back inside one interval is not noticed by the sampled check; the ancestor event
+      chain (R3 PR-A) notices it where one is armed, that is where the interval is above 0.
     - #7877 items 32 and 33: an undecided Registry verification keeps the old handle, and an Ancestor-mode Registry
       watch is never verified.
     - The File residual "renamed away and back between two samples" (the same class as item 31): not noticed.
@@ -2081,7 +2082,8 @@ flip, with a red-first test each:
     rename the probe saw but could not conclude on (its ancestor walk failed) is missed until the next verification that
     decides; an Ancestor-mode watch is never verified, so after a verdict re-commits the watch in Ancestor mode a later
     rename of its shelter ancestor is missed (and an Ancestor-mode watch whose shelter ancestor is renamed is not
-    verified in general); a rename away and back inside one interval is not noticed;
+    verified in general); a rename away and back inside one interval is not noticed by the sampled check (the ancestor event chain, R3 PR-A,
+    notices it where one is armed);
     a key deleted and re-created around a verification (an installer) can fault a healthy watch with the same reason
     text and leave it without coverage until the retry, about 30 s, the synthetic fire covering the gap;
     a persistent access-denied on the verification open leaves the watch unverified with no fault and no streak (unlike
@@ -2129,12 +2131,14 @@ flip, with a red-first test each:
     Manipulation on; a verification that a fire converted into the re-arm is not retried as a verification but as an
     ordinary re-arm (a commit with the confirming read, no duplicate). Fire-rate worst case (DERIVED from the code, not
     measured): with the check on, the confirming open runs on every fire-driven re-arm, so the audit cost on a key that
-    fires scales with how often the key fires, not with the interval; the re-arm rate is bounded only by the 50 ms
-    sweep cadence, about 20 commits a second per watch, up to 40 opens a second on an audited key (one by-path open per
-    commit and one for the confirming read; each is one event with Registry auditing alone, four with Handle
-    Manipulation on). Episodes can repeat (DERIVED from the code, not measured): the per-watch warns are once per
+    fires scales with how often the key fires, not with the interval; no rate bound is enforced on re-arms,
+    commits or confirming opens (the sweeper resumes without sleeping and the admission backoff applies only to a
+    refused launch or an unconfirmed commit, never to an accepted one), so the rate is a throughput limited by the time one establishment takes, measured and not bounded;
+    an earlier derivation of about 20 commits a second per watch from the 50 ms sweep cadence is withdrawn. Each commit
+    still costs one by-path open and one for the confirming read (each is one event with Registry auditing alone, four
+    with Handle Manipulation on). Episodes can repeat (DERIVED from the code, not measured): the per-watch warns are once per
     episode, not once per watch for ever, so an environment that alternates read outcomes can start a new episode and
-    log again, up to about 10 lines a second per watch by code reading; a per-watch hold-off is a follow-up, not done.
+    log again; since #8848 (R3 PR-A) each kind of warn has a per-watch hold-off of one hour, so the rate is at most one line of a kind per watch per hour.
     The "one name read per establishment" statement of the check-off case holds for names that fit one call (up to
     about 4092 bytes, 2046 UTF-16 units; a longer name takes the heap retry: two calls). The cost statement of item (2)
     below and #7876 (now titled for the File and Registry mechanisms) apply to the Registry verification by reference, which the owner accepted; the operator levers until the
@@ -2165,8 +2169,9 @@ flip, with a red-first test each:
       and revert just before the next, a window of about one interval. Not closed; a +-25% jitter is deferred to a
       follow-up (R3 or its own issue).
     - **Rename away and back inside one interval (EXISTING, #7836; the File mechanism has the same class).** The held
-      name is back at its commit-time value, so nothing differs. Not closed; R3. Pinned by the case "a parent renamed
-      away and back inside one interval is not noticed, a documented residual".
+      name is back at its commit-time value, so nothing differs. Not closed for the sampled check; the ancestor event chain
+      (R3 PR-A) notices it where one is armed. The case "a parent renamed away and back inside one interval is not
+      noticed, a documented residual" pins the sampled check alone (it runs with the chain off).
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
@@ -4540,7 +4545,7 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   another key` (the fresh open names another key than the held one) or `registry watch hive unloaded`; the new name
   counters are test-only too (#7658). Since the governance fix round a watch whose check cannot decide also logs one
   per-watch warn per blind episode (agent log, key token and status only; it says the watch is not protected until a
-  check decides). The residuals for item 31 are a parent renamed away and back inside one interval (not noticed), UP-1 (an
+  check decides). The residuals for item 31 are a parent renamed away and back inside one interval (not noticed by the sampled check; the R3 PR-A ancestor event chain notices it where one is armed), UP-1 (an
   administrator-forceable persistent undecided, inherited, closed by R2 item 32) and UP-3 (a deterministic verification
   phase, jitter deferred); see the R1 residual register above. The sub-cases of a per-user key appearing over a held
   machine key and a link re-point were driven on a rig (2026-11-26) and are detected by the fresh-versus-held compare; committed cases pin both (titles ending

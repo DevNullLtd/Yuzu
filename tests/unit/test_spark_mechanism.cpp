@@ -22406,9 +22406,11 @@ TEST_CASE("Registry spark (real mechanism): an idle healthy watch is verified an
 // deaf on the renamed tree. The verification now reads the HELD handle's canonical name (a
 // duplicate, NtQueryKey) and compares it with the name recorded at commit: the held key has
 // moved, so the watch faults with its own reason, owes a synthetic fire, and the ordinary
-// backend retry re-opens the path onto the NEW key. Still NOT detected (stated in the
-// mechanism header, never claimed closed): a rename away and back inside one interval; a
-// watch whose commit recorded no name AND whose fresh open is refused.
+// backend retry re-opens the path onto the NEW key. This case runs with the ancestor chain
+// pinned off (`pre_chain`), so a rename away and back inside one interval is NOT detected here
+// (the sampled check cannot see it); with the chain armed the event verification catches it
+// (the chain cases). Still not detected either way: a watch whose commit recorded no name AND
+// whose fresh open is refused.
 TEST_CASE("Registry spark (real mechanism): a parent renamed away and its path re-created "
           "before the next verification faults the watch and recovers onto the new key "
           "(#7877 item 31)",

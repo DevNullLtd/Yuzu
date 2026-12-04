@@ -97,9 +97,12 @@
  *     catches that one). With the check OFF (the default) none of this runs: see below.
  *     Residuals, the family is NOT closed (register: docs/spark-flip-gate.md; the
  *     decisions below are Dave, no independent adjudicator, 2026-11-26): a rename away
- *     and back inside one interval is not noticed (the held name is back at its
- *     commit-time value; the same class as the File residual, left to the spike outcome and
- *     R3); an undecided verification keeps the old handle, so a rename it saw but could not
+ *     and back inside one interval is not noticed BY THE SAMPLED VERIFICATION (the held name is
+ *     back at its commit-time value), and is noticed by the ancestor event chain (see the chain
+ *     paragraph below) where one is armed: the chain's signal stages an event verification and
+ *     its decided answer pushes a resync, so the consumer evaluates again; where no chain is armed
+ *     (an interval of 0, an HKEY_CLASSES_ROOT watch, a root key, a chain with no node) it stays
+ *     unnoticed; an undecided verification keeps the old handle, so a rename it saw but could not
  *     conclude on is missed until a verification that decides, but R2 item 32 (while the opt-in
  *     check is enabled) turns the persistent case into a visible fault: an administrator can
  *     FORCE it (UP-1: a link re-pointed, or an HKCR key shadowed, onto a target that denies
@@ -188,6 +191,25 @@
  *     not a measured value; the test control
  *     RegistryMechanismTestControls::path_verify_interval overrides it, and the
  *     smallest operator value is kRegistryPathVerifyFloor (spark_mechanism.hpp).
+ *
+ * ANCESTOR EVENT CHAIN (#7877 R3 PR-A; spark_registry_chain.hpp is its pure half). A watch whose
+ *     path-verification interval is above 0 (and whose root is not HKEY_CLASSES_ROOT and whose
+ *     subkey is not empty: chain_enabled) also holds a non-recursive NAME-only notification on
+ *     every configured ancestor of its path (arm_chain: one open per level per arm), all on ONE
+ *     event with ONE threadpool wait, so a rename or delete above the watched key is an event
+ *     and not only something the next sample finds. The interval is the one switch: 0 means no
+ *     chain and no extra open. A signal owes "chain debt"; the sweeper turns owed debt into ONE
+ *     event verification per watch per kRegChainFloor (5 s), only when the verification lane
+ *     has room (kRegVerifyLaneCap, 4 in flight), and that verification is judged by the same
+ *     rows as a periodic one (the harvest tells them apart by `chain.snap`). Debt stays owed
+ *     only when the harvest has no result or the install degraded at its entry; an installed
+ *     partial or empty chain settles a decided harvest and the next periodic verification
+ *     repairs it. In that harvest (finish_verify_locked) only an EVENT verification's decided
+ *     answer on a Target watch pushes a resync, and only the resync that same harvest set. NO rate bound is enforced on commits or confirming opens
+ *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn
+ *     hold-off (kRegWarnHoldOff, 1 h) bounds the log lines only. After a hive RELOAD alone no
+ *     notification brings a root-sheltered watch back (measured on the rig at A-7): it is
+ *     recovered by the SAMPLED verification (case W20a), not by a reload signal.
  *
  * OWNERSHIP / DISPATCH PROTOCOL (plan amendment 5 - the same rules PR-B2/B3
  * apply to File/Service):
@@ -2959,7 +2981,8 @@ private:
                                   static_cast<LONG>(res.walk_refused_err), /*win32=*/true,
                                   "an ancestor of the path refused the walk's open");
         }
-        ::SetThreadpoolWait(w.wait, w.event.get(), nullptr); // the ONLY place a wait is armed
+        ::SetThreadpoolWait(w.wait, w.event.get(), nullptr); // the ONLY place the TARGET wait is armed
+        // (the chain's wait is armed only in install_chain_locked)
         w.armed = true;
         w.backend_attempts = 0;
         w.admission_attempts = 0;
@@ -3018,7 +3041,13 @@ private:
     /// shelter (A6, A6c) and strikes on every undecided cell (A7). The verification of a
     /// root-sheltered watch never opens, closes, duplicates, name-queries or arms the hive root
     /// (probe_once's root outcome); a result that outcome produced for a verification a fire
-    /// converted into the re-arm is retried at once, never committed (resolve_probe_locked).
+    /// converted into the re-arm is retried at once, never committed (resolve_probe_locked). A
+    /// root-sheltered watch is recovered after a hive reload by THIS sampled verification: a
+    /// reload alone returns no root-sheltered watch (the load's notification is consumed and the
+    /// re-arm finds the path not yet openable; case W20a runs a 1 s interval with a `chain` false
+    /// control), and no chain signal substitutes. An EVENT verification (staged for owed chain
+    /// debt, `w.chain.snap != 0`) is judged by the same rows; finish_verify_locked tells the two
+    /// apart.
     /// R-1 limit: the walk runs every sample, and its 50 ms traversal budget
     /// (kRegProbeTraversalBudget) is not widened for verification, so a hive slow enough to
     /// exceed it answers ERROR_TIMEOUT (a failed result, a strike): three in a row fault the
@@ -3319,7 +3348,9 @@ private:
         // (iv) the result (its chain was moved out by the install) goes off-lock.
         if (r.has_value())
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
-        // (v) the ONE allocating step, last: the push copies the key and may throw.
+        // (v) the ONE allocating step, last: the push copies the key and may throw. It pushes only
+        // the resync THIS harvest set in (iii) (`stage_resync`), never a pending one a failed
+        // submit restored earlier: that one keeps its own backoff (resync_retry_at) (E5-1).
         if (stage_resync) {
             work.actions.push_back(
                 {SweepWork::Action::Kind::Emit, w.spark_key, false, "", w.resync_epoch});
@@ -4097,7 +4128,8 @@ private:
             if (++visited > kSweepMaxItems || Clock::now() - t_start > kSweepTimeBudget) {
                 // Resume from the cursor without sleeping. NOTE (#8848, plan D12): nothing here or in the
                 // wait below rate-limits commits or re-arms; the only enforced bounds are the admission
-                // backoff (refused launches) and, for event verifications, one per watch per
+                // backoff (a refused launch, or a commit whose confirming read failed to confirm; an
+                // accepted commit takes none) and, for event verifications, one per watch per
                 // kRegChainFloor. A commit's own cost is a probe round trip. Adding a scheduling limit
                 // is a decision for the owner (it widens the gap between a fire and its re-arm).
                 nudged_ = true;

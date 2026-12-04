@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Static lexical gate over the two hive pseudo-handle guards of the Registry mechanism
-(#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record).
+(#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record), the verification
+lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
+
+Numbering. The numbered paragraphs below (1 to 7) are this docstring's own. The chain's pins carry
+the DESIGN RECORD's numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
+1 to 5, 8 and 9 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
+notify flags, the native view and the ProbeJob initialiser count), paragraph 5 holds pin 10 (the install's
+order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called) and paragraph 7
+holds pin 11 (the ProbeLaunch initialiser count).
 
 On Windows a predefined root (HKEY_CURRENT_USER and its siblings) is ONE shared pseudo-handle for
 the whole process. Opening it with a null subkey signals every notification pending on it, and
@@ -101,7 +109,7 @@ agents/core/src/spark_registry.cpp:
   7. The probe launch (#7877 R3 commit A-6c; the design record's pin 11, the pin-9 shape for the
      other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
      `work.probe_launches.push_back({...})` in sweep_locked's Deferred case, with its seven
-     members positionally: key, generation, job, status, call, `verify` and `event`. `event` is
+     members positionally: `key`, `gen`, `job`, `status`, `call`, `verify` and `event`. `event` is
      the LAST member and has a default member initialiser, so an omitted trailing initialiser
      value-initialises to `false` SILENTLY, and the consequence is an event verification counted
      as a periodic one (`launched()` never called, the floor anchor never moved, the debt's floor
