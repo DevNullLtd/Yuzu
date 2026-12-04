@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,7 @@ struct FakeTree {
     /// second), so a test can change what a later read sees.
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
+    std::set<std::string> deny; ///< paths whose every read answers permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
 
     [[nodiscard]] cd::FileLeg leg() {
@@ -91,6 +93,10 @@ struct FakeTree {
             const auto it = files.find(path);
             if (it == files.end()) {
                 c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            if (deny.contains(path)) {
+                c.status = cd::rd::ReadStatus::permission_denied;
                 return c;
             }
             ++reads[path];
@@ -324,4 +330,96 @@ TEST_CASE("scan integrity: discover, which does not set the control, reads a mul
     const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
     CHECK(walked.items.size() == 1);
     CHECK(tree.reads_from_zero == 1);
+}
+
+namespace {
+
+/// A root that sniffs every `.conf` file for a PEM marker and reads every other name in full: the rule the sniff
+/// tier needs, without the candidate tables (certificates_scan.hpp).
+cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
+    cd::FileRoot r = root_over(root, [](const std::string& name) {
+        return name.ends_with(".conf") ? cd::Admit::sniff : cd::Admit::read;
+    });
+    r.sniff_hit = [](std::string_view first_bytes) { return first_bytes.find("-----BEGIN ") != std::string_view::npos; };
+    r.parse = [parsed_size, parse_calls](const std::string& name, std::string& bytes) {
+        if (parsed_size)
+            *parsed_size = bytes.size();
+        if (parse_calls)
+            ++*parse_calls;
+        return cd::parse_cert_file(name, bytes);
+    };
+    return r;
+}
+
+std::string with_prefix(const std::string& prefix, std::size_t total, const std::string& tail = {}) {
+    std::string out = prefix;
+    while (out.size() + tail.size() < total)
+        out += "# a line of prose that is not a PEM block\n";
+    return out + tail;
+}
+
+} // namespace
+
+TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when its first bytes hit",
+          "[certificates_scan][integrity][sniff]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const std::string other = pem_of(raw_of(corpus::kRsaCaHex));
+
+    SECTION("a hit: one sniff call, then ONE full read that the parser sees whole, never the sniff") {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = with_prefix(leaf, 200 * 1024); // 200 KiB: above the sniff window, in one chunk call
+        std::size_t parsed_size = 0;
+        int parses = 0;
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r", &parsed_size, &parses), tree.leg()));
+        REQUIRE(walked.items.size() == 1);
+        CHECK(tree.reads_from_zero == 2);          // the sniff, then the full read
+        CHECK(tree.reads["/r/app.conf"] == 2);     // one chunk call each: a 200 KiB file rests on one handle
+        CHECK(parses == 1);
+        CHECK(parsed_size == tree.files["/r/app.conf"].size()); // the whole file, not the 64 KiB sniff
+        CHECK(parsed_size > cd::kSniffBytes);
+    }
+    SECTION("what changed after the sniff is parsed as the full read saw it") {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = with_prefix(leaf, 200 * 1024);
+        const std::string replaced = with_prefix(other, 200 * 1024);
+        tree.mutate = [&](const std::string&, std::size_t read_number, std::string& served) {
+            if (read_number == 2) // the full read: another certificate
+                served = replaced;
+        };
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r"), tree.leg()));
+        REQUIRE(walked.items.size() == 1);
+        const std::string expected = sc::object_id({reinterpret_cast<const unsigned char*>(raw_of(corpus::kRsaCaHex).data()),
+                                                    raw_of(corpus::kRsaCaHex).size()});
+        CHECK(walked.items[0].id == expected); // the sniff's certificate is not the answer
+    }
+    SECTION("a hit above one chunk gets the double read like a tier 1 file") {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = with_prefix(leaf, 1536 * 1024);
+        cd::FileRoot root = scan_root("/r");
+        root.verify_multi_chunk = true;
+        const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+        CHECK(walked.items.size() == 1);
+        CHECK(tree.reads_from_zero == 3);          // the sniff and the two full reads
+        CHECK(tree.reads["/r/app.conf"] == 5);     // 1 + 2 + 2 chunk calls
+    }
+    SECTION("a miss reads the sniff only, calls no parser and reports nothing") {
+        FakeTree tree;
+        tree.files["/r/plain.conf"] = "listen 80;\nserver_name example.test;\n";
+        int parses = 0;
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r", nullptr, &parses), tree.leg()));
+        CHECK(walked.items.empty());
+        CHECK(walked.gaps.empty());
+        CHECK(parses == 0);
+        CHECK(tree.reads["/r/plain.conf"] == 1);
+    }
+    SECTION("a sniff that cannot read is a gap, never a clean miss") {
+        FakeTree tree;
+        tree.files["/r/locked.conf"] = leaf;
+        tree.deny.insert("/r/locked.conf");
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r"), tree.leg()));
+        CHECK(walked.items.empty());
+        REQUIRE(walked.gaps.size() == 1);
+        CHECK(walked.gaps[0].state == "partial");
+        CHECK(walked.gaps[0].reason == "permission_denied");
+    }
 }

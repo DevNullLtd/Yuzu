@@ -533,6 +533,8 @@ namespace rd = ::yuzu::shared::fs_read;
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 inline constexpr std::size_t kWalkDepth = 2;
+/// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
+inline constexpr std::size_t kSniffBytes = 64 * 1024;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
@@ -575,6 +577,7 @@ struct FileLeg {
 enum class Admit {
     skip,        ///< not a candidate: never opened
     read,        ///< read in full and parsed
+    sniff,       ///< its first kSniffBytes decide (FileRoot::sniff_hit); a hit is read in full from offset 0
     unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
 };
 
@@ -586,6 +589,9 @@ struct FileRoot {
     FileParser parse;
     std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
     std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
+    /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
+    /// hit is read again from offset 0 through the same path as Admit::read, so every parse rests on one read.
+    std::function<bool(std::string_view)> sniff_hit{};
     /// Bytes assembled from more than one chunk call are read a second time and their digests compared (#9364):
     /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
     /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
@@ -738,6 +744,30 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 u.parsed.gaps.push_back({"unsupported", "format_unsupported"});
                 found = std::move(u);
                 return true;
+            }
+            if (admit == Admit::sniff) {
+                rd::ReadBudget sniff_budget;
+                sniff_budget.max_bytes = kSniffBytes;
+                sniff_budget.chunk_bytes = kSniffBytes;
+                sniff_budget.deadline = leg.now() + std::chrono::seconds(30);
+                rd::ReadResult sniff = rd::read_bounded(
+                    [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0, sniff_budget,
+                    leg.now, leg.stop);
+                const bool sniff_failed = sniff.stop == rd::ReadStop::failed;
+                const bool hit = !sniff_failed && root.sniff_hit && root.sniff_hit(sniff.bytes);
+                OPENSSL_cleanse(sniff.bytes.data(), sniff.bytes.size());
+                if (sniff_failed) { // a file that could not be sniffed is a gap, never a clean miss
+                    if (const auto gap = detail::read_gap(sniff.status)) {
+                        Found g;
+                        g.path = path;
+                        g.parsed.gaps.push_back(*gap);
+                        found = std::move(g);
+                        return true;
+                    }
+                    return false;
+                }
+                if (!hit)
+                    return false;
             }
             std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
             const auto read_whole = [&] {
