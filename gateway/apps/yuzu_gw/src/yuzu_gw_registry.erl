@@ -588,7 +588,10 @@ agent_count() ->
 %% agent count can miss. One select_count over the table: O(agents), in the
 %% caller's process. The registration time is element 6 of a row, matched by
 %% position so the count does not depend on the row's arity. A missing table
-%% counts 0.
+%% counts 0. Both stamps are erlang:system_time, which in the release's
+%% default time-warp mode (no +C flag in vm.args.src) keeps a fixed offset
+%% and never steps; under +C multi_time_warp a clock step would over- or
+%% under-count the registrations around it.
 -spec registered_since(integer()) -> non_neg_integer().
 registered_since(Since) ->
     try ets:select_count(?TABLE, [{'$1', [{'>=', {element, 6, '$1'}, Since}], [true]}])

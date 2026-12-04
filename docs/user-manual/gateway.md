@@ -124,7 +124,7 @@ The gateway source lives in `gateway/apps/yuzu_gw/src/`:
 | `yuzu_grpc`, `yuzu_grpc_stream`, `yuzu_grpc_route`, `yuzu_grpc_runner`, `yuzu_grpc_frame` | The rest of the gRPC layer: context accessors (`peer/1`, `origin/1`, `peer_cert/1`), the stream API handlers use (`send/2`), route table built from the proto modules, handler runner (unary, server-streaming, bidi), and gRPC message framing |
 | `yuzu_gw_telemetry` | Telemetry event definitions and handlers |
 | `yuzu_gw_gauge` | Periodic gauge emission for Prometheus |
-| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops (see "Giving memory back after a drop") |
+| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops or turns over in a reconnect storm (see "Giving memory back after a drop") |
 | `yuzu_gw_mem_trim` | Optional loader of the `malloc_trim` NIF, built on glibc Linux only |
 | `yuzu_gw_proto` | Protobuf encode/decode wrappers |
 
@@ -1504,20 +1504,32 @@ the count has settled, because the count falls before the closing connections'
 processes and buffers have gone, and because after a reconnect storm the first pass
 runs in the trough, before the reconnecting agents' handshakes have made their
 garbage. The follow-up runs at the first count reading at least `followup_ms` after
-the first pass at which the last `settle_ticks` + 1 readings differ by at most
+the first pass ended at which the last `settle_ticks` + 1 readings differ by at most
 `settle_fraction` of the highest, and at the latest `followup_max_ms` after the first
-pass. A drain that stays down settles at once, so its follow-up comes after
-`followup_ms` and two readings as before; a storm's comes after the agents are back.
+pass (never sooner than `followup_ms`). A drain that stays down settles at once, so
+its follow-up comes at the first reading at least `followup_ms` after the first pass
+(with the defaults, 30 to 40 seconds after it; before this release it was exactly
+`followup_ms`); a storm's comes after the agents are back. A residual fleet of under
+about 50 agents that keeps moving by an agent a reading does not count as settled,
+and gets its follow-up at `followup_max_ms`. A new drop while a follow-up is pending
+runs its own pass and replaces that follow-up, so drops repeated more often than
+`followup_max_ms` get one pass each but no follow-up. Settling reads the count only:
+churn that keeps the count steady while agents reconnect counts as settled.
 
 A reconnect storm can be shorter than `interval_ms`: every agent drops and is back
 before the next reading, so the count never shows the fall (at 5,000 agents on
 2026-12-04 it was back in 5.5 s and no pass ran). Each reading therefore also counts
 the agents that registered since the previous one. When that turnover is at least
-`min_drop` and at least `drop_fraction` of the peak, and `min_gap_ms` has passed since
-the last pass, the follow-up is armed as above, without a first pass (the storm's
-garbage is still being made). This also arms one pass after the first connection
-ramp when a fleet connects faster than a quarter of it per `interval_ms`. The count
-is one scan of the agent table per reading.
+`min_drop` and at least `drop_fraction` of the peak, `min_gap_ms` has passed since
+the last pass, and no follow-up is already pending, the follow-up is armed as above,
+without a first pass (the storm's garbage is still being made), timed from that
+reading; it logs `gateway memory reclaim: N agents registered since the last
+reading (M connected); follow-up pass armed`. When the gateway starts, a ramp that
+brings at least `min_drop` agents, and at least a quarter of those already connected,
+in one reading arms one such pass too; on a slow ramp it may run at `followup_max_ms`
+while agents are still connecting. `followup_ms` `0` turns this trigger off along
+with the follow-up. The count is one scan of the agent table per reading, so a very
+small `interval_ms` costs CPU on a large fleet.
 
 On glibc Linux each pass then also calls `malloc_trim(0)`, which returns the free
 pages of the C allocator (OpenSSL's, for one); it is also called on its own every
@@ -1526,10 +1538,14 @@ back; see "Idle memory and CPU: the VM settings".
 
 *What a pass cannot return.* Measured on 2026-12-04 at 5,000 agents over TLS, the
 settled pass left memory 7.4% to 11.5% above its pre-storm level two minutes after the
-agents were back (9.5% to 16.2% without it). Most of the remainder is VM allocator
-carriers the storm grew (binary, ETS and fixed-size allocations, which garbage
-collection does not move), so neither a second settled pass nor collecting every
-process changed it measurably.
+agents were back (9.5% to 16.2% without it; the range pools the shipped design with
+two variants, a second settled pass and collecting every process, that measured the
+same). Most of the remainder is VM allocator carriers the storm grew (binary, ETS and
+fixed-size allocations, which garbage collection does not move), so neither variant
+changed it measurably. Size gateway memory for that post-storm level, about a tenth
+above the level before the storm at 5,000 agents, not for the pre-storm level. The
+effect at 20,000 agents and above has not been measured: check
+`yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -1539,9 +1555,10 @@ pass is garbage collection only. The first pass on such a build logs one notice,
 `gateway memory reclaim: malloc_trim unavailable (...); garbage collection only`.
 
 *What a pass logs and costs.* Each pass logs one notice line, `gateway memory reclaim:
-#{agents => ..., gc_processes => ..., trim => ..., rss_anon_kb_before => ...,
-rss_anon_kb_after => ..., ms => ...}` (the RSS figures come from `/proc/self/status`
-and are `undefined` off Linux). There is no metric for it. Measured on a transport and
+#{trigger => ..., agents => ..., gc_processes => ..., trim => ...,
+rss_anon_kb_before => ..., rss_anon_kb_after => ..., ms => ...}`, where `trigger` is
+`drop`, `followup` or `manual` (the RSS figures come from `/proc/self/status` and are
+`undefined` off Linux). There is no metric for it. Measured on a transport and
 HTTP/2 probe, not the full gateway (10,000 TLS connections and a 30,000-handshake
 storm, all closed; 2026-10-29): two minutes after the close, the memory held above the
 pre-test level fell from 343 MiB (musl) and 251 MiB (glibc) to about 150 MiB on both
@@ -1563,14 +1580,19 @@ gateway starting.
 | `interval_ms` | How often the agent count is read (a positive integer). | `10000` |
 | `drop_fraction` | The fall below the peak that triggers a pass, as a fraction of the peak (above 0, at most 1). | `0.25` |
 | `min_drop` | The fall must also be at least this many agents. | `1000` |
-| `min_gap_ms` | The shortest time between two passes the count triggers (the follow-up pass is not held back by it). | `60000` |
+| `min_gap_ms` | The shortest time from one pass to the next pass the count triggers, or to a turnover arm (the follow-up pass is not held back by it). | `60000` |
 | `gc_min_bytes` | Only processes holding more than this many bytes are collected. A hibernated agent connection holds a few KB and is skipped. | `32768` |
-| `followup_ms` | The follow-up pass runs no sooner than this after the first; `0` runs no follow-up. | `30000` |
-| `settle_ticks` | How many readings after the current one must agree before the follow-up runs (each `interval_ms` apart); `0` runs the follow-up at `followup_ms` whatever the count does. | `2` |
+| `followup_ms` | The follow-up pass runs no sooner than this after the first; `0` runs no follow-up and turns the turnover trigger off. | `30000` |
+| `settle_ticks` | How many readings before the current one must agree with it before the follow-up runs (each `interval_ms` apart); `0` runs the follow-up at `followup_ms` whatever the count does. | `2` |
 | `settle_fraction` | The readings agree when the highest and lowest differ by at most this fraction of the highest (0 to 1). | `0.02` |
-| `followup_max_ms` | The follow-up runs by this long after the first pass even if the count never settles. | `90000` |
+| `followup_max_ms` | The follow-up runs by this long after the first pass (or the turnover reading) even if the count never settles; never sooner than `followup_ms`. | `90000` |
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
+
+The time values (`interval_ms`, `followup_ms`, `followup_max_ms`, `trim_interval_ms`)
+must be at most 4294967295 (about 49 days); a larger one is ignored with the warning
+above. The count and turnover functions are test seams, not settable from a
+`sys.config` file.
 
 A leftover `{grpcbox, [{servers, ...}]}` block **refuses boot**: nothing reads it, so
 it would configure no listener while the file reads as if it did. The same goes for a
@@ -2053,7 +2075,9 @@ for them. The Alpine image has not been measured.
   measured.
 - *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
   (all-in) was still 15 to 26 percent above its level before the drop, with these
-  flags, and had not recovered at five minutes. The busy-wait flags were compared:
+  flags, and had not recovered at five minutes (measured before the settled
+  follow-up pass of "Giving memory back after a drop", which has been measured at
+  5,000 agents only). The busy-wait flags were compared:
   two runs with busy-wait on and two with it off stayed above the pre-drop level by
   the same amount, within run-to-run spread. No run without the allocator flags
   exists, so it is not known whether they change this. See "Giving memory back after

@@ -87,6 +87,18 @@ settle_validate_test_() ->
      ?_assertEqual(2, maps:get(settle_ticks, V(#{settle_ticks => -1}))),
      ?_assertEqual(90000, maps:get(followup_max_ms, V(#{followup_max_ms => x})))].
 
+%% A timer value erlang:send_after would refuse keeps the default, so the
+%% first arm cannot crash the server (G2-SEC-1); the ceiling itself is taken.
+timer_ceiling_validate_test_() ->
+    V = fun yuzu_gw_mem_reclaim:validate/1,
+    Over = 16#FFFFFFFF + 1,
+    [?_assertEqual(90000, maps:get(followup_max_ms, V(#{followup_max_ms => Over}))),
+     ?_assertEqual(30000, maps:get(followup_ms, V(#{followup_ms => Over}))),
+     ?_assertEqual(10000, maps:get(interval_ms, V(#{interval_ms => Over}))),
+     ?_assertEqual(300000, maps:get(trim_interval_ms, V(#{trim_interval_ms => Over}))),
+     ?_assertEqual(16#FFFFFFFF,
+                   maps:get(followup_max_ms, V(#{followup_max_ms => 16#FFFFFFFF})))].
+
 %%%===================================================================
 %%% The server
 %%%===================================================================
@@ -100,6 +112,8 @@ server_test_() ->
       fun unsettled_followup_runs_at_the_deadline/1,
       fun new_drop_replaces_a_pending_followup/1,
       fun followup_ms_zero_runs_no_followup/1,
+      fun followup_ms_zero_arms_no_turnover/1,
+      fun old_state_is_filled_in/1,
       fun turnover_arms_the_settled_pass/1,
       fun small_turnover_arms_nothing/1,
       fun turnover_does_not_rearm_a_pending_followup/1,
@@ -168,7 +182,7 @@ drop_runs_a_pass_and_a_followup(Counter) ->
     S3 = wait_reclaims(2, 5000),
     [?_assertMatch(#{reclaims := 0, peak := 5000}, S1),
      ?_assertMatch(#{reclaims := 1, peak := 0,
-                     last_result := #{agents := 0}}, S2),
+                     last_result := #{trigger := drop, agents := 0}}, S2),
      ?_assertMatch(#{reclaims := 2, peak := 0}, S3)].
 
 %% A drop that turns into a reconnect storm: the first pass runs in the
@@ -189,7 +203,7 @@ storm_followup_waits_for_the_climb(Counter) ->
      ?_assertMatch(#{reclaims := 1, followups := 0}, S3),
      ?_assertMatch(#{reclaims := 1, followups := 0}, S4),
      ?_assertMatch(#{reclaims := 2, followups := 1, followup := none,
-                     last_result := #{agents := 20000}}, S5),
+                     last_result := #{trigger := followup, agents := 20000}}, S5),
      ?_assertMatch(#{reclaims := 2, followups := 1}, S6)].
 
 %% A drain that stays down settles at once: the follow-up runs settle_ticks
@@ -224,19 +238,26 @@ unsettled_followup_runs_at_the_deadline(Counter) ->
     [?_assertMatch(#{reclaims := 2, followups := 1, followup := none}, S)].
 
 %% A second count-triggered pass while a follow-up is pending replaces it:
-%% the first deadline is stale and runs nothing; the new one runs once.
+%% the first deadline is stale and runs nothing; the new one runs once. The
+%% real deadlines are out of reach; the test delivers each one itself, the
+%% stale one first, so it sees which of the two ran.
 new_drop_replaces_a_pending_followup(Counter) ->
-    Pid = start(Counter, #{followup_ms => 1, followup_max_ms => 100,
-                           settle_ticks => 5}),
+    Pid = start(Counter, #{followup_ms => 1, settle_ticks => 5}),
     _ = tick(Pid, Counter, 20000),
     _ = tick(Pid, Counter, 3000),        % pass 1, deadline A
+    #{followup := #{ref := A}} = sys:get_state(Pid),
     _ = tick(Pid, Counter, 20000),       % the peak is back
     S1 = tick(Pid, Counter, 2000),       % pass 2, deadline B replaces A
-    S2 = wait_reclaims(3, 5000),
-    timer:sleep(150),                    % past both deadlines
+    #{followup := #{ref := B}} = sys:get_state(Pid),
+    Pid ! {followup_deadline, A},        % stale: runs nothing
+    _ = sys:get_state(Pid),
+    S2 = yuzu_gw_mem_reclaim:stats(),
+    Pid ! {followup_deadline, B},        % the pending one: runs once
+    _ = sys:get_state(Pid),
     S3 = yuzu_gw_mem_reclaim:stats(),
-    [?_assertMatch(#{reclaims := 2, followups := 0}, S1),
-     ?_assertMatch(#{reclaims := 3, followups := 1}, S2),
+    [?_assertNotEqual(A, B),
+     ?_assertMatch(#{reclaims := 2, followups := 0}, S1),
+     ?_assertMatch(#{reclaims := 2, followups := 0, followup := #{ref := B}}, S2),
      ?_assertMatch(#{reclaims := 3, followups := 1, followup := none}, S3)].
 
 followup_ms_zero_runs_no_followup(Counter) ->
@@ -248,6 +269,30 @@ followup_ms_zero_runs_no_followup(Counter) ->
     S2 = yuzu_gw_mem_reclaim:stats(),
     [?_assertMatch(#{reclaims := 1, followup := none}, S1),
      ?_assertMatch(#{reclaims := 1, followups := 0}, S2)].
+
+%% followup_ms 0 runs no follow-up, so a turnover arms nothing either, and
+%% turnover_arms does not count it.
+followup_ms_zero_arms_no_turnover(Counter) ->
+    Pid = start(Counter, #{followup_ms => 0}),
+    _ = tick(Pid, Counter, 5000),
+    S = turn_tick(Pid, Counter, 5000, 5000),
+    [?_assertMatch(#{reclaims := 0, turnover_arms := 0, followup := none}, S)].
+
+%% A state map from an older build (a hot code load) lacks the keys added
+%% since, and its options lack the new ones: the next tick fills them in
+%% rather than crashing the server.
+old_state_is_filled_in(Counter) ->
+    Pid = start(Counter, #{}),
+    _ = tick(Pid, Counter, 5000),
+    New = [followup, followups, turnover_arms, last_wall],
+    NewOpts = [settle_ticks, settle_fraction, followup_max_ms, turnover_fun],
+    _ = sys:replace_state(Pid, fun(#{opts := O} = St) ->
+                                       maps:without(New, St#{opts := maps:without(NewOpts, O)})
+                               end),
+    S = tick(Pid, Counter, 5000),
+    [?_assert(is_process_alive(Pid)),
+     ?_assertMatch(#{peak := 5000, followup := none, followups := 0,
+                     turnover_arms := 0, last_wall := W} when is_integer(W), S)].
 
 %% A storm the ticks never saw as a drop: the count is the same on both
 %% sides, but 5,000 agents registered in between. No pass at once; the
@@ -281,14 +326,17 @@ turnover_does_not_rearm_a_pending_followup(Counter) ->
     [?_assertMatch(#{turnover_arms := 1, followup := #{counts := [20000, 20000]}}, S)].
 
 min_gap_holds_back_a_turnover(Counter) ->
-    Pid = start(Counter, #{min_gap_ms => 3600000}),
+    %% followup_ms 1, so that only min_gap_ms can hold the arm back
+    Pid = start(Counter, #{min_gap_ms => 3600000, followup_ms => 1}),
     _ = tick(Pid, Counter, 5000),
-    _ = yuzu_gw_mem_reclaim:reclaim_now(),          % a pass just ran
+    R = yuzu_gw_mem_reclaim:reclaim_now(),          % a pass just ran
     S = turn_tick(Pid, Counter, 5000, 5000),
-    [?_assertMatch(#{reclaims := 1, turnover_arms := 0, followup := none}, S)].
+    [?_assertMatch(#{trigger := manual}, R),
+     ?_assertMatch(#{reclaims := 1, turnover_arms := 0, followup := none}, S)].
 
 raising_turnover_fun_counts_zero(Counter) ->
-    Pid = start(Counter, #{}),
+    %% followup_ms 1: a turnover that counted would arm (followup_ms 0 never does)
+    Pid = start(Counter, #{followup_ms => 1}),
     _ = tick(Pid, Counter, 5000),
     S = turn_tick(Pid, Counter, 5000, -1),
     [?_assert(is_process_alive(Pid)),
