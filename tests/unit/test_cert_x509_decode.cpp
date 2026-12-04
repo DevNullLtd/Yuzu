@@ -281,6 +281,49 @@ TEST_CASE("cert_x509 decode: v1, negative and empty serials, BER, trailing bytes
     CHECK(dup.exts.size() == 5);
 }
 
+TEST_CASE("cert_x509 decode: a malformed certificate is kept as a failed decode with what was read, a key body is not one",
+          "[cert_x509_decode]") {
+    // an extension the walk cannot read, and one that overruns its parent: the identity, the common columns, the
+    // fields before the break, and notes that say where it stopped
+    const struct {
+        const std::string* hex;
+        const char* stopped;
+        bool malformed;
+    } broken[] = {
+        {&corpus::kBrokenExtensionHex, "walk_stopped:extension_oid", false},
+        {&corpus::kOverrunExtensionHex, "walk_stopped:extension", true},
+    };
+    for (const auto& b : broken) {
+        INFO(b.stopped);
+        const auto r = decode(*b.hex);
+        CHECK(r.decode == cert::DecodeStatus::failed);
+        CHECK(r.walked_as_certificate);
+        CHECK(has_note(r, "walk_incomplete"));
+        CHECK(has_note(r, b.stopped));
+        CHECK(has_note(r, "malformed_structure") == b.malformed);
+        CHECK(r.subject == "CN=Example RSA CA,O=Example Ltd,C=GB");
+        CHECK(r.not_after == "2035-01-01T00:00:00Z");
+        CHECK_FALSE(values(r, "x509.serial").empty());
+        CHECK_FALSE(values(r, "x509.sha256").empty());
+    }
+
+    // indefinite-length BER: the definite-length reader cannot frame it, libcrypto reads it; it stays a
+    // certificate, as a failed decode that says so
+    const auto indefinite = decode(corpus::kIndefiniteLengthHex);
+    CHECK(indefinite.decode == cert::DecodeStatus::failed);
+    CHECK(indefinite.walked_as_certificate);
+    CHECK(has_note(indefinite, "walk_incomplete"));
+    CHECK(has_note(indefinite, "walk_stopped:not_a_sequence"));
+    CHECK_FALSE(has_note(indefinite, "libcrypto_rejected"));
+
+    // a PKCS#8-shaped body: neither reader reads it as a certificate
+    const Bytes key = {0x30, 0x14, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
+                       0x70, 0x04, 0x08, 0x04, 0x06, 'K',  'E',  'Y',  'K',  'E',  'Y'};
+    const auto k = x509::decode_x509({key.data(), key.size()}, std::nullopt);
+    CHECK(k.decode == cert::DecodeStatus::failed);
+    CHECK_FALSE(k.walked_as_certificate);
+}
+
 TEST_CASE("cert_x509 decode: an unparseable expiry is unknown, never valid", "[cert_x509_decode]") {
     const auto r = decode(corpus::kBadExpiryHex, kAsOf);
     CHECK(r.not_after == "unknown");

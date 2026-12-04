@@ -1828,10 +1828,16 @@ struct CertWalk {
     std::optional<std::size_t> key_bits;
     bool self_issued{false};                        // the issuer Name and the subject Name are the same bytes
 
-    /// The bytes read as a certificate: one SEQUENCE the walk completed, or one it stopped on only for the
-    /// record cap. Anything else (a PKCS#8 body, a truncated or foreign DER) is not a certificate, whatever
-    /// label framed it.
-    [[nodiscard]] bool certificate_shaped() const noexcept { return framed && (complete || error == "record_cap"); }
+    bool through_validity{false}; // the walk read the version, serial, algorithm, issuer and validity period
+
+    /// The bytes read as a certificate, however the walk then ended: one SEQUENCE whose opening the walk read
+    /// through the validity period, or one it stopped on only for the record cap (which can fall inside the
+    /// issuer name). A certificate that breaks later is still one, and is delivered as a failed decode with its
+    /// bytes. No key encoding gets that far: PKCS#8, PKCS#1, SEC1 and PKCS#12 stop at `tbs`, an encrypted
+    /// PKCS#8 at `serial`, a request at its algorithm and a CRL at `validity`.
+    [[nodiscard]] bool certificate_shaped() const noexcept {
+        return framed && (through_validity || error == "record_cap");
+    }
 };
 
 namespace detail {
@@ -2011,6 +2017,7 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
         return fail("validity");
     detail::walk_time(bd, *nb, "x509.not_before", w.not_before, w.not_before_epoch);
     detail::walk_time(bd, *na, "x509.not_after", w.not_after, w.not_after_epoch);
+    w.through_validity = true;
 
     const auto subject = tr.next();
     if (!subject || !d::walk_name(obj, *subject, "subject", &w.names, w.subject, &bd.budget))

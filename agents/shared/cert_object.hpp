@@ -49,8 +49,9 @@ struct ObjectRecord {
     Kind kind{Kind::x509};
     std::string id; // object_id of the exact bytes
     DecodeStatus decode{DecodeStatus::failed};
-    /// The bytes walked as a certificate (CertWalk::certificate_shaped). false for anything else a label framed:
-    /// a driver delivers no row, and no bytes, of such an object.
+    /// The bytes read as a certificate (CertWalk::certificate_shaped, or libcrypto parsed them as X.509): a
+    /// malformed one is still a certificate and is delivered as a failed decode. false for anything else a label
+    /// framed (a key body, a request, a CRL): a driver delivers no row, and no bytes, of such an object.
     bool walked_as_certificate{false};
     // the common columns; "unknown" or empty when the object did not give them
     std::string subject, issuer, not_before, not_after, key_alg, sig_alg;

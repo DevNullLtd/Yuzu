@@ -528,6 +528,67 @@ TEST_CASE("cert_der: a certificate that is not well formed keeps what was read a
     }
 }
 
+TEST_CASE("cert_der: a certificate that breaks after its validity is certificate-shaped, a key, request or CRL is not",
+          "[cert_der]") {
+    // shaped: the opening is read through the validity period, however the walk then ends
+    const struct {
+        const char* what;
+        Bytes bytes;
+        std::string error; // where the walk stopped, empty when it did not
+    } shaped[] = {
+        {"a whole certificate", from_hex(corpus::kRsaLeafHex), ""},
+        {"an extension whose OID is not an OID", from_hex(corpus::kBrokenExtensionHex), "extension_oid"},
+        {"an extension that overruns its parent", from_hex(corpus::kOverrunExtensionHex), "extension"},
+        {"an extension that is not a SEQUENCE", synthetic_cert(tlv(0x04, Bytes{0})), "extension"},
+    };
+    for (const auto& c : shaped) {
+        INFO(c.what);
+        const auto w = cert::walk_certificate(sp(c.bytes));
+        CHECK(w.framed);
+        CHECK(w.through_validity);
+        CHECK(w.certificate_shaped());
+        CHECK(w.error == c.error);
+        CHECK(w.complete == c.error.empty());
+    }
+    {
+        const auto w = cert::walk_certificate(sp(from_hex(corpus::kOverrunExtensionHex)));
+        CHECK(std::ranges::find(w.notes, "malformed_structure") != w.notes.end());
+        CHECK_FALSE(values(w, "x509.not_after").empty()); // what was read before the break is kept
+    }
+
+    // not shaped: every key encoding stops before the validity period, whatever label framed it
+    const Bytes algid = tlv(0x30, oid_of({0x2B, 0x65, 0x70}));
+    const Bytes int0 = tlv(0x02, Bytes{0});
+    const Bytes name = tlv(0x30, tlv(0x31, cn_attr()));
+    const Bytes time = tlv(0x17, Bytes{'2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    const Bytes sig = tlv(0x03, Bytes(65, 0x22));
+    const Bytes spki = tlv(0x30, cat({algid, tlv(0x03, Bytes(33, 0x11))}));
+    const Bytes pbes2 = oid_of({0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D});
+    const struct {
+        const char* what;
+        Bytes bytes;
+        std::string error;
+    } other[] = {
+        {"PKCS#8", tlv(0x30, cat({int0, algid, tlv(0x04, tlv(0x04, Bytes(32, 0x33)))})), "tbs"},
+        {"PKCS#1", tlv(0x30, cat({int0, tlv(0x02, Bytes(129, 0x7F)), tlv(0x02, Bytes{1, 0, 1})})), "tbs"},
+        {"SEC1", tlv(0x30, cat({tlv(0x02, Bytes{1}), tlv(0x04, Bytes(32, 0x44)), tlv(0xA0, oid_of({0x2B, 0x65, 0x70}))})), "tbs"},
+        {"PKCS#12", tlv(0x30, cat({tlv(0x02, Bytes{3}), tlv(0x30, cat({pbes2, tlv(0xA0, Bytes{})})), tlv(0x30, Bytes{})})), "tbs"},
+        {"encrypted PKCS#8", tlv(0x30, cat({tlv(0x30, cat({pbes2, tlv(0x30, Bytes{})})), tlv(0x04, Bytes(48, 0x55))})), "serial"},
+        {"a certification request", tlv(0x30, cat({tlv(0x30, cat({int0, name, spki, tlv(0xA0, Bytes{})})), algid, sig})),
+         "tbs_signature_algorithm"},
+        {"a version 2 CRL", tlv(0x30, cat({tlv(0x30, cat({tlv(0x02, Bytes{1}), algid, name, time, time})), algid, sig})), "validity"},
+        {"a version 1 CRL", tlv(0x30, cat({tlv(0x30, cat({algid, name, time, time})), algid, sig})), "serial"},
+    };
+    for (const auto& c : other) {
+        INFO(c.what);
+        const auto w = cert::walk_certificate(sp(c.bytes));
+        CHECK(w.framed);
+        CHECK_FALSE(w.through_validity);
+        CHECK_FALSE(w.certificate_shaped());
+        CHECK(w.error == c.error);
+    }
+}
+
 TEST_CASE("cert_der: a corrupt object followed by a good one: the walk recovers at the next object", "[cert_der]") {
     Bytes corrupt = from_hex(corpus::kRsaCaHex);
     // the serial's tag (0x02) becomes an OCTET STRING: the framing is intact, the structure is not
@@ -734,6 +795,7 @@ TEST_CASE("cert_der: one budget caps the records of a walk, and the walk keeps w
         CHECK(records_of(w) <= der::kMaxWalkRecords);
         CHECK(records_of(w) > der::kMaxWalkRecords - 8); // it ran to the cap, not to the first doubt
         CHECK(w.object_len == b.size());                 // the object is framed whole: its bytes go out whole
+        CHECK(w.certificate_shaped());                   // a capped certificate is delivered, never dropped
         return w;
     };
     // extension records: 70,000 one-byte extensions (700 KB)

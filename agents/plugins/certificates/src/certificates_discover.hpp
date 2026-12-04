@@ -795,8 +795,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
 /// The certificate files of a trust directory: PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` (its trust record as
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
-/// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its structure
-/// walks as a certificate, so a DER key is not one. The caller wipes `bytes` (parse_and_wipe).
+/// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
+/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The caller wipes
+/// `bytes` (parse_and_wipe).
 [[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string& bytes, bool p11kit_only = false) {
     ParsedFile out;
     const auto as_span = [](const std::string& s) {
@@ -844,7 +845,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
         const auto walk = sc::walk_certificate(as_span(bytes));
-        if (walk.framed && walk.complete) {
+        if (walk.certificate_shaped()) { // a capped or malformed certificate is still one: it decodes as failed
             FileObject o;
             o.der.assign(bytes.begin(), bytes.end());
             out.objects.push_back(std::move(o));
@@ -1159,9 +1160,10 @@ struct SourceRun {
                         } else {
                             rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
                             if (!rec.walked_as_certificate) {
-                                // framed as a certificate by a label or a store, but it does not walk as one (a
-                                // PKCS#8 body, a foreign DER): no row of it and none of its bytes leave the device,
-                                // and the buffer is wiped. The source reports the gap; the position moves on.
+                                // framed as a certificate by a label or a store, but neither reader reads it as one
+                                // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none
+                                // of its bytes leave the device, and the buffer is wiped. The source reports the
+                                // gap; the position moves on. A malformed certificate is not here: it is kept.
                                 OPENSSL_cleanse(item.bytes.data(), item.bytes.size());
                                 item.bytes.clear();
                                 if (run.status.state == "complete")

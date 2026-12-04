@@ -166,6 +166,31 @@ fs::path make_tree(const yuzu::test::TempDir& tmp) {
     return root;
 }
 
+/// One slice of the real discover driver over the certificate files of `root`, with the real decoder.
+std::vector<std::string> driver_rows(const fs::path& root, std::size_t slice_bytes = sc::kSliceBytes) {
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "test:root";
+    plan[0].kind = "trust";
+    plan[0].read = cd::file_reader(root_of(root), real_leg());
+    const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&] { return plan; };
+    env.key = [] {
+        yuzu::shared::sealed_token::Key k{};
+        k.fill(0x33);
+        return k;
+    }();
+    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(b, as_of);
+    };
+    env.slice_bytes = slice_bytes;
+    std::vector<std::string> rows;
+    const auto result = cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
+    REQUIRE(result.exit_code == 0);
+    return rows;
+}
+
 #endif // !_WIN32
 
 } // namespace
@@ -464,25 +489,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row a
     const fs::path root = fs::canonical(tmp.path / "certs");
     write_file(root / "a_key.pem", pem("CERTIFICATE", key_der));
     write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
-    std::vector<cd::Source> plan(1);
-    plan[0].id = "test:root";
-    plan[0].kind = "trust";
-    plan[0].read = cd::file_reader(root_of(root), real_leg());
-    const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
-    cd::SliceEnv env;
-    env.request = &req;
-    env.make_plan = [&] { return plan; };
-    env.key = [] {
-        yuzu::shared::sealed_token::Key k{};
-        k.fill(0x33);
-        return k;
-    }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(b, as_of);
-    };
-    std::vector<std::string> rows;
-    const auto result = cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
-    CHECK(result.exit_code == 0);
+    const auto rows = driver_rows(root);
     REQUIRE_FALSE(rows.empty());
     CHECK(rows.back().ends_with("|coverage=partial")); // the unreadable block is a gap, never a clean sweep
     std::size_t certs = 0, coverage_partial = 0;
@@ -495,6 +502,72 @@ TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row a
     }
     CHECK(certs == 1);            // the real certificate after it is delivered
     CHECK(coverage_partial == 1);
+}
+
+TEST_CASE("discover file leg: a CERTIFICATE block holding a malformed certificate yields its cert, field and bytes rows",
+          "[certificates_discover_legs]") {
+    // the walk breaks inside an extension, after the validity period: a certificate a lenient consumer may still
+    // load, so it is delivered as a failed decode with its exact bytes, never dropped for a gap
+    const std::string bad = raw_of(corpus::kOverrunExtensionHex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "a_bad.pem", pem("CERTIFICATE", bad));
+    write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
+    const auto rows = driver_rows(root);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().ends_with("|coverage=complete")); // nothing was left unread
+    const std::string id = object_id_of(bad);
+    std::size_t certs = 0, bad_cert = 0, bad_fields = 0, bad_bytes = 0;
+    for (const auto& r : rows) {
+        if (r.starts_with("cert|")) ++certs;
+        if (r.starts_with("cert|" + id + "|") && r.find("failed") != std::string::npos) ++bad_cert;
+        if (r.starts_with("field|" + id + "|")) ++bad_fields;
+        if (r.starts_with("bytes|" + id + "|")) ++bad_bytes;
+        CHECK(r.find("|partial|unreadable_file|") == std::string::npos);
+    }
+    CHECK(certs == 2);
+    CHECK(bad_cert == 1);   // its cert row says the decode failed
+    CHECK(bad_fields > 0);  // the fields read before the break
+    CHECK(bad_bytes == 1);  // its exact bytes
+}
+
+TEST_CASE("discover file leg: a record-capped DER certificate file is delivered, a DER key, request or CRL file is not",
+          "[certificates_discover_legs]") {
+    // a certificate with 100,000 alternative names is over the 65,536-record cap: the walk stops there and the
+    // file is still a certificate file, with its exact bytes, not a silent miss
+    const auto raw = [](const corpus::Bytes& b) { return std::string(b.begin(), b.end()); };
+    const std::string capped = raw(corpus::synthetic_cert(corpus::san_ext(100000)));
+    // a version 2 CRL: its opening reads like a certificate's up to the validity period, then it is not one
+    const corpus::Bytes algid = corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70}));
+    const corpus::Bytes time = corpus::tlv(0x17, corpus::Bytes{'2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    const std::string crl = raw(corpus::tlv(
+        0x30, corpus::cat({corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, corpus::Bytes{1}), algid,
+                                                          corpus::tlv(0x30, corpus::tlv(0x31, corpus::cn_attr())), time, time})),
+                           algid, corpus::tlv(0x03, corpus::Bytes(65, 0x22))})));
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "capped.der", capped);
+    write_file(root / "list.crl", crl);
+    std::string bytes = capped;
+    const auto parsed = cd::parse_cert_file("capped.der", bytes);
+    REQUIRE(parsed.objects.size() == 1);
+    CHECK(parsed.objects[0].der.size() == capped.size());
+    std::string crl_bytes = crl;
+    const auto none = cd::parse_cert_file("list.crl", crl_bytes);
+    CHECK(none.objects.empty());
+    CHECK(none.gaps.empty());
+    const auto rows = driver_rows(root, std::size_t{1} << 28); // one slice holds all 65,536 records and the bytes
+    const std::string id = object_id_of(capped);
+    std::size_t cap_cert = 0, cap_bytes = 0;
+    for (const auto& r : rows) {
+        if (r.starts_with("cert|" + id + "|") && r.find("walk_stopped:record_cap") != std::string::npos) ++cap_cert;
+        if (r.starts_with("bytes|" + id + "|")) ++cap_bytes;
+        CHECK(r.find(object_id_of(crl)) == std::string::npos);
+    }
+    CHECK(cap_cert == 1);
+    CHECK(cap_bytes > 0);
 }
 
 #endif // !_WIN32
