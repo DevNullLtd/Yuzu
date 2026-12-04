@@ -324,18 +324,33 @@ struct KeyedPage {
 
 using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t max_items, std::size_t max_bytes)>;
 
-/// The reader of a keyed source over an OS page read. The position is the identity floor, with `#k` when the
-/// read resumes inside a run of identical certificates (the first k of the run are dropped): so a resume
-/// never re-reads a copy it has delivered, and a run longer than the page, which no page can hold, is one
-/// coverage row (duplicate_run_over_page) rather than a loop.
+/// The reader of a keyed source over an OS page read. The position is the identity floor, with
+/// `#<k>@<run id>/<run length>` when the read resumes inside a run of identical certificates: the first k copies
+/// of that run are dropped, so a resume never re-reads a copy it has delivered, and a run longer than the page,
+/// which no page can hold, is one coverage row (duplicate_run_over_page) rather than a loop. The drop applies
+/// only while the first run above the floor is still that run, at that length. A run deleted between two
+/// slices, or one that lost an earlier copy, is delivered again whole (a duplicate), never partly dropped: a
+/// count alone would erase the next certificate's first copies.
 [[nodiscard]] inline ReadFn keyed_reader(PageFn page) {
     return [page = std::move(page)](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
         Chunk chunk;
         std::string floor = position;
         std::size_t drop = 0;
+        std::string run_id;
+        std::size_t run_len = 0;
         if (const std::size_t hash = position.find('#'); hash != std::string::npos) {
             floor = position.substr(0, hash);
-            drop = static_cast<std::size_t>(std::strtoull(position.c_str() + hash + 1, nullptr, 10));
+            const std::string_view rest = std::string_view(position).substr(hash + 1);
+            const std::size_t at = rest.find('@'), slash = rest.find('/');
+            if (at != std::string_view::npos && slash != std::string_view::npos && at < slash) {
+                const auto k = sc::detail::parse_i64(rest.substr(0, at));
+                const auto len = sc::detail::parse_i64(rest.substr(slash + 1));
+                if (k && len && *k > 0 && *len > 0) {
+                    drop = static_cast<std::size_t>(*k);
+                    run_id = std::string(rest.substr(at + 1, slash - at - 1));
+                    run_len = static_cast<std::size_t>(*len);
+                }
+            } // a position that does not parse drops nothing: the run is read again
         }
         KeyedPage p = page(floor, max_items, max_bytes);
         if (!p.ok) {
@@ -345,10 +360,19 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
         }
         chunk.changed = p.changed;
         chunk.gaps = std::move(p.gaps);
-        if (drop != 0 && !p.items.empty()) { // the copies of the first run that an earlier slice delivered
-            const std::string first = p.items.front().id;
-            std::size_t gone = 0;
-            std::erase_if(p.items, [&](const KeyedItem& it) { return it.id == first && gone++ < drop; });
+        // the length of the run each item belongs to, taken before any drop (a page holds whole runs)
+        std::vector<std::size_t> lengths(p.items.size(), 1);
+        for (std::size_t a = 0; a < p.items.size();) {
+            std::size_t b = a;
+            while (b < p.items.size() && p.items[b].id == p.items[a].id)
+                ++b;
+            std::fill(lengths.begin() + static_cast<std::ptrdiff_t>(a), lengths.begin() + static_cast<std::ptrdiff_t>(b), b - a);
+            a = b;
+        }
+        if (drop != 0 && drop < run_len && !p.items.empty() && p.items.front().id == run_id && lengths.front() == run_len) {
+            // the first copies of the first run, which an earlier slice delivered
+            p.items.erase(p.items.begin(), p.items.begin() + static_cast<std::ptrdiff_t>(drop));
+            lengths.erase(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(drop));
         }
         if (p.items.empty() && p.more) {
             chunk.ok = false;
@@ -366,13 +390,43 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
             item.der_len = k.der_len;
             item.over_object_bound = k.over_object_bound;
             item.occ = std::move(k.occ);
-            item.position_before = run_floor + (k.dup_index != 0 ? "#" + std::to_string(k.dup_index) : std::string{});
+            item.position_before = run_floor;
+            if (k.dup_index != 0)
+                item.position_before += "#" + std::to_string(k.dup_index) + "@" + k.id + "/" + std::to_string(lengths[i]);
             chunk.items.push_back(std::move(item));
         }
         chunk.finished = !p.more;
         chunk.end_position = p.items.empty() ? floor : p.items.back().id;
         return chunk;
     };
+}
+
+// ---- a list with no floor ----
+//
+// A source that hands over its whole list in one read (the console user's login keychain, through the argv
+// hop) positions by `<index>@<object id>`: a resume finds the recorded object by identity, so a certificate
+// added or removed between two slices moves the index and not the answer.
+
+[[nodiscard]] inline std::string indexed_position(std::size_t index, std::string_view id) {
+    return std::to_string(index) + "@" + std::string(id);
+}
+
+/// Where a read resumes in a list whose objects have these ids, in the source's order: at the recorded index
+/// when that object is still there, at the first place the recorded object now is when the list shifted, and
+/// at the start when it is gone or the position does not parse. Never past an object that was not delivered:
+/// a shifted list delivers a copy again, a list that lost the object delivers everything again.
+[[nodiscard]] inline std::size_t indexed_resume(std::string_view position, std::span<const std::string> ids) {
+    const std::size_t at = position.find('@');
+    if (at == std::string_view::npos)
+        return 0;
+    const auto index = sc::detail::parse_i64(position.substr(0, at));
+    const std::string_view id = position.substr(at + 1);
+    if (!index || *index < 0)
+        return 0;
+    if (static_cast<std::size_t>(*index) < ids.size() && ids[static_cast<std::size_t>(*index)] == id)
+        return static_cast<std::size_t>(*index);
+    const auto found = std::ranges::find(ids, id);
+    return found == ids.end() ? 0 : static_cast<std::size_t>(found - ids.begin());
 }
 
 // ---- the file source ----

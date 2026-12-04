@@ -171,17 +171,21 @@ Source login_source(const PlatformCtx& ctx) {
             return chunk;
         }
         const sc::PemScan scan = sc::scan_pem(lk.pem);
-        std::size_t skip = position.empty() ? 0 : static_cast<std::size_t>(std::strtoull(position.c_str(), nullptr, 10));
-        std::size_t index = 0;
+        std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
+        std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {
             if (!block.der) {
                 chunk.gaps.push_back({"partial", "unreadable_file"});
                 continue;
             }
-            if (index++ < skip)
-                continue;
+            blocks.push_back(&block);
+            ids.push_back(sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
+        }
+        // the position names an index and the object there: a list that shifted between two slices is found by id
+        for (std::size_t index = indexed_resume(position, ids); index < blocks.size(); ++index) {
+            const sc::PemBlock& block = *blocks[index];
             Item item;
-            item.id = sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()});
+            item.id = ids[index];
             item.bytes.assign(block.der->begin(), block.der->end());
             item.der_len = item.bytes.size();
             item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
@@ -192,12 +196,12 @@ Source login_source(const PlatformCtx& ctx) {
             item.occ.store_id = lk.path;
             item.occ.store_or_path = lk.path;
             item.occ.user = lk.user;
-            item.occ.ordinal = index - 1;
+            item.occ.ordinal = index;
             item.occ.offset = block.offset;
             item.occ.discriminator = std::to_string(block.offset);
             for (auto& p : key_answer("unknown")) // the PEM output carries no key information
                 item.occ.props.push_back(std::move(p));
-            item.position_before = std::to_string(index - 1);
+            item.position_before = indexed_position(index, item.id);
             chunk.items.push_back(std::move(item));
         }
         return chunk;

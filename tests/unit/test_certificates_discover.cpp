@@ -831,6 +831,94 @@ TEST_CASE("discover keyed adapter: a changed page is read once more, and a secon
     CHECK(twice[0].trailer().ends_with("|coverage=partial"));
 }
 
+TEST_CASE("discover keyed adapter: a resume inside a run never drops a different certificate",
+          "[certificates_discover]") {
+    // three certificates in identity order: lo < mid < hi (the keyed reads are ordered by hash, not by text)
+    std::vector<std::string> names = {"cert-p", "cert-q", "cert-r"};
+    std::ranges::sort(names, {}, [](const std::string& n) { return sc::object_id(bytes_of(n)); });
+    const std::string &lo = names[0], &mid = names[1], &hi = names[2];
+    const std::string mid_id = sc::object_id(bytes_of(mid));
+    const auto reader_of = [](FakeStore& st) {
+        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b) { return st.page(f, n, b); });
+    };
+    const auto texts = [&](const cd::Chunk& c) { // the certificates of a chunk, by their text
+        std::vector<std::string> out;
+        for (const auto& it : c.items)
+            for (const auto& t : names)
+                if (sc::object_id(bytes_of(t)) == it.id) {
+                    out.push_back(t);
+                    break;
+                }
+        return out;
+    };
+    FakeStore before;
+    before.certs = {lo, mid, mid, mid, hi};
+    auto read_before = reader_of(before);
+    const auto first = read_before("", 100, 1u << 20);
+    // slice 1 delivered the first copy of mid and ended inside the run: the position of its second copy
+    std::string resume_at;
+    for (const auto& it : first.items)
+        if (resume_at.empty() && it.id == mid_id && it.position_before.find('#') != std::string::npos)
+            resume_at = it.position_before;
+    REQUIRE(resume_at.find("#1@") != std::string::npos);
+    // (1) nothing changed: the second and third copy only, then hi
+    CHECK(texts(read_before(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, hi});
+    // (2) the whole run was deleted between the slices: nothing of the next certificate is dropped
+    {
+        FakeStore after;
+        after.certs = {lo, hi, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{hi, hi}); // a duplicate, never a skip
+    }
+    // (3) an earlier copy was removed (two copies left): not the run the position named, so it is delivered
+    // whole again rather than losing a copy it never gave
+    {
+        FakeStore after;
+        after.certs = {lo, mid, mid, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, hi});
+    }
+    // (4) the run grew: again delivered whole
+    {
+        FakeStore after;
+        after.certs = {lo, mid, mid, mid, mid, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, mid, mid, hi});
+    }
+    // (5) the run is gone and another run of equal length took its place above the floor
+    {
+        FakeStore after;
+        after.certs = {lo, hi, hi, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{hi, hi, hi});
+    }
+    // a position that does not parse drops nothing
+    {
+        auto r = reader_of(before);
+        CHECK(r("#2", 100, 1u << 20).items.size() == 5);
+        CHECK(r("#x@y/z", 100, 1u << 20).items.size() == 5);
+    }
+}
+
+TEST_CASE("discover list positions: a resume finds its object by identity, and never skips one", "[certificates_discover]") {
+    const std::vector<std::string> list = {"id-a", "id-b", "id-c", "id-d"};
+    CHECK(cd::indexed_position(2, "id-c") == "2@id-c");
+    CHECK(cd::indexed_resume("", list) == 0);                  // the first read
+    CHECK(cd::indexed_resume("2@id-c", list) == 2);            // unchanged
+    // an earlier certificate was removed: id-c is now at 1, and a count alone would have skipped id-c
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-a", "id-c", "id-d"}) == 1);
+    // a certificate was added before it
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-x", "id-a", "id-b", "id-c", "id-d"}) == 3);
+    // the recorded certificate is gone: everything is delivered again, nothing is skipped
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-a", "id-b", "id-d"}) == 0);
+    // a position that does not parse, a negative index or a missing id start over
+    CHECK(cd::indexed_resume("garbage", list) == 0);
+    CHECK(cd::indexed_resume("-3@id-c", list) == 0);
+    CHECK(cd::indexed_resume("x@id-c", list) == 0);
+    CHECK(cd::indexed_resume("9@id-b", list) == 1);            // an index past the end: found by identity
+    CHECK(cd::indexed_resume("1@id-b", {}) == 0);
+}
+
 TEST_CASE("discover keyed adapter: positions resume strictly above the floor, and inside a run of identical certificates",
           "[certificates_discover]") {
     FakeStore store;
@@ -853,8 +941,8 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
         if (it.id == run_id)
             positions.push_back(it.position_before);
     REQUIRE(positions.size() == 3);
-    CHECK(positions[1].ends_with("#1"));
-    CHECK(positions[2].ends_with("#2"));
+    CHECK(positions[1].ends_with("#1@" + run_id + "/3")); // the count, the run's identity and its length
+    CHECK(positions[2].ends_with("#2@" + run_id + "/3"));
     // resuming at the second copy yields the second and third, never the first again
     const auto resumed = reader(positions[1], 100, 1u << 20);
     std::size_t copies = 0;
@@ -863,6 +951,9 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
             ++copies;
     CHECK(copies == 2);
     CHECK(resumed.items.front().id == run_id);
+    // the items that remain keep the run's original length in their own positions, so a second resume still
+    // recognises the run
+    CHECK(resumed.items.front().position_before.ends_with("#1@" + run_id + "/3"));
     // a floor is exclusive
     const auto above = reader(all.items[1].id, 100, 1u << 20);
     CHECK(above.items.size() ==
