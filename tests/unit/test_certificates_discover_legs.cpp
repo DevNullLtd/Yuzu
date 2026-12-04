@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -621,6 +622,15 @@ TEST_CASE("discover certificate files: a DER key file is not a certificate and t
     const auto one = cd::parse_cert_file("c.der", der);
     REQUIRE(one.objects.size() == 1);
     CHECK(one.objects[0].offset == 0);
+}
+
+TEST_CASE("discover certificate files: a parser that throws still leaves the buffer wiped", "[certificates_discover_legs]") {
+    std::string bytes = "-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n";
+    const auto size = bytes.size();
+    const cd::FileParser throws = [](const std::string&, std::string&) -> cd::ParsedFile { throw std::bad_alloc(); };
+    CHECK_THROWS_AS(cd::parse_and_wipe(throws, "k.pem", bytes), std::bad_alloc);
+    CHECK(bytes.size() == size);
+    CHECK(std::ranges::all_of(bytes, [](char c) { return c == '\0'; }));
 }
 
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",

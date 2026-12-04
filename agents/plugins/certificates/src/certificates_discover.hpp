@@ -537,13 +537,16 @@ struct ParsedFile {
 /// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
 
-/// Parses `bytes` and wipes them, whatever the file held: a buffer that held a key file, or a key block among
-/// certificates, never lingers, and neither does one that held only certificates. The wipe covers the one buffer
-/// the reader assembled; the chunk copies made while the file was read (fs_read.hpp) are freed, not wiped.
+/// Parses `bytes` and wipes them, whatever the file held and however the parser ends: a buffer that held a key
+/// file, or a key block among certificates, never lingers, and neither does one that held only certificates, or
+/// one whose parse threw. The wipe covers the one buffer the reader assembled; the chunk copies made while the
+/// file was read (fs_read.hpp) are freed, not wiped.
 [[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
-    ParsedFile parsed = parse(name, bytes);
-    OPENSSL_cleanse(bytes.data(), bytes.size());
-    return parsed;
+    struct Wipe {
+        std::string& buffer;
+        ~Wipe() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
+    } wipe{bytes};
+    return parse(name, bytes);
 }
 
 struct FileLeg {
