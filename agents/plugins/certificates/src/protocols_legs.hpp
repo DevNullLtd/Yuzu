@@ -89,7 +89,10 @@ struct FileRead {
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
 
-enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable };
+/// A directory answers in the reader's words too, from the call that types it before it is listed:
+/// `link` (the path is or lies under a link), `invalid` (a spelling the reader refuses: a `.` component, a
+/// filesystem root) and `unanswered` (ListResult::answer says how the call ended).
+enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered };
 /// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
@@ -102,6 +105,7 @@ struct ListResult {
     std::vector<std::string> dirs;      ///< subdirectories, one level (no link)
     std::vector<SkippedEntry> skipped;  ///< the other entries: never entered, never silent
     bool truncated = false;             ///< more than max_entries existed
+    yuzu::agent::BoundedStatus answer = yuzu::agent::BoundedStatus::Completed; ///< meaningful for `unanswered`
 };
 using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t max_entries)>;
 
@@ -325,13 +329,18 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return false;
 }
 
-/// One directory level through the walker leg `ops`: files and directories are returned, every other entry
-/// (a link, a mount point, a special file) is named in `skipped` with its reason; a path at or under a
-/// refused mount is refused before any call, and with no mount table nothing is listed.
+/// One directory level. The directory is typed first by ONE bounded reader call on its path (one byte
+/// asked), so the reader's own judgement of the spelling and of the mount decides before anything is opened:
+/// not_found is `absent`; a refused mount, a link, a refused spelling and an unanswered call each answer
+/// as themselves; a regular file there is `absent` (its byte is discarded); not_regular (POSIX) or refused
+/// (Windows) means the directory exists and it is listed. Files and directories are returned; every other
+/// entry (a link, a mount point, a special file) is named in `skipped` with its reason. A listing that
+/// fails after the typing passed is `unreadable`, never `absent`. With no mount table nothing is called.
 [[nodiscard]] inline ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
-                                                std::size_t max_entries, const RefusedMounts& refused_mounts) {
+                                                std::size_t max_entries, const RefusedMounts& refused_mounts,
+                                                const ReaderFn& reader) {
+    namespace fr = yuzu::shared::fs_read;
     using yuzu::shared::fs_walk::DirEntry;
-    using yuzu::shared::fs_walk::ListError;
     ListResult out;
     if (!refused_mounts) {
         out.status = ListStatus::mount_table_unreadable;
@@ -341,10 +350,41 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = ListStatus::refused_mount;
         return out;
     }
+    auto typed = reader(dir, *refused_mounts, 0, 1);
+    detail::wipe(typed.chunk.bytes); // a regular file's byte is never kept
+    if (typed.call != yuzu::agent::BoundedStatus::Completed) {
+        out.status = ListStatus::unanswered;
+        out.answer = typed.call;
+        return out;
+    }
+    switch (typed.chunk.status) {
+    case fr::ReadStatus::not_found:
+    case fr::ReadStatus::ok:
+        out.status = ListStatus::absent;
+        return out;
+    case fr::ReadStatus::mount_refused:
+        out.status = ListStatus::refused_mount;
+        return out;
+    case fr::ReadStatus::link:
+        out.status = ListStatus::link;
+        return out;
+    case fr::ReadStatus::invalid:
+        out.status = ListStatus::invalid;
+        return out;
+    case fr::ReadStatus::not_regular:
+    case fr::ReadStatus::refused:
+        break;
+    case fr::ReadStatus::permission_denied:
+    case fr::ReadStatus::placeholder:
+    case fr::ReadStatus::io:
+    case fr::ReadStatus::unanswered:
+    case fr::ReadStatus::changed:
+        out.status = ListStatus::unreadable;
+        return out;
+    }
     auto r = ops.list(dir, max_entries);
     if (r.error) {
-        out.status = r.cause == ListError::permission_denied || r.cause == ListError::dataless ? ListStatus::unreadable
-                                                                                                 : ListStatus::absent;
+        out.status = ListStatus::unreadable;
         return out;
     }
     out.status = ListStatus::ok;
@@ -506,6 +546,16 @@ public:
             return std::nullopt;
         case ListStatus::mount_table_unreadable:
             end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
+            return std::nullopt;
+        case ListStatus::link:
+            end_.note(CoverageState::inaccessible, reason::link_not_followed);
+            return std::nullopt;
+        case ListStatus::invalid:
+            end_.note(CoverageState::partial, reason::include_path_refused);
+            return std::nullopt;
+        case ListStatus::unanswered:
+            files_dead_ = true;
+            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.answer));
             return std::nullopt;
         case ListStatus::ok:
             break;
