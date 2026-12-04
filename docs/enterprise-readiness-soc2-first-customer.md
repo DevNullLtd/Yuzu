@@ -1265,7 +1265,7 @@ scheduled-delivery cancel and the stuck-execution reaper (`docs/user-manual/audi
 The 2026-11-27 acceptance does not mention this case, and no acceptance of it is recorded. It
 was deferred from the #3844 change and is tracked in #9080.
 
-**Risk register entry (adjudicated 2026-12-01 by an AI model, owner acceptance not yet recorded retrievably): a leftover `Service: <value>`
+**Risk register entry (adjudicated 2026-12-01 by an AI model, the owner's answers are recorded in a pull request comment, which is not an independent acceptance): a leftover `Service: <value>`
 management group keeps a stale-snapshot standing grant until it is deleted (CC6.2).** A `service`
 tag write no longer creates or refreshes a `Service: <value>` group, so a group an older build
 created is an ordinary group whose dynamic members are at most the snapshot written then, plus any
@@ -1310,9 +1310,9 @@ re-parent can still deadlock when either needs a second lock pass (one side gets
 changed); and an update whose commit the database does not acknowledge is not settled with
 `pg_xact_status` as a delete is, so it answers the same `503` and `store_error` row as a failed
 update although it may have been applied. The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
-2026-11-16 (no retrievable record is linked); that ruling covers the reach only. The gaps above were recorded by the change's author afterwards. On
+2026-11-16 (no retrievable record of that ruling itself is linked); that ruling covers the reach only. The gaps above were recorded by the change's author afterwards. On
 2026-12-03 the project owner, who is also the author, accepted these as residuals, as
-relayed in the working session only (no retrievable record is linked): the update commit
+relayed in the working session and written down in a comment on pull request #9425 (the comment records the answers, it is not a signed acceptance): the update commit
 acknowledgement gap, the missing grant count on an `outcome_unknown` row, the transaction id reuse and
 the delete and re-parent deadlock. The other gaps above, except the rename gap (`rename-moves-service-group-authority`), are documented limits, not accepted risks. On
 2026-12-01 the reach was adjudicated by Astra (gpt-6-astra), an AI model and not a person, at
@@ -1327,8 +1327,7 @@ guidance in `docs/user-manual/management-groups.md` now says to read the failure
 group before any retry, names descendant reach and explicit grant unassignment, and states that the
 `Service: *` review is by name and is not automatic detection of stale membership. The accountable owner is the project owner, Dave Rae (named 2026-12-03, who is also the author), and the
 review-by date is 2027-01-15, when the owner re-checks whether any leftover `Service: *` group still
-exists on a real install. Still missing at push time: a retrievable record of the owner's acceptance
-(for example a comment on the pull request) and the follow-up issue number. No pull request number is set.
+exists on a real install. The owner's 2026-12-03 answers (owner, review-by date, the residuals above) are recorded in a comment on pull request #9425, which the owner is asked to confirm there.
 
 ---
 
