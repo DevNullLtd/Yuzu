@@ -497,7 +497,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
     };
     // `kind` is already validated against the allowlist before this is called.
     // `command_id2` carries the optional secondary dispatch (process_tree's
-    // connections); empty when the kind has no join.
+    // connections); empty when the kind has no join. The 700 ms re-poll delay below is an
+    // input of the alert YuzuLiveResultRecordLookupDegraded's bound (see kMaxAttempts).
     auto live_pending = [url_enc](const std::string& command_id, const std::string& command_id2,
                                   const std::string& agent_id, const std::string& kind, int attempt) {
         std::string u = "/fragments/device/live/result?command_id=" + url_enc(command_id) +
@@ -714,7 +715,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const bool primary_bound = record_binds(command_id, lk->plugin, lk->action);
         // Poll budget: hashing every running binary (processes/list_tree) can
         // take longer than a warehouse query, so allow more attempts before
-        // declaring a timeout (~28s at 700ms cadence).
+        // declaring a timeout (~28s at 700ms cadence). The bound of the alert
+        // YuzuLiveResultRecordLookupDegraded (docs/prometheus/yuzu-alerts.yml) is sized from
+        // this cap, the 700 ms delay in the poll note above and the eager card list in
+        // device_ui.cpp: revisit it if any of the three changes.
         constexpr int kMaxAttempts = 40;
         int attempt = 1;
         if (req.has_param("n")) {
