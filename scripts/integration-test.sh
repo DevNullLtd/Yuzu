@@ -2771,10 +2771,13 @@ SECRETPY
             (( SECONDS >= CERTLESS_DEADLINE )) && break
             sleep 3
         done
-        TESTS=$((TESTS + 1))
+        # A delivery fails the run. "Not delivered" is a pass only when the refusal was observed:
+        # an agent that never attached was not refused, and nothing is asserted for it.
         if [[ "$CERTLESS_DELIVERED" == "yes" ]]; then
+            TESTS=$((TESTS + 1))
             fail "A secret-bearing command was DELIVERED to a certificate-less agent"
-        else
+        elif [[ "$CERTLESS_REFUSED" == "yes" ]]; then
+            TESTS=$((TESTS + 1))
             pass "A secret-bearing command is not delivered to a certificate-less agent"
         fi
         if [[ "$CERTLESS_REFUSED" == "yes" ]]; then
