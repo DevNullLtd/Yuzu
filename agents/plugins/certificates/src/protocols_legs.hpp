@@ -1321,11 +1321,11 @@ inline SourceSpec mac_managed_prefs() {
 }
 
 // ---------------------------------------------------------------------------
-// The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp)
+// The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp, protocols_reader.cpp)
 // ---------------------------------------------------------------------------
 
 /// One call of the bounded agent-core content reader (ADR-3008), the only OS read the file and directory
-/// decisions above make. Defined once, in protocols_linux.cpp, for every OS.
+/// decisions above make. Defined once, in protocols_reader.cpp, for every OS.
 [[nodiscard]] ReaderCall read_chunk_call(const std::string& path, const std::vector<std::string>& refused_mounts,
                                          std::uint64_t offset, std::size_t max_bytes);
 

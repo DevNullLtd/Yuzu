@@ -77,6 +77,8 @@ tus=(
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
     agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
+    agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report
+    agents/plugins/certificates/src/protocols_reader.cpp # the bounded content read every protocols shell binds
     agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
     agents/core/src/file_content_read.cpp # the bounded file content read: the shared Windows leg's attribute-only probe, data open and ranged ReadFile

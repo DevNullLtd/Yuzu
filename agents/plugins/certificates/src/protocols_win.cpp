@@ -1,6 +1,6 @@
 /**
  * protocols_win.cpp -- the Windows boundaries of the protocol report. Every decision is in
- * protocols_legs.hpp; the file and directory binding is shared (protocols_linux.cpp).
+ * protocols_legs.hpp; the file and directory binding is shared (protocols_reader.cpp).
  *
  * REGISTRY. Only yuzu::agent::win::read_hklm_values (agent-core, ADR-3008): the subkeys and value names
  * are compile-time constants in protocols_legs.hpp, plus the one host-derived SQL Server instance key,

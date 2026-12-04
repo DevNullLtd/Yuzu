@@ -134,7 +134,7 @@ covers the wait for the slot and the call together.
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names two files, both in the certificates plugin:
   the Linux shell of the `discover` action, `certificates_discover_linux.cpp`, ADR-3010, the first
-  consumer, and `protocols_linux.cpp`, which reads the protocol configuration files and types a
+  consumer, and `protocols_reader.cpp`, which reads the protocol configuration files and types a
   directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
 
 ### D6. Deadline sizing

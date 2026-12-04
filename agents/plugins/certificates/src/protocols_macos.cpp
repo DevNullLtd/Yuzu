@@ -1,7 +1,7 @@
 /**
  * protocols_macos.cpp -- the macOS boundaries of the protocol report. Every decision, including the
  * /etc, /var and /tmp to /private alias (macos_private_alias), is in protocols_legs.hpp; the file and
- * directory binding is shared (protocols_linux.cpp).
+ * directory binding is shared (protocols_reader.cpp).
  *
  * No argv runner exists in this stage: mac.profiles makes no call and reports `profiles_not_readable` until
  * its spike proves `/usr/bin/profiles show -output stdout-xml`; the runner is then added together with its
