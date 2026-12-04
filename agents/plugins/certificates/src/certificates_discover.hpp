@@ -501,7 +501,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 
 // ---- the file source ----
 //
-// A walk source over a directory tree: the ordered walker (fs_walk.hpp, links never followed, paged
+// A walk source over a directory tree: the ordered walker (fs_walk.hpp, links never followed, whole
 // directories, depth 2), one file at a time through the bounded content reader, each file parsed by an injected
 // parser into certificate objects. Every boundary is injected (`FileLeg`), so the leg is tested over a temp tree
 // with the same code the shell runs.

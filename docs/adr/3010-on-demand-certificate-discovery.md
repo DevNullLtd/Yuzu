@@ -151,9 +151,15 @@ between two slices is missed and one added above it is seen. Inside a run of ide
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
 again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
-restarts from its first certificate when the recorded one is gone. A directory that is paged keeps
-its identity only while it is unchanged: an entry created below the cursor floor between two pages is
-not visited, and nothing reports a gap. A replayed cursor repeats its slice and never skips. The
+restarts from its first certificate when the recorded one is gone. A file source lists a directory
+whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the file search uses): a directory
+over it is skipped whole, none of its entries is read, and its source is `partial` with `walk_budget`.
+Paged listing is not used. It was first set here, and the owner ruled on 2026-12-04 that this change does
+not set `paged_dirs`, because the shared walker's own acceptance criterion (#9314) is that no consumer
+sets it before the page listing is interruptible and filters names before decoding; turning it on is one
+line once #9314 lands. A file source resumes by name between two slices, so an entry created below the
+resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
+its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
 
 ### D9. Where the extractor lives, and how it decodes
