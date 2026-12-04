@@ -457,9 +457,10 @@ public:
     /// run first and make no call when they refuse; the text is wiped when `use` returns. Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
     /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
-    /// further file call.
+    /// further file call. `named`: a path a config file names (an include) spends the file bound whether or
+    /// not it exists; a plan candidate that is not there does not (the candidate list is its own bound).
     template <class F>
-    bool with_file(std::string path, F&& use) {
+    bool with_file(std::string path, F&& use, bool named = false) {
         if (files_dead_ || !alive())
             return false;
         if (has_dotdot_component(path)) {
@@ -472,9 +473,11 @@ public:
         }
         if (macos_)
             path = macos_private_alias(path);
+        if (named)
+            ++files_read_;
         auto fr = b_.read_file(path);
-        if (fr.status != ReadStatus::absent)
-            ++files_read_; // a probe for a candidate that is not there is bounded by the candidate cap, not this one
+        if (!named && fr.status != ReadStatus::absent)
+            ++files_read_;
         switch (fr.status) {
         case ReadStatus::absent:
             return true;
@@ -619,9 +622,8 @@ public:
             }
             for (auto& p : paths) {
                 ++depth_;
-                const bool more = with_file(std::move(p), [&](const std::string& path, std::string_view text) {
-                    return one(text, path);
-                });
+                const bool more = with_file(
+                    std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true);
                 --depth_;
                 if (!more)
                     return false;

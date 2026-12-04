@@ -552,6 +552,20 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     CHECK(g.end.reason == reason::include_files);
     CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
 
+    // file count: 65 includes of files that are not there still stop at 64 reads, not at the clock
+    Fake absent;
+    std::string includes = "http {\n";
+    for (int i = 0; i < 65; ++i) {
+        char name[24];
+        std::snprintf(name, sizeof name, "gone%02d.conf", i);
+        includes += std::string(" include ") + name + ";\n";
+    }
+    absent.files["/etc/nginx/nginx.conf"] = includes + "}\n";
+    g = collect(find(plan_linux(), "linux.nginx"), absent);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_files);
+    CHECK(std::count_if(absent.calls.begin(), absent.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
+
     // a listing that was cut
     Fake cut;
     cut.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
