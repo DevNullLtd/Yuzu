@@ -29,6 +29,7 @@ struct Fake {
     std::map<std::string, std::vector<std::string>> dirs;    ///< files under a directory
     std::map<std::string, std::vector<std::string>> subdirs; ///< directories under a directory
     std::map<std::string, ListStatus> dir_status;
+    std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
     std::map<std::string, win::RegRead> regs;
     bool reg_unanswered = false;
@@ -74,12 +75,16 @@ struct Fake {
                 }
                 r.status = ListStatus::ok;
                 r.dirs = d->second;
+                if (const auto k = skipped.find(dir); k != skipped.end())
+                    r.skipped = k->second;
                 return r;
             }
             r.status = ListStatus::ok;
             r.names = it->second;
             if (const auto d = subdirs.find(dir); d != subdirs.end())
                 r.dirs = d->second;
+            if (const auto k = skipped.find(dir); k != skipped.end())
+                r.skipped = k->second;
             r.truncated = std::find(truncated_dirs.begin(), truncated_dirs.end(), dir) != truncated_dirs.end();
             return r;
         };
@@ -358,6 +363,51 @@ TEST_CASE("protocols legs: a read the slice clock cut interrupts the source and 
     CHECK(h.end.state == CoverageState::complete);
     CHECK(h.end.reason.empty());
     CHECK(h.rows.empty());
+}
+
+TEST_CASE("protocols legs: a matching link, mount point or special file is a coverage reason, never silence",
+          "[protocols][legs]") {
+    // Debian and Ubuntu ship nginx sites-enabled as links
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = nginx_with_include("sites-enabled/*");
+    f.dirs["/etc/nginx/sites-enabled"] = {"plain"};
+    f.files["/etc/nginx/sites-enabled/plain"] = "http { ssl_protocols TLSv1; }\n";
+    f.skipped["/etc/nginx/sites-enabled"] = {{"default", reason::link_not_followed}};
+    auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.rows.size() == 1); // what could be read still is
+    CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/nginx/sites-enabled/default") == 0);
+
+    // the other two kinds, and an entry the pattern does not match, which is not a skip at all
+    Fake m;
+    m.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    m.dirs["/etc/nginx/conf.d"] = {};
+    m.skipped["/etc/nginx/conf.d"] = {{"README", reason::link_not_followed}, {"a.conf", reason::refused_mount}};
+    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason == reason::refused_mount);
+    m.skipped["/etc/nginx/conf.d"] = {{"b.conf", reason::not_regular}};
+    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason == reason::not_regular);
+    m.skipped["/etc/nginx/conf.d"] = {{"README", reason::link_not_followed}};
+    g = collect(find(plan_linux(), "linux.nginx"), m);
+    CHECK(g.end.state == CoverageState::complete);
+
+    // a link in the place of a wildcard directory component (/usr/lib/jvm/<jdk>/...)
+    Fake j;
+    j.subdirs["/usr/lib/jvm"] = {"java-1.17.0-openjdk-amd64"};
+    j.skipped["/usr/lib/jvm"] = {{"java-17-openjdk-amd64", reason::link_not_followed}};
+    j.files["/usr/lib/jvm/java-1.17.0-openjdk-amd64/conf/security/java.security"] = "jdk.tls.disabledAlgorithms=SSLv3\n";
+    g = collect(find(plan_linux(), "linux.java"), j);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.rows.size() == 1);
+
+    // a single file the reader answers `link` to
+    Fake s;
+    s.file_status["/etc/ssh/sshd_config"] = ReadStatus::link;
+    g = collect(find(plan_linux(), "linux.sshd"), s);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.rows.empty());
 }
 
 TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
@@ -668,7 +718,7 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
 
     const std::pair<S, ReadStatus> rows[] = {
         {S::not_found, ReadStatus::absent},         {S::mount_refused, ReadStatus::refused_mount},
-        {S::link, ReadStatus::unreadable},          {S::permission_denied, ReadStatus::unreadable},
+        {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::unreadable},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
         {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::unreadable},
@@ -748,6 +798,13 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and s
     CHECK(got.truncated);
     CHECK(got.names == std::vector<std::string>{"a.conf"});
     CHECK(got.dirs == std::vector<std::string>{"sub"});
+    REQUIRE(got.skipped.size() == 3); // a link, a mount point and a special file are never silent
+    CHECK(got.skipped[0].name == "l.conf");
+    CHECK(got.skipped[0].why == reason::link_not_followed);
+    CHECK(got.skipped[1].name == "m");
+    CHECK(got.skipped[1].why == reason::refused_mount);
+    CHECK(got.skipped[2].name == "fifo");
+    CHECK(got.skipped[2].why == reason::not_regular);
 
     // a refused mount is answered before the walker is asked
     listed.clear();

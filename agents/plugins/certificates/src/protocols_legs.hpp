@@ -74,9 +74,12 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // The injected boundaries
 // ---------------------------------------------------------------------------
 
+/// `link`: the path is a link (or a link lies on it), which the reader never follows.
 /// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
-enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, unanswered, out_of_time };
+enum class ReadStatus {
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, unanswered, out_of_time
+};
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
@@ -87,11 +90,18 @@ struct FileRead {
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
 
 enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable };
+/// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
+/// directory. `why` is the coverage reason a matching one ends the source with.
+struct SkippedEntry {
+    std::string name;
+    std::string_view why;
+};
 struct ListResult {
     ListStatus status = ListStatus::unreadable;
-    std::vector<std::string> names; ///< regular files, one level (no link, no directory)
-    std::vector<std::string> dirs;  ///< subdirectories, one level (no link)
-    bool truncated = false;         ///< more than max_entries existed
+    std::vector<std::string> names;     ///< regular files, one level (no link, no directory)
+    std::vector<std::string> dirs;      ///< subdirectories, one level (no link)
+    std::vector<SkippedEntry> skipped;  ///< the other entries: never entered, never silent
+    bool truncated = false;             ///< more than max_entries existed
 };
 using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t max_entries)>;
 
@@ -291,6 +301,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStop::failed:
         out.status = r.status == fr::ReadStatus::not_found       ? ReadStatus::absent
                      : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
+                     : r.status == fr::ReadStatus::link          ? ReadStatus::link
                      : r.status == fr::ReadStatus::unanswered && last_call != yuzu::agent::BoundedStatus::Completed
                          ? ReadStatus::unanswered
                          : ReadStatus::unreadable;
@@ -314,7 +325,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return false;
 }
 
-/// One directory level through the walker leg `ops`: files and directories only; a path at or under a
+/// One directory level through the walker leg `ops`: files and directories are returned, every other entry
+/// (a link, a mount point, a special file) is named in `skipped` with its reason; a path at or under a
 /// refused mount is refused before any call, and with no mount table nothing is listed.
 [[nodiscard]] inline ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
                                                 std::size_t max_entries, const RefusedMounts& refused_mounts) {
@@ -338,10 +350,23 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     out.status = ListStatus::ok;
     out.truncated = r.truncated;
     for (auto& e : r.entries) {
-        if (e.type == DirEntry::Type::file)
+        switch (e.type) {
+        case DirEntry::Type::file:
             out.names.push_back(std::move(e.name));
-        else if (e.type == DirEntry::Type::dir)
+            break;
+        case DirEntry::Type::dir:
             out.dirs.push_back(std::move(e.name));
+            break;
+        case DirEntry::Type::link:
+            out.skipped.push_back({std::move(e.name), reason::link_not_followed});
+            break;
+        case DirEntry::Type::network_mount:
+            out.skipped.push_back({std::move(e.name), reason::refused_mount});
+            break;
+        case DirEntry::Type::other:
+            out.skipped.push_back({std::move(e.name), reason::not_regular});
+            break;
+        }
     }
     return out;
 }
@@ -433,6 +458,9 @@ public:
         case ReadStatus::mount_table_unreadable:
             end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
             return true;
+        case ReadStatus::link: // a policy refusal: no link is followed (ADR-3008), and it is never silent
+            end_.note(CoverageState::inaccessible, reason::link_not_followed);
+            return true;
         case ReadStatus::over_bound:
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
@@ -456,7 +484,8 @@ public:
     }
 
     /// The names under `dir` that match `leaf`, sorted by bytes; nullopt when the call was not made or
-    /// failed (the reason is noted). A truncated listing is a coverage reason.
+    /// failed (the reason is noted). A truncated listing is a coverage reason, and so is a matching entry
+    /// the leg does not enter (a link, a mount point, anything that is not a file or a directory).
     [[nodiscard]] std::optional<std::vector<std::string>> list(const std::string& dir, std::string_view leaf,
                                                                bool want_dirs = false) {
         if (files_dead_ || !alive())
@@ -483,6 +512,9 @@ public:
         }
         if (r.truncated)
             end_.partial(reason::include_entries);
+        for (const auto& k : r.skipped) // a matching entry that is not entered is a coverage reason, never silence
+            if (glob_match(leaf, k.name))
+                end_.partial(k.why);
         std::vector<std::string> names;
         for (const auto& n : want_dirs ? r.dirs : r.names)
             if (glob_match(leaf, n))
