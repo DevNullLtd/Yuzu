@@ -285,12 +285,12 @@ implementation is.
 | certificates | details | linux | supported | 1 | libcrypto X509 (in-process PEM parse) | - |
 | certificates | details | macos | supported | 2 | SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner |
 | certificates | details | windows | supported | 1 | CryptoAPI (CertEnumCertificatesInStore) | - |
-| certificates | delete | linux | supported | 1 | libcrypto X509 match + held-dirfd openat/fstatat/unlinkat with pre-unlink identity recheck | - |
-| certificates | delete | macos | constrained | 2 | security delete-certificate via subprocess runner | SystemRootCertificates.keychain is sealed under SIP and rejected outright; only System/MY store deletes are supported |
-| certificates | delete | windows | supported | 1 | CryptoAPI (CertDeleteCertificateFromStore) | - |
 | certificates | discover | linux | supported | 1 | bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk | - |
 | certificates | discover | macos | constrained | 2 | SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv via subprocess runner (login) | other users' login keychains and the user trust domain need a user session and are reported not_attempted |
 | certificates | discover | windows | constrained | 1 | CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) | the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its My store is read from disk |
+| certificates | delete | linux | supported | 1 | libcrypto X509 match + held-dirfd openat/fstatat/unlinkat with pre-unlink identity recheck | - |
+| certificates | delete | macos | constrained | 2 | security delete-certificate via subprocess runner | SystemRootCertificates.keychain is sealed under SIP and rejected outright; only System/MY store deletes are supported |
+| certificates | delete | windows | supported | 1 | CryptoAPI (CertDeleteCertificateFromStore) | - |
 | chargen | chargen_start | linux | supported | 1 | in-process | - |
 | chargen | chargen_start | macos | supported | 1 | in-process | - |
 | chargen | chargen_start | windows | supported | 1 | in-process | - |
