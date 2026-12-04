@@ -243,10 +243,9 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     CHECK(win_ids.back() == "win.apache");
     CHECK(ids(plan_linux()) == ids(plan_linux()));
     CHECK(f.calls.empty());
-    // The spike sources are marked unverified, and only those.
-    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
-        for (const auto& s : plan)
-            CHECK(s.unverified == (std::find(kUnverifiedSources.begin(), kUnverifiedSources.end(), s.id) != kUnverifiedSources.end()));
+    // The list of sources that still need a spike is exactly these four ids, in this order.
+    CHECK(std::vector<std::string_view>(kUnverifiedSources.begin(), kUnverifiedSources.end()) ==
+          std::vector<std::string_view>{"win.winrm", "win.ipsec", "mac.profiles", "mac.managed_prefs"});
     // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
     for (const auto id : kUnverifiedSources) {
         std::size_t found = 0;

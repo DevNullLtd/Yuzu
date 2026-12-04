@@ -104,6 +104,11 @@ inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 ///                     /Library/Managed Preferences, and whether those files are binary plists: the parser
 ///                     reads XML plists only, so a `bplist00` file ends the source `partial`, reason
 ///                     binary_plist_unsupported
+///
+/// This list is the record of what still needs a spike, not a mark on every other source: no source has a
+/// capture behind its fixtures, and the four here are the ones whose own format or read is unproven. It has no
+/// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
+/// by test_protocols_legs.cpp.
 inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
                                                                        "mac.managed_prefs"};
 
@@ -182,7 +187,6 @@ struct SourceSpec {
     Family family = Family::tls;
     std::string_view implementation;
     std::string_view source_kind; ///< file, registry, command or unsupported
-    bool unverified = false;
     CollectFn collect;
 };
 
@@ -765,17 +769,12 @@ namespace detail {
 
 using FileParse = std::function<bool(Src&, const std::string& path, std::string_view text)>;
 
-[[nodiscard]] inline bool is_unverified(std::string_view id) {
-    return std::find(kUnverifiedSources.begin(), kUnverifiedSources.end(), id) != kUnverifiedSources.end();
-}
-
 [[nodiscard]] inline SourceSpec spec_of(std::string_view id, Family f, std::string_view impl, std::string_view kind) {
     SourceSpec s;
     s.id = id;
     s.family = f;
     s.implementation = impl;
     s.source_kind = kind;
-    s.unverified = is_unverified(id);
     return s;
 }
 
