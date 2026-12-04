@@ -21,8 +21,8 @@
 // alias table macos_private_alias() because the reader follows no link. A private-key directive is
 // never followed (the parsers drop it).
 //
-// ORDER. Rows reach the sink in file order; include matches in byte order of the entry name;
-// registry children in the order the reader returns them (name order).
+// ORDER. Rows reach the sink in file order; include matches in byte order of the entry name; registry
+// children in byte order of the key name (the leg sorts them: the OS enumerates in no promised order).
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_ipsec.hpp"
@@ -902,12 +902,15 @@ inline SourceSpec registry_source(std::string_view id, std::string_view impl,
     return s;
 }
 
-/// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing).
+/// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing), sorted by
+/// name bytes: the OS promises no enumeration order, so the leg gives one.
 inline std::optional<std::vector<yuzu::agent::win::RegKeyValues>> children_of(Src& s, std::string subkey,
                                                                               std::vector<std::string> names) {
     auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, false});
     if (!r)
         return std::nullopt;
+    std::sort(r->keys.begin(), r->keys.end(),
+              [](const auto& a, const auto& b) { return a.child < b.child; });
     return std::move(r->keys);
 }
 

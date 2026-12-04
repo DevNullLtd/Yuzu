@@ -491,6 +491,27 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
     CHECK(g.rows[0].find("os_default") != std::string::npos);
 }
 
+TEST_CASE("protocols legs: registry children are emitted in name order whatever order the reader returns them in",
+          "[protocols][legs]") {
+    const std::string key = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers";
+    const auto run = [&](std::vector<win::RegKeyValues> kids) {
+        Fake f;
+        f.regs[key] = reg_children(std::move(kids));
+        return collect(find(plan_windows(), "win.schannel.ciphers"), f).rows;
+    };
+    const auto a = child("AES 128/128", {dword("Enabled", 1)});
+    const auto b = child("NULL", {dword("Enabled", 0)});
+    const auto c = child("RC4 128/128", {dword("Enabled", 0)});
+    const auto sorted = run({a, b, c});
+    REQUIRE(sorted.size() == 3);
+    CHECK(sorted[0].find("|cipher=AES 128/128|") != std::string::npos);
+    CHECK(sorted[1].find("|cipher=NULL|") != std::string::npos);
+    CHECK(sorted[2].find("|cipher=RC4 128/128|") != std::string::npos);
+    CHECK(run({c, a, b}) == sorted);
+    CHECK(run({b, c, a}) == sorted);
+    CHECK(run({c, b, a}) == sorted);
+}
+
 TEST_CASE("protocols legs: the SQL Server instance key is host data taken only through valid_sql_instance_key",
           "[protocols][legs]") {
     Fake f;
