@@ -827,6 +827,7 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     over.id = 4000;
     over.real_len = 70000;
     over.over_bound = true;
+    over.bytes = {0x41, 0x42, 0x43}; // a reader hands over no value for an over-bound property; if one arrived, it must not be copied
     with_key.props.push_back(over);
     const auto add = [&](std::uint32_t id, std::vector<std::uint8_t> bytes) {
         wcs_ns::CertStoreProp p;
@@ -865,6 +866,8 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     CHECK(prop_of(occ, "win.prop.4001")->value == "aabb");
     REQUIRE(prop_of(occ, "win.prop.4000") != nullptr);
     CHECK(prop_of(occ, "win.prop.4000")->over_bound); // the driver turns this into a partial source
+    CHECK(prop_of(occ, "win.prop.4000")->value.empty()); // an over-bound property carries its real length, never a value
+    CHECK(prop_of(occ, "win.prop.4000")->len == 70000);
     // no key provider information: none, and no provider rows
     sc::Occurrence plain;
     win::live_props(store_item_of(der, false), plain);

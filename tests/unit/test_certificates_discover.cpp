@@ -345,17 +345,25 @@ TEST_CASE("discover slices: thousands of certificates across slices, every ident
             }
     CHECK(final_state["win:A"] == "complete/-");
     CHECK(final_state["win:B"] == "complete/-");
-    // within one source the identities come in order
-    std::string previous;
+    // within one source the identities come in order: the answers deliver exactly the ascending identities of
+    // source A, then exactly those of source B. The expected sequence is built from the stores, so a delivery
+    // in any other order (or a repeat or a gap) is a different sequence and fails.
+    const auto sorted_ids = [](const FakeStore& store) {
+        std::vector<std::string> out;
+        for (const auto& name : store.certs)
+            out.push_back(sc::object_id(bytes_of(name)));
+        std::ranges::sort(out);
+        return out;
+    };
+    std::vector<std::string> expected = sorted_ids(a);
+    const std::vector<std::string> expected_b = sorted_ids(b);
+    expected.insert(expected.end(), expected_b.begin(), expected_b.end());
+    std::vector<std::string> delivered;
     for (const auto& ans : answers)
         for (const auto& r : ans.rows)
-            if (r.starts_with("cert|")) {
-                const auto c = col(r);
-                if (c[1].size() == 64 && !previous.empty() && c[1] < previous)
-                    previous.clear(); // the next source starts
-                CHECK(c[1] >= previous);
-                previous = c[1];
-            }
+            if (r.starts_with("cert|"))
+                delivered.push_back(col(r)[1]);
+    CHECK(delivered == expected);
 }
 
 TEST_CASE("discover slices: an object whose row group is several slices pages inside the group, every row once",
