@@ -24678,6 +24678,32 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
             CHECK(sc["retry_after_ms"].is_null());
         REQUIRE_FALSE(ts.audit_details.empty());
         CHECK(ts.audit_details.back().find("dispatch_denied") != std::string::npos);
+
+        // CF-1-2: the answer is one the tool's OWN declared output schema accepts (a closed
+        // oneOf of branches, additionalProperties false), and the schema's reason list is the
+        // full denial vocabulary.
+        auto listed = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":32})");
+        REQUIRE(listed);
+        const nlohmann::json* schema = nullptr;
+        const auto tools = nlohmann::json::parse(listed->body)["result"]["tools"];
+        for (const auto& t : tools)
+            if (t["name"] == "execute_instruction")
+                schema = &t["outputSchema"];
+        REQUIRE(schema != nullptr);
+        const nlohmann::json* branch = nullptr;
+        for (const auto& b : (*schema)["oneOf"])
+            if (b["properties"].contains("status") && b["properties"]["status"].contains("const") &&
+                b["properties"]["status"]["const"] == "dispatch_denied")
+                branch = &b;
+        REQUIRE(branch != nullptr); // the tool declares a dispatch_denied branch
+        CHECK(yuzu::test::schema_violation(*branch, sc).empty());
+        std::vector<std::string> declared;
+        for (const auto& r : (*branch)["properties"]["reason"]["enum"])
+            declared.push_back(r.get<std::string>());
+        std::vector<std::string> all;
+        for (const auto r : yuzu::server::detail::kAllDispatchDenialReasons)
+            all.emplace_back(yuzu::server::detail::to_string(r));
+        CHECK(declared == all);
     }
 }
 

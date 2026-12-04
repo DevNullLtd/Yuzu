@@ -3116,6 +3116,13 @@ static const ToolDef kTools[] = {
      "change. "
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
+     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
+     "authorization check above passed) always carries a reason, one of the eight denial reasons: "
+     "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
+     "reference you named is not a configured secret: a caller mistake) and "
+     "\"secret_unavailable\" (the stored secret could not be read). It is PERMANENT "
+     "(retry_after_ms null) except \"secret_unavailable\", which is transient "
+     "(retry_after_ms 5000); its message holds the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
      "PERMANENT: retrying "
      "the same request will not help (retry_after_ms is null on all four) - \"kill_switched_os\" "
@@ -3184,6 +3191,7 @@ static const ToolDef kTools[] = {
      // mixed failure never has to infer a count from which branch matched.
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"plugin":{"type":"string"},"action":{"type":"string"}},"required":["command_id","execution_id","agents_reached","plugin","action"],"additionalProperties":false},)j"
+     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"invalid_scope"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":null},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"containment_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"route_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
@@ -26408,8 +26416,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // six reasons on a request whose RBAC/approval/
                     // kill-switch state is unchanged between the dry run and
                     // the real dispatch a moment later — the residual race
-                    // (state changing in that narrow window) still folds into
-                    // `no_agents_reached` below, same as before #3424/#3511.
+                    // (state changing in that narrow window) is read by the
+                    // `dispatch_denied` arm first below (#7114) and answers
+                    // status `dispatch_denied` with its reason, never
+                    // `no_agents_reached`. The same arm carries the two ADR-3011
+                    // secret refusals, which the dry run cannot see (it
+                    // evaluates no parameters), so eight reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -26441,7 +26453,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         zero_status = "dispatch_denied";
                         zero_message = text.message + ". " + text.remediation;
                         zero_retry_after_ms_json =
-                            text.cls == DispatchDenialClass::kInternal ? "5000" : "null";
+                            zero_reach_denial(denial.reason).retryable ? "5000" : "null";
                     } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by
