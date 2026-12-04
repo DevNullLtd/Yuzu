@@ -586,7 +586,10 @@ TEST_CASE("protocols legs: a private-key directive is never followed and a dot-d
     Fake f;
     f.files["/etc/nginx/nginx.conf"] =
         "http {\n server {\n listen 443 ssl;\n ssl_certificate /etc/ssl/a.pem;\n ssl_certificate_key /etc/ssl/private/a.key;\n"
-        " include ../../shadow;\n include /etc/nginx/../shadow;\n }\n}\n";
+        " include ../../shadow;\n include /etc/nginx/../shadow;\n"
+        " include ../shadow.d/*.conf;\n include /etc/../x/*;\n }\n}\n"; // the last two are globs: the listing guard
+    f.dirs["/etc/shadow.d"] = {"a.conf"};                                  // would list them if the guard were missing
+    f.files["/etc/shadow.d/a.conf"] = "http { ssl_protocols TLSv1; }\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), f);
     for (const auto& c : f.calls) {
         CHECK(c.find(".key") == std::string::npos);
@@ -596,6 +599,17 @@ TEST_CASE("protocols legs: a private-key directive is never followed and a dot-d
     CHECK(g.end.state == CoverageState::partial);
     CHECK(g.end.reason == reason::include_path_refused);
     CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 1);
+    CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 0);
+    CHECK(f.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"});
+
+    // a glob whose directory alone holds the `..`: refused at the listing guard, the only thing that sees it
+    Fake only_glob;
+    only_glob.files["/etc/nginx/nginx.conf"] = "http { include ../shadow.d/*.conf; }\n";
+    only_glob.dirs["/etc/shadow.d"] = {"a.conf"};
+    const auto h = collect(find(plan_linux(), "linux.nginx"), only_glob);
+    CHECK(only_glob.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"});
+    CHECK(h.end.state == CoverageState::partial);
+    CHECK(h.end.reason == reason::include_path_refused);
 
     Fake s;
     s.files["/etc/ssh/sshd_config"] = "HostKey /etc/ssh/ssh_host_ed25519_key\nInclude ../x.conf\n";
