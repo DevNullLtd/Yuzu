@@ -85,7 +85,8 @@ public:
         return {};
     }
 
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override { ctx_ = nullptr; }
+    // `ctx_` is left alone: a write here would race an `execute` still running on a pool thread.
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "ping") {
