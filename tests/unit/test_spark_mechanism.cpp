@@ -4108,6 +4108,16 @@ public:
     [[nodiscard]] const std::string& sock() const { return sock_; }
     [[nodiscard]] std::string address() const { return "unix:path=" + sock_; }
 
+    /// Configures the NEXT fake owner (#8985, `[ownerloss][readstate]`): it serves every unit whose
+    /// name starts with `active_prefix` as loaded and `active` (a unit-object ActiveState read
+    /// answers it), and, when `drop_unit` is non-empty, releases the org.freedesktop.systemd1 name
+    /// before it answers LoadUnit(`drop_unit`). Empty `active_prefix` is the default: every
+    /// Manager call answers NoSuchUnit and no unit has an object path.
+    void set_fake_units(std::string active_prefix, std::string drop_unit = {}) {
+        fake_active_prefix_ = std::move(active_prefix);
+        fake_drop_unit_ = std::move(drop_unit);
+    }
+
     /// Spawns the daemon, and the fake systemd1 owner when `with_systemd1`; true once the daemon
     /// printed its listening address (the readiness signal) and the owner holds its name.
     bool start() { return start_daemon() && (!with_systemd1_ || start_systemd1()); }
@@ -4165,11 +4175,13 @@ public:
         owner_report_r_.reset(rpipe[0]);
         yuzu::agent::ScopedFd report_w{rpipe[1]};
         const std::string log = (std::filesystem::path{sock_}.parent_path() / "systemd1.log").string();
-        owner_.adopt(spawn_hidden_case(
-            self_exe(), YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME,
-            {"DBUS_SYSTEM_BUS_ADDRESS=" + address(),
-             "YUZU_FAKE_SYSTEMD1_PARENT_PID=" + std::to_string(::getpid())},
-            report_w.get(), log));
+        std::vector<std::string> env = {"DBUS_SYSTEM_BUS_ADDRESS=" + address(),
+                                        "YUZU_FAKE_SYSTEMD1_PARENT_PID=" +
+                                            std::to_string(::getpid()),
+                                        "YUZU_FAKE_SYSTEMD1_UNIT_PREFIX=" + fake_active_prefix_,
+                                        "YUZU_FAKE_SYSTEMD1_DROP_UNIT=" + fake_drop_unit_};
+        owner_.adopt(spawn_hidden_case(self_exe(), YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME,
+                                       env, report_w.get(), log));
         report_w.reset();
         return yuzu::test::spin_until(
             [&] { return private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
@@ -4217,6 +4229,8 @@ private:
     std::string sock_;
     std::string conf_;
     bool with_systemd1_{true};
+    std::string fake_active_prefix_;
+    std::string fake_drop_unit_;
     SpawnedChild proc_;
     SpawnedChild owner_;
     yuzu::agent::ScopedFd owner_report_r_; // held so the fake's one report write never raises SIGPIPE
@@ -4262,10 +4276,56 @@ pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
 } // namespace
 
 namespace {
-/// The fake owner's filter: every method call on org.freedesktop.systemd1.Manager is answered
-/// with the error NoSuchUnit. LoadUnit therefore reads as unit absence (the unit-level answer on
-/// a bus that has an owner), and Subscribe fails the same way it fails on a bus with no systemd1.
-int fake_systemd1_filter(sd_bus_message* m, void* /*userdata*/, sd_bus_error* /*ret_error*/) {
+/// The object path every unit the fake serves resolves to.
+constexpr const char* kFakeUnitPath8985 = "/org/freedesktop/systemd1/unit/yuzu_2dfake_2d8985";
+
+/// The fake owner's state. `active_prefix` and `drop_unit` come from the parent through the
+/// environment (see PrivateBus::set_fake_units); `pending_drop` holds the LoadUnit call the main
+/// loop answers only after the name has been released.
+struct FakeSystemd1State8985 {
+    std::string active_prefix;
+    std::string drop_unit;
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> pending_drop{
+        nullptr, sd_bus_message_unref};
+};
+
+/// The fake owner's filter. By default every method call on org.freedesktop.systemd1.Manager is
+/// answered with the error NoSuchUnit: LoadUnit therefore reads as unit absence (the unit-level
+/// answer on a bus that has an owner), and Subscribe fails the same way it fails on a bus with
+/// no systemd1. With an `active_prefix`, LoadUnit of a unit with that prefix answers an object
+/// path and the unit object answers an ActiveState Get with `active`. LoadUnit of `drop_unit` is
+/// held back: the main loop releases the bus name first and only then sends the reply, so the
+/// caller's next call (the state read) finds a destination with no owner, deterministically.
+int fake_systemd1_filter(sd_bus_message* m, void* userdata, sd_bus_error* /*ret_error*/) {
+    auto* st = static_cast<FakeSystemd1State8985*>(userdata);
+    if (!st->active_prefix.empty()) {
+        if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", "LoadUnit") > 0) {
+            const char* unit = nullptr;
+            if (sd_bus_message_read(m, "s", &unit) >= 0 && unit != nullptr &&
+                std::string_view{unit}.starts_with(st->active_prefix)) {
+                if (!st->drop_unit.empty() && std::string_view{unit} == st->drop_unit) {
+                    st->pending_drop.reset(sd_bus_message_ref(m));
+                    return 1; // answered by the main loop, after the name is released
+                }
+                (void)sd_bus_reply_method_return(m, "o", kFakeUnitPath8985);
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        } else if (sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get") >
+                       0 &&
+                   sd_bus_message_get_path(m) != nullptr &&
+                   std::string_view{sd_bus_message_get_path(m)} == kFakeUnitPath8985) {
+            const char* iface = nullptr;
+            const char* prop = nullptr;
+            if (sd_bus_message_read(m, "ss", &iface, &prop) >= 0 && iface != nullptr &&
+                prop != nullptr && std::string_view{iface} == "org.freedesktop.systemd1.Unit" &&
+                std::string_view{prop} == "ActiveState") {
+                (void)sd_bus_reply_method_return(m, "v", "s", "active");
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        }
+    }
     if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
         return 0;
     (void)sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
@@ -4293,16 +4353,29 @@ TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1
         return; // the parent is already gone
     const int report_fd = private_bus_child_report_fd();
 
+    FakeSystemd1State8985 state;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_UNIT_PREFIX"))
+        state.active_prefix = v;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_DROP_UNIT"))
+        state.drop_unit = v;
     sd_bus* raw = nullptr;
     REQUIRE(sd_bus_open_system(&raw) >= 0);
     std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
-    REQUIRE(sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, nullptr) >= 0);
+    REQUIRE(sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, &state) >= 0);
     REQUIRE(sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
     deaf_child_report(report_fd, "O\n");
     while (::getppid() == parent) {
         const int pr = sd_bus_process(bus.get(), nullptr);
         if (pr < 0)
             break; // the connection to the daemon is gone
+        if (state.pending_drop) {
+            // The held LoadUnit: give the name up (the daemon has acknowledged it when this
+            // returns), then answer, so the caller's next call has no owner to reach.
+            (void)sd_bus_release_name(bus.get(), "org.freedesktop.systemd1");
+            (void)sd_bus_reply_method_return(state.pending_drop.get(), "o", kFakeUnitPath8985);
+            state.pending_drop.reset();
+            continue;
+        }
         if (pr > 0)
             continue;
         if (sd_bus_wait(bus.get(), 200'000) < 0)
@@ -5243,8 +5316,9 @@ struct ReopenChild8985 {
     std::unique_ptr<ISparkMechanism> mech;
     int report_fd{-1};
 
-    /// Returns after "R" was reported. Reports "I" and fails when the bus is unreachable.
-    void arm_and_report(const char* key) {
+    /// Returns after "R" was reported. Reports "I" and fails when the bus is unreachable. The
+    /// watched unit is the absent one unless `params` names another.
+    void arm_and_report(const char* key, std::optional<SparkParams> params = std::nullopt) {
         report_fd = private_bus_child_report_fd();
         mech = make_service_mechanism();
         REQUIRE(mech);
@@ -5273,7 +5347,7 @@ struct ReopenChild8985 {
             mech->stop();
             FAIL("service mechanism reported inert on the private bus");
         }
-        REQUIRE(mech->watch(key, absent_unit_params_8985("reopen")).has_value());
+        REQUIRE(mech->watch(key, params ? *params : absent_unit_params_8985("reopen")).has_value());
         REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
         REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
         deaf_child_report(report_fd, "R\n");
@@ -5362,6 +5436,10 @@ struct ReopenRig8985 {
     yuzu::agent::ScopedFd report_r;
     SpawnedChild child;
     std::string reports;
+    /// Set before start(): the fake owner's served-unit prefix and held-LoadUnit unit
+    /// (PrivateBus::set_fake_units).
+    std::string fake_active_prefix;
+    std::string fake_drop_unit;
 
     void start(const char* child_case, bool with_systemd1 = true,
                std::vector<std::string> extra_env = {}) {
@@ -5372,6 +5450,7 @@ struct ReopenRig8985 {
         std::filesystem::create_directories(scratch.path, ec);
         REQUIRE(!ec);
         bus = std::make_unique<PrivateBus>(scratch.path, daemon, with_systemd1);
+        bus->set_fake_units(fake_active_prefix, fake_drop_unit);
         if (!bus->path_fits())
             skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus->sock());
         child_log = (scratch.path / "child.log").string();
@@ -5482,10 +5561,21 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units reco
 // Owner lost on a live connection (the daemon stays up): the unit's next resolve reads
 // ServiceUnknown, which is a bus fault, never the unit's absence, so no Stopped is fabricated.
 // Tokens as for the reopen case.
+//
+// The same loss met by the STATE read (read_state, not resolve_path): the fake owner serves two
+// units as loaded and active, and holds back its LoadUnit answer for the second until it has
+// released the org.freedesktop.systemd1 name, so the state read that follows finds no owner. The
+// bus answers ServiceUnknown, which must be a bus fault: reading it as the unit's absence would
+// fabricate a Stopped for the key. Tokens: "R" the first unit armed and Running with Poll
+// coverage, "B" backend_down and inert after the second watch, "H" held with no Stopped (and no
+// emit for the second key) across one second, "C" recovered once the parent restarted the owner,
+// "P" Poll coverage and the fault cleared and both keys Running, "T" stop() returned.
 #define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
     "Service 8985 child: no systemd1 owner at start reads as a bus fault and self-heals"
 #define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
     "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
+#define YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME \
+    "Service 8985 child: an owner that vanishes before a state read is a bus fault"
 #define YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME \
     "Service 8985 child: a systemd1 owner lost on a live connection is a bus fault"
 
@@ -5790,6 +5880,130 @@ TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner lost on a li
     // One outage, one info line (naming the missing owner), one recovery.
     CHECK(count_lines_8985(log, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
           1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+namespace {
+/// The units the [readstate] fake owner serves as active (prefix) and the one it drops the name on.
+constexpr const char* kReadstateUnitA8985 = "yuzu-active-8985-a.service";
+constexpr const char* kReadstateUnitB8985 = "yuzu-active-8985-b.service";
+constexpr const char* kReadstatePrefix8985 = "yuzu-active-8985-";
+
+/// How many emits `obs` holds for `key`, optionally only those carrying `state`.
+std::size_t count_emits_8985(Observed8985& obs, std::string_view key,
+                             std::optional<ServiceRunState> state = std::nullopt) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& [k, d] : obs.emits)
+        if (k == key && (!state || std::get<ServiceSparkData>(d).state == *state))
+            ++n;
+    return n;
+}
+
+std::size_t count_state_emits_8985(Observed8985& obs, ServiceRunState state) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& e : obs.emits)
+        if (std::get<ServiceSparkData>(e.second).state == state)
+            ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME, "[.][8985-readstate-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-rs-a", SparkParams{ServiceSparkParams{kReadstateUnitA8985}});
+    // The first unit reads Running through the unit object's ActiveState (an active unit is a
+    // positive control: the fake's state-read answer is what the classification is judged on).
+    REQUIRE(eventually_8985([&] {
+        return count_emits_8985(ch.obs, "k-8985-rs-a", ServiceRunState::Running) == 1;
+    }));
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+
+    // The second unit: the fake releases the name before it answers LoadUnit, so the state read
+    // that follows meets a destination with no owner (ServiceUnknown).
+    REQUIRE(ch.mech->watch("k-8985-rs-b", SparkParams{ServiceSparkParams{kReadstateUnitB8985}})
+                .has_value());
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped for either key, nothing at all for the second, and no Poll coverage.
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-b") == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false) &&
+                   count_emits_8985(ch.obs, "k-8985-rs-b", ServiceRunState::Running) == 1;
+        },
+        20000ms);
+    CHECK(covered);
+    // The first key's Running is the same edge: reported once, never again, never Stopped.
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner that vanishes before a state "
+          "read is a bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    rig.fake_active_prefix = kReadstatePrefix8985;
+    rig.fake_drop_unit = kReadstateUnitB8985;
+    rig.start(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    // The fake gave the name up itself; the parent reaps it and brings a fresh owner that no
+    // longer drops the name.
+    rig.bus->stop_systemd1();
+    rig.bus->set_fake_units(kReadstatePrefix8985);
+    REQUIRE(rig.bus->start_systemd1());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The classification reached the state read: the second unit's LoadUnit succeeded (the
+    // fake answered it), so the fault came from the ActiveState read, not from resolving.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") >= 1);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
     CHECK(count_lines_8985(log, "system bus reconnected") == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
