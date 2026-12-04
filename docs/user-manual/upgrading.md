@@ -21,6 +21,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What to do.** Give the readers that need these results a role that holds `Forensics:Read` (`ForensicsAnalyst` is the read-only one). Every read that serves these rows writes a `response.forensics.read` audit row.
 
+## New action: `certificates.scan` (a gated read that opens files on the device)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** The `certificates` plugin gains `scan` (the `security.certificates.scan` instruction): a search of likely locations for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS `cert9`). It reuses `discover`'s rows, filters and cursor with a second source kind, `file`. See the [plugin README](../../agents/plugins/certificates/README.md) for the locations and bounds.
+- **It is gated.** `scan` dispatches under `Security:Read` and is gated to an administrator or an approval, because it opens files an operator never named. A caller without either gets the usual refusal, and a policy check on it shows `blocked` with reason `gated`. Every `scan` row is in the Forensics read tier like every other `certificates` row.
+- **It ships on.** The server seeds no kill switch for it. To turn it off, `PUT /api/v1/plugin-config/certificates/kill-switch?action=scan {"enabled":false}` (`PluginConfig:Write`), or add `&os=windows` for one OS.
+- **What it never does.** It opens no private key and holds no secret; the keystore passwords it tries are none, the empty password and `changeit`, and a row says which opened a keystore, never the password. The per-user profile directories of Windows and macOS are not read (a `not_attempted` coverage row with `user_dir_unmeasured`).
+- **What you need to do:** nothing; to use it, run the instruction with an administrator or an approval.
+
 ## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

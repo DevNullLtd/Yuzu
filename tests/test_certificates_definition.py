@@ -408,6 +408,37 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertTrue(tier2.startswith("."))
         self.assertIn("kScanSourceKinds", discover)
 
+    def test_the_readme_states_the_constants_the_agent_holds(self):
+        text = _text(README)
+        start = text.index("### Scan locations and formats")
+        end = text.index("### Diagrams")
+        scan = " ".join(text[start:end].split())
+        disc = PLUGIN_SRC / "certificates_discover.hpp"
+        self.assertIn(f"{_product(disc, 'kFileWindowBytes') // (1024 * 1024)} MiB", scan)
+        self.assertIn(f"{_product(disc, 'kSniffBytes') // 1024} KiB", scan)
+        self.assertIn(f"{_product(disc, 'kMaxCertsPerContainer')} certificates", scan)
+        self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')} users", scan)
+        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxIterations'):,} iterations", scan)
+        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
+        self.assertIn(f"{_int_constant(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
+        for ext in _constant_list(SCAN, "kTier1Extensions") + _constant_list(SCAN, "kTier2Extensions"):
+            self.assertIn(f"`{ext}`", scan, ext)
+        for name in _constant_list(SCAN, "kTier1Names"):
+            self.assertIn(f"`{name}`", scan, name)
+        for path, depth in _root_specs("kLinuxRoots") + _root_specs("kMacosRoots"):
+            self.assertIn(f"`{path}` {depth}", scan, path)
+        for path, depth in _root_specs("kLinuxUserRoots"):
+            self.assertIn(f"`~/{path}` {depth}", scan, path)
+        for reason in ("keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured",
+                       "legacy_cipher_unavailable", "store_changed_during_read"):
+            self.assertIn(reason, scan)
+            self.assertIn(reason, _coverage_reasons())
+        for fmt in ("NSS `cert8.db`", "BCFKS", "IBM KDB", "BouncyCastle UBER", "`.sst`"):
+            self.assertIn(fmt, scan)
+        self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=scan", scan)
+        self.assertIn("AdminOrApproval", scan)
+        self.assertNotIn("yuzu_ctx_get_secret", scan)
+
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
     def test_the_readme_key_table_is_the_key_table_of_the_header(self):

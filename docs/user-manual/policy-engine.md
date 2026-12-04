@@ -426,10 +426,11 @@ groups for policy evaluation.
   anything is sent (see [Action approval and the `blocked`
   status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
   `gated` and no check output; it does not show `unknown`.
-- The read actions of `certificates` (`list`, `details`, `discover`) have no execute gate (they are on the
-  `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on a
-  certificates read action IS dispatched to the targets. The answer is withheld from the evaluator, and the policy
-  shows `unknown` for every target. Neither group gives a verdict.
+- The read actions of `certificates` `list`, `details` and `discover` have no execute gate (they are on the
+  `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on one of them IS
+  dispatched to the targets. The answer is withheld from the evaluator, and the policy shows `unknown` for every
+  target. `scan` (it opens files nobody named) carries an execute gate like `delete`, so a policy check on it is
+  refused before anything is sent and shows `blocked` with reason `gated`, not `unknown`. Neither group gives a verdict.
 
 The evaluator also reads each check's stored response with every Forensics-tier plugin excluded, because the
 verdict and the first bytes of the check output are shown to readers who do not hold `Forensics:Read`; so the

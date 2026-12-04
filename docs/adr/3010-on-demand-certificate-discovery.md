@@ -7,7 +7,7 @@ deciders: >-
   2026-12-04). Ratified by PR approval from the engineering colleagues under the dev-branch
   protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the `certificates` plugin: the `discover` action, the restricted stored-row
+  Binding on merge for the `certificates` plugin: the `discover` and `scan` actions, the restricted stored-row
   tier of every certificates action, and the shared extractor under `agents/shared/cert_*.hpp`.
 scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
@@ -205,9 +205,84 @@ before the validity period) is not delivered: no row and no byte of it leaves th
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
 
+### D10. `scan` searches the places a certificate is likely to have been left
+
+`scan` is `discover`'s driver (slices, sealed cursor, coverage rows, filters, `as_of`) over a different plan, in
+the same plugin and under the same tier: every `scan` row is `StoredRowTier::ForensicsRead` (D2). The plan is a
+list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
+vocabulary: `discover` refuses `file` and `scan` refuses discover's six, both with `bad_source_kinds`, so neither
+silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
+Linux a changed list of local users is a changed plan (`bad_cursor`).
+
+**Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
+`StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
+another). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
+the gate answers. It is on by default; the plugin-config kill switch turns it off (`?action=scan`).
+
+**Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
+`/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
+read from `/etc/passwd` by a bounded no-follow read) the NSS, Firefox, snap Firefox and Thunderbird profile
+directories. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
+directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
+system drive. **D6 (ruling, 2026-12-04): the per-user profile directories of Windows and macOS are not read.** Nothing
+measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
+`not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
+exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
+file counts and times per root on the lab hosts go in the pull request and any change is a decision-log entry.
+
+**Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
+extension or a configuration or text extension, read in full only when its first 64 KiB hold a PEM marker or a
+keystore magic; the sniff bytes are wiped and never reach a parser; a `.key` file and every unlisted name is never
+opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS
+cert9. **D3 (ruling): NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
+reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
+reported the same way until a Windows-written file exists to read against.
+
+**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A keystore is tried with no
+password, the empty password and Java's default, each against the integrity value or MAC only; the row says which
+opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
+secret plane. **No private key is opened, decoded or exported:** key bags and key entries are skipped
+by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
+reader may call.
+
+**Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
+runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
+could hold a command worker far past the action's deadline. One seam, `KdfBudget`, stands in front of every
+derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one derivation at most 1,000,000
+iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
+stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
+whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
+file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. One derivation
+cannot be interrupted: the action's deadline can be overshot by one, and the per-call limit was not measured on a
+slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
+
+**The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
+default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, DES) is
+`partial|legacy_cipher_unavailable` on every OS: the module is not shipped with the vcpkg static OpenSSL and the only other
+route is an internal symbol, so legacy cannot be proved on all three OSes, and the same bytes must give the same
+answer on all three. Widening it is one decision once it is measured on all three.
+
+**Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
+one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
+time and the SHA-256 of the two reads compared; a mismatch is `partial` with `store_changed_during_read` and
+nothing from that file is reported. The rule is keyed on how the bytes were assembled, never on file size, and a
+tier 2 file that hits the sniff is read from offset 0 again through the same path. It cannot see a rewrite that
+lands identically twice. `paged_dirs` stays off (#9314): a directory over the entry cap is `partial` with
+`walk_budget`.
+
+**What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
+read is a gap, never `absent`; a certificate that does not decode is a `cert` row with decode `failed`; a text that
+names a keystore alias or friendly name is escaped by the row layer; the file buffer and each decrypted safe are
+zero when the parse ends, a throw included. To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+build the secret-plane parameter.
+
 ## Consequences
 
 - A reader of stored certificates results who does not hold global `Forensics:Read` loses the
   read; `docs/user-manual/upgrading.md` records it.
 - A later reader of the daily sync can reuse the extractor without a second decoder.
+- `scan` opens files on the device that an operator did not name: it is gated (D10), restricted like every other
+  certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
+  legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.
 - A source whose root a lab host lacks is proved by seeding it there, not by removing it.
