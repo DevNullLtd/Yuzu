@@ -446,13 +446,17 @@ TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted wi
 
     f.files["/etc/crypto-policies/config"] = "DEFAULT\n";
     f.files["/etc/crypto-policies/back-ends/openssh.config"] = "Ciphers aes256-ctr\n";
+    f.files["/etc/crypto-policies/back-ends/opensshserver.config"] = "MACs hmac-sha2-256\n";
     f.files["/etc/crypto-policies/back-ends/libreswan.config"] = "conn %default\n  ike=aes256-sha2\n";
     const auto h = collect(find(plan_linux(), "linux.crypto_policies"), f);
     CHECK(h.end.state == CoverageState::complete);
-    REQUIRE(h.rows.size() == 3);
+    REQUIRE(h.rows.size() == 4);
     CHECK(h.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
     CHECK(h.rows[1].starts_with("proto|ssh|openssh|client|explicit|"));
-    CHECK(h.rows[2].starts_with("proto|ipsec|libreswan|both|explicit|"));
+    CHECK(h.rows[1].find("|ciphers|aes256-ctr") != std::string::npos);
+    CHECK(h.rows[2].starts_with("proto|ssh|openssh|server|explicit|")); // the server dialect, chosen by the file name
+    CHECK(h.rows[2].find("|macs|hmac-sha2-256") != std::string::npos);
+    CHECK(h.rows[3].starts_with("proto|ipsec|libreswan|both|explicit|"));
 }
 
 TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
