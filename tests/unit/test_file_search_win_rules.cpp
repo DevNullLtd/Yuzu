@@ -19,7 +19,7 @@ using namespace yuzu::file_search;
 using namespace yuzu::file_search::win_rules;
 namespace cfs = yuzu::agent::confined_fs;
 namespace fsr = yuzu::shared::file_search;
-using Type = yuzu::component_inventory::DirEntry::Type;
+using Type = yuzu::shared::fs_walk::DirEntry::Type;
 
 namespace {
 
@@ -526,8 +526,8 @@ TEST_CASE("fstype_token: the allow-list holds the filesystems and no drive-type 
 
 TEST_CASE("root_state_of and list_error_of read the primitive's refusals", "[file_search][win_rules]") {
     using R = cfs::Reason;
-    using S = yuzu::component_inventory::RootState;
-    using L = yuzu::component_inventory::ListError;
+    using S = yuzu::shared::fs_walk::RootState;
+    using L = yuzu::shared::fs_walk::ListError;
     // a cloud-family tag is no link; a link tag, or no tag, is
     CHECK(root_state_of(R::ReparseRejected, 0, 0x9000701A) == S::other);
     CHECK(root_state_of(R::ReparseRejected, 0, 0x9000201A) == S::other);
