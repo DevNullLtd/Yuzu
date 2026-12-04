@@ -254,6 +254,11 @@ endif
 # procfetch is a demo plugin built only when build_examples is on (#4262); a test that loads it
 # skips itself when the library is absent.
 procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
+# netprobe is likewise built only with build_examples (meson.build); test_netprobe_destination.cpp
+# skips itself when the library is absent (#8277).
+netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
+# When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
+netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -371,6 +376,9 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_ack.cpp',
     'unit/test_new_plugins.cpp',
     'unit/test_netprobe_stats.cpp',
+    'unit/test_outbound_address_policy_agent.cpp', # #8277: agent DestinationPolicy + resolve-once/judge-all answer rule (pure)
+    'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
+    'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
@@ -863,6 +871,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
+            netprobe_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',
@@ -963,6 +972,10 @@ agent_test_exe = executable(
                 agent_actions_plugin_lib,  # #4666 PR-2 W3a: MI-3 loads the real agent_actions plugin by path
                 certificates_plugin_lib,
                 content_dist_plugin_lib,
+                discovery_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp loads the real plugin by path
+                netprobe_test_dep,  # #8277: test_netprobe_destination.cpp (skips when not built)
+                network_actions_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
+                wol_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
                 disk_actions_plugin_lib,
                 device_identity_plugin_lib,
                 disk_space_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real disk_space plugin by path
@@ -4924,6 +4937,16 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
   args: [files('test_agent_http_no_decompress_lexical.py')],
   suite: 'agent',
   timeout: 30,
+)
+
+# #8277: every outbound connection construct under agents/ is classified (guarded by the shared
+# destination guard, or intentionally fixed/local with a reason), guarded files call the guard, and
+# content_dist's clients never follow redirects. Lexical; carries its own mutation self-test.
+test('agent outbound destination guard wiring lexical gate (#8277)',
+  _python3_test,
+  args: [files('test_outbound_destination_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
 )
 
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
