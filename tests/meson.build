@@ -308,6 +308,7 @@ agent_test_exe = executable(
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
+    'unit/test_command_secrets.cpp', # ADR-3011: agent-side per-command secret bag and scope (pure)
     'unit/test_guard_registry.cpp',
     'unit/test_guard_file.cpp',
     'unit/test_guard_service.cpp',
