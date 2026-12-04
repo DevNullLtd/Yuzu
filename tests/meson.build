@@ -1266,7 +1266,7 @@ endif
 # and 163 s (A-6b part 2, 176 cases) as the chain cases joined it. The budget is plan 8.7's
 # trigger of 120 s standalone for D, which is the 50% rule (docs/testing/unit-test-conventions.md)
 # applied to D's 240 s timeout: past it D is split, never given a longer timeout. F holds the
-# 40 Windows chain cases of test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
+# 47 Windows chain cases (40 at A-9, 47 with A-7) of test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
 # under #ifdef _WIN32) and the 36 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
