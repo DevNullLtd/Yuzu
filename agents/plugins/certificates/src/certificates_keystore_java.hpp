@@ -14,8 +14,13 @@
 // kept.
 //
 // EVERY LENGTH IS CHECKED AGAINST THE BYTES THAT REMAIN BEFORE IT IS USED, and nothing is allocated from a count the
-// file claims: a vector grows one certificate at a time, so a hostile entry count ends at the first read that runs
-// off the end (StoreEnd::truncated). At most `max_certs` certificates are taken from one file (StoreEnd::over_cap).
+// file claims: a vector grows one certificate or one entry at a time, so a hostile entry count ends at the first read
+// that runs off the end (StoreEnd::truncated). At most `max_certs` certificates and at most `max_certs` entries are
+// taken from one file (StoreEnd::over_cap): an entry holding no certificate costs a few bytes of file and a whole
+// StoreEntry of memory, so entries are bounded on their own.
+//
+// A CERTIFICATE OF ANOTHER TYPE than X.509 is skipped by its length and says so: CertTally::foreign, which the caller
+// turns into `partial|format_unsupported`, so a file holding only such certificates is never a clean empty answer.
 #pragma once
 
 #include <cert_der.hpp>
@@ -49,6 +54,13 @@ enum class StoreEnd {
     truncated,         ///< a length or count ran past the bytes that remain
     unsupported_entry, ///< an entry whose layout is not read (a JCEKS secret key, an unknown tag)
     over_cap,          ///< more certificates than `max_certs`
+};
+
+/// What the certificates of one file have come to so far.
+struct CertTally {
+    std::size_t total = 0;  ///< X.509 certificates taken
+    bool capped = false;    ///< one more than the cap was met
+    bool foreign = false;   ///< a certificate of another type was skipped
 };
 
 namespace detail {
@@ -109,21 +121,23 @@ private:
 };
 
 /// A certificate as the Java layouts write it: its type name, a four-byte length and the bytes. Only an X.509
-/// certificate is taken; another type is skipped by its length. Returns false when the read ran off the end.
-inline bool read_cert(ByteReader& r, bool typed, std::vector<StoreCert>& into, std::size_t& total, std::size_t max_certs,
-                      bool& capped) {
+/// certificate is taken; another type is skipped by its length and noted in `tally`. Returns false when the read ran
+/// off the end.
+inline bool read_cert(ByteReader& r, bool typed, std::vector<StoreCert>& into, CertTally& tally, std::size_t max_certs) {
     const bool x509 = !typed || r.utf() == "X.509";
     const std::size_t at = r.pos();
     const auto der = r.take(r.u32());
     if (!r.ok())
         return false;
-    if (!x509)
-        return true;
-    if (total >= max_certs) {
-        capped = true;
+    if (!x509) {
+        tally.foreign = true;
         return true;
     }
-    ++total;
+    if (tally.total >= max_certs) {
+        tally.capped = true;
+        return true;
+    }
+    ++tally.total;
     into.push_back({at + 4, der});
     return true;
 }
@@ -135,6 +149,7 @@ struct JavaStore {
     bool jceks = false;
     std::vector<StoreEntry> entries;
     StoreEnd end = StoreEnd::complete;
+    CertTally tally;
     /// What the trailing SHA-1 covers (everything before it, after the password and the fixed salt string) and the
     /// stored value. Empty unless the whole file read: a file that did not is never verified.
     std::span<const unsigned char> signed_part;
@@ -157,9 +172,11 @@ inline constexpr std::size_t kJavaDigestBytes = 20;
     JavaStore out;
     out.jceks = magic == 0xCECECECEu;
     const bool typed = version == 2; // version 1 has no certificate type name: X.509 is implied
-    std::size_t total = 0;
-    bool capped = false;
     for (std::uint32_t i = 0; i < count; ++i) {
+        if (out.entries.size() >= max_certs) {
+            out.end = StoreEnd::over_cap;
+            return out;
+        }
         const auto tag = r.u32();
         StoreEntry entry;
         entry.alias = r.utf();
@@ -172,10 +189,10 @@ inline constexpr std::size_t kJavaDigestBytes = 20;
             entry.key_entry = true;
             (void)r.take(r.u32());
             const auto chain = r.u32();
-            for (std::uint32_t c = 0; c < chain && r.ok() && !capped; ++c)
-                detail::read_cert(r, typed, entry.certs, total, max_certs, capped);
+            for (std::uint32_t c = 0; c < chain && r.ok() && !out.tally.capped; ++c)
+                detail::read_cert(r, typed, entry.certs, out.tally, max_certs);
         } else if (tag == 2) { // a trusted certificate
-            detail::read_cert(r, typed, entry.certs, total, max_certs, capped);
+            detail::read_cert(r, typed, entry.certs, out.tally, max_certs);
         } else { // a JCEKS secret key (a serialised object of unknown length), or a tag nothing writes
             out.end = StoreEnd::unsupported_entry;
             return out;
@@ -185,7 +202,7 @@ inline constexpr std::size_t kJavaDigestBytes = 20;
             return out;
         }
         out.entries.push_back(std::move(entry));
-        if (capped) {
+        if (out.tally.capped) {
             out.end = StoreEnd::over_cap;
             return out;
         }

@@ -33,6 +33,7 @@ struct BksStore {
     std::uint32_t iterations = 0;
     std::vector<StoreEntry> entries;
     StoreEnd end = StoreEnd::complete;
+    CertTally tally;
     /// What the HMAC covers and the stored value; empty unless the whole file read.
     std::span<const unsigned char> signed_part;
     std::span<const unsigned char> mac;
@@ -53,8 +54,6 @@ struct BksStore {
     if (!r.ok() || out.iterations == 0)
         return std::nullopt;
     const std::size_t body_at = r.pos();
-    std::size_t total = 0;
-    bool capped = false;
     bool first = true;
     for (;;) {
         const auto type = r.u8();
@@ -71,6 +70,10 @@ struct BksStore {
             out.end = StoreEnd::unsupported_entry;
             return out;
         }
+        if (out.entries.size() >= max_certs) { // entries are bounded on their own: one may hold no certificate
+            out.end = StoreEnd::over_cap;
+            return out;
+        }
         StoreEntry entry;
         entry.key_entry = type != 1;
         entry.alias = r.utf();
@@ -80,11 +83,11 @@ struct BksStore {
             out.end = StoreEnd::truncated;
             return out;
         }
-        for (std::uint32_t c = 0; c < chain && r.ok() && !capped; ++c)
-            detail::read_cert(r, /*typed=*/true, entry.certs, total, max_certs, capped);
-        if (r.ok() && !capped) {
+        for (std::uint32_t c = 0; c < chain && r.ok() && !out.tally.capped; ++c)
+            detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, max_certs);
+        if (r.ok() && !out.tally.capped) {
             if (type == 1) {
-                detail::read_cert(r, /*typed=*/true, entry.certs, total, max_certs, capped);
+                detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, max_certs);
             } else if (type == 2) {
                 (void)r.u8();
                 (void)r.utf();
@@ -99,7 +102,7 @@ struct BksStore {
             return out;
         }
         out.entries.push_back(std::move(entry));
-        if (capped) {
+        if (out.tally.capped) {
             out.end = StoreEnd::over_cap;
             return out;
         }

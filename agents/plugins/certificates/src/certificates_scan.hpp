@@ -134,8 +134,11 @@ inline void set_format(cd::ParsedFile& file, std::string_view format) {
         o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), format));
 }
 
-/// What a keystore read that stopped early is, as a coverage gap.
-inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end) {
+/// What a keystore read that stopped early is, as a coverage gap; `foreign` (a certificate of a type other than X.509
+/// was skipped) is a gap too, never a clean answer.
+inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign) {
+    if (foreign)
+        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
     switch (end) {
     case keystore::StoreEnd::complete: break;
     case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
@@ -149,11 +152,13 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end) {
 [[nodiscard]] inline cd::ParsedFile java_objects(const std::vector<keystore::StoreEntry>& entries, keystore::OpenedWith opened) {
     cd::ParsedFile out;
     for (const keystore::StoreEntry& e : entries) {
+        // the row writes an alias at most this long: bound it before it is copied once per certificate of the entry
+        const std::string_view alias = std::string_view(e.alias).substr(0, ::yuzu::shared::cert::kMaxIdentityFieldBytes);
         for (std::size_t i = 0; i < e.certs.size(); ++i) {
             cd::FileObject o;
             o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
             o.offset = e.certs[i].offset;
-            o.alias = e.alias;
+            o.alias = alias;
             o.key_association = e.key_entry && i == 0 ? "present" : "none";
             o.props.push_back(keystore::text_prop("java.entry_type", e.key_entry ? "key_entry_chain" : "trusted_certificate"));
             o.props.push_back(keystore::text_prop("ks.opened_with", keystore::opened_token(opened)));
@@ -228,7 +233,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         }
         out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store));
         detail::set_format(out, store->jceks ? "jceks" : "jks");
-        detail::gap_of_end(out, store->end);
+        detail::gap_of_end(out, store->end, store->tally.foreign);
         return out;
     }
     case Magic::sqlite: {
@@ -263,7 +268,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store);
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");
-            detail::gap_of_end(out, store->end);
+            detail::gap_of_end(out, store->end, store->tally.foreign);
             detail::gap_of_refusal(out, budget);
             return out;
         }

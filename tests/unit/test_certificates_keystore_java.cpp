@@ -14,8 +14,10 @@
  *    one the key belongs to fails [entries].
  *  - integrity: a digest or HMAC not checked, the empty password not tried, the BKS version 1 key length (2 bytes)
  *    used for version 2, or a password text kept in a property fails [integrity].
- *  - bounds: a length believed before it is checked against the bytes that remain, a count that allocates, or a
- *    certificate past the cap that is delivered fails [bounds].
+ *  - bounds: a length believed before it is checked against the bytes that remain, a count that allocates, a
+ *    certificate or an entry past the cap that is delivered, or an alias copied past the row's bound for every
+ *    certificate of its entry fails [bounds].
+ *  - foreign: a certificate of a type other than X.509 that is skipped with no gap fails [bounds][foreign].
  *  - budget: a BKS derivation that runs without admit, or an over-bound count that is derived, fails [kdf_budget].
  *  - decode: a certificate that does not decode and is dropped or read as valid fails [decode].
  */
@@ -57,6 +59,34 @@ std::span<const unsigned char> span_of(const std::string& s) {
 /// The file through the scan parser: its objects in file order and its gaps.
 cd::ParsedFile read(const std::string& name, std::string bytes) {
     return scan::parse_scan_file(name, bytes);
+}
+
+/// Hand-built layouts for the bounds cases only (test code: the product never writes a keystore). The real-tool files
+/// above are the oracle for what the readers accept; these say what they refuse.
+std::string be32(std::uint32_t v) {
+    return std::string{static_cast<char>(v >> 24), static_cast<char>(v >> 16), static_cast<char>(v >> 8), static_cast<char>(v)};
+}
+std::string utf(const std::string& text) {
+    return std::string{static_cast<char>(text.size() >> 8), static_cast<char>(text.size() & 0xff)} + text;
+}
+const std::string kDate(8, '\0');
+const std::string kDigest(20, '\0');
+
+/// A JKS of `entries` key entries that each hold a key blob of no bytes and no chain: 22 bytes of file, a whole
+/// StoreEntry of memory each.
+std::string jks_of_empty_key_entries(std::uint32_t entries) {
+    std::string out = be32(0xFEEDFEEDu) + be32(2) + be32(entries);
+    for (std::uint32_t i = 0; i < entries; ++i)
+        out += be32(1) + utf("") + kDate + be32(0) + be32(0);
+    return out + kDigest;
+}
+
+/// A BKS (version 2) of `entries` secret entries that hold no chain and a value of no bytes.
+std::string bks_of_empty_entries(std::uint32_t entries) {
+    std::string out = be32(2) + be32(1) + "s" + be32(1);
+    for (std::uint32_t i = 0; i < entries; ++i)
+        out += std::string(1, '\x03') + utf("") + kDate + be32(0) + be32(0);
+    return out + std::string(1, '\0') + kDigest;
 }
 
 struct Expect {
@@ -196,7 +226,8 @@ TEST_CASE("keystore bounds: a length or count past the bytes that remain is a ga
     for (const std::string& whole : {fx::kJksChangeit, fx::kJceksChangeit,
                                      fx::kBks2Changeit, fx::kBks1Changeit}) {
         // every prefix of the file: whatever is delivered lies inside it, and a cut file is never complete
-        for (std::size_t cut = 0; cut < whole.size(); cut += 61) {
+        // stride 1: the readers are pure and the files about 4 KB, so a length field at ANY offset is exercised
+        for (std::size_t cut = 0; cut < whole.size(); ++cut) {
             const std::string bytes = whole.substr(0, cut);
             const auto check_entries = [&](const std::vector<ks::StoreEntry>& entries) {
                 for (const auto& e : entries)
@@ -265,4 +296,83 @@ TEST_CASE("keystore decode: a certificate that does not decode is delivered with
     const auto record = yuzu::certificates_x509::decode_x509({got.objects[0].der.data(), got.objects[0].der.size()}, std::nullopt);
     CHECK(record.decode != sc::DecodeStatus::ok);
     CHECK((record.not_after.empty() || record.not_after == "unknown")); // no validity: nothing a filter can match as valid
+}
+
+TEST_CASE("keystore bounds: more entries than the cap end the read over_cap even when no entry holds a certificate",
+          "[certificates_keystore][bounds]") {
+    const std::uint32_t cap = static_cast<std::uint32_t>(cd::kMaxCertsPerContainer);
+    // JKS: 22 bytes of file per entry, no certificate in any
+    const std::string exact_jks = jks_of_empty_key_entries(cap);
+    const auto at_cap = ks::read_java_store(span_of(exact_jks), cd::kMaxCertsPerContainer);
+    REQUIRE(at_cap.has_value());
+    CHECK(at_cap->end == ks::StoreEnd::complete); // the control: exactly the cap is whole
+    CHECK(at_cap->entries.size() == cap);
+    const std::string over_jks = jks_of_empty_key_entries(cap + 1);
+    const auto over = ks::read_java_store(span_of(over_jks), cd::kMaxCertsPerContainer);
+    REQUIRE(over.has_value());
+    CHECK(over->end == ks::StoreEnd::over_cap);
+    CHECK(over->entries.size() == cap); // none past the cap was retained
+    const auto got = read("a.jks", over_jks);
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "walk_budget"; }));
+    // BKS: the same rule
+    const std::string exact_bks = bks_of_empty_entries(cap);
+    const auto bks_at_cap = ks::read_bks_store(span_of(exact_bks), cd::kMaxCertsPerContainer);
+    REQUIRE(bks_at_cap.has_value());
+    CHECK(bks_at_cap->end == ks::StoreEnd::complete);
+    CHECK(bks_at_cap->entries.size() == cap);
+    const std::string over_bks = bks_of_empty_entries(cap + 1);
+    const auto bks_over = ks::read_bks_store(span_of(over_bks), cd::kMaxCertsPerContainer);
+    REQUIRE(bks_over.has_value());
+    CHECK(bks_over->end == ks::StoreEnd::over_cap);
+    CHECK(bks_over->entries.size() == cap);
+    const auto bks_got = read("a.bks", over_bks);
+    CHECK(std::ranges::any_of(bks_got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "walk_budget"; }));
+}
+
+TEST_CASE("keystore bounds: a certificate of a type other than X.509 is a gap, never a clean empty answer",
+          "[certificates_keystore][bounds][foreign]") {
+    const auto has_unsupported = [](const cd::ParsedFile& f) {
+        return std::ranges::any_of(f.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "format_unsupported"; });
+    };
+    const auto jks_with = [](const std::string& type) {
+        return be32(0xFEEDFEEDu) + be32(2) + be32(1) + be32(2) + utf("a") + kDate + utf(type) + be32(4) + "abcd" + kDigest;
+    };
+    // the control: the same entry with the type X.509 is taken and the file is clean
+    const auto control = read("a.jks", jks_with("X.509"));
+    CHECK(control.objects.size() == 1);
+    CHECK_FALSE(has_unsupported(control));
+    // the negative: another type is skipped by its length and said so; the file is still read on
+    const auto other = read("a.jks", jks_with("PGP"));
+    CHECK(other.objects.empty());
+    CHECK(has_unsupported(other));
+    // BKS: a sealed-free certificate entry (type 1) whose certificate is of another type
+    const auto bks_with = [](const std::string& type) {
+        return be32(2) + be32(1) + "s" + be32(1) + std::string(1, '\x01') + utf("a") + kDate + be32(0) + utf(type) + be32(4) +
+               "abcd" + std::string(1, '\0') + kDigest;
+    };
+    const auto bks_control = read("a.bks", bks_with("X.509"));
+    CHECK(bks_control.objects.size() == 1);
+    CHECK_FALSE(has_unsupported(bks_control));
+    const auto bks_other = read("a.bks", bks_with("PGP"));
+    CHECK(bks_other.objects.empty());
+    CHECK(has_unsupported(bks_other));
+}
+
+TEST_CASE("keystore bounds: a long alias is bounded to the row's field before it is copied once per certificate",
+          "[certificates_keystore][bounds]") {
+    // a JKS version 1 chain certificate costs four bytes of file: 100 of them under one 60,000-byte alias
+    const auto jks_with_alias = [](const std::string& alias) {
+        std::string out = be32(0xFEEDFEEDu) + be32(1) + be32(1) + be32(1) + utf(alias) + kDate + be32(0) + be32(100);
+        for (int i = 0; i < 100; ++i)
+            out += be32(0);
+        return out + kDigest;
+    };
+    const auto bounded = read("a.jks", jks_with_alias(std::string(60'000, 'a')));
+    REQUIRE(bounded.objects.size() == 100);
+    for (const cd::FileObject& o : bounded.objects)
+        CHECK(o.alias.size() == sc::kMaxIdentityFieldBytes); // retained alias bytes: objects x the row's bound
+    // the control: a short alias is carried whole
+    const auto shorter = read("a.jks", jks_with_alias("server"));
+    REQUIRE(shorter.objects.size() == 100);
+    CHECK(shorter.objects[0].alias == "server");
 }
