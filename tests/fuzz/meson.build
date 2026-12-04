@@ -44,6 +44,10 @@ fuzz_targets = {
     'sources': files('fuzz_binary_header_macho.cpp'),
     'deps': [],
   },
+  'fuzz_binary_version': {
+    'sources': files('fuzz_binary_version.cpp'),
+    'deps': [],
+  },
   'fuzz_component_native': {
     'sources': files('fuzz_component_native.cpp'),
     'deps': [],
@@ -87,6 +91,10 @@ fuzz_targets = {
       '../../agents/plugins/file_search/src',
       '../../agents/plugins/component_inventory/src',
     )],
+  },
+  'fuzz_ntfs_usn': {
+    'sources': files('fuzz_ntfs_usn.cpp'),
+    'deps': [],
   },
 }
 

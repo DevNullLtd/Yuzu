@@ -41,6 +41,7 @@ download-miss warnings in the job logs.
 | `fuzz_file_search_names` | the reversible name encoding of result rows | file names are attacker-chosen bytes and must round-trip exactly |
 | `fuzz_file_search_glob` | the leaf-name pattern compiler and matcher | operator patterns meet attacker-chosen file names; matching must stay bounded |
 | `fuzz_file_search_volume_cursor` | the search's volume cursor (`fsv1` token, wrapping the `fs1:` cursor) | caller-supplied bytes choose which mount a search resumes on; a forged token must be refused before any filesystem call |
+| `fuzz_ntfs_usn` | the NTFS enumeration output (`FSCTL_ENUM_USN_DATA` records), the hard-link information buffer and the volume-name grammar | lengths, offsets and file names come from the volume and from whoever created a file; each decoder must be total, all-or-nothing and inside its limits |
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |
 | `fuzz_yaml_scan` | the in-tree YAML-subset scanner | only runtime consumer of `yaml_source`; authorization-load-bearing since #1215 |
 | `fuzz_guardian_rule_spec` | Guardian rule bodies + `dangerous_enforce_*` chokepoints | network-supplied specs gate enforce-mode promotion |
@@ -48,6 +49,7 @@ download-miss warnings in the job logs.
 | `fuzz_binary_header_pe` | a Windows executable's headers, section table, resource directory and version resource | any file under a searched root can be handed to the reader, so every offset and count is attacker-chosen |
 | `fuzz_binary_header_elf` | an ELF file's header, program headers, notes and dynamic section | same: a planted file decides what the agent reads |
 | `fuzz_binary_header_macho` | a Mach-O thin or universal file's headers and load commands | same: a planted file decides what the agent reads |
+| `fuzz_binary_version` | the version and product a PE, ELF or Mach-O file declares (the file search `version` and `product` filters), including a file that stops answering or changes mid-read | the agent reads the header of any name-matched file, so a planted file decides what the adapter reports |
 | `fuzz_component_native` | an ELF shared object's SONAME and a Mach-O (thin or fat) library's install name | a planted library's bytes decide what the agent reads and lists |
 
 Every target is deliberately **closure-light** (in-tree sources, the STL, and nlohmann where a target parses JSON) so this

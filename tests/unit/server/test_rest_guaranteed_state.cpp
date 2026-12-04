@@ -23,6 +23,7 @@
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
+#include "dispatch_caller.hpp"    // the caller both dispatches of a two-command read must carry
 #include "dispatch_denial.hpp"    // #7114: the chokepoint refusal the live stub can return
 #include "guaranteed_state_store.hpp"
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
@@ -34,6 +35,7 @@
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
 #include "response_store.hpp"
+#include "device_api.hpp"   // the device-OS seam the live route reads for services
 #include "dex_api_local.hpp" // ADR-0031 WS-A4: wire the real DexApi seam so the DEX REST cases exercise it
 #include "guardian_order_json.hpp" // UP-14 A5a: the shared rendering of the ordering block
 #include "guardian_api_local.hpp" // ADR-0031 WS-A4 (ninth family): wire the real GuardianApi seam
@@ -48,6 +50,8 @@
 #include "test_network_api_double.hpp"
 #include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault: a REAL store fault for the live read degrade
 #include "test_route_sink.hpp"
+#include "../test_log_capture.hpp" // LogCapture: the secondary-dispatch WARN line
+#include "live_service_ceiling.hpp" // CeilingWrite: the harness's service-ceiling seam
 #include "test_verify_api_double.hpp"
 #include "web_utils.hpp" // normalise_trusted_origins
 
@@ -73,7 +77,10 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -140,7 +147,38 @@ constexpr const char* kArmableSpecJson =
     R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start","expected":"4"}},)"
     R"("remediation":{"type":"alert-only"}})";
 
+// The device-OS seam of the live route (a kind whose columns depend on the device OS: services). One
+// shared object the harness wires into register_routes; a test sets what the lookup answers.
+// `lookups` counts the calls, so a test can prove the route reads the OS only after the gates.
+struct LiveOsApi final : yuzu::server::DeviceApi {
+    std::string os{"linux"};
+    bool miss{false};    ///< the device is not in the registry
+    bool degrade{false}; ///< the detail read (it also reads the tag store) is degraded
+    mutable int lookups{0};
+    mutable std::vector<std::string> looked_up;
+
+    [[nodiscard]] std::vector<yuzu::server::DeviceListRow> list_devices() const override { return {}; }
+    [[nodiscard]] std::expected<std::optional<yuzu::server::DeviceDetail>,
+                                yuzu::server::DeviceReadError>
+    lookup_device(const std::string& agent_id) const override {
+        ++lookups;
+        looked_up.push_back(agent_id);
+        if (degrade)
+            return std::unexpected(yuzu::server::DeviceReadError::kDegraded);
+        if (miss)
+            return std::optional<yuzu::server::DeviceDetail>{std::nullopt};
+        yuzu::server::DeviceDetail d;
+        d.row.agent_id = agent_id;
+        d.row.os = os;
+        return std::optional<yuzu::server::DeviceDetail>{std::move(d)};
+    }
+};
+
 struct RestGsHarness {
+    // The live route's device-OS lookup (see LiveOsApi): "linux" for every device unless a test says
+    // otherwise.
+    std::shared_ptr<LiveOsApi> live_os_api = std::make_shared<LiveOsApi>();
+
     // Each TempDbFile sits ABOVE its store unique_ptr: members destruct in
     // reverse order, so the store closes its SQLite handle before the backing
     // file (+ -wal/-shm) is removed. RAII replaces the old manual dtor and
@@ -172,6 +210,21 @@ struct RestGsHarness {
     /// confined dispatch reports why nothing was sent.
     std::function<void(yuzu::server::ConfinedDispatchOutcome&)> live_zero_reach;
     int live_dispatches{0};
+    /// A two-command kind (process_tree): every dispatch the route made, in order, with the caller
+    /// fields the chokepoint decides on, and per-plugin shapes so ONE of the two commands can be
+    /// refused, unreached or throw while the other is answered normally.
+    struct LiveCall {
+        std::string plugin, action, principal;
+        bool principal_is_admin{false};
+        yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
+        yuzu::server::authz::VisibleSet exec_visible;
+        int leases_held{0}; ///< the live-read leases held at the moment of the dispatch
+    };
+    std::vector<LiveCall> live_calls;
+    std::map<std::string, yuzu::server::detail::DispatchDenial> live_denied_by_plugin;
+    std::map<std::string, std::function<void(yuzu::server::ConfinedDispatchOutcome&)>>
+        live_zero_reach_by_plugin;
+    std::set<std::string> live_throw_plugins;
     std::string last_live_plugin, last_live_action;
     /// #1788: the confinement set the /live handler derived and threaded into
     /// dispatch. The per-device scoped_perm_fn gate remains this route's
@@ -307,6 +360,14 @@ struct RestGsHarness {
     /// test arms this inside the `requested` audit write to model a store that degrades BETWEEN
     /// the two decisions.
     std::optional<yuzu::server::ScopedGateOutcome> typed_gate_refusal;
+    /// The service-token ceiling the live route holds (`set_service_ceiling_fn`): by default the
+    /// REAL `AuthRoutes::service_ceiling_pair` over this harness's real RbacStore. `ceiling_calls`
+    /// records every pair asked as "Securable:Op" (with `!` after it for a verdict-only call);
+    /// `ceiling_forced` answers instead of the real reader for the pair named in
+    /// `ceiling_forced_pair` (empty = every pair), writing the status the real reader writes.
+    std::vector<std::string> ceiling_calls;
+    std::optional<yuzu::server::ScopedGateOutcome> ceiling_forced;
+    std::string ceiling_forced_pair;
     /// The principal each `audit_log` row was stamped with: the session's username for a row
     /// written through the session-bound writer, empty for one written through the re-resolving
     /// `audit_fn` (which names whoever the request resolves to NOW). Parallel to `audit_log`.
@@ -449,6 +510,19 @@ struct RestGsHarness {
     /// store object still exists for seeding. Set by the constructor, read at registration.
     bool wire_baseline_store{true};
 
+    /// false -> `wire_scoped_perm` still wires the bool gate but the typed `scoped_gate_fn` is left
+    /// unwired, the state the live route's re-decision must refuse (never fall back to the bool).
+    bool wire_typed_gate{true};
+
+    /// false -> the live route's service-token ceiling function is never wired (a permanent
+    /// misconfiguration the route must refuse for a service-scoped session with a non-retryable 500).
+    bool wire_service_ceiling{true};
+
+    /// false -> the routes register with an EMPTY authenticator: the live route can then not know
+    /// whether the caller is service-scoped, so it refuses (500, not configured) rather than skip
+    /// the ceiling.
+    bool wire_auth_fn{true};
+
     // Declared LAST (was first): sink's registered handlers capture `this` and
     // dereference owner members (auth_routes_, rbac_/mgmt_ bundles, api, ...)
     // declared above — CLAUDE.md's test-conventions rule ("fixtures must
@@ -498,13 +572,21 @@ struct RestGsHarness {
                                yuzu::server::detail::kTargetHeldOpenStreamsDefault,
                            // false: the Forensics plugin set is never wired, the state the live
                            // route must refuse up front (the poll would refuse every row).
-                           bool wire_forensics_set = true)
+                           bool wire_forensics_set = true,
+                           // false: the typed per-device gate is never wired (see the member).
+                           bool wire_typed_gate_arg = true,
+                           // false: the service-token ceiling function is never wired.
+                           bool wire_service_ceiling_arg = true,
+                           // false: the authenticator is never wired.
+                           bool wire_auth_fn_arg = true)
         : wire_live_deps(live_deps),
           live_budget(yuzu::server::detail::StreamBudget::Config{.global_cap = live_global_cap}),
           wire_exec_visible(with_exec_visible),
           wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api),
           wire_baseline_store(wire_baseline_store_arg),
-          wire_closed_baseline_store(closed_baseline_store_arg) {
+          wire_closed_baseline_store(closed_baseline_store_arg),
+          wire_typed_gate(wire_typed_gate_arg), wire_service_ceiling(wire_service_ceiling_arg),
+          wire_auth_fn(wire_auth_fn_arg) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -556,6 +638,20 @@ struct RestGsHarness {
             last_live_plugin = plugin;
             last_live_action = action;
             last_live_exec_visible = caller.exec_visible;
+            live_calls.push_back({plugin, action, caller.principal, caller.principal_is_admin,
+                                  caller.approval_provenance, caller.exec_visible,
+                                  static_cast<int>(live_budget.active())});
+            if (live_throw_plugins.contains(plugin))
+                throw std::runtime_error("dispatch threw");
+            if (const auto it = live_denied_by_plugin.find(plugin); it != live_denied_by_plugin.end())
+                return {.command_id = plugin + "-live", .denied = it->second};
+            if (const auto it = live_zero_reach_by_plugin.find(plugin);
+                it != live_zero_reach_by_plugin.end()) {
+                yuzu::server::ConfinedDispatchOutcome o;
+                o.command_id = plugin + "-live";
+                it->second(o);
+                return o;
+            }
             if (live_denied)
                 return {.command_id = plugin + "-live", .denied = live_denied};
             if (live_zero_reach) {
@@ -649,9 +745,29 @@ struct RestGsHarness {
             return true;
         };
 
+        // The live route's service-token ceiling: the real reader unless a test forces an answer.
+        if (wire_service_ceiling)
+        api.set_service_ceiling_fn(
+            [this](const httplib::Request& req, httplib::Response& res, const auth::Session& session,
+                   const std::string& securable, const std::string& operation,
+                   yuzu::server::live::CeilingWrite write) -> yuzu::server::ScopedGateOutcome {
+                const std::string pair = securable + ":" + operation;
+                ceiling_calls.push_back(
+                    pair + (write == yuzu::server::live::CeilingWrite::kVerdictOnly ? "!" : ""));
+                if (ceiling_forced && (ceiling_forced_pair.empty() || ceiling_forced_pair == pair)) {
+                    if (write == yuzu::server::live::CeilingWrite::kWriteResponse)
+                        res.status = *ceiling_forced == yuzu::server::ScopedGateOutcome::Unavailable
+                                         ? 503
+                                         : 403;
+                    return *ceiling_forced;
+                }
+                return auth_routes_->service_ceiling_pair(
+                    req, res, session, securable, operation,
+                    write == yuzu::server::live::CeilingWrite::kWriteResponse);
+            });
         // The typed twin of the stub above, the one the live route's #7110 re-decision reads: the
         // same decision, as a refusal class, unless `typed_gate_refusal` arms a specific one.
-        if (wire_scoped_perm) {
+        if (wire_scoped_perm && wire_typed_gate) {
             api.set_scoped_gate_fn(
                 [this, scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
                                        const std::string& securable_type,
@@ -869,7 +985,9 @@ struct RestGsHarness {
         // plugin set refuses every row.
         if (wire_forensics_set)
             api.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
-        api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+        api.register_routes(sink,
+                            wire_auth_fn ? RestApiV1::AuthFn{auth_fn} : RestApiV1::AuthFn{},
+                            perm_fn, audit_fn,
                             /*rbac_store=*/&rbac_,
                             /*mgmt_store=*/&mgmt_,
                             /*token_store=*/nullptr,
@@ -960,9 +1078,9 @@ struct RestGsHarness {
                             // GET /api/v1/dex/perf/compare (see verify_api_'s doc
                             // comment above).
                             verify_api_,
-                            // ADR-0031 WS-A4: device_api unused by this harness;
-                            // dex_api_local is the real DEX signals seam (above).
-                            /*device_api=*/nullptr, dex_api_local, dex_perf_api_local,
+                            // The device seam is read only by the live route (services needs the
+                            // device OS); dex_api_local is the real DEX signals seam (above).
+                            live_os_api, dex_api_local, dex_perf_api_local,
                             // ADR-0031 WS-A4 (ninth family): the real Guardian-read
                             // seam (guardian_api_local above).
                             guardian_api_local);
@@ -5696,11 +5814,11 @@ TEST_CASE("REST dex/devices/{id}/live processes: parses proc|pid|name|sha256|pat
     CHECK(audited);
 }
 
-// The nine kinds added after uptime and processes: each dispatches its own pair, audits its own
+// The kinds added after uptime and processes (C1: nine, C2: ten more): each dispatches its own pair, audits its own
 // per-kind verb and answers its own shape (generic columns/rows, or disk's filesystems), notes
 // always present.
 namespace {
-// The nine kinds C1 added to the REST surface: the dispatched pair, one well-formed data row and a
+// The kinds C1 and C2 added to the REST surface: the dispatched pair, one well-formed data row and a
 // cell of it, and an answer that is a status line only (what the plugin writes when it read nothing)
 // with the per-kind rule for it: a 200 with count 0 and the line as a note, or a 502 device_error.
 struct LiveKindCase {
@@ -5733,6 +5851,26 @@ const LiveKindCase kLiveKindCases[] = {
      "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
     {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
      "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+    // C2: services (the table's default device OS is linux), then the eight kinds served on the
+    // Infrastructure:Read and UserManagement:Read pairs.
+    {"services", "services", "list", "svc|sshd.service|running|OpenSSH server daemon", "/rows/0/2",
+     "OpenSSH server daemon", "svc|__truncated__|-|512|-", false},
+    {"users", "users", "logged_on", "user|alice|HOST-A|console|1", "/rows/0/0", "alice",
+     "warning|no sessions", true},
+    {"netconfig", "network_config", "ip_addresses", "ip|eth0|10.0.0.5|24|10.0.0.1", "/rows/0/1",
+     "10.0.0.5", "warning|gateway unresolved", true},
+    {"arp", "network_config", "arp", "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic", "/rows/0/2",
+     "aa:bb:cc:dd:ee:ff", "warning|arp row cap reached", true},
+    {"dns_cache", "network_config", "dns_cache", "cache_entry|example.com|A|0|", "/rows/0/0",
+     "example.com", "dns_cache|empty", true},
+    {"listening", "network_diag", "listening", "listen|tcp|0.0.0.0|22|1234", "/rows/0/2", "22",
+     "warning|nothing listening", true},
+    {"connections", "network_diag", "connections", "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321",
+     "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
+    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up", "/rows/0/0",
+     "eth0", "adapter|No adapters found|-|0|unknown", false},
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+     "Home", "connected|none|Not connected|0|none|none", true},
 };
 
 // One answered read: the chunk rows (status 0) and the terminal row (status 1) for the command id
@@ -5757,8 +5895,8 @@ void store_live_answer(RestGsHarness& h, const std::string& plugin, const std::v
 }
 } // namespace
 
-TEST_CASE("REST dex/devices/{id}/live: the nine hardware and disk kinds dispatch their own pair, audit "
-          "their own verb and answer their own shape",
+TEST_CASE("REST dex/devices/{id}/live: every served kind but uptime and processes dispatches its own pair, "
+          "audits its own verb and answers its own shape",
           "[pg][rest][dex][device][live][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     for (const auto& c : kLiveKindCases) {
@@ -5893,14 +6031,15 @@ TEST_CASE("REST dex/devices/{id}/live: the 400 for an unknown kind lists exactly
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool);
-    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=bogus", "");
     REQUIRE(res);
     CHECK(res->status == 400);
     CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
           "unknown kind (expected " + yuzu::server::live::rest_kind_list("|") + ")");
     CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
-          "unknown kind (expected uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|"
-          "battery|thermal|smart|volumes)");
+          "unknown kind (expected uptime|processes|process_tree|services|users|netconfig|arp|dns_cache|"
+          "listening|connections|capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|"
+          "battery|thermal|smart|volumes|adapters|wifi)");
     CHECK(h.last_live_plugin.empty());
 }
 
@@ -5959,6 +6098,13 @@ TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed r
         {"smart", "disk_actions", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
         {"volumes", "disk_actions", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
         {"hw_disks", "hardware", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+        // C2: a Linux DNS cache that cannot be read is a 200 count 0 carrying `unavailable`, never a
+        // clean empty answer (the sentinel is a note); a Wi-Fi state that could not be determined too.
+        {"dns_cache", "network_config", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
+        {"wifi", "wifi",
+         "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+         "unavailable"},
+        {"listening", "network_diag", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };
     for (const auto& c : cases) {
         // A fresh harness and database per case: the dispatch stub mints `<plugin>-live`, so cases
@@ -5993,7 +6139,7 @@ TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed r
 }
 
 TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still answers 502 device_error "
-          "when the device wrote no line at all",
+          "when the device wrote no line at all, unless the kind's plugin writes none on an empty device",
           "[pg][rest][dex][device][live][kinds][status]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     struct Case {
@@ -6002,7 +6148,8 @@ TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still 
     };
     const Case cases[] = {{"hw_drivers", "hardware"}, {"battery", "power_health"},
                           {"thermal", "power_health"}, {"smart", "disk_actions"},
-                          {"volumes", "disk_actions"}};
+                          {"volumes", "disk_actions"}, {"wifi", "wifi"},
+                          {"dns_cache", "network_config"}, {"adapters", "network_config"}};
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.kind) {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -6022,6 +6169,47 @@ TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still 
             CHECK(j.contains("data") == false);
             CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
             CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+        }
+    }
+}
+
+// C2 ruling 2: users, netconfig, arp, listening and connections write NO line on a device with nothing
+// to report, so a terminal success with no output is a normal 200 count 0 there. The residual (a read
+// that failed silently reads the same) is why `result_status` stays on the body.
+TEST_CASE("REST dex/devices/{id}/live: a no-output kind answers 200 count 0 when the device wrote no line at all",
+          "[pg][rest][dex][device][live][kinds][no_output]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+    };
+    const Case cases[] = {{"users", "users"},
+                          {"netconfig", "network_config"},
+                          {"arp", "network_config"},
+                          {"listening", "network_diag"},
+                          {"connections", "network_diag"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->no_output_is_normal);
+            StoredResponse term;
+            term.instruction_id = std::string(c.plugin) + "-live";
+            term.agent_id = "WS-1";
+            term.status = 1;
+            term.plugin_result_status = 1;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["count"] == 0);
+            CHECK(d["rows"].empty());
+            CHECK(d["notes"].empty());
+            CHECK(d["result_status"] == "ok");
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+            CHECK(rest_live_count(h, c.kind, "device_error") == 0.0);
         }
     }
 }
@@ -6140,33 +6328,25 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
     CHECK(h.last_live_plugin.empty());
 }
 
-// QE-1: a dashboard-only kind (a REAL row of the live kind table that the REST view does not
-// admit) must be refused exactly like an unknown token: 400, no dispatch, counted `bad_kind`
-// under its own kind label. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
-// to resolve_dashboard_kind. The route is POST only (it dispatches a command).
-TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, counted under its own kind label",
+// QE-1: an unknown kind is refused with a 400, no dispatch and no audit row, and counted under the
+// `unknown` kind label, never under the raw text. (Every one of the 22 kinds of the table is served
+// now, so there is no dashboard-only row left to prove the resolver is `resolve_rest_kind`; the
+// table-wide pins in test_live_model.cpp are what would catch a kind that should not be served.)
+// The route is POST only (it dispatches a command).
+TEST_CASE("REST dex/devices/{id}/live: an unknown kind → 400, no dispatch, counted `unknown`",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool);
-    const std::vector<std::string> dashboard_only = {"process_tree", "services", "adapters", "wifi"};
-    for (const auto& kind : dashboard_only) {
+    for (const char* kind : {"bogus", "Process_Tree", "process_tree/", ""}) {
         CAPTURE(kind);
-        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=" + kind, "");
+        auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + kind, "");
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(h.last_live_plugin.empty()); // never dispatched
-        // Counted under its own name (one of the 22 kind labels), never under the raw text.
-        CHECK(rest_live_count(h, kind, "bad_kind") == 1.0);
     }
-    CHECK(rest_live_count(h, "unknown", "bad_kind") == 0.0);
-    // A text that is none of the 22 names is `unknown`.
-    {
-        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=bogus", "");
-        REQUIRE(res);
-        CHECK(res->status == 400);
-        CHECK(rest_live_count(h, "unknown", "bad_kind") == 1.0);
-    }
+    CHECK(rest_live_count(h, "unknown", "bad_kind") == 4.0);
+    CHECK(rest_live_count(h, "process_tree", "bad_kind") == 0.0);
     // Nothing was audited for a refused kind (no audit row without a dispatchable kind).
     for (const auto& a : h.audit_log)
         CHECK(a.action.rfind("device.live.", 0) != 0);
@@ -7305,6 +7485,34 @@ TEST_CASE("REST dex/devices/{id}/live: an unreadable gate at the re-decision is 
     }
 }
 
+// The re-decision never falls back to the bool gate: with the typed gate unwired the read is
+// refused `gate_unreadable` (503, retryable) after the `requested` row, and nothing is sent. This
+// is the MCP twin's posture (check-api-parity gate parity).
+TEST_CASE("REST dex/devices/{id}/live: an unwired typed gate at the re-decision is gate_unreadable "
+          "and sends nothing, never a bool-gate fallback",
+          "[pg][rest][dex][device][live][scope][7110]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {}, true, false,
+                    yuzu::server::detail::kTargetHeldOpenStreamsDefault, true,
+                    /*wire_typed_gate_arg=*/false);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"].get<std::string>() == "gate_unreadable");
+    CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+    CHECK(h.live_dispatches == 0);
+    CHECK(h.last_live_plugin.empty());
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "requested");
+    CHECK(h.audit_log[1].action == "device.live.uptime");
+    CHECK(h.audit_log[1].result == "failure");
+    CHECK(h.audit_log[1].detail.find("gate_unreadable") == 0);
+    CHECK(rest_live_count(h, "uptime", "gate_unreadable") == 1.0);
+    CHECK(h.live_budget.active() == 0);
+}
+
 // CS-1 (a): a draining server refuses a live read at admission. 503 shutting_down, no retry hint,
 // no audit row, nothing dispatched, no lease; and the refusal is counted `shutting_down`, NOT as
 // the global stream cap it used to read as.
@@ -7414,10 +7622,12 @@ TEST_CASE("REST dex/devices/{id}/live: output with no terminal row is 504 incomp
 
 // A processes read whose stored answer cannot be read may still be hashing on the device, and a
 // retry is a fresh command that executes for real: the 503 hint is the run budget, not 2 s.
-TEST_CASE("REST dex/devices/{id}/live: a store fault on a processes read is priced at the run "
+TEST_CASE("REST dex/devices/{id}/live: a store fault on a slow-kind read is priced at the run "
           "budget, a quick kind at 2 s",
           "[pg][rest][dex][device][live]") {
-    for (const char* kind : {"processes", "uptime"}) {
+    // Every kind the table flags slow (the C2 slow kinds included), and quick ones beside them.
+    for (const char* kind : {"processes", "process_tree", "services", "dns_cache", "wifi", "hw_memory",
+                             "uptime", "users", "arp", "capture_sources"}) {
         DYNAMIC_SECTION(kind) {
             YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -7436,7 +7646,7 @@ TEST_CASE("REST dex/devices/{id}/live: a store fault on a processes read is pric
             const auto j = nlohmann::json::parse(res->body);
             CHECK(j["error"]["reason"].get<std::string>() == "store_degraded");
             CHECK(j["error"]["retry_after_ms"].get<std::int64_t>() ==
-                  (std::string_view(kind) == "processes"
+                  (yuzu::server::live::kind_is_slow(kind)
                        ? yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs
                        : yuzu::server::mcp::kMcpStoreFaultShortRetryMs));
             CHECK(rest_live_count(h, kind, "store_degraded") == 1.0);
@@ -10652,4 +10862,1164 @@ TEST_CASE("REST gs: a failed order read is a 503, never a zero or a null orderin
     CHECK(dev->status == 503);
     CHECK(dev->body.find("\"ordering\"") == std::string::npos);
     CHECK(nlohmann::json::parse(dev->body)["error"]["retry_after_ms"] == 5000);
+}
+
+
+// ── services (the columns follow the device OS) and capture_sources ──────────────────────────────
+
+namespace {
+// The live-read lease and its gauge mirror are both back to zero: the budget holds no lease and the
+// published gauge says so. Asserted on every early exit, since each one leaves the handler by a path
+// the happy path never takes.
+bool lease_returned(RestGsHarness& h) {
+    return h.live_budget.active() == 0 &&
+           h.metrics.gauge(std::string(yuzu::server::live::kLiveInFlightMetric)).value() == 0.0;
+}
+
+// One answered services read for `os`: the harness seam answers the OS, the store holds the rows.
+nlohmann::json rest_services(RestGsHarness& h, const char* os, const std::string& rows) {
+    h.live_os_api->os = os;
+    store_live_answer(h, "services", {rows});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    return nlohmann::json::parse(res->body)["data"];
+}
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live services: the answer follows the device OS and echoes it, pipes stay in their column",
+          "[pg][rest][dex][device][live][services]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("windows: display names with pipes") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = rest_services(h, "windows",
+                                     "svc|wuauserv|Windows Update|running|automatic\n"
+                                     "svc|Fabrikam|Fab|rikam Sync | Service|stopped|manual\n");
+        CHECK(d["os"] == "windows");
+        CHECK(d["columns"] == nlohmann::json::array({"name", "display_name", "status", "startup"}));
+        CHECK(d["rows"][1] == nlohmann::json::array({"Fabrikam", "Fab|rikam Sync | Service", "stopped", "manual"}));
+        CHECK(d["count"] == 2);
+        CHECK(h.last_live_plugin == "services");
+        CHECK(h.last_live_action == "list");
+        CHECK(h.live_os_api->lookups == 1);
+        CHECK(h.live_os_api->looked_up == std::vector<std::string>{"WS-1"});
+    }
+    SECTION("linux: descriptions with pipes") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = rest_services(h, "linux",
+                                     "svc|sshd.service|running|OpenSSH server daemon\n"
+                                     "svc|odd.service|exited|a | b | c\n");
+        CHECK(d["os"] == "linux");
+        CHECK(d["columns"] == nlohmann::json::array({"name", "status", "description"}));
+        CHECK(d["rows"][1] == nlohmann::json::array({"odd.service", "exited", "a | b | c"}));
+    }
+    SECTION("darwin: pid and last_exit_status, never a state") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = rest_services(h, "darwin",
+                                     "svc|com.apple.Finder|421|0|automatic\n"
+                                     "svc|com.vendor.job|-|-9|disabled\n"
+                                     "svc|__truncated__|-|512|-\n");
+        CHECK(d["os"] == "darwin");
+        CHECK(d["columns"] == nlohmann::json::array({"label", "pid", "last_exit_status", "startup"}));
+        CHECK(d["rows"][1] == nlohmann::json::array({"com.vendor.job", "-", "-9", "disabled"}));
+        CHECK(d["count"] == 2);
+        CHECK(d["notes"] == nlohmann::json::array({"svc|__truncated__|-|512|-"})); // a note, not a cut
+        for (const auto& c : d["columns"])
+            CHECK(c != "status");
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live services: an offline device, a failed OS read and an unsupported OS are told apart, nothing sent, audited",
+          "[pg][rest][dex][device][live][services]") {
+    // Three causes that used to read as one `os_unknown`. The outcome label stays `unavailable` for
+    // all three (the metric series are unchanged); the body reason, the status, the retry hint and
+    // the audit `reason=` differ. The permanent one has its own reason, `os_unsupported`, apart from
+    // the retryable `unavailable`.
+    struct Case {
+        const char* name;
+        std::function<void(LiveOsApi&)> shape;
+        int status;
+        const char* reason;       ///< the A4 body's reason
+        bool retryable;           ///< retry_after_ms 5000, else null
+        const char* audit_reason; ///< the failure row's reason=
+    };
+    const Case cases[] = {
+        {"the device is not connected: answered as every other kind answers an unreachable device",
+         [](LiveOsApi& a) { a.miss = true; }, 503, "no_agents_reached", true, "os_offline"},
+        {"the detail read is degraded: a failed lookup, retryable",
+         [](LiveOsApi& a) { a.degrade = true; }, 503, "unavailable", true, "os_lookup_failed"},
+        {"the OS is empty: permanent, its own reason", [](LiveOsApi& a) { a.os = ""; }, 422,
+         "os_unsupported", false, "os_unsupported"},
+        {"the OS is the unknown marker: permanent", [](LiveOsApi& a) { a.os = "?"; }, 422,
+         "os_unsupported", false, "os_unsupported"},
+        {"the OS is outside the agent's vocabulary: permanent", [](LiveOsApi& a) { a.os = "freebsd"; },
+         422, "os_unsupported", false, "os_unsupported"},
+        {"the OS is spelled macos (the agent registers darwin): permanent",
+         [](LiveOsApi& a) { a.os = "macos"; }, 422, "os_unsupported", false, "os_unsupported"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            c.shape(*h.live_os_api);
+            auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+            REQUIRE(res);
+            CHECK(res->status == c.status);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"].get<std::string>() == c.reason);
+            if (c.retryable)
+                CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+            else
+                CHECK(j["error"]["retry_after_ms"].is_null()); // permanent: no hint (X5)
+            CHECK_FALSE(j.contains("data"));
+            // Nothing was sent, and the evidence is a requested row then a failure row.
+            CHECK(h.live_dispatches == 0);
+            CHECK(h.last_live_plugin.empty());
+            REQUIRE(h.audit_log.size() == 2);
+            CHECK(h.audit_log[0].action == "device.live.services");
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(h.audit_log[1].action == "device.live.services");
+            CHECK(h.audit_log[1].result == "failure");
+            CHECK(h.audit_log[1].target_id == "WS-1");
+            CHECK(h.audit_log[1].detail.find(std::string("reason=") + c.audit_reason + " cid=") == 0);
+            CHECK(rest_live_count(h, "services", "unavailable") == 1.0);
+            CHECK(rest_live_count(h, "services", "ok") == 0.0);
+            CHECK(h.live_os_api->lookups == 1);
+            CHECK(lease_returned(h)); // the lease and the gauge are returned on this exit too
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live services: the OS is read only after the gates, the audit row and the re-decision",
+          "[pg][rest][dex][device][live][services]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("a gate-refused caller never triggers the lookup") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.deny_scoped_op = op;
+                auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+                REQUIRE(res);
+                CHECK(res->status == 403);
+                CHECK(h.live_os_api->lookups == 0);
+                CHECK(h.live_dispatches == 0);
+            }
+        }
+    }
+    SECTION("an out-of-scope device never triggers the lookup") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.deny_scoped_agent = "WS-1";
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_os_api->lookups == 0);
+    }
+    SECTION("a lost requested row (fail closed) never triggers the lookup") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.audit_succeeds = false;
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.live_os_api->lookups == 0);
+        CHECK(h.live_dispatches == 0);
+    }
+    SECTION("a grant withdrawn while the requested row is written never triggers the lookup") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.on_audit = [&](const std::string& result) {
+            if (result == "requested")
+                h.deny_scoped_op = "Execute";
+        };
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_os_api->lookups == 0);
+        CHECK(h.live_dispatches == 0);
+    }
+    SECTION("a kind that does not need the OS never reads it") {
+        for (const char* kind : {"uptime", "users", "capture_sources", "hw_memory", "wifi"}) {
+            DYNAMIC_SECTION(kind) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                AtomicSave mp_save{yuzu::server::detail::live_poll_max_polls()};
+                AtomicSave iv_save{yuzu::server::detail::live_poll_interval_ms()};
+                yuzu::server::detail::live_poll_max_polls().store(2);
+                yuzu::server::detail::live_poll_interval_ms().store(1); // no row stored: a quick 504
+                (void)h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + kind, "");
+                CHECK(h.live_dispatches == 1);
+                CHECK(h.live_os_api->lookups == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live capture_sources: dispatches echo/status and reports the agent's tri-state",
+          "[pg][rest][dex][device][live][capture]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "echo",
+                      {"storage_state|ok\nconfig|process_enabled|true\nconfig|process_rows|120\n"
+                       "config|dns_enabled|errored\nconfig|dns_rows|7\nconfig|usage_enabled|false\n"},
+                      /*terminal_wire_status=*/1);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=capture_sources", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(h.last_live_plugin == "echo");
+    CHECK(h.last_live_action == "status");
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["kind"] == "capture_sources");
+    CHECK(d["result_status"] == "ok");
+    CHECK(d["count"] == 3);
+    REQUIRE(d["sources"].size() == 3);
+    CHECK(d["sources"][0] == nlohmann::json({{"name", "process"}, {"enabled", "true"}, {"rows", 120}}));
+    // `errored` is the real state; the dashboard card shows it as off, the API does not.
+    CHECK(d["sources"][1]["enabled"] == "errored");
+    CHECK(d["sources"][2]["rows"].is_null());
+    CHECK_FALSE(d.contains("columns"));
+    CHECK_FALSE(d.contains("os"));
+    bool audited = false;
+    for (const auto& a : h.audit_log)
+        if (a.action == "device.live.capture_sources" && a.result == "requested" && a.target_id == "WS-1")
+            audited = true;
+    CHECK(audited);
+    CHECK(h.live_os_api->lookups == 0);
+    CHECK(rest_live_count(h, "capture_sources", "ok") == 1.0);
+}
+
+TEST_CASE("REST dex/devices/{id}/live capture_sources: no source is a 502 device_error, an offline store is the agent's error line",
+          "[pg][rest][dex][device][live][capture]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("an agent that reports no source") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        store_live_answer(h, "echo", {"storage_state|ok\nrecord_count|3\n"});
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=capture_sources", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "device_error");
+        CHECK(rest_live_count(h, "capture_sources", "device_error") == 1.0);
+    }
+    SECTION("an offline echo store answers an error line first") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        store_live_answer(h, "echo", {"error|echo store unavailable\nstorage_state|offline\n"});
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=capture_sources", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(rest_live_count(h, "capture_sources", "ok") == 0.0);
+    }
+}
+
+// ── process_tree: the tree, plus a SECOND command (network_diag/connections) joined by pid ─────────
+//
+// One request, one lease, one slot. The tree (processes/list_tree, Inventory:Read) governs the
+// answer; the connections (Infrastructure:Read, decided by the dispatch chokepoint and nowhere
+// else) are dispatched only on Windows and macOS, as the SAME caller, and a refusal, a missing
+// plugin, a late answer or any other secondary failure omits them without failing the request.
+
+namespace {
+const char* const kTreeRows =
+    "proc|1|0|init|h1|/sbin/init\n"
+    "proc|420|1|svc|h2|/usr/bin/svc\n"
+    "proc|900|420|child|h3|/usr/bin/child\n";
+const char* const kConnRows =
+    "conn|tcp|10.0.0.5|51000|93.184.216.34|443|420\n"
+    "conn|tcp|10.0.0.5|51001|93.184.216.35|80|420\n"
+    "conn|tcp|10.0.0.5|51002|1.1.1.1|53|4242\n";
+
+// One process_tree read on `os`: the harness seam answers the OS, the store holds the rows of both
+// commands (the connections only when `conns` is non-null).
+auto rest_tree_post(RestGsHarness& h, const char* os, const char* tree = kTreeRows,
+                    const char* conns = kConnRows) {
+    h.live_os_api->os = os;
+    store_live_answer(h, "processes", {tree});
+    if (conns != nullptr)
+        store_live_answer(h, "network_diag", {conns});
+    return h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+}
+
+template <class Res>
+nlohmann::json tree_data(const Res& res) {
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    return nlohmann::json::parse(res->body)["data"];
+}
+
+// The result of every audit row of the kind's verb, in order.
+std::vector<std::string> tree_audit_results(const RestGsHarness& h) {
+    std::vector<std::string> v;
+    for (const auto& a : h.audit_log)
+        if (a.action == "device.live.process_tree")
+            v.push_back(a.result);
+    return v;
+}
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: Windows and macOS dispatch both commands in order, as one request, and join by pid",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* os : {"windows", "darwin"}) {
+        DYNAMIC_SECTION(os) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            const auto d = tree_data(rest_tree_post(h, os));
+            REQUIRE(h.live_calls.size() == 2);
+            CHECK(h.live_calls[0].plugin == "processes");
+            CHECK(h.live_calls[0].action == "list_tree");
+            CHECK(h.live_calls[1].plugin == "network_diag");
+            CHECK(h.live_calls[1].action == "connections");
+            // One lease for the whole request, held at both dispatches and returned at the end.
+            CHECK(h.live_calls[0].leases_held == 1);
+            CHECK(h.live_calls[1].leases_held == 1);
+            CHECK(h.live_budget.active() == 0);
+            CHECK(d["kind"] == "process_tree");
+            CHECK(d["count"] == 3);
+            CHECK(d["connections_omitted"] == false);
+            CHECK(d["connections_unattributed"] == 1); // pid 4242 is no listed process
+            CHECK(d["processes"][1]["pid"] == 420);
+            CHECK(d["processes"][1]["connections"].size() == 2);
+            CHECK(d["processes"][1]["connections"][0]["remote_addr"] == "93.184.216.34");
+            CHECK(d["processes"][1]["connections_total"] == 2);
+            CHECK(d["processes"][2]["depth"] == 2);
+            // One verb, both pairs named in the one `requested` row; no failure and no partial row.
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].action == "device.live.process_tree");
+            CHECK(h.audit_log[0].result == "requested");
+            CHECK(h.audit_log[0].detail.find("REST live processes/list_tree + network_diag/connections cid=") == 0);
+            CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+            CHECK(h.live_os_api->lookups == 1);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: both dispatches carry the identical caller",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const bool admin : {true, false}) {
+        DYNAMIC_SECTION(std::string(admin ? "an administrator" : "a confined operator")) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.session_user = "tree-caller";
+            h.session_role = admin ? auth::Role::admin : auth::Role::user;
+            if (!admin)
+                h.exec_visible_override = std::unordered_set<std::string>{"WS-1", "WS-2"};
+            (void)tree_data(rest_tree_post(h, "windows"));
+            REQUIRE(h.live_calls.size() == 2);
+            const auto& a = h.live_calls[0];
+            const auto& b = h.live_calls[1];
+            CHECK(a.principal == "tree-caller");
+            CHECK(a.principal_is_admin == admin); // the FIRST caller's bit is pinned, not only the pair's equality
+            CHECK(b.principal == a.principal);
+            CHECK(b.principal_is_admin == a.principal_is_admin);
+            CHECK(b.provenance == a.provenance);
+            CHECK(b.provenance == yuzu::server::ApprovalProvenance::None);
+            CHECK(b.exec_visible == a.exec_visible);
+            if (!admin) {
+                REQUIRE(b.exec_visible.has_value());
+                CHECK(b.exec_visible->count("WS-2") == 1);
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: Linux never dispatches the second command and says why",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    // A connections answer IS stored: it would join by an inode that equals pid 420 if it were read.
+    const auto d = tree_data(rest_tree_post(h, "linux"));
+    REQUIRE(h.live_calls.size() == 1);
+    CHECK(h.live_calls[0].plugin == "processes");
+    CHECK(d["count"] == 3);
+    CHECK(d["connections_omitted"] == true);
+    CHECK(d["connections_omitted_reason"] == "no_pid_attribution");
+    for (const auto& p : d["processes"])
+        CHECK_FALSE(p.contains("connections"));
+    // Still an `ok` request. The requested row names both pairs; a partial row carries the reason.
+    CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "requested");
+    CHECK(h.audit_log[0].detail.find("REST live processes/list_tree + network_diag/connections cid=") == 0);
+    CHECK(h.audit_log[1].action == "device.live.process_tree");
+    CHECK(h.audit_log[1].result == "partial");
+    CHECK(h.audit_log[1].target_id == "WS-1");
+    CHECK(h.audit_log[1].detail.find("connections_omitted reason=no_pid_attribution cid=") == 0);
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: an unreadable device OS serves the tree without connections, never a 503",
+          "[pg][rest][dex][device][live][tree]") {
+    struct Case {
+        const char* name;
+        std::function<void(LiveOsApi&)> shape;
+        const char* os_cause; ///< the partial row's os_cause=
+    };
+    const Case cases[] = {
+        {"the device is not in the registry", [](LiveOsApi& a) { a.miss = true; }, "os_offline"},
+        {"the detail read is degraded", [](LiveOsApi& a) { a.degrade = true; }, "os_lookup_failed"},
+        {"the OS is empty", [](LiveOsApi& a) { a.os = ""; }, "os_unsupported"},
+        {"the OS is the unknown marker", [](LiveOsApi& a) { a.os = "?"; }, "os_unsupported"},
+        {"the OS is outside the agent's vocabulary", [](LiveOsApi& a) { a.os = "freebsd"; },
+         "os_unsupported"},
+        {"the OS is spelled macos", [](LiveOsApi& a) { a.os = "macos"; }, "os_unsupported"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            c.shape(*h.live_os_api);
+            store_live_answer(h, "processes", {kTreeRows});
+            const auto d = tree_data(h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", ""));
+            CHECK(d["connections_omitted"] == true);
+            // The body's vocabulary is unchanged; the audit row names the cause.
+            CHECK(d["connections_omitted_reason"] == "os_unknown");
+            CHECK(h.live_calls.size() == 1); // the second command was never sent
+            CHECK(h.live_os_api->lookups == 1);
+            REQUIRE(h.audit_log.size() == 2);
+            CHECK(h.audit_log[1].result == "partial");
+            CHECK(h.audit_log[1].detail.find(std::string("connections_omitted reason=os_unknown os_cause=") +
+                                              c.os_cause + " cid=") == 0);
+            CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+            CHECK(lease_returned(h));
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: the OS is read only after the gates, the audit row and the re-decision",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("a gate-refused caller never triggers the lookup") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                h.deny_scoped_op = op;
+                auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+                REQUIRE(res);
+                CHECK(res->status == 403);
+                CHECK(h.live_os_api->lookups == 0);
+                CHECK(h.live_calls.empty());
+            }
+        }
+    }
+    SECTION("an out-of-scope device never triggers the lookup") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.deny_scoped_agent = "WS-1";
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_os_api->lookups == 0);
+    }
+    SECTION("a lost requested row (fail closed) dispatches neither command and never looks up the OS") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.audit_succeeds = false;
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->has_header("Sec-Audit-Failed"));
+        CHECK(h.live_os_api->lookups == 0);
+        CHECK(h.live_calls.empty());
+    }
+    SECTION("a grant withdrawn while the requested row is written dispatches neither command") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.on_audit = [&](const std::string& result) {
+            if (result == "requested")
+                h.deny_scoped_op = "Execute";
+        };
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_os_api->lookups == 0);
+        CHECK(h.live_calls.empty());
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a refused second pair serves the tree with connections omitted, as an ok request",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    // The chokepoint refuses network_diag/connections for this caller (no Infrastructure:Read);
+    // the tree's own Inventory:Read pair is admitted. No literal gate call decides this.
+    h.live_denied_by_plugin["network_diag"] = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::Forbidden, "Infrastructure",
+        yuzu::server::authz::Operation::Read};
+    const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+    CHECK(d["count"] == 3);
+    CHECK(d["connections_omitted"] == true);
+    CHECK(d["connections_omitted_reason"] == "dispatch_denied");
+    CHECK(h.live_calls.size() == 2); // both were tried, once
+    CHECK(tree_audit_results(h) == std::vector<std::string>{"requested", "partial"});
+    // The chokepoint's own closed reason rides in the partial row, not only the bare word (SRE-8).
+    CHECK(h.audit_log[1].detail.find("connections_omitted reason=dispatch_denied denial=forbidden cid=") == 0);
+    CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+    CHECK(rest_live_count(h, "process_tree", "dispatch_denied") == 0.0);
+    CHECK(lease_returned(h));
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a second command that reaches no device names its cause, the request stays ok",
+          "[pg][rest][dex][device][live][tree]") {
+    struct Case {
+        const char* name;
+        std::function<void(yuzu::server::ConfinedDispatchOutcome&)> shape;
+        const char* token;
+    };
+    const Case cases[] = {
+        {"plugin_not_found", [](auto& o) { o.unknown_plugin_count = 1; }, "plugin_not_found"},
+        {"kill_switched_os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os"},
+        {"quarantined", [](auto& o) { o.denied_quarantined_count = 1; }, "quarantined"},
+        {"route_unreadable", [](auto& o) { o.route_unreadable = true; }, "route_unreadable"},
+        {"offline", [](auto&) {}, "unavailable"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            h.live_zero_reach_by_plugin["network_diag"] = c.shape;
+            const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+            CHECK(d["connections_omitted"] == true);
+            CHECK(d["connections_omitted_reason"] == c.token);
+            CHECK(d["count"] == 3);
+            CHECK(tree_audit_results(h) == std::vector<std::string>{"requested", "partial"});
+            CHECK(h.audit_log[1].detail.find(std::string("connections_omitted reason=") + c.token +
+                                              " cid=") == 0);
+            CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+            CHECK(lease_returned(h));
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a second dispatch that throws omits the connections, the tree is served, and the WARN says it is the secondary",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.live_throw_plugins.insert("network_diag");
+    yuzu::test::LogCapture capture;
+    const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+    capture.stop();
+    CHECK(d["connections_omitted"] == true);
+    CHECK(d["connections_omitted_reason"] == "internal");
+    CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+    CHECK(lease_returned(h));
+    // CPP-6 / SRE-2: the swallowed exception is logged once, as the secondary, through log_token.
+    const auto text = capture.text();
+    CHECK(text.find("[warning] live read: secondary dispatch threw role=secondary kind=process_tree "
+                    "agent_id=WS-1 what=dispatch_threw") != std::string::npos);
+    std::size_t lines = 0;
+    for (auto at = text.find("secondary dispatch threw"); at != std::string::npos;
+         at = text.find("secondary dispatch threw", at + 1))
+        ++lines;
+    CHECK(lines == 1);
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a first pair that is refused or reaches nothing is the request's refusal, the second is never sent",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("the tree's pair is refused: 403, one dispatch") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.live_os_api->os = "windows";
+        h.live_denied_by_plugin["processes"] = yuzu::server::detail::DispatchDenial{
+            yuzu::server::detail::DispatchDenialReason::Forbidden, "Inventory",
+            yuzu::server::authz::Operation::Read};
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
+              "dispatch denied: reason=forbidden");
+        CHECK(h.live_calls.size() == 1);
+        CHECK(tree_audit_results(h) == std::vector<std::string>{"requested", "failure"});
+        CHECK(rest_live_count(h, "process_tree", "dispatch_denied") == 1.0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("the tree's pair reaches nothing: 503, one dispatch") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.live_os_api->os = "windows";
+        h.live_sent = 0;
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.live_calls.size() == 1);
+        CHECK(tree_audit_results(h) == std::vector<std::string>{"requested", "failure"});
+        CHECK(lease_returned(h));
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: the second command is late, partial or failed, and the tree is still served",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    using yuzu::server::detail::live_pair_grace_ms;
+    using yuzu::server::detail::live_poll_interval_ms;
+    using yuzu::server::detail::live_poll_max_polls;
+    AtomicSave mp_save{live_poll_max_polls()};
+    AtomicSave iv_save{live_poll_interval_ms()};
+    AtomicSave gr_save{live_pair_grace_ms()};
+    live_poll_max_polls().store(4);
+    live_poll_interval_ms().store(1);
+    live_pair_grace_ms().store(5);
+    SECTION("no connections row ever lands: timeout") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+        CHECK(d["connections_omitted_reason"] == "timeout");
+        CHECK(d["count"] == 3);
+        CHECK(h.live_calls.size() == 2);
+    }
+    SECTION("connections output with no terminal row: incomplete, the partial text is never joined") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.live_os_api->os = "windows";
+        store_live_answer(h, "processes", {kTreeRows});
+        StoredResponse r;
+        r.instruction_id = "network_diag-live";
+        r.agent_id = "WS-1";
+        r.status = 0;
+        r.output = kConnRows;
+        h.resp_store->store(r);
+        const auto d = tree_data(h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", ""));
+        CHECK(d["connections_omitted_reason"] == "incomplete");
+        CHECK_FALSE(d["processes"][1].contains("connections"));
+    }
+    SECTION("the connections command failed on the device: device_failed") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.live_os_api->os = "windows";
+        store_live_answer(h, "processes", {kTreeRows});
+        StoredResponse r;
+        r.instruction_id = "network_diag-live";
+        r.agent_id = "WS-1";
+        r.status = 2;
+        r.error_detail = "access denied";
+        h.resp_store->store(r);
+        const auto d = tree_data(h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", ""));
+        CHECK(d["connections_omitted_reason"] == "device_failed");
+        CHECK(d["count"] == 3);
+    }
+    SECTION("the connections command answered error|: device_error") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, "error|socket table unreadable\n"));
+        CHECK(d["connections_omitted_reason"] == "device_error");
+    }
+    SECTION("the connections answer is empty: connections were read, none exist") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, ""));
+        CHECK(d["connections_omitted"] == false);
+        CHECK(d["connections_unattributed"] == 0);
+        CHECK_FALSE(d["processes"][1].contains("connections"));
+        REQUIRE(h.audit_log.size() == 1); // nothing was omitted: no partial row
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a failed tree is the request's answer whatever the connections say",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.live_os_api->os = "windows";
+    StoredResponse t;
+    t.instruction_id = "processes-live";
+    t.agent_id = "WS-1";
+    t.status = 2;
+    t.error_detail = "list_tree failed";
+    h.resp_store->store(t);
+    store_live_answer(h, "network_diag", {kConnRows});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+    REQUIRE(res);
+    CHECK(res->status == 502);
+    CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "device_failed");
+    CHECK(rest_live_count(h, "process_tree", "device_failed") == 1.0);
+    CHECK(tree_audit_results(h) == std::vector<std::string>{"requested"}); // no partial row for a failed request
+    CHECK(lease_returned(h));
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a lost partial row flags the answer and withholds nothing",
+          "[pg][rest][dex][device][live][tree][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.on_audit = [&](const std::string& result) { h.audit_succeeds = result != "partial"; };
+    auto res = rest_tree_post(h, "linux", kTreeRows, nullptr);
+    REQUIRE(res);
+    CHECK(res->status == 200); // the data was already decided: set-and-proceed
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(nlohmann::json::parse(res->body)["data"]["count"] == 3);
+    CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+    CHECK(lease_returned(h));
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: the tree and its parsers are bounded; a cut tree is output_too_large",
+          "[pg][rest][dex][device][live][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("20001 process rows: 502, exactly 20000: 200") {
+        for (const std::size_t n : {live::kMaxLiveRows, live::kMaxLiveRows + 1}) {
+            DYNAMIC_SECTION(n) {
+                PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+                RestGsHarness h(true, true, true, true, &pool);
+                std::string rows;
+                for (std::size_t i = 0; i < n; ++i)
+                    rows += "proc|" + std::to_string(i + 1) + "|0|n|\n";
+                h.live_os_api->os = "linux";
+                store_live_answer(h, "processes", {rows});
+                auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+                REQUIRE(res);
+                if (n > live::kMaxLiveRows) {
+                    CHECK(res->status == 502);
+                    CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+                    CHECK(rest_live_count(h, "process_tree", "output_too_large") == 1.0);
+                } else {
+                    CHECK(res->status == 200);
+                }
+                CHECK(lease_returned(h));
+            }
+        }
+    }
+    SECTION("more non-data lines than the parser keeps: 502 output_too_large") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        std::string rows = "proc|1|0|a|\n";
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 2; ++i)
+            rows += "noise\n";
+        h.live_os_api->os = "linux";
+        store_live_answer(h, "processes", {rows});
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 502);
+        CHECK(lease_returned(h));
+    }
+    SECTION("a connections list past the parser bound omits the connections, the tree stays a 200") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        std::string conns;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 1; ++i)
+            conns += "conn|tcp|1.1.1.1|1|2.2.2.2|2|420\n";
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, conns.c_str()));
+        CHECK(d["connections_omitted"] == true);
+        CHECK(d["connections_omitted_reason"] == "output_too_large");
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: a draining server refuses before any dispatch; a served tree holds one lease and returns it",
+          "[pg][rest][dex][device][live][tree][stream]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("draining: 503, nothing sent, no row, no lease taken") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.live_draining = true;
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.live_calls.empty());
+        CHECK(h.audit_log.empty());
+        CHECK(lease_returned(h));
+    }
+    SECTION("a served tree: one lease is held across both dispatches (the budget saw it), then returned") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        (void)tree_data(rest_tree_post(h, "windows"));
+        REQUIRE(h.live_calls.size() == 2);
+        CHECK(h.live_calls[0].leases_held == 1);
+        CHECK(h.live_calls[1].leases_held == 1);
+        CHECK(lease_returned(h));
+    }
+    SECTION("a global cap of zero refuses before the lease: nothing held, nothing sent") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                        /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/false,
+                        /*live_global_cap=*/std::size_t{0});
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=process_tree", "");
+        REQUIRE(res);
+        CHECK(res->status == 429);
+        CHECK(h.live_calls.empty());
+        CHECK(lease_returned(h));
+    }
+}
+
+// ── the service-token ceiling over the pairs a kind dispatches (UP-10 / CH-4) ───────────────────────
+//
+// The dispatch chokepoint decides a kind's own pair on the MINTER's grant and never sees the token's
+// scope, so the route runs the ITServiceOwner ceiling over every pair the kind dispatches, for a
+// service-scoped session only: before the lease and the `requested` row, and again at the #7110
+// re-decision. The reader is the REAL `AuthRoutes::service_ceiling_pair` over this harness's real
+// RbacStore (the seeded ITServiceOwner role); only the first scoped gates are the harness stub.
+
+namespace {
+std::string live_ceiling_path(const char* kind) {
+    return std::string("/api/v1/dex/devices/WS-1/live?kind=") + kind;
+}
+// The pairs `kind` asks the ceiling about at ONE decision, as the harness records them.
+std::vector<std::string> ceiling_pairs_of(const char* kind) {
+    std::vector<std::string> v;
+    bool first = true;
+    for (const auto& p : yuzu::server::live::kind_grant_pairs(kind)) {
+        v.push_back(std::string(p.securable) + ":" + std::string(p.operation) + (first ? "" : "!"));
+        first = false;
+    }
+    return v;
+}
+std::vector<std::string> twice(std::vector<std::string> v) {
+    auto w = v;
+    v.insert(v.end(), w.begin(), w.end());
+    return v;
+}
+bool has_live_row(const RestGsHarness& h, const char* kind) {
+    for (const auto& a : h.audit_log)
+        if (a.action == std::string("device.live.") + kind)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live: a service-scoped session cannot read `users` through its minter's grant: 403 before the requested row, nothing dispatched",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("users: refused by the ceiling (UserManagement is not an ITServiceOwner pair)") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        auto res = h.sink.Post(live_ceiling_path("users"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto j = nlohmann::json::parse(res->body);
+        // Routed-concern clause 5: no `.permission` (no grant of the minter's would admit it), a
+        // closed reason token from the existing outcome vocabulary.
+        CHECK(res->body.find("\"permission\"") == std::string::npos);
+        CHECK(j["error"]["reason"].get<std::string>() == "dispatch_denied");
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(h.live_dispatches == 0);
+        CHECK_FALSE(has_live_row(h, "users")); // no `requested` row: the refusal precedes it
+        CHECK(h.ceiling_calls == std::vector<std::string>{"UserManagement:Read"}); // one decision
+        CHECK(rest_live_count(h, "users", "dispatch_denied") == 1.0);
+        CHECK(rest_live_count(h, "users", "ok") == 0.0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("control: the same caller as a non-service session reaches the dispatch for users") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        store_live_answer(h, "users", {"user|alice|HOST-A|console|1"});
+        auto res = h.sink.Post(live_ceiling_path("users"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.live_dispatches == 1);
+        CHECK(h.ceiling_calls.empty()); // no ceiling applies to a session that is not service-scoped
+    }
+    SECTION("control: a service-scoped uptime is admitted (Inventory:Read is an ITServiceOwner pair)") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        store_live_answer(h, "os_info", {"uptime_display|9d"});
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.live_dispatches == 1);
+        CHECK(h.ceiling_calls == twice({"Inventory:Read"})); // before the row and again at the re-decision
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: every kind's pairs are held to the ceiling, and only users is outside the seeded ITServiceOwner role",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    // Adding a kind whose pair is outside the ceiling fails here until it is listed deliberately.
+    const std::set<std::string> kRefused{"users"};
+    for (const auto& kind : yuzu::server::live::dashboard_kind_tokens()) {
+        DYNAMIC_SECTION(kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            AtomicSave mp_save{yuzu::server::detail::live_poll_max_polls()};
+            AtomicSave iv_save{yuzu::server::detail::live_poll_interval_ms()};
+            yuzu::server::detail::live_poll_max_polls().store(2);
+            yuzu::server::detail::live_poll_interval_ms().store(1); // no row stored: a quick 504
+            h.session_token_scope_service = "A";
+            auto res = h.sink.Post(live_ceiling_path(kind.c_str()), "");
+            REQUIRE(res);
+            if (kRefused.count(kind)) {
+                CHECK(res->status == 403);
+                CHECK(h.live_dispatches == 0);
+            } else {
+                CHECK(res->status != 403);
+                CHECK(h.live_dispatches >= 1); // the first pair reached its dispatch
+                // Both decisions asked the ceiling about every pair of the kind, in order.
+                CHECK(h.ceiling_calls == twice(ceiling_pairs_of(kind.c_str())));
+            }
+            CHECK(lease_returned(h));
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a ceiling pair revoked from ITServiceOwner refuses a service-scoped read though the minter keeps the grant; an unreadable ceiling is a retryable 503",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("before the requested row: arp is refused after remove_permission(ITServiceOwner, Infrastructure, Read)") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        REQUIRE(h.rbac_.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        h.session_token_scope_service = "A";
+        auto res = h.sink.Post(live_ceiling_path("arp"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "dispatch_denied");
+        CHECK(h.live_dispatches == 0);
+        CHECK_FALSE(has_live_row(h, "arp"));
+        // The same minter, as a non-service session, still reaches the dispatch.
+        h.session_token_scope_service.clear();
+        store_live_answer(h, "network_config", {"arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic"});
+        auto control = h.sink.Post(live_ceiling_path("arp"), "");
+        REQUIRE(control);
+        CHECK(control->status == 200);
+        CHECK(h.live_dispatches == 1);
+    }
+    SECTION("at the re-decision: a pair revoked while the requested row is written dispatches nothing") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        h.on_audit = [&](const std::string& result) {
+            if (result == "requested")
+                REQUIRE(h.rbac_.remove_permission("ITServiceOwner", "Infrastructure", "Read")
+                            .has_value());
+        };
+        auto res = h.sink.Post(live_ceiling_path("arp"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "dispatch_denied");
+        CHECK(h.live_dispatches == 0);
+        CHECK(h.ceiling_calls == twice({"Infrastructure:Read"})); // admitted first, refused second
+        // The `requested` row exists, so the refusal is recorded against it.
+        std::vector<std::string> results;
+        for (const auto& a : h.audit_log)
+            if (a.action == "device.live.arp")
+                results.push_back(a.result);
+        CHECK(results == std::vector<std::string>{"requested", "failure"});
+        CHECK(h.audit_log.back().detail.find("dispatch_denied cid=") == 0);
+        CHECK(rest_live_count(h, "arp", "dispatch_denied") == 1.0);
+        CHECK(lease_returned(h)); // the lease was HELD at the re-decision and is returned on this exit
+    }
+    SECTION("a ceiling that cannot be read before the row: 503 with retry_after_ms, nothing dispatched, no row") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        h.ceiling_forced = yuzu::server::ScopedGateOutcome::Unavailable;
+        auto res = h.sink.Post(live_ceiling_path("arp"), "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.live_dispatches == 0);
+        CHECK_FALSE(has_live_row(h, "arp"));
+        CHECK(rest_live_count(h, "arp", "gate_unreadable") == 1.0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("a ceiling that cannot be read at the re-decision: a gate_unreadable failure row, nothing dispatched") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        h.on_audit = [&](const std::string& result) {
+            if (result == "requested")
+                h.ceiling_forced = yuzu::server::ScopedGateOutcome::Unavailable;
+        };
+        auto res = h.sink.Post(live_ceiling_path("arp"), "");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.live_dispatches == 0);
+        CHECK(h.audit_log.back().result == "failure");
+        CHECK(h.audit_log.back().detail.find("gate_unreadable cid=") == 0);
+        CHECK(rest_live_count(h, "arp", "gate_unreadable") == 1.0);
+        CHECK(lease_returned(h));
+    }
+}
+
+TEST_CASE("live ceiling decision: no function wired, or a kind with no pair, is no verdict for a service-scoped session, never an admit",
+          "[rest][dex][device][live][ceiling]") {
+    httplib::Request req;
+    httplib::Response res;
+    auth::Session session;
+    session.username = "minter";
+    session.token_scope_service = "A";
+    // The decision both handlers call: an unwired function is no verdict (the handler refuses).
+    const auto none = yuzu::server::live::decide_live_service_ceiling({}, session, "arp", req, res);
+    CHECK(none.result == yuzu::server::live::LiveCeilingDecision::Result::kNoVerdict);
+    CHECK_FALSE(none.admitted());
+    // A kind with no pair in the table has no verdict either, whatever the function says.
+    const auto unknown = yuzu::server::live::decide_live_service_ceiling(
+        [](const httplib::Request&, httplib::Response&, const auth::Session&, const std::string&,
+           const std::string&, yuzu::server::live::CeilingWrite) {
+            return yuzu::server::ScopedGateOutcome::Admitted;
+        },
+        session, "not_a_kind", req, res);
+    CHECK(unknown.result == yuzu::server::live::LiveCeilingDecision::Result::kNoVerdict);
+    // A value-initialised decision refuses.
+    CHECK(yuzu::server::live::LiveCeilingDecision{}.result ==
+          yuzu::server::live::LiveCeilingDecision::Result::kRefused);
+    // A session that is not service-scoped is admitted without asking.
+    session.token_scope_service.clear();
+    CHECK(yuzu::server::live::decide_live_service_ceiling({}, session, "arp", req, res).admitted());
+}
+
+namespace {
+// The harness with the live route's wiring varied: the global held-open cap, the service-token
+// ceiling function and the authenticator. Everything else is the default the live tests use.
+struct CeilingWiring {
+    std::size_t global_cap = yuzu::server::detail::kTargetHeldOpenStreamsDefault;
+    bool ceiling = true;
+    bool auth = true;
+};
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retryable 500 for a service-scoped session; an unwired authenticator is the same refusal",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const auto harness_for = [&](PgPool& pool, const CeilingWiring& w) {
+        return std::make_unique<RestGsHarness>(
+            true, true, true, true, &pool, true, nullptr, true, std::vector<std::string>{}, true,
+            false, w.global_cap, true, true, w.ceiling, w.auth);
+    };
+    SECTION("no ceiling function: a service-scoped session gets the 500 an unwired scope gate gets, never a retryable 503") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.ceiling = false});
+        h->session_token_scope_service = "A";
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        const auto j = nlohmann::json::parse(res->body);
+        CHECK(j["error"]["message"].get<std::string>().find("ceiling not configured") != std::string::npos);
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(h->live_dispatches == 0);
+        CHECK_FALSE(has_live_row(*h, "uptime")); // the refusal precedes the `requested` row
+        CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        CHECK(rest_live_count(*h, "uptime", "gate_unreadable") == 0.0);
+        CHECK(lease_returned(*h));
+    }
+    SECTION("control: a session that is not service-scoped never reaches the ceiling, wired or not") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.ceiling = false});
+        store_live_answer(*h, "os_info", {"uptime_display|9d"});
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h->live_dispatches == 1);
+    }
+    SECTION("no authenticator: whether the caller is service-scoped cannot be known, so the read is refused, not run without the ceiling") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.auth = false});
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>().find(
+                  "authenticator not configured") != std::string::npos);
+        CHECK(h->live_dispatches == 0);
+        CHECK(h->audit_log.empty());
+        CHECK(h->ceiling_calls.empty());
+        CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        CHECK(lease_returned(*h));
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the ceiling runs before the held-open lease, so a denied service-scoped read is a 403 even with the global cap at zero",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                    /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/false,
+                    /*live_global_cap=*/std::size_t{0});
+    h.session_token_scope_service = "A";
+    SECTION("users is outside the ceiling: 403 dispatch_denied, not the 429 the cap would give") {
+        auto res = h.sink.Post(live_ceiling_path("users"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "dispatch_denied");
+        CHECK(rest_live_count(h, "users", "dispatch_denied") == 1.0);
+        CHECK(rest_live_count(h, "users", "over_budget_global") == 0.0);
+        CHECK(h.live_dispatches == 0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("control: a pair the ceiling admits reaches the lease and is refused by the cap (429)") {
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 429);
+        CHECK(h.live_dispatches == 0);
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live process_tree: the connections pair is optional data under the ceiling, the tree's own pair is not",
+          "[pg][rest][dex][device][live][ceiling][tree]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("the second pair refused: the tree is served with connections_omitted dispatch_denied, one dispatch") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        REQUIRE(h.rbac_.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        h.session_token_scope_service = "A";
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+        CHECK(d["count"] == 3);
+        CHECK(d["connections_omitted"] == true);
+        CHECK(d["connections_omitted_reason"] == "dispatch_denied");
+        REQUIRE(h.live_calls.size() == 1); // the second command was never sent
+        CHECK(h.live_calls[0].plugin == "processes");
+        CHECK(h.ceiling_calls == twice({"Inventory:Read", "Infrastructure:Read!"}));
+        CHECK(tree_audit_results(h) == std::vector<std::string>{"requested", "partial"});
+        CHECK(rest_live_count(h, "process_tree", "ok") == 1.0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("the second pair's ceiling unreadable: the tree is served, connections_omitted gate_unreadable") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        h.session_token_scope_service = "A";
+        h.ceiling_forced = yuzu::server::ScopedGateOutcome::Unavailable;
+        h.ceiling_forced_pair = "Infrastructure:Read";
+        const auto d = tree_data(rest_tree_post(h, "windows", kTreeRows, nullptr));
+        CHECK(d["connections_omitted"] == true);
+        CHECK(d["connections_omitted_reason"] == "gate_unreadable");
+        CHECK(h.live_calls.size() == 1);
+    }
+    SECTION("the tree's own pair refused: the request fails, nothing is dispatched") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        REQUIRE(h.rbac_.remove_permission("ITServiceOwner", "Inventory", "Read").has_value());
+        h.session_token_scope_service = "A";
+        auto res = rest_tree_post(h, "windows", kTreeRows, nullptr);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_calls.empty());
+        CHECK(h.ceiling_calls == std::vector<std::string>{"Inventory:Read"}); // the second is not asked
+        CHECK_FALSE(has_live_row(h, "process_tree"));
+    }
+    SECTION("Linux keeps its own reason: a refused second pair does not replace no_pid_attribution") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        RestGsHarness h(true, true, true, true, &pool);
+        REQUIRE(h.rbac_.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        h.session_token_scope_service = "A";
+        const auto d = tree_data(rest_tree_post(h, "linux", kTreeRows, nullptr));
+        CHECK(d["connections_omitted_reason"] == "no_pid_attribution");
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: with RBAC off a service-scoped token is refused before any kind is evaluated (regression pin: the scoped gate's own refusal)",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.wire_real_gs_scoped_perm_ = true; // the REAL scoped gate answers GuaranteedState:Read
+    REQUIRE_FALSE(h.rbac_.is_rbac_enabled());
+    const auto headers = h.service_scoped_token_headers("A");
+    for (const char* kind : {"users", "uptime", "arp"}) {
+        INFO(kind);
+        auto res = h.sink.dispatch("POST", live_ceiling_path(kind), "", "application/json", headers);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.live_dispatches == 0);
+        CHECK(h.ceiling_calls.empty()); // refused before the kind's pairs were ever asked about
+        CHECK_FALSE(has_live_row(h, kind));
+    }
 }

@@ -1374,6 +1374,49 @@ groups:
             Caveat: an occurrence in the ~1h window right after this
             process started may be missed (increase() startup-window gap).
 
+      # HA WS-13 slice 13.7 (#7062) — the server could not deliver a command to a
+      # gateway's management plane. The spike (docs/ha-spikes/ws13-0-gateway-failover.md,
+      # finding 5) showed that behind a dead `--gateway-command-addr` node no probe was
+      # delivered and the only server-side signal was this counter rising: the
+      # execution row records `gateway_unavailable` after the command was audited
+      # as sent (about six seconds for a refused connection; up to about two
+      # minutes for a node that goes silent, 3 attempts of about 40 s each), so an
+      # operator sees "sent" first.
+      - alert: YuzuGatewayForwardUnavailable
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
+          description: >-
+            SendCommand to the gateway management plane failed UNAVAILABLE on
+            every one of its 3 attempts, or the forwarding pool is configured
+            but unusable (cluster_id="unknown"). The command was not confirmed
+            delivered (its outcome is recorded as undetermined) and is not
+            retried by the outbox: its execution row ends
+            `gateway_unavailable`, a missed scheduled occurrence does not run
+            again, and a protective command (quarantine, release) is among
+            them. The quarantine reconciler runs only on the current leader
+            server and re-drives a stored quarantine once that server's
+            management address reaches a live node (it may not be able to
+            while the address is unreachable), and also re-drives a pending
+            release after a status read; if the device still shows contained
+            once the address is healthy, re-issue the release by hand. Most often the node behind `--gateway-command-addr` is down
+            or silently dropping traffic, or the one name in front of the
+            gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
+            the keepalive finds a silent node in about 40 s per attempt). Check the
+            management address, then the gateway nodes behind it (for
+            cluster_id="unknown" the pool is configured but unusable: check the
+            server's gateway flags and certificates first; a connection flood
+            on :50063 also counts here, see "Connection ceilings and the unauthenticated ports" in gateway.md). On the device
+            page only "Confirmed on device at the last status read" is evidence
+            that a quarantine applied. See docs/user-manual/gateway.md
+            "Management address" and ADR-2002 §7f (f).
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
       # and serves its own agents fine) mean a misconfigured seed name fails
@@ -5887,7 +5930,7 @@ groups:
             result="undelivered" and yuzu_server_inventory_settings_push_degrade_total
             are the separate signals for a frame that was not accepted and a store
             read that failed.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/inventory.md#how-saved-settings-reach-machines"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#how-saved-settings-reach-machines"
 
       # yuzu_server_guardian_agent_generation_ahead_total flags an agent that reports a
       # policy generation ABOVE the server's, usually because the Guardian state store
@@ -8433,9 +8476,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 39 ordinary step-up routes, and also lets SAML sessions through
+      # on the 40 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 39, and the central
+      # 503 still apply; approve and reject are two of the 40, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -8449,11 +8492,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 39 ordinary
+            so the stale-proof requirement is disabled on the 40 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 39:
+            and are recorded. Approval approve and reject are two of the 40:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -9293,6 +9336,44 @@ groups:
             More than 20% of the devices collecting the facet label reported constrained,
             timeout or oversize, with at least 20 collecting devices, for 24h. Read
             GET /api/v1/inventory/software/plugin-health for the per-status split.
+      # The daily component collection (one walk for all kinds, 45 s and 400,000 directory entries
+      # per cycle). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
+      # delta section carries lim=1 (a cycle that ended at a limit); it has no status label, so it
+      # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
+      # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
+      # report. Every replica exports its own snapshot, so the share and the 20-device floor are
+      # judged per replica and only the verdicts are collapsed, as above. No device that sent
+      # component rows leaves the denominator at 0: the floor then holds and the alert is quiet.
+      - alert: YuzuInventoryComponentCycleAtLimit
+        expr: |
+          max by (job, facet) (
+            (
+              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
+              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              > 0.05
+            )
+            and
+            (
+              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+            )
+          )
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of the devices that sent component rows ended their last cycle at a limit"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
+          description: >-
+            More than 5% of the devices that sent component rows ended their last collection at
+            the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
+            devices, for 24h. This is the kill criterion for the daily component collection. The
+            limits are fixed in the agent and change only with an agent release. If the share
+            stays above 5%, switch kinds off fleet-wide, native first, with the action-level
+            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            with enabled false in the body). Kinds share one walk, so read each kind's own
+            on-demand action on a few at-limit devices to see which walk is largest. List the
+            devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
+            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

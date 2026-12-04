@@ -1333,7 +1333,9 @@ after Trivy:
   source in it is; NVD supplies the OTP runtime's matches). Each image whose OS packages Trivy scanned
   also needs that OS family's provider (`alpine`, `debian` or `ubuntu`) captured within 72 hours, or
   that image fails (`grype DB provider <family> is stale`); a lagging provider refuses only the images
-  on its OS. A missing provider, or a capture time that is unreadable or more than an hour in the
+  on its OS. The four chisel images are covered on Ubuntu (their `status.d` records give Trivy OS
+  packages), so a stale `ubuntu` provider refuses them; `tests/test_image_vuln_gate.py` pins that for
+  each name. A missing provider, or a capture time that is unreadable or more than an hour in the
   future, always fails; a capture that is only older than 72 hours fails unless a reviewed provider
   waiver for that provider is in force ("Provider waivers" below), and then the image passes
   DEGRADED. Every scan runs with DB updates and the update check off and grype's own 72-hour age
@@ -3876,14 +3878,15 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
 - Per-entry times: `gh run view --repo DevNullLtd/Yuzu --job <id> --log`, then
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
   (that is the first invocation, 105 entries when this was measured, before agent shard D
-  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two; the second
+  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two, and agent
+  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more; the second
   prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B and D 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D and E 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3892,7 +3895,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shard D (#8852) has the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852) and E (#7877 F2) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3909,9 +3912,9 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B and D, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D and E, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, so
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
@@ -4683,10 +4686,10 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The five dual-labelled node tests
+everything but `--no-suite docs`. The six dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
-`echo timeline script behaviour`, `mcp http adapter behaviour` and
-`swagger page behaviour`; `['server', 'docs']`)
+`echo timeline script behaviour`, `mcp http adapter behaviour`,
+`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
@@ -4772,6 +4775,68 @@ Resolution order inside the script:
    (5433), and the UAT sidecar (15433). Lifecycle is `flock`-serialized
    per container name.
 
+   **Restart per job (2026-11-30).** A per-agent container that is already
+   running is restarted (`docker restart -t 30`) at every job's `Ensure
+   Postgres (server tests)` step, while the script holds the per-container
+   lock; without `flock` it is not restarted. `DROP DATABASE ... WITH (FORCE)`
+   waits on `IPC:ProcSignalBarrier`, and that wait grows with the
+   postmaster's age and churn. Big Tam's host maintenance timer (outside this
+   repo; it restarts each container at 01:00 and 13:00 UTC) logged 185
+   restarts in November 2026. Median DROP time was 30 ms at 6-14 h of uptime,
+   58 ms at 14-30 h and 85 ms at 30-60 h, against 3.4 ms right after a
+   restart. The timer skips a container that is busy for its whole window (34
+   skipped windows that month), so a busy agent could age past the measured
+   60 h range. Three back-to-back CI-sized server-pg runs on one container,
+   with no restart between them, took 486 s, 537 s and 528 s: the later runs
+   were about 9% slower than the first. That sample is small, so it is a
+   pointer rather than proof. A restart takes about a second (0.4 s locally).
+   It runs under `timeout --foreground -k 5 90`, because the docker CLI
+   itself waits without a limit (`-t 30` only bounds the daemon's
+   SIGTERM-to-SIGKILL), and with the lock fd closed, so a docker child that
+   outlives the script cannot hold the lock. The step itself has
+   `timeout-minutes: 15` in all four callers (the worst legitimate case, a
+   first container on an agent with a slow image pull behind a 120 s lock
+   wait and a 120 s readiness wait, is about 8 minutes).
+
+   *Why it is safe.* An agent runs one job at a time, so no other job's tests
+   use its container, and any connection still open was left by an earlier
+   job. Nothing in the job connects before the Ensure step. Two things do
+   exec into every container: the weekly `sweep-test-databases.sh` and the
+   footprint probe below. A restart that races either one fails that one
+   read, and the sweep reports it by exiting 1 at the end. A restart that
+   fails is a `::warning`: the start/run step that follows brings the
+   container up either way, and fails the job with a named `::error` if it
+   cannot. A restart that TIMES OUT fails the job with a named `::error`,
+   because the daemon may still complete it later and drop the database
+   under the tests after the DSN was emitted. Every `::error` on the Docker
+   path prints the tail of the container's log, indented so that no replayed
+   line can act as a workflow command. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Known residuals (the weekly sweep
+   race, orphan database directories after a SIGKILLed stop, a port taken in
+   the restart gap) are tracked in #9123.
+
+   *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
+   `0`; no code change or runner login is needed. The four Ensure steps pass
+   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either source turns the
+   restart off; the other source cannot override it. Only the exact value `0`
+   turns it off; `1` or empty leaves it on, and any other value warns and is
+   ignored. Before turning it off after a restart timed
+   out, confirm with `docker ps` that no restart of that container is still
+   pending, or the next job can lose its database mid-test the same way.
+   Flipping it changes CI behaviour without a commit, so record the reason in
+   the PR or issue that prompted it. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating.
+
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ..., N
+   leftover client connection(s))` gives the uptime the job would otherwise
+   have inherited and how many connections an earlier job left open. Neither
+   it nor the failure lines are persisted outside the job log, so after a
+   change here, check a few days of Linux job logs per agent for `restarted
+   yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
+   90 s`. The host timer reads the same lock path
+   (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends the timer's skip.
+
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
    probe)` step (`if: always()`, never fails the job) that prints `free -m`
@@ -4788,7 +4853,10 @@ Resolution order inside the script:
    otherwise tmpfs is not applied and the result is recorded here instead. A
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
-   and the script's 120 s `pg_isready` wait covers it. The change is kept only
+   and the script's 120 s `pg_isready` wait covers it. Since restart per job
+   (above), a per-agent container restarts at every job's Ensure step, so a
+   tmpfs cluster would also run initdb on every job. That cost belongs in the
+   tmpfs push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
@@ -4976,10 +5044,14 @@ Big Tam cutover the legacy shared `yuzu-ci-postgres` container on
 with run-lifetime shared clones (one clone and persistent pool for each
 instantiated eligible high-volume test file) and per-process **template** databases
 (`yuzu_test_tpl_<epoch>_<salt>_<key>`, built once by `PgTestTemplate` and
-dropped at `testRunEnded`). At run end the listener invokes one ordered shared
-cleanup primitive: it drains every persistent pool first, drops those clones,
-then drops the templates, all before libpq/OpenSSL teardown. The active footprint
-is therefore the per-case databases currently in flight, one clone per
+dropped at `testRunEnded`). Per-case drops are deferred to one background thread
+per test process (`PgDeferredDropper`, at most 16 databases waiting or being
+dropped; `docs/testing/unit-test-conventions.md`, "Deferred drops"). At run end
+the listener invokes one ordered shared cleanup primitive: it drains every
+persistent pool first, drops those clones, then drops the templates, and finally
+drains the deferred per-case drops, all before libpq/OpenSSL teardown. The active
+footprint is therefore the per-case databases currently in flight plus up to 16
+more per test process awaiting their drop, one clone per
 instantiated shared-fixture file, and up to ~a dozen templates for each of the
 box's 4 runner agents. A pile-up is NOT
 automatically "teardown is failing": names embed their creation epoch, and
@@ -5163,9 +5235,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is four entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B and D 240 s;
+240 s budget) is five entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D and E 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5180,7 +5252,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C and D, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+comma-free shards C, D and E, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5195,6 +5267,22 @@ for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, 
 `flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
 run; the CI figure is the #8852 acceptance criterion and is not yet measured.
+Shard E (#7877 F2) is the dedicated `[f2sentinel]` shard for the File parent-directory watch,
+created together with the Windows cases that fill it: the Windows parent-watch cases have
+floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so they carry
+`[f2sentinel]` and not `[7877]`. E holds the cross-platform pure cases of
+`tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
+on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
+parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
+`[f2sentinel]` selection, cross-platform pure cases included (38 of the 84 cases; the 38 are the
+whole of E on Linux): 84 cases in 66 s standalone on
+the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
+measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). Re-measure it whenever a case
+is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
+given a longer timeout. No contention figure was measured for any agent shard: the only
+contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
+E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
+the agent shards degrade like the server suite, not a measurement.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
@@ -5204,8 +5292,10 @@ walks the host's real Program Files three times (`scan`, `native` and `sweep`, 4
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except shard D, which is carved first: every other shard carries `~[7877]`, so
-a `[7877]` case runs in D whatever other tags it has), shard C is the AND-NOT
+tags (except the dedicated shards D and E, which are carved first, E before D: every
+other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
+tags it has, and shards A, B and C carry `~[7877]`, so a `[7877]` case without
+`[f2sentinel]` runs in D whatever other tags it has), shard C is the AND-NOT
 complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`

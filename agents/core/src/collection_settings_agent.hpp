@@ -64,7 +64,10 @@ inline constexpr std::string_view kNoStoredSettings = "no stored settings";
 
 /// The collectors a document must carry a switch for, sorted: the collector plugins of the
 /// installed_software table (sync_source_installed_software.cpp) the server can switch, the same
-/// six as the server's kCollectionPlugins. The `hardware` driver facet has no switch.
+/// six as the server's kCollectionPlugins. The `hardware` driver facet has no switch. The array
+/// stays these six required lines. `component_inventory` (the component facet as a whole) and
+/// `component_inventory_<scan|python|node|native>` (one kind each) are optional lines: a document
+/// may carry them, and an absent one reads as on (CollectorEnabledSet).
 inline constexpr std::array<std::string_view, 6> kSettingsCollectors = {
     "installed_apps", "middleware", "msi_packages", "pkg_inventory", "runtimes",
     "windows_optional_features",

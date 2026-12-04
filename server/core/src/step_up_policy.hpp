@@ -194,6 +194,9 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"PUT",    R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/crypto/revocation-sources/{id}"},
     {"DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/crypto/revocation-sources/{id}"},
     {"POST",   R"(/api/v1/crypto/revocation-sources/([0-9]+)/reset-high-water)", StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/crypto/revocation-sources/{id}/reset-high-water"},
+    // Device removals feed epoch bump (hardware_routes.cpp): every removals consumer holding the old epoch
+    // is refused and re-baselines, and a bump cannot be undone by the caller alone - admin-only, kRequired.
+    {"POST",   R"(/api/v1/inventory/removals/epoch-bump)",                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/inventory/removals/epoch-bump"},
     // Approvals (approval_routes.cpp; the label is the handler's verb-based one)
     {"POST",   R"(/api/approvals/([^/]+)/approve)",                             StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/approvals/{id}/approve"},
     {"POST",   R"(/api/approvals/([^/]+)/reject)",                              StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/approvals/{id}/reject"},

@@ -328,18 +328,21 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
     if (!gate.admitted)
         return;
 
-    // Input is judged before the store is read; the strict parser refuses what REST would clamp.
+    // Input is judged before the store is read. A request refused on its own arguments writes NO
+    // audit row, exactly as the REST twin (parse_params, 400): a caller looping on a bad argument
+    // cannot grow the audit log. A cursor that does not decode or was issued for another
+    // removed_since is refused the same way, by read_page before the slot and any store read. A
+    // refusal decided against the caller's authority or stored state (confined caller,
+    // complete_since, epoch mismatch, store failure) keeps its row. The sibling
+    // list_hardware_ci_records still audits its argument refusals.
     const auto rq = drp::request_from_args(ctx.args);
     if (!rq) {
         const bool cursor_refused = rq.error().fault == drp::ArgFault::kCursorRefused;
-        const bool audit_ok = ctx.audit("denied", cursor_refused
-                                                      ? std::string(hardware_ci_page::kCursorRefusedAuditDetail)
-                                                      : "invalid arguments: " + rq.error().message);
         // retry-hint-exempt: caller-input rejection
         answer(ctx, ctx.a4_error(kInvalidParams, rq.error().message,
                                  cursor_refused ? std::string(hardware_ci_page::kCursorRefusedRemediation)
                                                 : std::string("fix the argument and re-call"),
-                                 -1, {}, audit_ok));
+                                 -1, {}, /*audit_ok=*/true));
         return;
     }
     // deps->ci_read_slots: the bulk-read concurrency cap shared with list_hardware_ci_records and
@@ -374,6 +377,16 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
                                      f.retry_after_ms, {}, generic_ok));
             return;
         }
+        if (read.error().kind == drp::ReadError::kCursorMalformed ||
+            read.error().kind == drp::ReadError::kCursorFilterMismatch) {
+            // An argument refusal decided before the slot and before any store read (read_page
+            // decodes the cursor first): NO audit row, exactly as the REST twin and as the
+            // argument refusals above.
+            // retry-hint-exempt: caller-input rejection
+            answer(ctx, ctx.a4_error(kInvalidParams, std::string(f.message),
+                                     std::string(f.remediation), -1, {}, /*audit_ok=*/true));
+            return;
+        }
         if (f.unavailable) {
             // A failed store read is never an empty page.
             answer_store_unreadable(ctx, std::string(f.message).c_str(), "inventory.devices.removals",
@@ -382,10 +395,11 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
                                     f.remediation.empty() ? "retry the request" : f.remediation);
             return;
         }
-        // A refusal: a confined caller (refused before any store read), a too-old removed_since
-        // (judged after the rows were read, which are then discarded), an epoch mismatch (judged
-        // before any row was read), or a refused cursor. Only a confined caller also writes the domain
-        // `denied` row; the others write only the generic row. No row carries a count or a device.
+        // A refusal decided against stored state or the caller's authority: a confined caller
+        // (refused before any store read), a too-old removed_since (judged after the rows were read,
+        // which are then discarded) or an epoch mismatch (judged after the epoch read, before any
+        // row). Only a confined caller also writes the domain `denied` row; the others write only the
+        // generic row. No row carries a count or a device.
         const bool domain_ok =
             !f.domain_audit_row ||
             yuzu::server::detail::try_persist_audit(
@@ -589,14 +603,15 @@ constexpr ToolRecord kToolRecords[] = {
      "too (a replica whose clock is behind the database can refuse a value the server issued). "
      "Run the first full walk under the SAME global credential that will run the deltas: a "
      "scope-confined credential's first-page next_changed_since is NOT valid for a later global "
-     "delta. If the same delta page returns the same error (-32603) with "
-     "retry_after_ms 5000 at least 3 times over at least 60 s while unfiltered pages succeed, drop "
-     "changed_since and run ONE full walk, at most once per walk and not on every scheduled run; "
-     "honour every other hint (2000, 60000, an audit failure) and do not fall back for them. An "
-     "audit failure is the internal error whose message is \"audit subsystem unavailable, request "
-     "not served\". If that full walk's first page also "
-     "fails (it reads the watermark too) or the fallback recurs, stop and alert: the delta plan "
-     "is slow, raise it with the operator. "
+     "delta. If a delta page fails with the statement-timeout error (-32603, the message says the "
+     "read exceeded the server's statement time limit, retry_after_ms null), do "
+     "not repeat it: drop changed_since and run ONE full walk, at most once per walk and not on "
+     "every scheduled run. The generic store-read error (retry_after_ms 5000) stays retryable and "
+     "is not a reason to fall back; honour every other hint (2000, 60000, an audit failure) and do "
+     "not fall back for them either. An audit failure is the internal error whose message is "
+     "\"audit subsystem unavailable, request not served\". If a full-walk page also fails with "
+     "the statement-timeout error, or the fallback recurs, stop and alert: the delta plan is slow, "
+     "raise it with the operator. "
      "Rows are in byte order of agent_id (not locale order); limit is 1..1000 (default 20); a page "
      "also ends early when its device rows reach 1 MiB (the page then carries page_bytes_capped "
      "true and holds at least one device), so a page can be shorter than limit: a non-empty "
@@ -623,7 +638,9 @@ constexpr ToolRecord kToolRecords[] = {
      "-32602 (a credential with global read has no such limit; otherwise pass agent_id or narrow "
      "the scope); that is terminal, do not retry it. A failed "
      "store read is a retryable error (wait retry_after_ms, 5000, then call once more; do not "
-     "loop), never an empty page. Read one page at a time: the server allows only a few bulk reads "
+     "loop), never an empty page; a read cut off by the server's statement time limit is the "
+     "exception: it carries no retry_after_ms, repeating it fails the same way, and the "
+     "remediation says to drop changed_since and run one full walk. Read one page at a time: the server allows only a few bulk reads "
      "at once per replica (a limit on the database connections they hold; it does not limit how "
      "many rows a read fetches), and when every slot is taken the call is refused with a "
      "retryable error (retry_after_ms 2000: retry the same cursor after the hint with some jitter "

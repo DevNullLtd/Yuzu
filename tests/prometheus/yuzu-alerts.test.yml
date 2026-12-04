@@ -11550,6 +11550,150 @@ tests:
         eval_time: 29h
         exp_samples: []
 
+  # YuzuInventoryComponentCycleAtLimit. The gauge yuzu_software_facet_devices_at_limit has no status
+  # label; its denominator is the full and delta devices of the facet. Series are one sample per
+  # minute because a sparser series goes stale after 5 minutes and would restart the 24h hold.
+  # Cases: fires (10 of 100 at the limit), under 5% (4 and exactly 5 of 100), above 5% under the
+  # 20-device floor and exactly on it, no device that sent rows (a division by nothing), and two or
+  # three replicas holding different snapshots (one alert for the facet, no matching error).
+  - interval: 1m
+    name: component cycle at limit - fires after 24h, not at 23h; the other facets and statuses do not count
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "90x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="not_collected"}'
+        values: "500x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="installed_software.dpkg"}'
+        values: "90x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 23h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
+
+  # 4 of 100 devices at the limit is 4%, and 5 of 100 is exactly the threshold (the rule is `> 0.05`):
+  # neither fires.
+  - interval: 1m
+    name: component cycle at limit - 5% or less never fires
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+        values: "95x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+        values: "5x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+        values: "4x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+        values: "95x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+        values: "5x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+        values: "5x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # 10 of 19 devices (52%) are at the limit, but 19 is under the 20-device floor: quiet.
+  - interval: 1m
+    name: component cycle at limit - above 5% but under 20 devices never fires
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "10x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "9x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # Exactly 20 devices sent rows, which is on the floor (the rule is `>= 20`): 10 of them at the
+  # limit fires.
+  - interval: 1m
+    name: component cycle at limit - exactly 20 devices is enough to fire
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "11x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "9x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
+
+  # No device has sent component rows (every device is still held, not collected or disabled): the
+  # denominator is 0. At the limit 0 of 0 is not a number, and 3 of 0 is infinite but under the
+  # floor; neither fires and the rule evaluates without an error.
+  - interval: 1m
+    name: component cycle at limit - no device that sent rows does not divide by nothing
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="full"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="delta"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-a",facet="component_inventory",status="not_collected"}'
+        values: "40x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-a",facet="component_inventory"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="full"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices{job="yuzu-b",facet="component_inventory",status="delta"}'
+        values: "0x1800"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu-b",facet="component_inventory"}'
+        values: "3x1800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
+        eval_time: 29h
+        exp_samples: []
+
+  # Replicas hold different snapshots of the same fleet. core-a sees 10 of 100 at the limit, core-b
+  # sees 0 of 100 and core-c sees 8 of 100. Each replica is judged on its own snapshot, the verdicts
+  # are collapsed, and the rule evaluates with no many-to-one matching error: one alert for the
+  # facet, not one per replica and not none.
+  - interval: 1m
+    name: component cycle at limit - replicas with different snapshots raise one alert for the facet
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="full"}'
+        values: "60x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-a:9568",facet="component_inventory",status="delta"}'
+        values: "40x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-a:9568",facet="component_inventory"}'
+        values: "10x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="full"}'
+        values: "100x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-b:9568",facet="component_inventory",status="delta"}'
+        values: "0x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-b:9568",facet="component_inventory"}'
+        values: "0x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="full"}'
+        values: "92x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",instance="core-c:9568",facet="component_inventory",status="delta"}'
+        values: "8x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",instance="core-c:9568",facet="component_inventory"}'
+        values: "8x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 23h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
+
   # ── yuzu-delivery: webhook and offload delivery backlog ─────────────────────────────────────
   #
   # Which case is meant to catch which change to which rule (reasoned, NOT mutation-run):
@@ -12709,3 +12853,53 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
+
+  # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
+  #    management plane. Behind a dead `--gateway-command-addr` node the
+  #    only server-side signal was this counter rising (spike finding 5). ------
+
+  # CASE 13.7-A -- the counter is pre-seeded at 0, then 3 forwards drop after their
+  # third attempt at t = 6m. The rule is pending for its 2 m hold and fires from 8m.
+  - interval: 1m
+    name: gateway forward unavailable - a dropped forward fires after the hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x5 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+
+  # CASE 13.7-B -- a healthy server (series pre-seeded at 0, never moving) never alerts,
+  # and neither does an old total that stopped rising: the rule reads the increase over
+  # the last 10 m, so it resolves once the drops are 10 m old.
+  - interval: 1m
+    name: gateway forward unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
+        values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
+        eval_time: 30m
+        exp_samples: []

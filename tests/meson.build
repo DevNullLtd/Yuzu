@@ -344,6 +344,7 @@ agent_test_exe = executable(
     'unit/test_spark_key_rule_index.cpp',
     'unit/test_spark_mechanism.cpp',
     'unit/test_spark_registry_verdict.cpp', # #7877 R2: the pure verdict classifier (spark_registry_verdict.hpp), every platform
+    'unit/test_spark_file_sentinel.cpp', # #7877 F2: the pure half of the File parent-directory watch (spark_file_sentinel.hpp), every platform
     'unit/test_guardian_spark_bridge.cpp',
     'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
@@ -550,8 +551,10 @@ agent_test_exe = executable(
     'unit/test_installed_apps_parsers.cpp',   # Wave 4 PR4.3a: pure dpkg/rpm/pacman/system_profiler/
                                                 # brew/pkgutil parsers (installed_apps_parsers.hpp)
     'unit/test_dpkg_status_parsers.cpp',      # SAM-45: dpkg status text parser (agents/shared/dpkg_status_parsers.hpp) over real captures, [dpkg][pkgdb], portable
+    'unit/test_dpkg_list_parsers.cpp',        # dpkg package file-list parser + package/arch name rules (agents/shared/dpkg_list_parsers.hpp), [dpkg][pkgdb], portable
     'unit/test_rpmdb_parsers.cpp',            # SAM-45: rpm header blob + ndb + Berkeley DB hash readers (agents/shared/rpmdb_parsers.hpp) over real captures, [rpmdb][pkgdb], portable
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
+    'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -559,10 +562,13 @@ agent_test_exe = executable(
     'unit/test_installed_apps_win_actions.cpp', # #4716: real installed_apps.dll `list` via LocalDispatcher (Windows-only; no-op TU elsewhere via #ifdef _WIN32)
     'unit/test_installed_apps_registry_walk.cpp', # #4711: Uninstall-hive walk against a process-suffixed scratch key: ok/absent/failed/mixed (Windows-only; no-op TU elsewhere)
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
-    'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded libproc snapshot driver (portable; the reader is injected)
+    'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
+    'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
+    'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
+    'unit/test_ntfs_usn_parsers.cpp',           # NTFS USN record and hard-link decoders, volume-name grammar (agents/shared/ntfs_usn_parsers.hpp, [ntfs_usn], portable)
     'unit/test_win_session_enum.cpp',           # agent-core bounded server-session enumeration
     'unit/test_win_account_enum.cpp',           # agent-core bounded account enumeration
     'unit/test_users_win_rows.cpp',             # users plugin Windows row formatters
@@ -571,6 +577,7 @@ agent_test_exe = executable(
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)
@@ -658,6 +665,7 @@ agent_test_exe = executable(
     'unit/test_binary_header_pe.cpp',      # shared PE version-resource reader (agents/shared/binary_header_pe.hpp): synthesised images + a real capture, portable
     'unit/test_binary_header_elf.cpp',     # shared ELF header/program-header/note/SONAME reader (agents/shared/binary_header_elf.hpp): synthesised images + a real capture, portable
     'unit/test_binary_header_macho.cpp',   # shared Mach-O thin/universal header + load-command reader (agents/shared/binary_header_macho.hpp): synthesised images + real captures, portable
+    'unit/test_binary_version.cpp',        # shared version/product adapter over the three readers (agents/shared/binary_version.hpp): real captures patched in memory, portable; [binary_version]
     'unit/test_printing_identity.cpp',           # #4679: getpwuid_r-shaped, ERANGE-growing, fail-closed identity lookup (POSIX)
     'unit/test_printing_parsers.cpp',            # Wave 9 PR9.1b
     'unit/test_printing_local_dispatcher.cpp',   # Wave 9 PR9.1b
@@ -683,8 +691,8 @@ agent_test_exe = executable(
     'unit/test_remote_access_audit_legs.cpp',            # remote_access_audit: OS-free list_posix decision seam over injected fakes; portable
     'unit/test_remote_access_audit_posix_fs.cpp',        # remote_access_audit: the real POSIX fs binding under a TempDir (symlink/FIFO/cap/dirfd/mountinfo); body #if !defined(_WIN32)
     'unit/test_remote_access_audit_local_dispatcher.cpp',  # remote_access_audit: real plugin via LocalDispatcher + execute seam, unguarded on every OS
-    'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
-    'unit/test_process_introspect_legs.cpp',             # process_introspect: errno classifiers + OS-free inspect_linux and inspect_macos decision seams over an in-memory fake /proc and a fake libproc; portable
+    'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
+    'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
     'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_firmware_posture_parsers.cpp',           # Wave 8 PR8.4: pure SMBIOS/DMI/fwupd/IODeviceTree decoders over REAL CAPTURE fixtures
     'unit/test_firmware_posture_local_dispatcher.cpp',  # Wave 8 PR8.4: real firmware_posture plugin via LocalDispatcher, unguarded on every OS
@@ -707,6 +715,7 @@ agent_test_exe = executable(
     'unit/test_asset_tags_sync_lock.cpp', # #232: TU-inclusion seam over asset_tags_plugin.cpp -- sync writes under g_mu (a condition-variable seam, no per-OS body, runs on every OS)
     'unit/test_system_hardening_parsers.cpp',            # Wave 8 PR8.1-b: pure state mappers + errno classifier over REAL CAPTURE fixtures
     'unit/test_system_hardening_win_parsers.cpp',        # Wave 8 PR8.1-b: pure mitigation-registry decoder over the-rig REAL CAPTURE fixtures
+    'unit/test_system_hardening_trace_parsers.cpp',      # PR13.2-b: pure trace_sessions allowlist, row grammar and status decision
     'unit/test_system_hardening_local_dispatcher.cpp',   # Wave 8 PR8.1-b: real system_hardening dylib/.so/.dll via LocalDispatcher, unguarded on every OS
     'unit/test_runtimes_parsers.cpp',            # Wave 10 PR10.1-b: pure parsers over REAL CAPTURE fixtures, unguarded on every OS
     'unit/test_component_zip.cpp',               # component_inventory: bounded zip reader (wave 1)
@@ -1158,17 +1167,20 @@ endif
 # failures per the #5073 CI forensics over runs 2026-09-28..2026-10-01 (that per-job
 # table is kept outside the repo, so this figure cannot be re-derived from the tree);
 # the other 47 were ordinary test failures, which sharding does not touch. It is now
-# four entries over the SAME binary (three from #5073, shard D from #8852),
+# five entries over the SAME binary (three from #5073, shard D from #8852, shard E from #7877 F2),
 # one positional tag spec each, so they run as concurrent OS processes.
 #
 # PARTITION RULE (shard order matters): a case runs in the LOWEST-numbered
-# shard that holds any one of its tags, EXCEPT shard D, which is a dedicated shard
-# carved FIRST (#8852): a case holding a D tag runs in D whatever other tags it has.
-# Shard A is the OR of its tags, each AND NOT every tag shard D holds; shard B is the
-# OR of its tags, each AND NOT every tag shards A and D hold; shard C is the
-# AND-NOT complement of every carved tag (A, B and D), so a NEW test, or a new tag,
+# shard that holds any one of its tags, EXCEPT the dedicated shards D (#8852) and E
+# (#7877 F2), which are carved FIRST, E before D: a case holding an E tag runs in E
+# whatever other tags it has, and a case holding a D tag and no E tag runs in D
+# whatever other tags it has.
+# Shard A is the OR of its tags, each AND NOT every tag shards D and E hold; shard B is
+# the OR of its tags, each AND NOT every tag shards A, D and E hold; shard C is the
+# AND-NOT complement of every carved tag (A, B, D and E), so a NEW test, or a new tag,
 # lands in shard C automatically and can never be silently dropped (it can only
-# drift the balance). Shard D is the OR of its tags alone.
+# drift the balance). Shard D is the OR of its tags, each AND NOT every tag shard E
+# holds; shard E is the OR of its tags alone.
 # In Catch2 a ',' inside ONE spec is OR, adjacent `[a][b]` is AND,
 # `~` negates, and a second positional spec is ANDed (never ORed) but, measured,
 # only onto the LAST comma-separated OR term: that is why each shard is exactly ONE
@@ -1245,6 +1257,19 @@ endif
 # ([mechanism]). The [7877] cases compile on every platform (the cross-platform verdict and default
 # cases), so D is non-empty on Linux and macOS too and the checker's 'matched ZERO cases' guard holds.
 #
+# SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
+# (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about
+# 105s of its 240s on the Windows rig (44%, against the 50% budget rule); the F2 Windows cases
+# hold floors of 300 ms to 2 s each and would take D past that rule, so they carry [f2sentinel]
+# and NOT [7877], and run here. Every other shard carries ~[f2sentinel]. E holds the
+# cross-platform pure cases of tests/unit/test_spark_file_sentinel.cpp (they compile on every
+# platform, so E is non-empty on Linux and macOS and the checker's 'matched ZERO cases' guard
+# holds) and, on Windows, the parent-watch mechanism cases of test_spark_mechanism.cpp. The
+# Windows figure (cases, seconds, rig, date and the commit it was measured at) is in
+# docs/ci-architecture.md, in the paragraph on shard E under "agent-shard" entries, because it
+# rots; it is re-measured whenever a case is added to E. Budget: at most 100s standalone on the
+# rig; past that, split E, never raise its timeout.
+#
 # The real-DISM cases ([actions][windows_optional_features] in
 # test_windows_optional_features_local_dispatcher.cpp ~157-237) stay in ONE shard
 # (A, via [actions]): they share a process-wide DISM slot. The
@@ -1265,7 +1290,7 @@ endif
 # 437 (B's count and last OR term changed in the 2026-10-04 re-balance; A's did
 # not), C 0; appending '[spark]' to A still lists all 539 of A's cases (the
 # reference set has 704 [spark] cases). So `--test-args '[tag]'` is exact
-# only for the comma-free shards, C and (a single tag, since #8852) D. For a targeted run call the binary directly,
+# only for the comma-free shards, C and (a single tag each) D and E. For a targeted run call the binary directly,
 # `build-*/tests/yuzu_agent_tests '[tag]'` (docs/build-guide.md, "Direct binary
 # invocation"). A genuinely empty shard is still caught loudly by the checker's
 # 'matched ZERO cases' failure. flake-retry.py strips both the spec and this flag
@@ -1298,36 +1323,45 @@ agent_shard_suffix = '~[.]~[tsan-heavy]~[flaky-4086]'
 agent_shard_a_tags = ['ack', 'actions', 'browser_policy', 'drain', 'execution_artifacts', 'guard', 'runtime']
 agent_shard_b_tags = ['agent', 'liveness', 'mechanism', 'trigger_engine', 'log_handoff', 'posix_actions']
 agent_shard_d_tags = ['7877']
+agent_shard_e_tags = ['f2sentinel']
+_agent_e_terms = []
+_agent_e_excl = ''
+foreach t : agent_shard_e_tags
+  _agent_e_terms += ['[' + t + ']' + agent_shard_suffix]
+  _agent_e_excl += '~[' + t + ']'
+endforeach
 _agent_d_terms = []
 _agent_d_excl = ''
 foreach t : agent_shard_d_tags
-  _agent_d_terms += ['[' + t + ']' + agent_shard_suffix]
+  _agent_d_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
   _agent_d_excl += '~[' + t + ']'
 endforeach
 _agent_a_terms = []
 _agent_a_excl = ''
 foreach t : agent_shard_a_tags
-  _agent_a_terms += ['[' + t + ']' + _agent_d_excl + agent_shard_suffix]
+  _agent_a_terms += ['[' + t + ']' + _agent_d_excl + _agent_e_excl + agent_shard_suffix]
   _agent_a_excl += '~[' + t + ']'
 endforeach
 _agent_b_terms = []
 _agent_b_excl = ''
 foreach t : agent_shard_b_tags
-  _agent_b_terms += ['[' + t + ']' + _agent_a_excl + _agent_d_excl + agent_shard_suffix]
+  _agent_b_terms += ['[' + t + ']' + _agent_a_excl + _agent_d_excl + _agent_e_excl + agent_shard_suffix]
   _agent_b_excl += '~[' + t + ']'
 endforeach
 agent_shard_specs = {
   'A': ','.join(_agent_a_terms),
   'B': ','.join(_agent_b_terms),
-  'C': _agent_a_excl + _agent_b_excl + _agent_d_excl + agent_shard_suffix,
+  'C': _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + agent_shard_suffix,
   'D': ','.join(_agent_d_terms),
+  'E': ','.join(_agent_e_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
 # `meson test`, so the shards must build it first.
 agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, firewall_plugin_lib]
-# Per-shard meson timeouts. Only shard C is raised (#7135); A, B and D keep the old single
-# entry's 240s, because only C was measured to need more. D's 240s is sized against its
+# Per-shard meson timeouts. Only shard C is raised (#7135); A, B, D and E keep the old single
+# entry's 240s, because only C was measured to need more. E's 240s sits over a measured
+# standalone case time under its 100s budget (see SHARD E above). D's 240s is sized against its
 # measured case time, about 105s for the 84 [7877] cases on the Windows rig (before dev's 7 File cases were merged in, not yet measured): 44% of 240s, under
 # the 50% budget rule, and about 2.3x headroom, in line with A's 240s over its ~98s once [7877]
 # is out. The figure and its source are in the commit message that added D, because it rots.
@@ -1350,7 +1384,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
@@ -1719,6 +1753,10 @@ if build_server
       'unit/server/test_preflight_eval.cpp',
       'unit/server/test_preflight_run_store.cpp',
       'unit/server/test_preflight_runner.cpp',
+      'unit/server/test_file_search_job_rules.cpp', # file search job: pure rules and the stored-answer reader (#8470)
+      'unit/server/test_file_search_job_store.cpp', # file search job: born-on-Postgres store
+      'unit/server/test_file_search_job_runner.cpp', # file search job: the runner and its production stored-answer read
+      'unit/server/test_forensics_visibility_stored.cpp', # Forensics visibility for a stored principal (no session)
       'unit/server/test_preflight_routes.cpp',
       'unit/server/test_deployment_parse.cpp',
       'unit/server/test_deployment_run_store.cpp',
@@ -1733,6 +1771,7 @@ if build_server
       'unit/server/test_pg_retention_guard.cpp',
       'unit/server/test_pg_collation_check.cpp',
       'unit/server/test_pg_server_encoding.cpp', # WP07: boot-time UTF8 database-encoding check (warn-only)
+      'unit/server/test_pg_server_floor.cpp', # #9101: the ONE PostgreSQL version floor (predicate + message)
       'unit/server/test_pg_collation_recheck.cpp',
       'unit/server/test_audit_retention_rules.cpp',
       'unit/server/test_log_token.cpp',
@@ -1980,6 +2019,7 @@ if build_server
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
+      'unit/server/test_removals_epoch_bump.cpp', # [pg] the removals feed's operator epoch bump: store method, REST route, MCP twin
       'unit/server/test_hardware_ci_read_cap_pg.cpp', # #7949: [pg] the cap keeps pool connections free for authz + audit
       'unit/server/test_bulk_read_slots.cpp', # #7949/#7951: bulk device-CI read concurrency cap (slots, boot arithmetic, read_page)
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
@@ -1994,6 +2034,7 @@ if build_server
       'unit/server/test_home_routes.cpp',         # Dashboard summary: gates, scope, degrade, caller matrix
       'unit/server/test_dashboard_ui.cpp',        # Dashboard page: row order, moved placeholders, controls, part pins
       'unit/server/test_home_ui.cpp',             # Home: page pins
+      'unit/server/test_unauthenticated_response.cpp', # the unauthenticated answer's response, per enumerator
       'unit/server/test_device_containment.cpp',  # es-1: quarantine read/renderers/fragments + estate JS pins
       'unit/server/test_device_data_render.cpp',  # Hardware record: custom properties + schemas panels
       'unit/server/test_device_data_routes.cpp',  # Hardware record: properties fragment gates and states
@@ -2280,6 +2321,7 @@ if build_server
       'unit/server/test_pg_template_cleanup.cpp',
       'unit/server/test_offline_endpoint_store.cpp',
       'unit/server/test_agent_registry_presence.cpp',
+      'unit/server/test_agent_registry_stream_write.cpp',   # command writes on agent streams: lock scope, write deadline, stream detach (fake stream, no [pg])
       'unit/server/test_agent_registry_log_neutralisation.cpp',   # #5513: register_agent log lines neutralised
       'unit/server/test_agent_registry_plugin_meta.cpp',   # WP06 F31: agent-reported plugin metadata bounded at ingest, never served as docs
       'unit/server/test_secret_codec.cpp',
@@ -3834,6 +3876,21 @@ test('agent-only release lint',
   timeout: 30,
 )
 
+# docker/metadata-action latest flavor (#9074): every metadata-action step in
+# every workflow and composite action sets `flavor: latest=false`, so the
+# explicit raw rule stays the one source of :latest. Parses with PyYAML, with a
+# mutation self-test; exits 77 (SKIP) where PyYAML is absent. A server build
+# already requires PyYAML at configure (server/core/meson.build), so the SKIP is
+# reached only where the server is not built, or where PyYAML was removed after
+# configure. Docs Lint runs it with
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+test('metadata-action latest flavor lint',
+  _python3_test,
+  args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
 # SHA256SUMS' cosign signature (exact identity per signing era) before use and
 # match each file to its OWN line. Runs `--verify-only` against stub gh/cosign,
@@ -3989,6 +4046,16 @@ test('compose wizard certs',
 test('shell bell script behaviour',
   _python3_test,
   args: [files('test_bell_script_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Instructions executions drawer: runs the live-update functions cut from
+# server/core/src/instruction_ui.cpp under node against a fake DOM, timers, EventSource and htmx
+# (#3844: the final re-read after completion or a closed stream); skips (77) without node.
+test('executions drawer script behaviour',
+  _python3_test,
+  args: [files('test_exec_drawer_behaviour.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
@@ -4379,7 +4446,8 @@ test('process_introspect definition columns',
 
 # process_introspect never requests a task port (a write-capable handle on the target): no
 # task_for_pid or Mach VM call, no <mach/...> include, no ptrace, a libproc flavour allow-list
-# and a single sysctlbyname name. The macOS leg reads through libproc only.
+# and a single sysctlbyname name. The macOS leg reads through libproc only. The Windows leg opens
+# one process handle with the limited rights, at one pinned site in agent-core.
 test('process_introspect no-task-port lexical gate',
   _python3_test,
   args: [files('test_process_introspect_no_task_port_lexical.py')],
@@ -4389,7 +4457,7 @@ test('process_introspect no-task-port lexical gate',
 
 # file_search's definition contract (content/definitions/file_search.yaml): the row_kind-first
 # field_1..field_6 columns pinned to the wire rows the plugin and the shared coverage header emit
-# (nine row kinds, plus the planned-leg status row), the root/pattern/kinds/cursor parameter grammar
+# (ten row kinds), the root/pattern/kinds/cursor/version/product parameter grammar
 # and its bounds, the approval mode against the catalogue gate and the never-disclosed wording.
 test('file_search definition columns',
   _python3_test,
@@ -4863,6 +4931,22 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
+# plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
+# may spell. Lexical; the second entry runs its own mutation self-test.
+test('agent-core NTFS volume read lexical gate (ADR-3008)',
+  _python3_test,
+  args: [files('test_win_ntfs_enum_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+test('agent-core NTFS volume read lexical gate selftest (ADR-3008)',
+  _python3_test,
+  args: [files('test_win_ntfs_enum_lexical.py'), '--selftest'],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # #7035: static lexical gate over the Windows callers of the checked HKEY_USERS listing -- each
 # call tests `hku.error.empty()` before it reads `hku.names` and reports `hku_list_incomplete`, and
 # a new caller must be listed. Source text only (the callers cannot run in the unit suites).
@@ -4895,6 +4979,29 @@ test('live-read processes timeout hint equals the plugin action budget (#2146)',
   args: [files('test_live_retry_budget_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #2146: pins that server.cpp wires the service-token ceiling function onto the REST live read, the
+# MCP get_device_live tool and the dashboard "Get live info" route, and that each handler decides it
+# before it dispatches. No unit test builds ServerImpl, so a removed call leaves every test green.
+# Carries its own in-memory mutation self-test over the real sources. No build required; one
+# process, about ten seconds (the lexer runs over mcp_server.cpp once per mutation), so the timeout
+# leaves a wide margin for a slow runner.
+test('live service ceiling wiring lexical gate (#2146)',
+  _python3_test,
+  args: [files('test_live_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
+# #9162: pins that the bundle surfaces carry the service-token ceiling: the stamp in
+# derive_dispatch_caller, the orchestrator's pass-through, both binder uses, the REST pre-check and
+# the MCP execute_bundle ceiling-before-precheck order. Own in-memory mutation self-test, no build.
+test('bundle service ceiling wiring lexical gate (#9162)',
+  _python3_test,
+  args: [files('test_bundle_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
 )
 
 # #2182: static lexical gate pinning that agent.cpp still CALLS the tested OtaUpdateThread /
@@ -4959,6 +5066,18 @@ test('firewall Windows release-guard wiring lexical gate',
   timeout: 30,
 )
 
+# Firewall containment (Windows apply): static lexical gate pinning where WinLeg sets
+# StepResult::untouched: the wrapper line, and `wrote = true` ahead of each first write, the second
+# one outside the `if` that stores the disabled-rules list. The leg is `_WIN32` COM code, so no
+# macOS or Linux build observes an assignment deleted or moved. Carries its own in-memory mutation
+# self-test. No build required; well under a second.
+test('firewall Windows apply-untouched wiring lexical gate',
+  _python3_test,
+  args: [files('test_firewall_apply_untouched_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Firewall state and rules reads: static lexical gate over the OS-specific wiring that only that OS
 # compiles. macOS: every pf read is run_bounded_subprocess(sudo_wrap(fq::pfctl_*_argv())) with stderr
 # unmerged and no /sbin/pfctl literal (a bare pfctl exits 1 for the least-privilege account).
@@ -5006,6 +5125,33 @@ test('agent command-dedup wiring lexical gate (#3668)',
   timeout: 30,
 )
 
+# The yuzu.kv_store_reset and yuzu.kv_store_unavailable heartbeat tags: the heartbeat loop has no
+# unit seam (#1492), so this pins the one guarded write of each in agent.cpp. Carries its own
+# in-memory mutation self-tests. No build required.
+test('agent kv_store heartbeat tags wiring lexical gate',
+  _python3_test,
+  args: [files('test_kv_store_heartbeat_tags_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# Windows-only statements in kv_store.cpp, the shared permissions pass and the owner probe, pinned
+# lexically so they are checked on every host. (1) The positive owner test's two callers (the
+# probe file KvStore creates before a move, and the pass's main-file check): no unit seam makes
+# the owner read fail at either, so this pins both statements and refuses a negated
+# foreign_owner( call in either file. (2) The call of that probe ahead of the move. (3) The
+# refusal for a kv_store.db name the pass could not examine: its three call sites, and the tests
+# after the second pass and in the end-of-open pass. (4) The pass's test of the main file ahead of
+# a sidecar's removal, for which there is no unit case. (5) The owner probe's volume check ahead
+# of its owner read. The gate's own banner lists each pin. Carries its own in-memory mutation
+# self-test. No build required.
+test('agent kv_store owner test wiring lexical gate',
+  _python3_test,
+  args: [files('test_kv_store_owner_test_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Guardian empty-rule_id sender refusal: the helper sits on two private AgentImpl send paths with
 # no gRPC seam (#1492); this pins that both still call it before the Write, return the
 # disposed-by-design outcome, tokenise the logged id and keep T_wire honest. Carries its own
@@ -5037,6 +5183,20 @@ test('registry path-verification default-off wiring lexical gate (REG-15-I2, #78
 test('file path-verification default-on wiring lexical gate (#7877 item 48)',
   _python3_test,
   args: [files('test_file_verify_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# The File parent-watch floor is independent of the periodic check (#7877 F2): the pure
+# functions of spark_file_sentinel.hpp take the floor as a parameter, so the Catch2 cases cannot
+# see where a caller gets it from. This pins that the header never names the periodic check's
+# setting (comments included), declares the floor once as a positive literal with its
+# static_assert, and stays portable; and that spark_file.cpp's sentinel_floor() accessor returns
+# its own atomic and nothing else, with one guarded store. Carries its own in-memory mutation
+# self-test. No build required.
+test('file parent-watch floor lexical gate (#7877 F2)',
+  _python3_test,
+  args: [files('test_file_sentinel_floor_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

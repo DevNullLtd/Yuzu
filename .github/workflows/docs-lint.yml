@@ -129,6 +129,13 @@ jobs:
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_swagger_page_behaviour.py
 
+      # The executions drawer's live-update functions run under node against a fake DOM. The
+      # meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Executions drawer script behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
+
       # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
       # completeness tests one kind of mistake per full Linux build (no operationId, then the
       # checksum pin, then an untyped success response outside kUntyped). This lexical twin reports
@@ -297,6 +304,20 @@ jobs:
           python3 -I tests/cpp_lex_helper.py
           python3 -I tests/test_echo_module_signing_wiring_lexical.py
           python3 -I tests/test_services_readback_wiring_lexical.py
+
+      # #2146: server.cpp wires the service-token ceiling function onto the REST live read, the MCP
+      # get_device_live tool and the dashboard "Get live info" route, and each handler decides it
+      # before its first dispatch (no unit test builds ServerImpl). Its self-test mutates the real
+      # sources in memory (about ten seconds of CPU).
+      - name: Live service-token ceiling wiring gate (#2146)
+        run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
+
+      # #9162: the bundle surfaces hold a service-scoped token to its ceiling per step through
+      # DispatchCaller::service_scoped (stamped, threaded by the orchestrator, read by the two
+      # server.cpp binders); no unit test builds ServerImpl, so this pins the wiring. Its self-test
+      # mutates the real sources in memory.
+      - name: Bundle service-token ceiling wiring gate (#9162)
+        run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
 
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
@@ -518,6 +539,20 @@ jobs:
           # the behavioural server-DLL refusal test cannot skip silently.
           YUZU_REQUIRE_PWSH_TEST: '1'
         run: python3 -I tests/test_release_agent_only.py
+
+      # docker/metadata-action latest flavor (#9074): every metadata-action step
+      # in every workflow and composite action sets `flavor: latest=false`, so
+      # the explicit raw rule stays the one source of :latest (v0.16.0 run
+      # 46326352497 failed on a duplicate). Runs a mutation self-test. Parses
+      # with the runner image's system PyYAML (python3-yaml), required here so
+      # the lint cannot skip (exit 77) in this job. The hash-pinned
+      # `pip install --user` used by other jobs in this file cannot serve this
+      # step: `python3 -I` ignores the user site. If the image ever drops
+      # python3-yaml, this step fails with "PyYAML is not installed" (exit 1).
+      - name: Metadata-action latest flavor lint
+        env:
+          YUZU_REQUIRE_PYYAML: '1'
+        run: python3 -I tests/test_metadata_action_flavor.py
 
       # Agent-bundle release verification (#7529): build-agent-bundle.sh
       # verifies SHA256SUMS' cosign signature (exact identity per signing era)

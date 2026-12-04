@@ -20,8 +20,8 @@
  *
  * Linux acquisition (SAM-45): the dpkg and rpm package databases are read IN-PROCESS and
  * read-only -- the dpkg status text (+ status.d), and the rpm database in whichever of its three
- * formats the host uses (sqlite, ndb, Berkeley DB) -- by installed_apps_pkgdb_read.hpp over the
- * pure parsers in agents/shared. This plugin runs no dpkg-query or rpm process. pacman and apk have no
+ * formats the host uses (sqlite, ndb, Berkeley DB) -- by yuzu/agent/pkgdb_read.hpp (agent-core;
+ * installed_apps_pkgdb_read.hpp keeps the bounded wrapper) over the pure parsers in agents/shared. This plugin runs no dpkg-query or rpm process. pacman and apk have no
  * database reader and keep their bounded argv-runner legs. The rows are byte-identical to what
  * the old subprocess output produced on every captured host.
  *

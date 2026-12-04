@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (56 passes). Verified against the source sweep
+/// The exhaustive inventory (58 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -109,7 +109,8 @@ struct BackgroundJobDecl {
 /// `software_catalog_rollup.refresh_fleet_snapshot`, and the collation-version recheck
 /// `pg_collation_recheck.tick`, the WP01 addition of `reregistration_audit.flush_summary`, and the
 /// #2673 addition of `execution_tracker.sweep_response_deadlines`, and the device removal feed's
-/// addition of `device_inventory_store.run_retention_prune_removals`); keep the count
+/// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
+/// `file_search_job.tick`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -247,6 +248,11 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "side-effecting wire dispatch of pending command-outbox occurrences (WS-3 3.3); "
      "effectively-once holds via the stable command_id + agent dedup, but the leader gate keeps a "
      "second replica from redundantly re-driving"},
+    {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
+     "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
+     "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "
+     "LeaderElector::epoch_fence_sql), so a stale ex-leader claims and sends nothing; the other "
+     "writes of the tick are guarded on the job status or the device's execution id"},
 
     // ---- quarantine_reconcile_thread_ (1 s heartbeat drain and 20 s tick, one job class) ----
     {"quarantine_reconciler.tick", "quarantine_reconcile_thread_",
@@ -366,8 +372,9 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "bounds the connection acquire, not the rows) and not a would-wipe reaper"},
     {"ota_transfer_watchdog.sweep_once", "OtaTransferWatchdog::sweeper_",
      BackgroundJobClass::ReplicaSafe,
-     "per-replica: cancels only the OTA transfers registered on THIS replica's gRPC server "
-     "(borrowed ServerContext*); the sole per-replica OTA deadline enforcer — MUST run "
+     "per-replica: cancels only the OTA transfers (AgentServiceImpl's instance) and the agent "
+     "stream command writes (AgentRegistry's instance) registered on THIS replica's gRPC server "
+     "(borrowed ServerContext*); the sole per-replica enforcer of both deadlines — MUST run "
      "per-replica, never leader-gate; no shared state"},
     {"mcp_stream_bridge.run_projector", "McpStreamBridge::projector_",
      BackgroundJobClass::ReplicaSafe,

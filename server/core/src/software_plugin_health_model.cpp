@@ -78,9 +78,10 @@ void publish_facet_health_gauges(yuzu::MetricsRegistry& metrics,
     // (observability-conventions.md), so a facet no device reports any longer goes absent instead
     // of holding its last value. The caller reaches here only after both reads succeeded, so
     // keep-last-good on a failed refresh is unaffected, and nothing caches a reference into these
-    // two families.
+    // three families.
     metrics.clear_gauge_family("yuzu_software_facet_devices");
     metrics.clear_gauge_family("yuzu_software_facet_duration_ms");
+    metrics.clear_gauge_family("yuzu_software_facet_devices_at_limit");
     for (const auto& f : facets) {
         for (const auto st : kV3AllStatuses) {
             metrics
@@ -92,6 +93,8 @@ void publish_facet_health_gauges(yuzu::MetricsRegistry& metrics,
             .set(static_cast<double>(f.duration_ms_p50));
         metrics.gauge("yuzu_software_facet_duration_ms", {{"facet", f.facet}, {"quantile", "0.95"}})
             .set(static_cast<double>(f.duration_ms_p95));
+        metrics.gauge("yuzu_software_facet_devices_at_limit", {{"facet", f.facet}})
+            .set(static_cast<double>(f.devices_at_limit));
     }
 }
 

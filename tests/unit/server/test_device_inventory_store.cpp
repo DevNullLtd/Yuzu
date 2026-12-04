@@ -3256,7 +3256,7 @@ TEST_CASE("list_device_ci_after pages the stored rows by agent_id and narrows in
 
 namespace {
 
-std::vector<std::string> keyset_ids(const std::optional<std::vector<DeviceCiRecord>>& page) {
+std::vector<std::string> keyset_ids(const std::expected<std::vector<DeviceCiRecord>, CiReadError>& page) {
     std::vector<std::string> out;
     if (page)
         for (const auto& r : *page)
@@ -4198,7 +4198,8 @@ TEST_CASE("list_device_ci_after gives up at its statement timeout and reads agai
     const auto t0 = std::chrono::steady_clock::now();
     const auto stalled = store.list_device_ci_after({});
     const auto waited = std::chrono::steady_clock::now() - t0;
-    CHECK_FALSE(stalled.has_value()); // a timeout is a degrade, never an empty page
+    REQUIRE_FALSE(stalled.has_value()); // a timeout is a failure, never an empty page
+    CHECK(stalled.error() == CiReadError::kStatementTimeout); // SQLSTATE 57014, not a generic degrade
     CHECK(waited >= std::chrono::seconds(4));
     CHECK(waited < std::chrono::seconds(15)); // the pool's own statement timeout is 30 s
 
@@ -4208,11 +4209,61 @@ TEST_CASE("list_device_ci_after gives up at its statement timeout and reads agai
     CHECK(after->size() == 1);
 }
 
+// Kills: classifying a timeout as the generic degrade (which advises a retry), and classifying by
+// message text. The stall is a table lock held by another connection; the store's timeout is the
+// test seam's 300 ms so the test does not wait for the production 5 s.
+TEST_CASE("list_device_ci_after reports a statement timeout as kStatementTimeout and succeeds once the lock is gone",
+          "[pg][device_ci][keyset][statement_timeout]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_keyset_statement_timeout_for_test("300ms");
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.content_hash = "hash-t2";
+    REQUIRE(store.apply_device_ci("agent-t2", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    const auto run = [&](const char* sql) {
+        auto res = yuzu::server::pg::exec_params(holder.get(), sql, std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    run("BEGIN");
+    run("LOCK TABLE device_inventory_store.device_ci IN ACCESS EXCLUSIVE MODE");
+
+    const auto stalled = store.list_device_ci_after({});
+    REQUIRE_FALSE(stalled.has_value());
+    CHECK(stalled.error() == CiReadError::kStatementTimeout);
+
+    run("ROLLBACK");
+    const auto after = store.list_device_ci_after({});
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 1);
+}
+
+// The classifier reads the SQLSTATE and nothing else.
+TEST_CASE("ci_read_error_from_sqlstate maps only 57014 to a statement timeout",
+          "[device_ci][keyset][statement_timeout]") {
+    using yuzu::server::ci_read_error_from_sqlstate;
+    CHECK(ci_read_error_from_sqlstate("57014") == CiReadError::kStatementTimeout);
+    CHECK(ci_read_error_from_sqlstate("55P03") == CiReadError::kDegraded); // lock_not_available
+    CHECK(ci_read_error_from_sqlstate("40001") == CiReadError::kDegraded); // serialization_failure
+    CHECK(ci_read_error_from_sqlstate("42P01") == CiReadError::kDegraded); // undefined_table
+    CHECK(ci_read_error_from_sqlstate("57014 ") == CiReadError::kDegraded); // exact match only
+    CHECK(ci_read_error_from_sqlstate("") == CiReadError::kDegraded);
+    CHECK(ci_read_error_from_sqlstate(nullptr) == CiReadError::kDegraded);
+}
+
 TEST_CASE("list_device_ci_after degrades (not empty) on a closed store", "[device_ci][keyset]") {
     PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
     DeviceInventoryStore store{pool};
     REQUIRE(!store.is_open());
-    CHECK_FALSE(store.list_device_ci_after({}).has_value());
+    const auto closed = store.list_device_ci_after({});
+    REQUIRE_FALSE(closed.has_value());
+    CHECK(closed.error() == CiReadError::kDegraded);
     yuzu::server::DeviceCiKeysetQuery deny_all;
     deny_all.agent_ids = std::vector<std::string>{};
     // a closed store is a degrade even for a deny-all read
@@ -4270,7 +4321,9 @@ TEST_CASE("list_device_ci_after counts a saturated pool as pool_acquire_timeout 
                 std::vector<std::string>{});
             REQUIRE(res.status() == PGRES_COMMAND_OK);
         }
-        CHECK_FALSE(store.list_device_ci_after({}).has_value());
+        const auto failed = store.list_device_ci_after({});
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error() == CiReadError::kDegraded); // a missing table is not a timeout
         CHECK(ci_read_degrades(metrics, "query_error") == 1.0);
         CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 0.0);
         CHECK(ci_read_degrades(metrics, "store_not_open") == 0.0);
@@ -5497,18 +5550,23 @@ TEST_CASE("database_epoch is a stable e1: token that changes when the removal ta
     CHECK(store.database_epoch() == second);
 }
 
-// The operator epoch bump: the DOCUMENTED statement, byte for byte (docs/user-manual/server-admin.md
-// quotes the same text). The DBA runs it after a restore the epoch cannot see on its own. It is a plain
-// INSERT ... ON CONFLICT on `retention_meta`, run as the table owner; nothing in the server writes it.
-constexpr const char* kOperatorEpochBumpSql =
-    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals_epoch_nonce', "
-    "gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value;";
+// The operator epoch bump, through the store method the REST route and the MCP tool call
+// (`bump_removals_epoch`). It returns the new epoch, read in the same transaction as the write, so the
+// token it hands back is the one a following `database_epoch()` reads. Nothing else in the server writes
+// the nonce.
+std::string bump_epoch(DeviceInventoryStore& store) {
+    const auto bumped = store.bump_removals_epoch();
+    REQUIRE(bumped.has_value());
+    CHECK(std::regex_match(bumped->epoch, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(store.database_epoch() == bumped->epoch);
+    return bumped->epoch;
+}
 
 // Kills: a nonce that is not part of the digest (the statement would do nothing and the five restore
 // classes stay undetected), a nonce that is a counter or is reused (a bump after a restore that reverted
 // an earlier bump could repeat a value a consumer already holds), an absent row that is not the empty
 // string (a fresh deployment would need a seed), and an epoch that drifts between bumps.
-TEST_CASE("database_epoch: the documented operator bump changes the epoch, every run changes it again, and "
+TEST_CASE("database_epoch: the operator bump changes the epoch, every run changes it again, and "
           "an absent nonce reads as the empty string",
           "[pg][device_ci][removals][epoch][epoch-bump]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
@@ -5530,8 +5588,8 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_epoch_nonce'");
     CHECK(store.database_epoch() == base);
 
-    // The documented statement: a new epoch, the same shape, stable between calls and across stores.
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    // The bump: a new epoch, the same shape, stable between calls and across stores.
+    (void)bump_epoch(store);
     const auto nonce1 = meta_text(pool, "removals_epoch_nonce");
     REQUIRE(nonce1.has_value());
     CHECK(nonce1->size() == 36); // a UUID in text form
@@ -5548,7 +5606,7 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     }
 
     // A second run is another random value, so another epoch, never a repeat of an earlier one.
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     const auto nonce2 = meta_text(pool, "removals_epoch_nonce");
     REQUIRE(nonce2.has_value());
     CHECK(*nonce2 != *nonce1);
@@ -5566,7 +5624,7 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = '" + *nonce1 +
                         "' WHERE key = 'removals_epoch_nonce'");
     CHECK(store.database_epoch() == bumped1);
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     const auto bumped3 = store.database_epoch();
     REQUIRE(bumped3.has_value());
     CHECK(*bumped3 != *bumped1);
@@ -5594,7 +5652,7 @@ TEST_CASE("database_epoch: the operator nonce row is untouched by the prune and 
         pool, "SELECT key, value FROM device_inventory_store.retention_meta "
               "WHERE key <> 'removals_epoch_nonce' ORDER BY key");
     REQUIRE_FALSE(others_before.empty());
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     CHECK(removal_query(pool, "SELECT key, value FROM device_inventory_store.retention_meta "
                               "WHERE key <> 'removals_epoch_nonce' ORDER BY key") == others_before);
     const auto nonce = meta_text(pool, "removals_epoch_nonce");
@@ -6177,15 +6235,91 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
     CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
 }
 
-// The store refuses to open below PostgreSQL 15 (the claim repair is a MERGE). A real older server is not
-// available here, so the decision is the pure function the constructor calls, and the real server opens.
-TEST_CASE("DeviceInventoryStore: the server version floor is 15, the real test server is above it",
+// #9101: the held-claim-row failure above, run past the prune's one-day step floor. The stored anchor is
+// set one second inside the floor, so a rolled-back pass would leave the next pass (a second or two later,
+// after the 1.5 s lock bound) reading a step of a day or more and DECLINING. The guard advances the anchor
+// after a held-lock failure, so the second held pass is the same failure, never a decline, and the pass
+// after the release deletes. NOTE: a hold on the claim row or on the tombstone rows blocks AFTER the
+// anomaly classification (the delete and the claim raise come last), so without the advance the Step
+// decline would fire DURING the hold. A hold on the anchor row itself, or a table-level lock, is not
+// covered (the advance is best effort): the recorded residual DEVREM-CLAIM-ROW-LOCK.
+TEST_CASE("run_retention_prune_removals: a hold past the step floor is a warning and then a normal pass, never a decline",
+          "[pg][device_ci][removals][retention][claim-row-lock][lock-held]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 1500}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+    // A minute inside the floor (wide enough that a loaded runner cannot cross it): the first held pass
+    // reads a plausible continuation, and the check below that the anchor MOVED is what proves the advance.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = "
+                    "(EXTRACT(EPOCH FROM now())::bigint - 86340)::text WHERE key = 'removals_prune_anchor'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto seeded_anchor = meta_text(pool, "removals_prune_anchor");
+    REQUIRE(seeded_anchor.has_value());
+    std::string logs;
+    {
+        yuzu::test::LogCapture capture;
+        {
+            auto holder = pool.acquire();
+            REQUIRE(holder);
+            struct RollbackOnExit {
+                explicit RollbackOnExit(PGconn* c) : conn(c) {}
+                RollbackOnExit(const RollbackOnExit&) = delete;
+                RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+                ~RollbackOnExit() {
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+                }
+                PGconn* conn;
+            } guard{holder.get()};
+            REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                    PGRES_COMMAND_OK);
+            REQUIRE(yuzu::server::pg::exec_params(
+                        holder.get(),
+                        "UPDATE device_inventory_store.retention_meta SET value = value "
+                        "WHERE key = 'removals_complete_since'",
+                        std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+            // Both passes fail on the held claim row (-1). A decline would return 0 on the second.
+            CHECK(store.run_retention_prune_removals() == -1);
+            CHECK(store.run_retention_prune_removals() == -1);
+            // The held-lock failure advanced the anchor in its own transaction (it did not stay at
+            // the seeded value), so the pass after the release reads a small step.
+            const auto advanced_anchor = meta_text(pool, "removals_prune_anchor");
+            REQUIRE(advanced_anchor.has_value());
+            CHECK(std::stoll(*advanced_anchor) > std::stoll(*seeded_anchor));
+            CHECK(tombstone_count(pool, "old") == 1);
+            CHECK(tombstone_count(pool, "fresh") == 1);
+        }
+        capture.stop();
+        logs = capture.text();
+    }
+    CHECK(logs.find("blocked at") != std::string::npos);
+    CHECK(logs.find("pass rolled back, nothing deleted, retries next pass") != std::string::npos);
+    CHECK(logs.find("DECLINED") == std::string::npos);
+    // The next pass after the release is a normal pass: it deletes and raises the claim.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
+}
+
+// The version floor is the server's one shared floor (pg/pg_server_floor.hpp, refused at boot, tested in
+// test_pg_server_floor.cpp), not the store's: the store itself opens against any server that has the MERGE
+// it needs, and the real test server is above the floor.
+TEST_CASE("DeviceInventoryStore: opens against the real test server (the version floor is the boot probe's)",
           "[pg][device_ci][removals][version-floor]") {
-    CHECK_FALSE(DeviceInventoryStore::server_version_supported(140012));
-    CHECK_FALSE(DeviceInventoryStore::server_version_supported(149999));
-    CHECK(DeviceInventoryStore::server_version_supported(150000));
-    CHECK(DeviceInventoryStore::server_version_supported(160016));
-    CHECK(DeviceInventoryStore::server_version_supported(180004));
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     REQUIRE(pool.valid());
