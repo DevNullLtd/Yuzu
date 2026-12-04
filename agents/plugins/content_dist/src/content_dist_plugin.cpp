@@ -55,6 +55,8 @@
 
 #include <httplib.h>
 
+#include <outbound_destination.hpp> // #8277: resolve-once, judge-all destination guard
+
 namespace fs = std::filesystem;
 namespace up = yuzu::content_dist::upload;
 
@@ -306,11 +308,50 @@ bool parse_url(std::string_view url, ParsedUrl& out) {
     return !out.host.empty();
 }
 
+// The destination rule of `stage` (#8277): the URL is caller-named, so its host is resolved ONCE,
+// EVERY answer is judged under the never-probeable tier (loopback only with the endpoint-wide
+// `agent.allow_loopback_destinations` opt-in; RFC 1918 allowed, an internal distribution point is
+// routine) and the connect is pinned to a judged address. Redirects are never followed (a 3xx would
+// hop to an address that was not judged). The refusal text is a closed token, never the address.
+yuzu::shared::outbound::DestinationPolicy stage_destination_policy() {
+    yuzu::PluginContext pctx{g_ctx};
+    return yuzu::shared::outbound::DestinationPolicy::never_probeable_tier(
+        yuzu::shared::outbound::loopback_opt_in(pctx.get_config("agent.allow_loopback_destinations")));
+}
+
 // Download via httplib — no shell invocation
 int download_file(std::string_view url, const fs::path& dest, std::string& error) {
+    namespace ob = yuzu::shared::outbound;
     ParsedUrl parsed;
     if (!parse_url(url, parsed)) {
         error = "invalid URL";
+        return 1;
+    }
+    // Bare host for the lookup and the client (an IPv6 literal arrives bracketed).
+    if (parsed.host.size() >= 2 && parsed.host.front() == '[' && parsed.host.back() == ']')
+        parsed.host = parsed.host.substr(1, parsed.host.size() - 2);
+    const auto vetted = ob::vet_destination(parsed.host, stage_destination_policy());
+    if (vetted.status != ob::DestStatus::ok) {
+        error = ob::cause_token(vetted.status);
+        return 1;
+    }
+    // Bounded fallback over the vetted addresses (connect failures only, as http_client does).
+    constexpr std::size_t kMaxConnectAddresses = 4;
+    std::vector<std::string> ips;
+    for (const auto& a : vetted.addrs) {
+        if (ips.size() >= kMaxConnectAddresses)
+            break;
+        char buf[INET6_ADDRSTRLEN]{};
+        if (a.family == AF_INET)
+            ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(&a.addr)->sin_addr, buf,
+                        sizeof(buf));
+        else
+            ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6*>(&a.addr)->sin6_addr, buf,
+                        sizeof(buf));
+        ips.emplace_back(buf);
+    }
+    if (ips.empty()) {
+        error = ob::kCauseUnresolved;
         return 1;
     }
 
@@ -326,25 +367,33 @@ int download_file(std::string_view url, const fs::path& dest, std::string& error
     };
 
     httplib::Result res;
-    if (parsed.is_https) {
+    for (const auto& ip : ips) {
+        if (parsed.is_https) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-        httplib::SSLClient cli(parsed.host, parsed.port);
-        cli.set_connection_timeout(30);
-        cli.set_read_timeout(300);
-        cli.set_decompress(false);
-        cli.enable_server_certificate_verification(true);
-        res = cli.Get(parsed.path, content_receiver);
+            httplib::SSLClient cli(parsed.host, parsed.port);
+            cli.set_hostname_addr_map({{parsed.host, ip}}); // TLS name check stays on the name
+            cli.set_follow_location(false);
+            cli.set_connection_timeout(30);
+            cli.set_read_timeout(300);
+            cli.set_decompress(false);
+            cli.enable_server_certificate_verification(true);
+            res = cli.Get(parsed.path, content_receiver);
 #else
-        ofs.close();
-        error = "HTTPS not supported (OpenSSL not available)";
-        return 1;
+            ofs.close();
+            error = "HTTPS not supported (OpenSSL not available)";
+            return 1;
 #endif
-    } else {
-        httplib::Client cli(parsed.host, parsed.port);
-        cli.set_connection_timeout(30);
-        cli.set_read_timeout(300);
-        cli.set_decompress(false);
-        res = cli.Get(parsed.path, content_receiver);
+        } else {
+            httplib::Client cli(parsed.host, parsed.port);
+            cli.set_hostname_addr_map({{parsed.host, ip}});
+            cli.set_follow_location(false);
+            cli.set_connection_timeout(30);
+            cli.set_read_timeout(300);
+            cli.set_decompress(false);
+            res = cli.Get(parsed.path, content_receiver);
+        }
+        if (res || res.error() != httplib::Error::Connection)
+            break; // only a failed connect (nothing sent) moves on to the next vetted address
     }
 
     ofs.close();
@@ -831,6 +880,7 @@ private:
         return 1;
 #else
         httplib::SSLClient client(base.host, base.port);
+        client.set_follow_location(false); // the agent's own server; never hop elsewhere (#8277)
         client.set_connection_timeout(30);
         client.set_read_timeout(300);
         client.set_decompress(false);

@@ -143,7 +143,7 @@
     }
   ],
   "description": "Active network measurement: ICMP/TCP round-trip time, jitter, loss, and DNS resolution timing to operator-chosen targets",
-  "how_it_works": "All three actions are native in-process socket work — no shell-out, no subprocess (`netprobe_plugin.cpp:1-65`). `icmp` opens one ICMP session for the whole run, resolves each target to its first IPv4 address only (`netprobe_plugin.cpp:340`), and sends `count` echo requests spaced 200 ms apart (`netprobe_plugin.cpp:79`, `:346-348`); on Windows via `IcmpSendEcho`, on macOS/Linux via an unprivileged `SOCK_DGRAM` ICMP ping socket, which Linux additionally gates on `net.ipv4.ping_group_range` (`netprobe_plugin.cpp:6-11`, `matrix.md`). `tcp` resolves each target to any address family (`AF_UNSPEC`, `netprobe_plugin.cpp:381`) and times a non-blocking `connect()` per sample on the chosen port (default 443). `dns` times one `getaddrinfo` call per name and reports the resolved address count and status. Every action validates and caps the `targets` CSV first (max 4 — `netprobe_plugin.cpp:75`, `netprobe_stats.hpp:118-136`) and rejects each invalid entry individually rather than failing the whole call (`netprobe_plugin.cpp:308-313`).\n\nThe plugin deliberately does not schedule its own recurrence or keep history — that is the server scheduler's job against the response store (`content/definitions/netprobe.yaml:1-4`); nor does it shell out to the OS `ping` binary the way the sibling `device.network_actions.ping` does (`content/definitions/network_actions.yaml:74-82`).",
+  "how_it_works": "All three actions are native in-process socket work — no shell-out, no subprocess (`netprobe_plugin.cpp:1-65`). `icmp` opens one ICMP session for the whole run, resolves each target to its first IPv4 address only (`netprobe_plugin.cpp:340`), and sends `count` echo requests spaced 200 ms apart (`netprobe_plugin.cpp:79`, `:346-348`); on Windows via `IcmpSendEcho`, on macOS/Linux via an unprivileged `SOCK_DGRAM` ICMP ping socket, which Linux additionally gates on `net.ipv4.ping_group_range` (`netprobe_plugin.cpp:6-11`, `matrix.md`). `tcp` resolves each target to any address family (`AF_UNSPEC`, `netprobe_plugin.cpp:381`) and times a non-blocking `connect()` per sample on the chosen port (default 443). `dns` times one `getaddrinfo` call per name and reports the resolved address count and status. Every action validates and caps the `targets` CSV first (max 4 — `netprobe_plugin.cpp:75`, `netprobe_stats.hpp:118-136`) and rejects each invalid entry individually rather than failing the whole call (`netprobe_plugin.cpp:308-313`).\n\nThe plugin deliberately does not schedule its own recurrence or keep history — that is the server scheduler's job against the response store (`content/definitions/netprobe.yaml:1-4`); nor does it shell out to the OS `ping` binary the way the sibling `device.network_actions.ping` does (`content/definitions/network_actions.yaml:74-82`).\n\n**Destination rule.** `icmp` and `tcp` connect only to an address the shared destination guard (`agents/shared/outbound_destination.hpp`, rule in `agents/shared/outbound_address_policy.hpp`) accepted: the target is resolved once, every answer is judged, and one refused answer refuses the target. Unspecified, link-local (including 169.254.169.254), the other cloud-metadata addresses (168.63.129.16, 100.100.100.200, fd00:ec2::254), multicast and reserved addresses are always refused. Loopback is refused unless the operator set the endpoint-wide agent flag `--allow-loopback-destinations` (env `YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS`, default off, published to plugins as `agent.allow_loopback_destinations`); RFC 1918, carrier-grade NAT and unique-local addresses are accepted. A refused target answers `status: refused-destination` with no probe, no latency and no address in the row; a name that does not resolve answers `resolve-failed`. `dns` only resolves names and connects to nothing, so it is not subject to the rule.",
   "inputs": [
     {
       "constraints": null,
@@ -391,7 +391,7 @@
           "values": null
         },
         {
-          "description": "Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, error, not-permitted (Linux only, ping socket refused).",
+          "description": "Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, refused-destination (the address is in a refused class; no probe was sent), error, not-permitted (Linux only, ping socket refused).",
           "example": "ok",
           "name": "status",
           "platforms": [
@@ -516,7 +516,7 @@
           "values": null
         },
         {
-          "description": "Outcome of this target's probe. \"ok\" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed.",
+          "description": "Outcome of this target's probe. \"ok\" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed, refused-destination.",
           "example": "ok",
           "name": "status",
           "platforms": [
@@ -787,6 +787,7 @@
     ],
     "privilege_row": false,
     "tests": [
+      "tests/unit/test_netprobe_destination.cpp",
       "tests/unit/test_netprobe_stats.cpp"
     ]
   },

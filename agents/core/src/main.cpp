@@ -526,6 +526,13 @@ int main(int argc, char* argv[]) {
                    "plugin refuses those and reports why.")
         ->envname("YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT");
 
+    app.add_flag("--allow-loopback-destinations", cfg.allow_loopback_destinations,
+                 "Let the caller-named network sinks (netprobe icmp/tcp, network_actions.ping, "
+                 "wol.check, content_dist.stage, discovery.scan_subnet) reach a loopback address. "
+                 "Default off. Never opens link-local, cloud-metadata, unspecified, multicast or "
+                 "reserved addresses.")
+        ->envname("YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS");
+
     app.add_flag("--dex-disable", cfg.dex_disable,
                  "Disable the Guardian DEX crash recorder (collect no process-crash "
                  "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
@@ -897,6 +904,8 @@ int main(int argc, char* argv[]) {
     // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
+    spdlog::info("outbound destination guard: loopback destinations {}",
+                 cfg.allow_loopback_destinations ? "allowed (operator opt-in)" : "refused");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

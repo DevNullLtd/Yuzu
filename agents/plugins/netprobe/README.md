@@ -18,6 +18,8 @@ All three actions are native in-process socket work — no shell-out, no subproc
 
 The plugin deliberately does not schedule its own recurrence or keep history — that is the server scheduler's job against the response store (`content/definitions/netprobe.yaml:1-4`); nor does it shell out to the OS `ping` binary the way the sibling `device.network_actions.ping` does (`content/definitions/network_actions.yaml:74-82`).
 
+**Destination rule.** `icmp` and `tcp` connect only to an address the shared destination guard (`agents/shared/outbound_destination.hpp`, rule in `agents/shared/outbound_address_policy.hpp`) accepted: the target is resolved once, every answer is judged, and one refused answer refuses the target. Unspecified, link-local (including 169.254.169.254), the other cloud-metadata addresses (168.63.129.16, 100.100.100.200, fd00:ec2::254), multicast and reserved addresses are always refused. Loopback is refused unless the operator set the endpoint-wide agent flag `--allow-loopback-destinations` (env `YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS`, default off, published to plugins as `agent.allow_loopback_destinations`); RFC 1918, carrier-grade NAT and unique-local addresses are accepted. A refused target answers `status: refused-destination` with no probe, no latency and no address in the row; a name that does not resolve answers `resolve-failed`. `dns` only resolves names and connects to nothing, so it is not subject to the rule.
+
 ```mermaid
 flowchart LR
   OP[Operator / workflow<br/>dispatches definition] --> SRV[Server<br/>authz: Infrastructure.Read]
@@ -99,7 +101,7 @@ Pipe-delimited rows. `icmp` and `tcp` share one row shape with a literal `rtt` d
 | `max_ms` | string | - | Windows, Linux, macOS | `0.2` | Slowest successful sample's round-trip time, one decimal place; 0.0 when no sample succeeded. Values: 1-decimal milliseconds. |
 | `jitter_ms` | string | - | Windows, Linux, macOS | `0.0` | Population standard deviation of the successful samples' RTT in milliseconds; 0.0 with fewer than two successful samples. Values: 1-decimal milliseconds. |
 | `loss_pct` | string | - | Windows, Linux, macOS | `0.0` | Percentage of samples that did not receive a reply within timeout, one decimal place; 100.0 when the session could not be opened or the target failed validation. Values: 1-decimal percentage, 0.0-100.0. |
-| `status` | string | - | Windows, Linux, macOS | `ok` | Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, error, not-permitted (Linux only, ping socket refused). |
+| `status` | string | - | Windows, Linux, macOS | `ok` | Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, refused-destination (the address is in a refused class; no probe was sent), error, not-permitted (Linux only, ping socket refused). |
 
 **`network.probe.tcp` — `target|proto|sent|ok|min_ms|avg_ms|max_ms|jitter_ms|loss_pct|status`**
 
@@ -114,7 +116,7 @@ Pipe-delimited rows. `icmp` and `tcp` share one row shape with a literal `rtt` d
 | `max_ms` | string | - | Windows, Linux, macOS | `0.4` | Slowest successful connect time, one decimal place; 0.0 when no sample succeeded. Values: 1-decimal milliseconds. |
 | `jitter_ms` | string | - | Windows, Linux, macOS | `0.0` | Population standard deviation of the successful samples' connect time in milliseconds; 0.0 with fewer than two successful samples. Values: 1-decimal milliseconds. |
 | `loss_pct` | string | - | Windows, Linux, macOS | `0.0` | Percentage of samples that did not connect within timeout, one decimal place; 100.0 when resolution failed or the target failed validation. Values: 1-decimal percentage, 0.0-100.0. |
-| `status` | string | - | Windows, Linux, macOS | `ok` | Outcome of this target's probe. "ok" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed. |
+| `status` | string | - | Windows, Linux, macOS | `ok` | Outcome of this target's probe. "ok" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed, refused-destination. |
 <!-- END GENERATED -->
 
 ### Result status
@@ -195,6 +197,6 @@ dns|localhost|0.4|ok|2
 - Plugin: `agents/plugins/netprobe/src/netprobe_plugin.cpp` · `agents/plugins/netprobe/src/netprobe_stats.hpp`
 - Definitions: `content/definitions/netprobe.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
-- Tests: `tests/unit/test_netprobe_stats.cpp`
+- Tests: `tests/unit/test_netprobe_destination.cpp` · `tests/unit/test_netprobe_stats.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->

@@ -389,6 +389,11 @@ TEST_CASE("content_dist plugin: stage hashes the RAW bytes on the wire, never a 
     fs::create_directories(tmp.path);
     yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
     yuzu::agent::LocalDispatcher dispatcher;
+    // The fixture serves over LOOPBACK, which `stage` refuses unless the agent's operator set the
+    // endpoint-wide opt-in (#8277). init() with that config is the one sanctioned way to say so.
+    yuzu::agent::StandalonePluginContext loopback_ctx(
+        "content_dist", {{"agent.allow_loopback_destinations", "true"}});
+    REQUIRE(plugin->descriptor->init(loopback_ctx.get()) == 0);
 
     BrotliLoopbackServer server{wire, 2};
     const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/payload.bin";
@@ -419,6 +424,64 @@ TEST_CASE("content_dist plugin: stage hashes the RAW bytes on the wire, never a 
     for (int i = 0; i < 100 && server.served() < 2; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(server.served() == 2);
+    plugin->descriptor->shutdown(loopback_ctx.get());
+}
+
+// ── #8277: the destination guard on `stage` ──────────────────────────────────
+
+TEST_CASE("content_dist plugin: stage refuses a loopback URL by default and never connects",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_dest_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "false"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+
+    BrotliLoopbackServer server{"x", 1};
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/p.bin";
+    const std::string zeros(64, '0');
+    std::vector<YuzuParam> params{{"url", url.c_str()}, {"filename", "dest-refused.bin"},
+                                  {"sha256", zeros.c_str()}};
+    auto result = dispatcher.run(plugin->descriptor, "stage", params);
+    CHECK(result.rc != 0);
+    CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    // The token carries no address text.
+    CHECK(result.captured.find("127.0.0.1") == std::string::npos);
+    CHECK_FALSE(fs::exists(tmp.path / "yuzu-staged" / "dest-refused.bin"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(server.served() == 0); // the refused destination was never connected to
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("content_dist plugin: stage refuses metadata, unspecified, multicast and reserved URLs "
+          "even under the loopback opt-in",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_dest2_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "true"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string zeros(64, '0');
+    for (const char* url : {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0/x",
+                            "http://224.0.0.1/x", "http://240.0.0.1/x", "http://168.63.129.16/x",
+                            "http://100.100.100.200/x", "http://[::ffff:169.254.169.254]/x",
+                            "http://[fe80::1]/x"}) {
+        INFO(url);
+        std::vector<YuzuParam> params{{"url", url}, {"filename", "dest-md.bin"},
+                                      {"sha256", zeros.c_str()}};
+        auto result = dispatcher.run(plugin->descriptor, "stage", params);
+        CHECK(result.rc != 0);
+        CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    }
+    plugin->descriptor->shutdown(ctx.get());
 }
 
 #endif // !_WIN32
