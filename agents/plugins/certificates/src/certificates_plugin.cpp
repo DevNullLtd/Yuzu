@@ -118,6 +118,7 @@ using namespace yuzu::certificates_linux;
 
 // The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
 // builds it (the Windows leg links libcrypto for the same extractor).
+#include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
@@ -2323,34 +2324,20 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
-/// The discover action's ONE containment at the plugin ABI seam: nothing leaves `execute` through the C
-/// boundary. `run_discover` parses the request before the slice's own catch and `run_slice` writes its
-/// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
-/// output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the trailer
-/// (`internal_error`, reason `action_failed`), the typed result status and a log line. If even the trailer
-/// cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an empty
-/// sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
+/// The discover action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason
+/// `action_failed`, and the typed result status `certificates:discover:internal_error`.
 int run_discover_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
-    try {
-        return run_discover(ctx, params);
-    } catch (...) {
-        const auto quietly = [](auto&& step) noexcept {
-            try {
-                step();
-            } catch (...) { // NOLINT(bugprone-empty-catch): a failed recovery step leaves the exit code alone
-            }
-        };
-        quietly([&] {
+    return yuzu::certificates::run_contained(
+        [&] { return run_discover(ctx, params); },
+        [&] {
             ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
                                                                 std::nullopt, false));
-        });
-        quietly([&] {
+        },
+        [&] {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
                                   "certificates:discover:internal_error");
-        });
-        quietly([] { spdlog::warn("certificates: discover ended with an escaping exception (internal_error)"); });
-        return 1;
-    }
+        },
+        "discover");
 }
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
