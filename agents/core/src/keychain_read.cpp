@@ -5,16 +5,18 @@
 #include <yuzu/agent/keychain_read.hpp>
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared)
-#include <sha256.hpp>
 
 #include "win_bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
 
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
-#include <set>
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+#include <sha256.hpp>
+
+#include <set>
+
 #include <Security/Security.h> // SecKeychainOpen/SecItemCopyMatching
 
 #include <yuzu/agent/scoped_cfref.hpp>
@@ -223,11 +225,11 @@ SingleFlightSlot& g_keychain_page_slot = win::detail::new_slot();
 SingleFlightSlot& g_keychain_list_slot = win::detail::new_slot();
 SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
 
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+
 [[nodiscard]] std::string sha256_of(const unsigned char* data, std::size_t len) {
     return yuzu::shared::sha256_hex(std::string_view(reinterpret_cast<const char*>(data), len));
 }
-
-#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 
 [[nodiscard]] std::string cfstring_utf8(CFTypeRef value) {
     if (value == nullptr || CFGetTypeID(value) != CFStringGetTypeID())

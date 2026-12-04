@@ -436,7 +436,9 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
     k.occ.store_or_path = path;
     k.occ.alias = it.label;
     k.occ.discriminator = std::to_string(it.dup_index);
-    if (!it.label.empty())
+    if (it.label.size() > sc::kMaxPropBytes) // a property over its bound: its real length and no value
+        k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, it.label.size(), true});
+    else if (!it.label.empty())
         k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
     add_time_prop(k.occ, "occ.added", it.created);
     add_time_prop(k.occ, "occ.modified", it.modified);
