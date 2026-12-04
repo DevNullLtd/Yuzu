@@ -3830,8 +3830,8 @@ test('server feature option lint',
 # about 28 s in all on CI's idle Windows runner, and passed the 30 s limit as one test on a loaded one
 # (#8207). The cases go to shards by measured cost (SHARD_COST and assign_shards in the test file;
 # costliest first, each into the cheapest shard so far), not every third case by name, which put the
-# costly Common Test cases in one shard (#8371). Six, not three: on a loaded Windows runner the cases
-# ran 5 to 11 times slower than the idle measurements, and three balanced shards still timed out.
+# costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
+# on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
 # A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 6',
   _python3_test,

@@ -218,7 +218,8 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
 
 # What each case costs, in seconds: the median of three runs on an idle Windows host (BigSenga, Git
 # Bash, 2026-12-04, after the Common Test split; CI's MSYS2 runner is about three times slower when
-# idle and 5 to 11 times slower when loaded, which is why meson runs six shards).
+# idle, about 5 to 8 times slower when loaded, and at least 9 times on runs where three shards timed
+# out, which is why meson runs six shards).
 # The costliest cases are the store-stub one and those that run the Common Test summary step. Only
 # the ratios matter: they decide the shards below. A case missing from this table, or an entry with
 # no case, fails every shard, so the table cannot drift from the class. Each shard prints its
