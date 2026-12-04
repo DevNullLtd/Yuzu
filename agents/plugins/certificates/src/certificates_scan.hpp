@@ -20,6 +20,8 @@
 #pragma once
 
 #include "certificates_discover.hpp"
+#include "certificates_keystore_bks.hpp"
+#include "certificates_keystore_java.hpp"
 #include "certificates_keystore_pkcs.hpp"
 
 #include <algorithm>
@@ -131,6 +133,51 @@ inline void set_format(cd::ParsedFile& file, std::string_view format) {
         o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), format));
 }
 
+/// What a keystore read that stopped early is, as a coverage gap.
+inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end) {
+    switch (end) {
+    case keystore::StoreEnd::complete: break;
+    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case keystore::StoreEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+    }
+}
+
+/// The certificates of a Java keystore's entries as file objects: the alias, the entry type, how the store was
+/// opened, and the container's own key answer (the first certificate of a key entry is the one the key belongs to).
+[[nodiscard]] inline cd::ParsedFile java_objects(const std::vector<keystore::StoreEntry>& entries, keystore::OpenedWith opened) {
+    cd::ParsedFile out;
+    for (const keystore::StoreEntry& e : entries) {
+        for (std::size_t i = 0; i < e.certs.size(); ++i) {
+            cd::FileObject o;
+            o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
+            o.offset = e.certs[i].offset;
+            o.alias = e.alias;
+            o.key_association = e.key_entry && i == 0 ? "present" : "none";
+            o.props.push_back(keystore::text_prop("java.entry_type", e.key_entry ? "key_entry_chain" : "trusted_certificate"));
+            o.props.push_back(keystore::text_prop("ks.opened_with", keystore::opened_token(opened)));
+            out.objects.push_back(std::move(o));
+        }
+    }
+    return out;
+}
+
+/// A refusal of the work budget as the coverage gap that ends the file's key derivations.
+inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
+    if (const auto r = budget.refused())
+        cd::detail::push_unique(out.gaps, {"partial", *r == KdfBudget::Verdict::stopped ? "deadline_exceeded" : "kdf_over_bound"});
+}
+
+[[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
+    std::string lower = name;
+    for (char& c : lower)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    const std::string_view ext = extension_of(lower);
+    return ext == ".bks" || ext == ".keystore" || ext == ".truststore" || ext == ".ks" || lower == "cacerts" ||
+           lower == "jssecacerts";
+}
+
 } // namespace detail
 
 /// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, a DER
@@ -172,9 +219,29 @@ inline void set_format(cd::ParsedFile& file, std::string_view format) {
         return out;
     }
     case Magic::jks:
-    case Magic::jceks:
+    case Magic::jceks: {
+        const auto store = keystore::read_java_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer);
+        if (!store) {
+            unsupported();
+            return out;
+        }
+        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store));
+        detail::set_format(out, store->jceks ? "jceks" : "jks");
+        detail::gap_of_end(out, store->end);
+        return out;
+    }
     case Magic::sqlite:
     case Magic::none: break;
+    }
+    if (detail::has_keystore_extension(name)) {
+        if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer)) {
+            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store);
+            out = detail::java_objects(store->entries, opened);
+            detail::set_format(out, "bks");
+            detail::gap_of_end(out, store->end);
+            detail::gap_of_refusal(out, budget);
+            return out;
+        }
     }
     unsupported();
     return out;

@@ -39,6 +39,8 @@
 #pragma once
 
 #include "certificates_discover.hpp"
+#include "certificates_keystore_bks.hpp"
+#include "certificates_keystore_java.hpp"
 
 #include <base64.hpp>
 
@@ -250,6 +252,85 @@ struct Pkcs7Deleter {
     return out;
 }
 
+
+// ---- the Java keystores' integrity values ----
+
+namespace detail {
+
+struct MdCtxDeleter {
+    void operator()(EVP_MD_CTX* c) const noexcept { EVP_MD_CTX_free(c); }
+};
+
+} // namespace detail
+
+/// JKS and JCEKS: SHA-1 over the password as UTF-16BE, the fixed string "Mighty Aphrodite" and everything before
+/// the stored value, equal to it. One pass of SHA-1 over a file that is at most the 16 MiB window per candidate:
+/// no derivation, so no budget. Returns the candidate that matched, or not_verified.
+[[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store) {
+    if (store.digest.size() != kJavaDigestBytes)
+        return OpenedWith::not_verified;
+    for (const OpenedWith candidate : {OpenedWith::empty_password, OpenedWith::default_password}) {
+        const std::string_view pw = candidate == OpenedWith::empty_password ? std::string_view{} : kDefaultPassword;
+        std::string wide;
+        for (const char c : pw) { // every character of the default is ASCII: UTF-16BE is a zero byte before each
+            wide += '\0';
+            wide += c;
+        }
+        const std::unique_ptr<EVP_MD_CTX, detail::MdCtxDeleter> ctx(EVP_MD_CTX_new());
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int md_len = 0;
+        constexpr std::string_view kSalt = "Mighty Aphrodite";
+        const bool done = ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) == 1 &&
+                          EVP_DigestUpdate(ctx.get(), wide.data(), wide.size()) == 1 &&
+                          EVP_DigestUpdate(ctx.get(), kSalt.data(), kSalt.size()) == 1 &&
+                          EVP_DigestUpdate(ctx.get(), store.signed_part.data(), store.signed_part.size()) == 1 &&
+                          EVP_DigestFinal_ex(ctx.get(), md, &md_len) == 1;
+        ERR_clear_error();
+        if (done && md_len == kJavaDigestBytes && CRYPTO_memcmp(md, store.digest.data(), kJavaDigestBytes) == 0)
+            return candidate;
+    }
+    return OpenedWith::not_verified;
+}
+
+/// BKS: HMAC-SHA1 over the entries, keyed by the PKCS#12 key derivation (SHA-1, id 3) of the password, the file's
+/// salt and the file's iteration count. The key is 20 bytes in version 2 and 2 bytes in version 1 (the 2011 writer
+/// asked for 20 BITS: read from its files, not from memory). An empty password is an empty byte string here, not
+/// the two-zero-byte string a PKCS#12 MAC uses. THE one BKS derivation: budget first.
+[[nodiscard]] inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, OpenedWith candidate,
+                                                         bool& matched) {
+    matched = false;
+    const KdfBudget::Verdict verdict = budget.admit(store.iterations);
+    if (verdict != KdfBudget::Verdict::ok || store.mac.size() != kBksMacBytes || store.salt.empty())
+        return verdict;
+    const std::size_t key_len = store.version == 2 ? 20 : 2;
+    unsigned char key[20];
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mac_len = 0;
+    const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate);
+    const bool keyed = PKCS12_key_gen_utf8_ex(pw, pw ? -1 : 0, const_cast<unsigned char*>(store.salt.data()),
+                                              static_cast<int>(store.salt.size()), PKCS12_MAC_ID,
+                                              static_cast<int>(store.iterations), static_cast<int>(key_len), key,
+                                              EVP_sha1(), nullptr, nullptr) == 1;
+    if (keyed && HMAC(EVP_sha1(), key, static_cast<int>(key_len), store.signed_part.data(), store.signed_part.size(), mac,
+                      &mac_len) != nullptr)
+        matched = mac_len == kBksMacBytes && CRYPTO_memcmp(mac, store.mac.data(), kBksMacBytes) == 0;
+    OPENSSL_cleanse(key, sizeof key);
+    ERR_clear_error();
+    return verdict;
+}
+
+/// Tries the empty password, then the default, against a BKS file's HMAC. `refused` is the budget's verdict when it
+/// stopped the check (the certificates are still read, as not_verified).
+[[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store) {
+    for (const OpenedWith candidate : {OpenedWith::empty_password, OpenedWith::default_password}) {
+        bool matched = false;
+        if (budgeted_bks_mac(budget, store, candidate, matched) != KdfBudget::Verdict::ok)
+            return OpenedWith::not_verified;
+        if (matched)
+            return candidate;
+    }
+    return OpenedWith::not_verified;
+}
 
 // ---- PKCS#12 ----
 

@@ -1,0 +1,202 @@
+// certificates_keystore_java.hpp -- the JKS and JCEKS layout reader of the certificates `scan` action (ADR-3010),
+// and the byte reader the BKS layout reader shares (certificates_keystore_bks.hpp).
+//
+// LAYOUT ONLY, NO CRYPTO, NO OPENSSL. The reader walks the entries and hands back views of the file's own bytes:
+// the certificates (a trusted-certificate entry, and the public chain of a key entry), the range the integrity value
+// covers and the stored value. Checking that value is the caller's (certificates_keystore_pkcs.hpp, the one file that
+// owns libcrypto), so this header builds without OpenSSL and is fuzzed on its own (tests/fuzz/fuzz_cert_keystore.cpp).
+// The layouts were not written from memory: they are the ones keytool and BouncyCastle write, read back from real
+// fixtures (tests/unit/certificates_keystore_fixtures.hpp names the tool and command of each).
+//
+// A PRIVATE KEY IS NEVER OPENED. A key entry's protected blob is skipped by its length and never inspected; what
+// follows it, the certificate chain, is public. A JCEKS secret-key entry is a Java-serialised object whose length
+// cannot be known without parsing it, so it ends the read (StoreEnd::unsupported_entry) with the entries before it
+// kept.
+//
+// EVERY LENGTH IS CHECKED AGAINST THE BYTES THAT REMAIN BEFORE IT IS USED, and nothing is allocated from a count the
+// file claims: a vector grows one certificate at a time, so a hostile entry count ends at the first read that runs
+// off the end (StoreEnd::truncated). At most `max_certs` certificates are taken from one file (StoreEnd::over_cap).
+#pragma once
+
+#include <cert_der.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::certificates_keystore {
+
+/// One certificate of a keystore: a view of the file's bytes, and where they start.
+struct StoreCert {
+    std::uint64_t offset = 0;
+    std::span<const unsigned char> der;
+};
+
+/// One entry of a keystore. A key entry carries its public chain; its key was skipped.
+struct StoreEntry {
+    std::string alias;
+    bool key_entry = false;
+    std::vector<StoreCert> certs;
+};
+
+/// Why a read of a keystore ended.
+enum class StoreEnd {
+    complete,          ///< every entry read and the trailing integrity value present
+    truncated,         ///< a length or count ran past the bytes that remain
+    unsupported_entry, ///< an entry whose layout is not read (a JCEKS secret key, an unknown tag)
+    over_cap,          ///< more certificates than `max_certs`
+};
+
+namespace detail {
+
+/// A big-endian reader over a span. A read past the end returns zero and clears `ok()`: it never reads outside.
+class ByteReader {
+public:
+    explicit ByteReader(std::span<const unsigned char> b) noexcept : b_(b) {}
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] std::size_t pos() const noexcept { return pos_; }
+    [[nodiscard]] std::size_t remaining() const noexcept { return b_.size() - pos_; }
+
+    [[nodiscard]] std::uint64_t be(std::size_t n) noexcept {
+        if (n > remaining()) {
+            ok_ = false;
+            pos_ = b_.size();
+            return 0;
+        }
+        std::uint64_t v = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            v = (v << 8) | b_[pos_ + i];
+        pos_ += n;
+        return v;
+    }
+    [[nodiscard]] std::uint8_t u8() noexcept { return static_cast<std::uint8_t>(be(1)); }
+    [[nodiscard]] std::uint32_t u32() noexcept { return static_cast<std::uint32_t>(be(4)); }
+    [[nodiscard]] std::uint64_t u64() noexcept { return be(8); }
+
+    /// The next `n` bytes as a view; empty and `ok() == false` when fewer remain. `n` is judged against what
+    /// remains before the slice is made.
+    [[nodiscard]] std::span<const unsigned char> take(std::uint64_t n) noexcept {
+        if (n > remaining()) {
+            ok_ = false;
+            pos_ = b_.size();
+            return {};
+        }
+        const auto out = b_.subspan(pos_, static_cast<std::size_t>(n));
+        pos_ += static_cast<std::size_t>(n);
+        return out;
+    }
+
+    /// A Java `writeUTF` string: a two-byte length and that many bytes (modified UTF-8). Text that is not valid
+    /// UTF-8 (a NUL written as C0 80, a surrogate pair) is kept as `#` and its hex, never passed on as text.
+    [[nodiscard]] std::string utf() {
+        const auto n = be(2);
+        const auto bytes = take(n);
+        if (!ok_)
+            return {};
+        const bool valid = ::yuzu::shared::cert::der::valid_utf8(bytes);
+        return valid ? std::string(bytes.begin(), bytes.end()) : "#" + ::yuzu::shared::cert::der::hex(bytes);
+    }
+
+private:
+    std::span<const unsigned char> b_;
+    std::size_t pos_ = 0;
+    bool ok_ = true;
+};
+
+/// A certificate as the Java layouts write it: its type name, a four-byte length and the bytes. Only an X.509
+/// certificate is taken; another type is skipped by its length. Returns false when the read ran off the end.
+inline bool read_cert(ByteReader& r, bool typed, std::vector<StoreCert>& into, std::size_t& total, std::size_t max_certs,
+                      bool& capped) {
+    const bool x509 = !typed || r.utf() == "X.509";
+    const std::size_t at = r.pos();
+    const auto der = r.take(r.u32());
+    if (!r.ok())
+        return false;
+    if (!x509)
+        return true;
+    if (total >= max_certs) {
+        capped = true;
+        return true;
+    }
+    ++total;
+    into.push_back({at + 4, der});
+    return true;
+}
+
+} // namespace detail
+
+/// A JKS or JCEKS file read as far as its layout allows.
+struct JavaStore {
+    bool jceks = false;
+    std::vector<StoreEntry> entries;
+    StoreEnd end = StoreEnd::complete;
+    /// What the trailing SHA-1 covers (everything before it, after the password and the fixed salt string) and the
+    /// stored value. Empty unless the whole file read: a file that did not is never verified.
+    std::span<const unsigned char> signed_part;
+    std::span<const unsigned char> digest;
+};
+
+inline constexpr std::size_t kJavaDigestBytes = 20;
+
+/// The layout of a JKS (magic 0xFEEDFEED) or JCEKS (0xCECECECE) file; nullopt when `bytes` is neither or its
+/// version is not 1 or 2.
+[[nodiscard]] inline std::optional<JavaStore> read_java_store(std::span<const unsigned char> bytes, std::size_t max_certs) {
+    detail::ByteReader r(bytes);
+    const auto magic = r.u32();
+    if (!r.ok() || (magic != 0xFEEDFEEDu && magic != 0xCECECECEu))
+        return std::nullopt;
+    const auto version = r.u32();
+    const auto count = r.u32();
+    if (!r.ok() || (version != 1 && version != 2))
+        return std::nullopt;
+    JavaStore out;
+    out.jceks = magic == 0xCECECECEu;
+    const bool typed = version == 2; // version 1 has no certificate type name: X.509 is implied
+    std::size_t total = 0;
+    bool capped = false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto tag = r.u32();
+        StoreEntry entry;
+        entry.alias = r.utf();
+        (void)r.u64(); // the entry's date
+        if (!r.ok()) {
+            out.end = StoreEnd::truncated;
+            return out;
+        }
+        if (tag == 1) { // a private key entry: the protected key is skipped by its length, the chain is public
+            entry.key_entry = true;
+            (void)r.take(r.u32());
+            const auto chain = r.u32();
+            for (std::uint32_t c = 0; c < chain && r.ok() && !capped; ++c)
+                detail::read_cert(r, typed, entry.certs, total, max_certs, capped);
+        } else if (tag == 2) { // a trusted certificate
+            detail::read_cert(r, typed, entry.certs, total, max_certs, capped);
+        } else { // a JCEKS secret key (a serialised object of unknown length), or a tag nothing writes
+            out.end = StoreEnd::unsupported_entry;
+            return out;
+        }
+        if (!r.ok()) {
+            out.end = StoreEnd::truncated;
+            return out;
+        }
+        out.entries.push_back(std::move(entry));
+        if (capped) {
+            out.end = StoreEnd::over_cap;
+            return out;
+        }
+    }
+    if (r.remaining() != kJavaDigestBytes) { // trailing bytes, or no digest: the file is not whole
+        out.end = StoreEnd::truncated;
+        return out;
+    }
+    out.signed_part = bytes.first(bytes.size() - kJavaDigestBytes);
+    out.digest = bytes.last(kJavaDigestBytes);
+    return out;
+}
+
+} // namespace yuzu::certificates_keystore
