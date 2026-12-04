@@ -1,20 +1,29 @@
-# Platform-specific crypto dependencies for certificate store access
+# Certificates plugin: the list/details/delete actions and the `discover` action (ADR-3010). Multi-TU shape
+# follows agents/plugins/file_search/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
+# elsewhere), so every one is listed unconditionally. The extractor (cert_*.hpp, sealed_token.hpp) and the
+# shared walker are headers in agents/shared.
 cert_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
+# libcrypto on every OS: the extractor's decode (agents/shared/cert_x509.hpp) and the cursor key's random draw.
+# On Windows it was already linked transitively through agent core; this brings the include path and the link.
+cert_deps += dependency('openssl', required: true, include_type: 'system')
 if host_machine.system() == 'windows'
   cert_deps += cxx.find_library('crypt32')
-else
-  # Linux/macOS: in-process libcrypto X509 parse (cert_x509.hpp,
-  # WP-B) replaces the `openssl x509` subprocess entirely on Linux and backs
-  # the macOS SecItem DER decode below -- same shape as
-  # agents/plugins/procfetch/meson.build's non-Windows openssl dependency.
-  cert_deps += dependency('openssl', required: true, include_type: 'system')
 endif
 
 certificates_plugin_lib = shared_library(
   'certificates',
-  files('src/certificates_plugin.cpp'),
+  files(
+    'src/certificates_plugin.cpp',
+    'src/certificates_discover_win.cpp',
+    'src/certificates_discover_linux.cpp',
+    'src/certificates_discover_macos.cpp',
+  ),
   name_prefix: '',
-  include_directories: include_directories('../../shared'),  # macos_console_user.hpp
+  include_directories: [
+    include_directories('../../shared'),  # macos_console_user.hpp, cert_*.hpp, fs_walk*.hpp
+    include_directories('src'),           # certificates_discover.hpp and its headers, by quotes and angle brackets
+    include_directories('../../core/src'),  # device_load_read.hpp: agent core's device load reading
+  ],
   dependencies: cert_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',

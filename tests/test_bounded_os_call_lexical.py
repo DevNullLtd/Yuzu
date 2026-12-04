@@ -23,8 +23,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
       WIRED row keeps it to that one;
   (g) no spelling of `read_file_content_chunk` (agents/core/include/yuzu/agent/file_content_read.hpp)
-      in a plugin: the bounded file content read has no consumer yet, and its ALLOWED list is empty, so
-      the first plugin that reads a file's content has to add its file to ALLOWED in this gate, on
+      in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
       .claude/routed-concerns-software-estate.md).
 
@@ -54,7 +53,11 @@ BANNED = (
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
-           ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages")}
+           ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
+           # the first consumers of the bounded content read (certificates `discover`, ADR-3010): the Linux trust
+           # roots and the Windows on-disk `My` blobs, one file at a time through fs_read::read_bounded
+           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
+           ("certificates/src/certificates_discover_win.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

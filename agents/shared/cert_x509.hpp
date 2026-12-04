@@ -368,6 +368,40 @@ namespace detail {
 
 } // namespace detail
 
+/// The OpenSSL trust auxiliary data of a TRUSTED CERTIFICATE block's decoded body (the certificate followed by
+/// its trust record): `openssl.aux.trust` and `openssl.aux.reject` (a purpose OID each) and `openssl.aux.alias`.
+/// Empty when the body carries none or d2i_X509_AUX does not accept it. Nothing here opens a key.
+[[nodiscard]] inline std::vector<yuzu::shared::cert::Prop> decode_trust_aux(std::span<const unsigned char> body) {
+    namespace sc = yuzu::shared::cert;
+    std::vector<sc::Prop> out;
+    if (body.empty() || body.size() > static_cast<std::size_t>(LONG_MAX))
+        return out;
+    const unsigned char* p = body.data();
+    detail::X509Ptr x(d2i_X509_AUX(nullptr, &p, static_cast<long>(body.size())));
+    if (!x) {
+        ERR_clear_error();
+        return out;
+    }
+    const auto objects = [&](STACK_OF(ASN1_OBJECT) * stack, const char* key) {
+        for (int i = 0; stack != nullptr && i < sk_ASN1_OBJECT_num(stack); ++i) {
+            char buf[256];
+            if (OBJ_obj2txt(buf, sizeof buf, sk_ASN1_OBJECT_value(stack, i), 1) > 0) {
+                const std::size_t n = std::char_traits<char>::length(buf);
+                out.push_back({key, sc::FieldType::oid, std::string(buf, n), n, false});
+            }
+        }
+    };
+    objects(X509_get0_trust_objects(x.get()), "openssl.aux.trust");
+    objects(X509_get0_reject_objects(x.get()), "openssl.aux.reject");
+    int len = 0;
+    if (const unsigned char* alias = X509_alias_get0(x.get(), &len); alias != nullptr && len > 0) {
+        const std::size_t n = static_cast<std::size_t>(len);
+        out.push_back({"openssl.aux.alias", sc::FieldType::text,
+                       std::string(reinterpret_cast<const char*>(alias), (std::min)(n, std::size_t{65536})), n, n > 65536});
+    }
+    return out;
+}
+
 /// The lossless decode of one DER certificate: its identity, the common columns, every field, extension
 /// record, name attribute and alternative name, with the Span of each value inside `der`, and the derived
 /// values (validity and self-signed always; age and time to expiry only with `as_of`, a Unix time).

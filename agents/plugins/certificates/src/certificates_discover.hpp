@@ -47,9 +47,17 @@
 #include <cert_filter.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
+#include <cert_x509.hpp>
+#include <file_search_cursor.hpp>
+#include <fs_read.hpp>
+#include <fs_walk.hpp>
 #include <row_byte_budget.hpp>
 #include <sealed_token.hpp>
 #include <sha256.hpp>
+
+#include "certificates_p11kit.hpp"
+
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
@@ -141,6 +149,7 @@ struct Chunk {
     std::vector<Item> items;
     std::string end_position; ///< where the next read starts when !finished
     bool finished = true;
+    std::string complete_reason; ///< informational, with a complete source: `absent` for a root that is not there
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
@@ -272,6 +281,25 @@ namespace detail {
     return r;
 }
 
+// ---- the key answer ----
+
+/// The properties of a place's key answer: `key.association` (present, none or unknown), the provider's raw
+/// name when it is known, `key.exportable` (always unknown) and the note that the key may since have been
+/// deleted, which every key answer carries. No key is ever opened to give it.
+[[nodiscard]] inline std::vector<sc::Prop> key_answer(std::string_view association, const std::string& provider = {}) {
+    std::vector<sc::Prop> out;
+    const auto text = [&](const char* key, std::string value) {
+        const std::size_t n = value.size();
+        out.push_back({key, sc::FieldType::text, std::move(value), n, false});
+    };
+    text("key.association", std::string(association));
+    if (!provider.empty())
+        text("key.provider", provider);
+    text("key.exportable", "unknown");
+    text("key.note", "key_may_since_have_been_deleted");
+    return out;
+}
+
 // ---- the keyed adapter ----
 
 /// One object of a keyed store as the OS read hands it over.
@@ -344,6 +372,345 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
         chunk.end_position = p.items.empty() ? floor : p.items.back().id;
         return chunk;
     };
+}
+
+// ---- the file source ----
+//
+// A walk source over a directory tree: the ordered walker (fs_walk.hpp, links never followed, paged
+// directories, depth 2), one file at a time through the bounded content reader, each file parsed by an injected
+// parser into certificate objects. Every boundary is injected (`FileLeg`), so the leg is tested over a temp tree
+// with the same code the shell runs.
+//
+// The unit of one read is ONE FILE: the walk resumes from `position`, stops at the first file that yields an
+// object, and the chunk is that file's objects. The position the driver stores is `<fs1 walker token>|<blocks
+// already delivered>|<file stamp>`: a resume inside a file re-reads it, drops the delivered blocks, and
+// restarts from block 0 (restarted) when the file's stamp moved. A directory that is paged keeps its identity
+// only while unchanged: an entry created below the floor between two pages is not visited and nothing reports
+// a gap (see fs_walk.hpp, PAGED DIRECTORIES).
+
+namespace fsw = ::yuzu::shared::fs_walk;
+namespace fsr = ::yuzu::shared::file_search;
+namespace rd = ::yuzu::shared::fs_read;
+
+inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
+inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
+inline constexpr std::size_t kWalkDepth = 2;
+inline constexpr std::size_t kWalkPage = 512;
+
+/// One certificate found in a file: its exact bytes, where its block starts, and its properties.
+struct FileObject {
+    std::vector<unsigned char> der;
+    std::uint64_t offset = 0;
+    std::vector<sc::Prop> props;
+};
+
+struct ParsedFile {
+    std::vector<FileObject> objects;
+    std::vector<SourceStatus> gaps;
+};
+
+/// May wipe `bytes` (a buffer that held a key block must not linger).
+using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
+
+struct FileLeg {
+    fsw::FsOps fs;
+    std::function<fsw::RootState(const std::string&)> root_state;
+    std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)> read_chunk;
+    std::function<std::chrono::steady_clock::time_point()> now;
+    std::function<bool()> stop; ///< empty: never
+};
+
+struct FileRoot {
+    std::string id;
+    std::string kind;
+    std::string root; ///< absolute, no `..`
+    std::string store_id;
+    FileParser parse;
+};
+
+namespace detail {
+
+struct FilePos {
+    fsr::Position pos;
+    std::size_t skip = 0;
+    std::optional<rd::FileStamp> stamp;
+};
+
+inline constexpr fsr::QueryHash kZeroQuery{};
+
+[[nodiscard]] inline std::string stamp_text(const rd::FileStamp& s) {
+    return std::to_string(s.dev) + ":" + std::to_string(s.id) + ":" + std::to_string(s.size) + ":" +
+           std::to_string(s.mtime_s) + ":" + std::to_string(s.mtime_ns) + ":" + std::to_string(s.ctime_s) + ":" +
+           std::to_string(s.ctime_ns);
+}
+
+[[nodiscard]] inline std::optional<rd::FileStamp> parse_stamp(std::string_view t) {
+    if (t.empty())
+        return std::nullopt;
+    std::int64_t f[7];
+    std::size_t at = 0;
+    for (int i = 0; i < 7; ++i) {
+        const std::size_t colon = t.find(':', at);
+        const auto v = sc::detail::parse_i64(t.substr(at, (i == 6 ? t.size() : colon) - at));
+        if (!v || (i < 6 && colon == std::string_view::npos))
+            return std::nullopt;
+        f[i] = *v;
+        at = colon + 1;
+    }
+    return rd::FileStamp{static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(f[1]),
+                         static_cast<std::uint64_t>(f[2]), f[3], f[4], f[5], f[6]};
+}
+
+[[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
+    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp)
+        return {};
+    fsr::Cursor c;
+    c.query_hash = kZeroQuery;
+    c.position = p.pos;
+    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" + (p.stamp ? stamp_text(*p.stamp) : std::string{});
+}
+
+[[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
+    FilePos out;
+    if (t.empty())
+        return out;
+    const std::size_t a = t.find('|');
+    const std::size_t b = a == std::string_view::npos ? a : t.find('|', a + 1);
+    if (b == std::string_view::npos)
+        return std::nullopt;
+    const auto cursor = fsr::decode_cursor(t.substr(0, a), kZeroQuery);
+    const auto skip = sc::detail::parse_i64(t.substr(a + 1, b - a - 1));
+    if (!cursor || !skip || *skip < 0)
+        return std::nullopt;
+    out.pos = cursor->position;
+    out.skip = static_cast<std::size_t>(*skip);
+    if (const auto text = t.substr(b + 1); !text.empty()) {
+        out.stamp = parse_stamp(text);
+        if (!out.stamp)
+            return std::nullopt;
+    }
+    return out;
+}
+
+/// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone.
+[[nodiscard]] inline std::optional<SourceStatus> read_gap(rd::ReadStatus s) {
+    switch (s) {
+    case rd::ReadStatus::ok:
+    case rd::ReadStatus::not_found:
+    case rd::ReadStatus::link:
+    case rd::ReadStatus::not_regular: return std::nullopt; // gone or not a file any more: nothing to say
+    case rd::ReadStatus::mount_refused: return SourceStatus{"partial", "network_mount"};
+    case rd::ReadStatus::permission_denied: return SourceStatus{"partial", "permission_denied"};
+    default: return SourceStatus{"partial", "unreadable_file"};
+    }
+}
+
+[[nodiscard]] inline std::string_view gap_reason(fsr::GapCause c) noexcept {
+    switch (c) {
+    case fsr::GapCause::permission_denied: return "permission_denied";
+    case fsr::GapCause::network_mount: return "network_mount";
+    case fsr::GapCause::name_too_long: return "name_too_long";
+    case fsr::GapCause::depth:
+    case fsr::GapCause::dir_truncated:
+    case fsr::GapCause::memory_cap: return "walk_budget";
+    default: return "unreadable_directory";
+    }
+}
+
+inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
+    if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
+        v.push_back(std::move(s));
+}
+
+} // namespace detail
+
+/// The reader of a walk source over `root`.
+[[nodiscard]] inline ReadFn file_reader(FileRoot root, FileLeg leg) {
+    return [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
+        Chunk chunk;
+        const auto resume = detail::decode_file_pos(position);
+        if (!resume) {
+            chunk.ok = false;
+            chunk.failure = {"partial", "read_failed"};
+            return chunk;
+        }
+        if (position.empty()) { // the first read of this source: the root itself, once
+            switch (leg.root_state(root.root)) {
+            case fsw::RootState::ok: break;
+            case fsw::RootState::not_found: chunk.complete_reason = "absent"; return chunk;
+            case fsw::RootState::is_link:
+                chunk.ok = false;
+                chunk.failure = {"not_attempted", "root_is_link"};
+                return chunk;
+            case fsw::RootState::not_a_directory:
+                chunk.ok = false;
+                chunk.failure = {"partial", "unreadable_directory"};
+                return chunk;
+            case fsw::RootState::other:
+                chunk.ok = false;
+                chunk.failure = {"inaccessible", "read_failed"};
+                return chunk;
+            }
+        }
+
+        struct Found {
+            std::string path;
+            ParsedFile parsed;
+            std::optional<rd::FileStamp> stamp;
+        };
+        std::optional<Found> found;
+        fsw::WalkLimits limits;
+        limits.max_depth = kWalkDepth;
+        limits.paged_dirs = true;
+        limits.max_dir_entries = kWalkPage;
+        const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
+            if (entry.type != fsw::DirEntry::Type::file)
+                return false;
+            const std::string path = fsw::walk_detail::join(dir, entry.name);
+            rd::ReadBudget budget;
+            budget.max_bytes = kFileWindowBytes;
+            budget.chunk_bytes = kFileChunkBytes;
+            budget.deadline = leg.now() + std::chrono::seconds(30);
+            rd::ReadResult read = rd::read_bounded(
+                [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0, budget, leg.now,
+                leg.stop);
+            Found f;
+            f.path = path;
+            f.stamp = read.stamp;
+            if (read.stop == rd::ReadStop::failed) {
+                if (const auto gap = detail::read_gap(read.status))
+                    f.parsed.gaps.push_back(*gap);
+            } else {
+                if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
+                    f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
+                f.parsed = [&] {
+                    ParsedFile parsed = root.parse(entry.name, read.bytes);
+                    for (auto& g : f.parsed.gaps)
+                        parsed.gaps.push_back(std::move(g));
+                    return parsed;
+                }();
+            }
+            if (f.parsed.objects.empty() && f.parsed.gaps.empty())
+                return false; // not a certificate file: nothing to report
+            found = std::move(f);
+            return true;
+        };
+        const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + std::chrono::seconds(20),
+                                           visit, fsw::kMaxOrderedRetainedBytes,
+                                           [&] { return found.has_value() || (leg.stop && leg.stop()); });
+        for (const fsw::OrderedGap& g : res.gaps)
+            detail::push_unique(chunk.gaps, {"partial", std::string(detail::gap_reason(g.cause))});
+        if (res.gaps_dropped != 0)
+            detail::push_unique(chunk.gaps, {"partial", "walk_budget"});
+        chunk.restarted = res.restarted;
+        chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
+        if (!found) {
+            chunk.finished = res.stop == fsw::Stop::complete;
+            return chunk;
+        }
+        chunk.finished = false; // the next read finds what follows, or nothing
+        for (auto& g : found->parsed.gaps)
+            detail::push_unique(chunk.gaps, std::move(g));
+        std::size_t skip = resume->skip;
+        if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp)) {
+            chunk.restarted = true; // the file changed since a block of it was delivered: from its start
+            skip = 0;
+        }
+        for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
+            FileObject& o = found->parsed.objects[k];
+            Item item;
+            item.id = sc::object_id({o.der.data(), o.der.size()});
+            item.der_len = o.der.size();
+            item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
+            if (!item.over_object_bound)
+                item.bytes = std::move(o.der);
+            item.occ.source_kind = root.kind;
+            item.occ.source_id = root.id;
+            item.occ.store_id = root.store_id;
+            item.occ.store_or_path = found->path;
+            item.occ.ordinal = k;
+            item.occ.offset = o.offset;
+            item.occ.discriminator = std::to_string(o.offset);
+            item.occ.props = std::move(o.props);
+            if (found->stamp) {
+                const auto time_prop = [&](const char* key, std::int64_t secs) {
+                    const std::string t = sc::der::rfc3339_from_epoch(secs);
+                    item.occ.props.push_back({key, sc::FieldType::time, t, t.size(), false});
+                };
+                time_prop("file.modified", found->stamp->mtime_s);
+                time_prop("file.changed", found->stamp->ctime_s);
+            }
+            for (auto& p : key_answer("unknown")) // a file says nothing about a key
+                item.occ.props.push_back(std::move(p));
+            item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
+                                          : detail::encode_file_pos({resume->pos, k, found->stamp});
+            chunk.items.push_back(std::move(item));
+        }
+        return chunk;
+    };
+}
+
+/// The certificate files of a trust directory: PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` (its trust record as
+/// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
+/// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
+/// any other label is counted by scan_pem and never decoded; a buffer that held one is wiped before it is
+/// released. A DER file is accepted only when its structure walks as a certificate, so a DER key is not one.
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string& bytes, bool p11kit_only = false) {
+    ParsedFile out;
+    const auto as_span = [](const std::string& s) {
+        return std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size());
+    };
+    if (name.ends_with(".p11-kit")) {
+        auto parsed = yuzu::certificates_p11kit::parse(bytes);
+        for (auto& o : parsed.objects) {
+            if (o.malformed) {
+                detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                continue;
+            }
+            out.objects.push_back({{o.der.begin(), o.der.end()}, o.offset, std::move(o.props)});
+        }
+        if (parsed.cut)
+            detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        return out;
+    }
+    if (p11kit_only)
+        return out;
+    if (bytes.find("-----BEGIN ") != std::string::npos) {
+        const sc::PemScan scan = sc::scan_pem(bytes);
+        for (const sc::PemBlock& block : scan.blocks) {
+            if (!block.der) {
+                detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                continue;
+            }
+            FileObject o;
+            o.offset = block.offset;
+            if (block.label == "TRUSTED CERTIFICATE") {
+                const auto body = as_span(*block.der);
+                const auto len = sc::der_object_length(body);
+                if (!len) {
+                    detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                    continue;
+                }
+                o.der.assign(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(*len));
+                o.props = yuzu::certificates_x509::decode_trust_aux(body);
+            } else {
+                o.der.assign(block.der->begin(), block.der->end());
+            }
+            out.objects.push_back(std::move(o));
+        }
+        if (scan.other_blocks != 0)
+            OPENSSL_cleanse(bytes.data(), bytes.size());
+        return out;
+    }
+    if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
+        const auto walk = sc::walk_certificate(as_span(bytes));
+        if (walk.framed && walk.complete) {
+            FileObject o;
+            o.der.assign(bytes.begin(), bytes.end());
+            out.objects.push_back(std::move(o));
+        }
+    }
+    return out;
 }
 
 // ---- the cursor ----
@@ -606,6 +973,8 @@ struct SourceRun {
                     source_done = true;
                     break;
                 }
+                if (!chunk.complete_reason.empty() && run.status.state == "complete")
+                    run.status.reason = chunk.complete_reason;
                 if (chunk.restarted) {
                     ++next.generation;
                     pending = {};
@@ -721,5 +1090,26 @@ struct SourceRun {
     }
     return result;
 }
+
+// ---- the OS shells ----
+
+/// The login keychain of the console user, read through the existing argv hop (macOS only; the plugin builds
+/// it from its own console-user resolution and bounded runner).
+struct LoginKeychain {
+    enum class State { read, no_session, degraded } state = State::degraded;
+    std::string user;
+    std::string path; ///< the login keychain's path
+    std::string pem;  ///< `security find-certificate -a -p` output
+};
+
+/// What a shell needs of the plugin.
+struct PlatformCtx {
+    std::function<bool()> stop; ///< the action's deadline; empty: never
+    std::function<LoginKeychain()> login_keychain; ///< macOS only
+};
+
+/// The sources of this OS, in plan order. Defined by the one shell compiled for it
+/// (certificates_discover_{win,linux,macos}.cpp). Reads only names and listings (bounded), never an object.
+[[nodiscard]] std::vector<Source> build_platform_plan(const PlatformCtx& ctx);
 
 } // namespace yuzu::certificates_discover

@@ -7,6 +7,8 @@
  *   "list"    — List certificates in system stores (pipe-delimited).
  *   "details" — Get details for a specific certificate by thumbprint.
  *   "delete"  — Delete a certificate by thumbprint from a given store.
+ *   "discover" — Every certificate in the OS stores of the device, with every decoded data point, as typed
+ *               pipe-delimited rows (certificates_discover.hpp; ADR-3010).
  *
  * Output is pipe-delimited via write_output().
  *
@@ -114,6 +116,13 @@ using namespace yuzu::certificates_linux;
 // certificates_macos_parsers.hpp / parse_pem_block_macos below, untouched.
 #include "cert_x509.hpp"
 #endif
+
+// The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
+// builds it (the Windows leg links libcrypto for the same extractor).
+#include "certificates_discover.hpp"
+#include <device_load_read.hpp> // agents/core/src: one device load reading
+#include <file_search_load.hpp> // judge_load: the limits the file search already holds
+#include <openssl/rand.h>
 
 // The pure parse/validate/classify/verdict helpers this file shares with
 // tests/unit/test_certificates_macos.cpp live in yuzu::certificates_macos
@@ -2231,6 +2240,99 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 
 #endif // __APPLE__
 
+// ── discover (ADR-3010) ──────────────────────────────────────────────────────
+//
+// The glue only: the request, the slice loop, the sources and the cursor are in certificates_discover.hpp and
+// the OS shells. The cursor key is 32 random bytes drawn once at plugin init, never stored or logged; a cursor
+// is valid only in this process. The whole action is bounded: past kDiscoverActionBudget a slice ends between
+// two objects with a cursor.
+constexpr std::chrono::seconds kDiscoverActionBudget{60};
+
+struct DiscoverKey {
+    yuzu::shared::sealed_token::Key key{};
+    bool ok = false;
+};
+
+DiscoverKey& discover_key() {
+    static DiscoverKey holder; // never destroyed before the last use: a function-local static of the plugin image
+    return holder;
+}
+
+bool draw_discover_key() noexcept {
+    DiscoverKey& k = discover_key();
+    if (k.ok)
+        return true;
+    if (RAND_bytes(k.key.data(), static_cast<int>(k.key.size())) != 1 || !yuzu::shared::sealed_token::key_is_set(k.key)) {
+        k.key = {};
+        return false; // all zero is refused: init fails rather than seal under no key
+    }
+    k.ok = true;
+    return true;
+}
+
+/// One reading, no baseline: memory and battery are judged, the rates need a second reading and are
+/// unchecked. A reading the agent could not finish is every signal unchecked, which is not busy.
+bool discover_device_busy() {
+    const auto read = yuzu::agent::read_device_load({}, yuzu::agent::kDeviceLoadDeadline);
+    if (read.status != yuzu::agent::BoundedStatus::Completed)
+        return false;
+    return yuzu::shared::file_search::judge_load(0, read.reading, yuzu::shared::file_search::LoadLimits{}).busy != 0;
+}
+
+int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
+    namespace cd = yuzu::certificates_discover;
+    const cd::Request req = cd::parse_request([&](std::string_view name) { return std::string(params.get(name)); });
+    const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
+
+    cd::PlatformCtx platform;
+    platform.stop = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+#ifdef __APPLE__
+    // The console user's login keychain, through the same session hop `list` makes: the console owner is
+    // resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
+    platform.login_keychain = [deadline]() -> cd::LoginKeychain {
+        cd::LoginKeychain lk;
+        auto cu = resolve_console_user(deadline);
+        if (cu.outcome == ConsoleUserOutcome::kNoSession) {
+            lk.state = cd::LoginKeychain::State::no_session;
+            return lk;
+        }
+        if (cu.outcome != ConsoleUserOutcome::kResolved || !cu.user || cu.user->home_dir.empty())
+            return lk; // degraded
+        auto owner = snapshot_console_owner();
+        if (classify_console_owner_recheck(owner.ok, owner.uid, cu.user->uid) != ConsoleOwnerRecheck::kUnchanged)
+            return lk;
+        auto argv = yuzu::macos::build_login_keychain_read_argv(cu.user->uid, cu.user->username, cu.user->home_dir,
+                                                                caller_is_root());
+        auto read_deadline = clamp_to_action_budget(deadline, kKeychainReadDeadline);
+        if (argv.empty() || read_deadline <= std::chrono::milliseconds::zero())
+            return lk;
+        // sink: certificates/discover_macos#1 — rung-2 runner argv (launchctl asuser + sudo -u session hop), see manifest
+        auto injected = injected_login_keychain_read_failure();
+        auto result = injected ? std::move(*injected)
+                               : run_bounded_checked(argv, yuzu::agent::SubprocessOptions{.deadline = read_deadline},
+                                                     "discover login keychain read");
+        if (!result.ok)
+            return lk;
+        lk.state = cd::LoginKeychain::State::read;
+        lk.user = cu.user->username;
+        lk.path = cu.user->home_dir + "/Library/Keychains/login.keychain-db";
+        lk.pem = std::move(result.output);
+        return lk;
+    };
+#endif
+
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [platform] { return cd::build_platform_plan(platform); };
+    env.key = discover_key().key;
+    env.device_busy = [] { return discover_device_busy(); };
+    env.stop = platform.stop;
+    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(der, as_of);
+    };
+    return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+}
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Windows enumerates/deletes via CryptoAPI natively (rung 1). Linux (WP-B)
@@ -2283,6 +2385,23 @@ const YuzuActionDescriptor kActionDescriptors[] = {
                               nullptr},
     },
     {
+        /* .action      = */ "discover",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk",
+         nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
+         "via subprocess runner (login)",
+         "other users' login keychains and the user trust domain need a user session and are reported "
+         "not_attempted"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
+         "the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its "
+         "My store is read from disk"},
+    },
+    {
         /* .action      = */ "delete",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -2314,7 +2433,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "details", "delete", nullptr};
+        static const char* acts[] = {"list", "details", "delete", "discover", nullptr};
         return acts;
     }
 
@@ -2325,7 +2444,11 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
+        if (!draw_discover_key())
+            return std::unexpected(yuzu::PluginError{1, "certificates: the discover cursor key could not be drawn"});
+        return {};
+    }
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
@@ -2415,6 +2538,9 @@ public:
 #endif
             return 0;
         }
+
+        if (action == "discover")
+            return run_discover(ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
