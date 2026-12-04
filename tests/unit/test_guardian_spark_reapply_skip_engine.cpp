@@ -4939,6 +4939,25 @@ struct Recovery {
     std::vector<OutboxEntry> armed;      ///< lifecycle `armed` entries after the errored entry
     std::size_t all_compliant{0};        ///< every compliant entry for the rule, old and new
 };
+/// Counts, from now on, the invocations of the runtime's pending-initial waker (the one the
+/// convergence scheduler installs, which the commit of a rebuilt rule fires so the scheduler reads
+/// the new rule's pending initial evaluation promptly). The counter wraps the installed waker and
+/// delegates to it, so the scheduler still gets woken. The count is shared state held by the
+/// wrapper too, so it stays valid if the runtime outlives this scope. A recovery that does NOT
+/// fire the waker is still found by the scheduler's own 5 s priority poll, so a compliant edge
+/// arriving says nothing about the waker: only this count does (mutant RB-4w, #5676).
+std::shared_ptr<std::atomic<int>> count_pending_initial_wakes(Rig& r) {
+    auto* rt = r.engine->spark_runtime_for_test();
+    REQUIRE(rt != nullptr);
+    auto wakes = std::make_shared<std::atomic<int>>(0);
+    rt->set_pending_initial_waker([old = rt->pending_initial_waker_for_test(), wakes] {
+        wakes->fetch_add(1, std::memory_order_relaxed);
+        if (old)
+            old();
+    });
+    return wakes;
+}
+
 Recovery recovery_since(Rig& r, const std::string& rid, const LostRule& lost) {
     Recovery out;
     for (const auto& e : sent_snapshot(r)) {
@@ -5022,11 +5041,15 @@ TEST_CASE("#5676 layer B: a lost rule re-armed by the next push emits its first 
         REQUIRE(r.engine->ack_pending_count_for_test() == 0);
         REQUIRE(r.engine->ack_failed_receipt_count_for_test() == 0);
     }
+    const auto wakes = count_pending_initial_wakes(r);
     r.dispatch(push_bytes({file_rule(rid, path)}, push_generation));
     REQUIRE(r.wait_armed(1));
     REQUIRE(r.wait_generation(push_generation));
     REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == lost.pre_count + 1; }, 20s));
     REQUIRE(r.settle());
+    // The rebuild fired the pending-initial waker (the commit calls it after releasing its lock).
+    // The edge above would also arrive without it, found by the 5 s priority poll.
+    CHECK(yuzu::test::spin_until([&] { return wakes->load() >= 1; }));
 
     const auto rec = recovery_since(r, rid, lost);
     // Exactly one new edge in the OBSERVED completed recovery: settle() is a stable-signature
@@ -5055,9 +5078,11 @@ TEST_CASE("#5676 layer B: a lost rule whose file is gone re-arms and reports dri
     REQUIRE(fs::remove(path, ec));
     REQUIRE_FALSE(ec);
     REQUIRE_FALSE(fs::exists(path));
+    const auto wakes = count_pending_initial_wakes(r);
     r.dispatch(push_bytes({file_rule(rid, path)}, kGen + 1));
     REQUIRE(r.wait_armed(1));
     REQUIRE(r.wait_generation(kGen + 1));
+    CHECK(yuzu::test::spin_until([&] { return wakes->load() >= 1; })); // see [5676b]
     // A drift verdict is not gated on the rule's previous compliance, so this case is expected
     // to survive a mutant that only stales the evaluation state (RB-3); it is here for the
     // non-compliant payload and for the re-arm ordering.
@@ -5121,11 +5146,16 @@ TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while 
     const int watch_before = r.fm->watch_calls(file_key(path));
 
     // Identical bytes, same generation, pending receipt: Suppressed. The window is a bounded
-    // negative poll (a rebuild, if one were going to happen, takes well under it).
+    // negative poll. It watches the watch count, which a rebuild moves only once the scheduler's
+    // priority poll (5 s) or the pending-initial waker has evaluated the new rule: a rebuild driven
+    // by the poll alone would land after this 3 s window and be missed. The waker count below sees
+    // the commit itself, which is synchronous with the dispatch, so a rebuild cannot hide from it.
+    const auto wakes = count_pending_initial_wakes(r);
     r.dispatch(bytes);
     REQUIRE(r.settle());
     CHECK_FALSE(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(path)) > watch_before; }, 3s));
     CHECK(r.compliant_events(rid) == pre_count);
+    CHECK(wakes->load() == 0); // Suppressed: no rule was committed, so nothing was woken
 
     // The ledger drains once the Service arm is let go, and the SAME bytes now recover the rule.
     r.sm->release_hang();
@@ -5144,10 +5174,14 @@ TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while 
     CHECK(r.fm->watch_calls(file_key(path)) == watch_before);
     CHECK(r.compliant_events(rid) == pre_count);
     CHECK(r.engine->ack_pending_count_for_test() == 0);
+    // A fresh counter: releasing the Service hang committed the sibling's arm, which fired the
+    // waker for the sibling, so the first counter no longer isolates the file rule's rebuild.
+    const auto rebuild_wakes = count_pending_initial_wakes(r);
     r.dispatch(bytes);
     REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == pre_count + 1; }, 20s));
     REQUIRE(r.settle());
     CHECK(r.fm->watch_calls(file_key(path)) == 2);
+    CHECK(yuzu::test::spin_until([&] { return rebuild_wakes->load() >= 1; })); // the rebuild woke the scheduler
 }
 
 TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync push emits its first "
@@ -5173,9 +5207,11 @@ TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync pus
     const auto lost = drive_rule_to_lost(r, hs, path, rid);
 
     const auto resync_lines_before = r.engine->census_resync_line_count_for_test();
+    const auto wakes = count_pending_initial_wakes(r);
     r.dispatch(push_bytes({file_rule(rid, path)}, kGen, /*full_sync=*/true, /*emit_verdicts=*/true));
     REQUIRE(r.wait_armed(1));
     REQUIRE(r.wait_generation(kGen));
+    CHECK(yuzu::test::spin_until([&] { return wakes->load() >= 1; })); // see [5676b]
     REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == lost.pre_count + 1; }, 20s));
     REQUIRE(r.settle());
 
