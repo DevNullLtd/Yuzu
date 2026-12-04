@@ -329,7 +329,7 @@ error|thumbprint parameter required
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_x509.hpp`
+- Plugin: `agents/plugins/certificates/src/certificates_linux_store.hpp` · `agents/plugins/certificates/src/certificates_macos_parsers.hpp` · `agents/plugins/certificates/src/certificates_plugin.cpp` · `agents/plugins/certificates/src/certificates_x509.hpp` · `agents/plugins/certificates/src/protocols_legs.hpp` · `agents/plugins/certificates/src/protocols_linux.cpp` · `agents/plugins/certificates/src/protocols_macos.cpp` · `agents/plugins/certificates/src/protocols_model.hpp` · `agents/plugins/certificates/src/protocols_parsers_ipsec.hpp` · `agents/plugins/certificates/src/protocols_parsers_servers.hpp` · `agents/plugins/certificates/src/protocols_parsers_ssh.hpp` · `agents/plugins/certificates/src/protocols_parsers_tls.hpp` · `agents/plugins/certificates/src/protocols_win.cpp`
 - Definitions: `content/definitions/certificates.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
 - Tests: `tests/unit/test_certificates_linux_store.cpp` · `tests/unit/test_certificates_macos.cpp` · `tests/unit/test_certificates_macos_actions.cpp` · `tests/unit/test_certificates_store_honesty.cpp` · `tests/unit/test_certificates_x509.cpp`
