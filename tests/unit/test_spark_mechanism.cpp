@@ -15357,6 +15357,559 @@ TEST_CASE("Service mechanism (Windows, direct): a mechanism whose wait failed is
     SUCCEED("destroyed a mechanism whose wait failed without terminating");
 }
 
+// ── #8985 stall detection: a Windows File worker stuck inside a pass reads inert ───────────
+//
+// Direct-mechanism cases on the real File mechanism (no engine). The worker brackets every
+// stretch of run() except its one GetQueuedCompletionStatus wait with its pulse, so a pass that
+// does not return reads `stalled` (and therefore `inert`, never `boot_inert`) once it has run
+// past the stall deadline, and reads healthy again when the pass ends.
+//
+// Park techniques used below:
+//  - FileMechanismTestControls::pass_fail_hook runs on the worker under mu_ at the top of every
+//    pass (a control wake from apply_test_controls() runs a pass even with no watch, so most
+//    cases need no watched directory and have no volume dependence);
+//  - PfStallLogger sleeps the worker in log_pass_outcome(), off every lock;
+//  - watch_register_fail_hook parks a CALLER thread under mu_ (the case that makes the worker
+//    block on the lock).
+// RULES while a worker is parked under mu_: the test thread may call ONLY mech->stats() (a
+// lock-free read). file_debug_counters_for_test, set_file_test_controls_for_test, watch,
+// unwatch and stop all take mu_ and would deadlock. apply_test_controls REPLACES every hook on
+// each call (a positive stall_deadline applies, zero leaves it unchanged), so every control call
+// below re-supplies the hook it needs, and sets stall_deadline in the SAME call as the hook. A
+// park hook is installed BORN ARMED (stall_controls_8985f), never armed by the test thread
+// before a control call, so a pass that an earlier call nudged cannot park the worker while the
+// test thread is still waiting for mu_.
+
+namespace {
+
+/// A park gate for a hook that returns void. park() blocks the calling thread until release();
+/// the caller decides WHEN to call it (every park below is a hook that is born armed, see
+/// stall_controls_8985f, so the test thread never arms a gate that a worker pass already in
+/// flight could trip while the test thread still needs mu_). Generation counters, not a plain
+/// flag, so that a later park can never be freed by an earlier release and a released worker
+/// that has not yet woken can never be stranded by the next park. close() (the releaser's
+/// call) frees every parked caller and turns every later park() into a no-op, so a hook that
+/// is still installed during teardown can never park a worker that stop() is about to join.
+struct HookGate8985f {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered{false};
+    bool closed{false};
+    unsigned long park_gen{0};
+    unsigned long release_gen{0};
+
+    /// Forgets that anyone entered. Call BEFORE installing the hook that will park.
+    void reset_entered() {
+        std::lock_guard lk(mu);
+        entered = false;
+    }
+    void park() {
+        std::unique_lock lk(mu);
+        if (closed)
+            return;
+        entered = true;
+        const unsigned long mine = ++park_gen;
+        cv.notify_all();
+        cv.wait(lk, [&] { return closed || release_gen >= mine; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    /// Frees the caller parked now (if any); a later park() blocks again.
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            release_gen = park_gen;
+        }
+        cv.notify_all();
+    }
+    void close() {
+        {
+            std::lock_guard lk(mu);
+            closed = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Closes the gate on every exit path. Declared AFTER the mechanism (and after any thread
+/// joiner), so it is destroyed FIRST: a failed REQUIRE can then never leave stop() (or a join)
+/// waiting on a worker or caller thread parked in the hook.
+struct GateReleaser8985f {
+    HookGate8985f& gate;
+    explicit GateReleaser8985f(HookGate8985f& g) : gate(g) {}
+    ~GateReleaser8985f() { gate.close(); }
+    GateReleaser8985f(const GateReleaser8985f&) = delete;
+    GateReleaser8985f& operator=(const GateReleaser8985f&) = delete;
+};
+
+/// Joins its thread on destruction. Declared before the GateReleaser8985f that frees the thread.
+struct ThreadJoiner8985f {
+    std::thread t;
+    ThreadJoiner8985f() = default;
+    ThreadJoiner8985f(const ThreadJoiner8985f&) = delete;
+    ThreadJoiner8985f& operator=(const ThreadJoiner8985f&) = delete;
+    ~ThreadJoiner8985f() {
+        if (t.joinable())
+            t.join();
+    }
+};
+
+/// Captures the warn lines the File mechanism writes through the process default logger (those
+/// that carry "spark_file:"): the SvcLogCapture8985w technique, and the same precondition.
+/// Nothing else may log through spdlog's free functions while an instance is alive, and an
+/// instance is declared BEFORE the mechanism so the worker is joined before the previous logger
+/// is restored. Zero captured lines MUST be read as "the swap did not reach the library"
+/// (#3355), never as "no warn": hits() exists so a case can assert it.
+class FileLogCapture8985f {
+public:
+    FileLogCapture8985f() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~FileLogCapture8985f() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    FileLogCapture8985f(const FileLogCapture8985f&) = delete;
+    FileLogCapture8985f& operator=(const FileLogCapture8985f&) = delete;
+
+    /// How many "spark_file:" lines were captured at all.
+    [[nodiscard]] std::size_t hits() const {
+        std::lock_guard lk(sink_->mu_lines);
+        return sink_->lines.size();
+    }
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "file_warn_capture_win";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_file:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+/// The control set every park case applies: the stall deadline and the pass hook in ONE call.
+/// `deadline` zero leaves the deadline unchanged (that is the rule under test in two cases).
+/// With `park_next_pass` the hook is BORN ARMED: it parks the first pass that runs it on the
+/// gate and never again (a per-install one-shot flag), and a hook without it does nothing.
+/// Arming at install, under the lock apply_test_controls() takes, is what keeps the test thread
+/// out of the one deadlock this technique has: a gate armed BEFORE the call could be tripped by a
+/// pass an earlier control call had already nudged, parking the worker under mu_ while the test
+/// thread still needs mu_ to finish this call.
+FileMechanismTestControls stall_controls_8985f(HookGate8985f& gate,
+                                               std::chrono::milliseconds deadline,
+                                               bool park_next_pass = false) {
+    FileMechanismTestControls c;
+    c.stall_deadline = deadline;
+    auto once = std::make_shared<std::atomic<bool>>(park_next_pass);
+    c.pass_fail_hook = [&gate, once] {
+        if (once->exchange(false, std::memory_order_acq_rel))
+            gate.park();
+    };
+    return c;
+}
+
+void start_file_8985f(ISparkMechanism& mech) {
+    mech.start(pf_noop_emit, pf_noop_fault);
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985f(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985f(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+/// Installs a born-armed park hook (a control call, which also nudges the worker): the next
+/// pass parks in the hook under mu_. Returns once the worker is parked; from then until the
+/// gate is released the test thread may call only mech.stats(). The mechanism must already be
+/// started and the gate's releaser must already exist.
+void park_worker_8985f(ISparkMechanism& mech, HookGate8985f& gate,
+                       std::chrono::milliseconds deadline) {
+    gate.reset_entered();
+    REQUIRE(set_file_test_controls_for_test(mech, stall_controls_8985f(gate, deadline, true)));
+    REQUIRE(gate.wait_entered());
+}
+
+} // namespace
+
+// Case 1. DISCRIMINATES: the stat fold (inert includes stalled), pulse_.begin() after the wait
+// (a parked pass reads parked otherwise), the control apply, and the recovery warn. CANNOT
+// DISCRIMINATE: where exactly begin()/end() sit relative to the lock (the park is under mu_ but
+// the interval is the same either side of the relock), or the off-lock tail (cases 2 and 8).
+TEST_CASE("File worker (direct): a worker parked inside a pass reads stalled and inert, never "
+          "boot_inert, and logs when the pass ends (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    HookGate8985f gate;
+    FileLogCapture8985f log;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    park_worker_8985f(*mech, gate, 50ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    CHECK_FALSE(mech->stats().boot_inert);
+    CHECK_FALSE(mech->stats().worker_dead);
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it returns to its wait
+    // (the peek sits between its unlock and the wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(log.hits() > 0);
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("file mechanism") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+// Case 2. DISCRIMINATES: the off-lock TAIL of a pass (log_pass_outcome and the FilePassWork
+// destruction, which run after run() released mu_) is inside the interval, so a worker wedged
+// there reads stalled while mu_ is free. It is the only case that can tell end() placed before
+// the tail from end() placed at the wait. CANNOT DISCRIMINATE: the recovery line (no log capture
+// here: PfStallLogger and the capture both swap the default logger, so they never share a case).
+// The test thread samples stats() from its own thread, not from the hit callback: the callback
+// runs at the START of the tail, when the pass is microseconds old and cannot yet read stalled.
+TEST_CASE("File worker (direct): a worker stuck in the off-lock tail of a failed pass reads "
+          "stalled and inert (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    std::atomic<int> throws_left{0};
+    // Declared BEFORE the mechanism (it restores the previous logger after the worker is joined).
+    PfStallLogger stall_log("consecutive #1", 400ms * yuzu::test::kSpinScale);
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    // apply_test_controls REPLACES every hook on each call, so both installs supply the same set.
+    const auto controls = [&] {
+        FileMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        c.pass_fail_hook = [&] {
+            if (throws_left.load(std::memory_order_acquire) > 0 &&
+                throws_left.fetch_sub(1, std::memory_order_acq_rel) > 0)
+                throw std::bad_alloc{};
+        };
+        return c;
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, controls()));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    throws_left.store(1, std::memory_order_release);
+    REQUIRE(set_file_test_controls_for_test(*mech, controls())); // nudge: the pass throws once
+    // The "consecutive #1" line was written: the sink reached the library's logger (a
+    // FALSE-GREEN guard, #3355), and the worker is now asleep in the off-lock tail. run()
+    // unlocked before log_pass_outcome(), so mu_ is free for that whole stretch.
+    REQUIRE(eventually([&] { return stall_log.hits() >= 1; }, 5000ms * yuzu::test::kSpinScale));
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+
+    // The tail ends, the retry pass succeeds (one failure never reaches the inert threshold of
+    // three), and the pulse closes at the wait.
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }, 5000ms * yuzu::test::kSpinScale));
+}
+
+// Case 3. DISCRIMINATES: end() before the wait. A worker parked in GetQueuedCompletionStatus
+// is idle, not in a pass, so it never reads stalled however long it waits (Ruling 67). CANNOT
+// DISCRIMINATE anything else, and it is GREEN on the unmodified code (a regression constraint,
+// not a red-first case). The one timing-sensitive case here: a worker descheduled inside its
+// short first stretch for longer than the deadline would read stalled, so the deadline
+// is 200 ms (scaled under a sanitizer) and the case first waits for a healthy read.
+TEST_CASE("File worker (direct): a worker parked in its idle wait never reads stalled (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, deadline)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // One real pass (this call installs a hook that does not park), then the worker returns to its
+    // wait.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, deadline)));
+
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985f(*mech));
+}
+
+// Case 4. DISCRIMINATES the "zero leaves the deadline unchanged" rule of the new control in
+// both directions. Phase 1: a long deadline is set, then a control with stall_deadline zero
+// parks the worker; a zero that WROTE zero (a `>= 0` guard) would read stalled at once, so the
+// parked worker must read healthy for 300 ms. Phase 2: the deadline is lowered to 50 ms, then a
+// zero control parks the worker again; a zero that RESTORED the 180 s default would never read
+// stalled, so it must. CANNOT DISCRIMINATE: the unit of the stored value in isolation (case 1's
+// "(stall deadline 50 ms)" text and the 50 ms stall of phase 2 cover that).
+TEST_CASE("File worker (direct): a zero stall_deadline control leaves the deadline in force "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 10s)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Phase 1: the park control carries stall_deadline zero.
+    park_worker_8985f(*mech, gate, 0ms);
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled); // genuinely parked, but far inside the 10 s deadline
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Phase 2: lower the deadline (this call installs a hook that does not park), then park
+    // again under a zero control.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    park_worker_8985f(*mech, gate, 0ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); })); // still 50 ms
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 5. DISCRIMINATES: a stall never sets boot_inert (a stalled worker stays armable for
+// Guardian), and a degraded episode (three failed passes) still reads inert with `stalled`
+// false, so the new cause did not displace the old one. CANNOT DISCRIMINATE the fold's
+// short-circuit order. Both halves go through the real mechanism's own stats() fold, never a
+// fake that does its own OR.
+TEST_CASE("File worker (direct): a stall leaves boot_inert false, and a degraded episode reads "
+          "inert without stalled (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    std::atomic<bool> throw_all{false};
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    // The born-armed park hook (see stall_controls_8985f) plus a switchable throw, in one hook
+    // (apply_test_controls replaces them all).
+    const auto controls = [&](std::chrono::milliseconds deadline, bool park_next_pass) {
+        FileMechanismTestControls c;
+        c.stall_deadline = deadline;
+        auto once = std::make_shared<std::atomic<bool>>(park_next_pass);
+        c.pass_fail_hook = [&gate, &throw_all, once] {
+            if (once->exchange(false, std::memory_order_acq_rel))
+                gate.park();
+            if (throw_all.load(std::memory_order_acquire))
+                throw std::bad_alloc{};
+        };
+        return c;
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(50ms, false)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Half 1: a stall.
+    gate.reset_entered();
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(50ms, true)));
+    REQUIRE(gate.wait_entered());
+    REQUIRE(eventually([&] { return reads_stalled_8985f(*mech); }));
+    CHECK_FALSE(mech->stats().boot_inert);
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Half 2: three failed passes (a 50 ms doubling backoff, per the PF cases' comments: the
+    // passes land about 0, 50 and 150 ms after the nudge). The deadline is raised in the same
+    // call, so no sample of this half can read a stall, and the hook no longer parks.
+    throw_all.store(true, std::memory_order_release);
+    REQUIRE(set_file_test_controls_for_test(*mech, controls(10s, false)));
+    REQUIRE(eventually([&] { return mech->stats().inert; }, 10000ms * yuzu::test::kSpinScale));
+    for (int i = 0; i < 10; ++i) {
+        const auto s = mech->stats();
+        CHECK(s.inert);
+        CHECK_FALSE(s.stalled);
+        CHECK_FALSE(s.boot_inert);
+        CHECK_FALSE(s.worker_dead);
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+// Case 6. DISCRIMINATES: stop() and start() do not strand the pulse (a stopped worker never reads
+// stalled, a restarted one starts healthy), and the lowered deadline survives a restart (the
+// second park stalls at 50 ms with the second control call carrying a ZERO deadline). CANNOT
+// DISCRIMINATE either reset() alone: the Scope destructor and the other reset still close the
+// pulse, so each is an equivalent mutant on its own.
+TEST_CASE("File worker (direct): a stopped worker reads healthy, and a restarted one stalls again "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    park_worker_8985f(*mech, gate, 50ms);
+    REQUIRE(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    mech->stop();
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    std::this_thread::sleep_for(150ms * yuzu::test::kSpinScale); // three deadlines
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // The hook and the deadline are re-supplied in the same call (a zero deadline: the 50 ms one
+    // set before the restart must still be in force).
+    park_worker_8985f(*mech, gate, 0ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 7. A SHAPE CHECK, NOT A DISCRIMINATOR: the same round trip as case 1 on a mechanism built
+// with path verification off (make_file_mechanism(nullptr, 0ms)). The stall path does not depend
+// on the verify interval (it only changes how the wake is computed), and nothing here fails when
+// it does; the case exists so a future change that ties the two together has a test to break.
+TEST_CASE("File worker (direct, path verification off): a worker parked inside a pass reads "
+          "stalled, then healthy (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    HookGate8985f gate;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    REQUIRE(mech);
+    GateReleaser8985f releaser{gate};
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    park_worker_8985f(*mech, gate, 50ms);
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
+// Case 8. DISCRIMINATES pulse_.begin() BEFORE the relock: a worker that wakes from its wait and
+// then blocks on mu_ (held by a caller thread) is inside a pass. How it is built: the first
+// watch()'s discovery probe is parked on the detached probe lane, so that watch stays Pending and
+// wait_timeout_locked() wakes the worker every sweep_cadence (50 ms) by GQCS timeout, with no
+// file I/O and no other thread involved. A SECOND thread then calls watch() for another
+// directory and parks in watch_register_fail_hook, which watch_incarnation() calls on that
+// caller thread while it holds mu_. The worker's next wake blocks on the lock. With begin()
+// after the relock (the mutant) the worker is not in a pass while it waits for the lock and reads
+// healthy, so this case goes red. CANNOT DISCRIMINATE, and NOT PROVEN, because nothing here was
+// run: (a) that the worker is blocked on mu_ rather than still inside an earlier pass when the
+// second thread takes the lock (a pass is short against the 50 ms wake, not measured, so the
+// mutant should read healthy in most interleavings while the correct code reads stalled in
+// every one; the case is a probable, not a certain, killer of that mutant); (b)
+// that the Pending first watch really keeps the wake at sweep_cadence on a rig (it is read from
+// wait_timeout_locked's ProbeState::Pending arm, not measured). Every park is released by a
+// gate, never by a timer.
+TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by a caller thread "
+          "reads stalled, then healthy (#8985)",
+          "[spark][mechanism][windows][8985][stall][filestall]") {
+    ScratchDir a("fs_wedge_a"), b("fs_wedge_b");
+    HookGate8985f reg_gate;
+    std::atomic<bool> reg_armed{false}; // the registration hook parks only once this is set
+    // Everything the second thread touches is declared BEFORE its joiner, so it outlives the join.
+    const auto spec_b = file_spec(b.file.string());
+    std::atomic<int> second_result{-1}; // -1 running, 1 accepted, 0 refused
+    auto mech = make_file_mechanism();
+    REQUIRE(mech);
+    // Declared AFTER the mechanism, destroyed before it: FileProbeGate's destructor releases
+    // the parked probe and waits for it to drain, as every other File probe-gate case does.
+    FileProbeGate probe_gate;
+    ThreadJoiner8985f second;
+    // Destroyed first: frees the caller thread parked in the hook, then `second` joins it.
+    GateReleaser8985f reg_release{reg_gate};
+
+    FileMechanismTestControls c;
+    c.stall_deadline = 50ms;
+    c.caller_wait_budget = 100ms; // the first watch() returns Pending after this
+    c.sweep_cadence = 50ms;
+    c.probe_hook = probe_gate.hook_for(a.dir); // parks ONLY a's probe
+    c.watch_register_fail_hook = [&reg_gate, &reg_armed](std::wstring_view) {
+        if (reg_armed.exchange(false, std::memory_order_acq_rel))
+            reg_gate.park();
+    };
+    REQUIRE(set_file_test_controls_for_test(*mech, std::move(c)));
+    start_file_8985f(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+
+    const auto spec_a = file_spec(a.file.string());
+    REQUIRE(mech->watch(spark_key(spec_a), spec_a.params).has_value()); // Pending
+    REQUIRE(eventually([&] { return probe_gate.parked.load() == 1; }, 2000ms));
+    REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // The hook is armed only now, so the first watch's own registration passed through it.
+    // Nothing needs mu_ from the test thread after this point, so arming here is safe.
+    reg_armed.store(true, std::memory_order_release);
+    second.t = std::thread([&] {
+        auto r = mech->watch(spark_key(spec_b), spec_b.params);
+        second_result.store(r.has_value() ? 1 : 0, std::memory_order_release);
+    });
+    REQUIRE(reg_gate.wait_entered()); // that thread now holds mu_
+
+    // The test thread may call only stats() while mu_ is held elsewhere.
+    CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
+
+    reg_gate.release();
+    REQUIRE(eventually([&] { return second_result.load(std::memory_order_acquire) != -1; },
+                       5000ms * yuzu::test::kSpinScale));
+    CHECK(second_result.load(std::memory_order_acquire) == 1);
+    CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+}
+
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
 // mirrors the engine-level live test above but installs a test-local sink
 // directly via set_established_sink() before start(), so it can observe every
