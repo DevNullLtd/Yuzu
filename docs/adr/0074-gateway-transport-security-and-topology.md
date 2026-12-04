@@ -367,7 +367,7 @@ Each line is something the named wave must state, decide or test. None is decide
 - A committed script defines the D14 measurement method.
 - The reclaim re-time is measured on the tree wave 0 ships (with the sweeper decision applied), for both a drop with reconnect and a drop to zero, with at least three runs per cell sampled to at least 5 minutes, and with an allocator breakdown (carriers and arenas) after the storm, so the cause of the after-storm gap is shown rather than inferred.
 - A check of command latency with busy-wait off on a nearly empty gateway (about 100 to 500 agents) and for fan-out.
-- Metrics for the unauthenticated-connection bound: connections it closed, with a closed-set `reason` label, and connections not yet authenticated, as a gauge, following `docs/observability-conventions.md`. `reason` is their only label, pre-seeded at 0; never a peer address or an `agent_id`, which an unauthenticated peer chooses. Both are dashboard-only; a sustained rate may open a ticket, never a page.
+- Metrics for the unauthenticated-connection bound, following `docs/observability-conventions.md`: its closes are counted on the existing `yuzu_gw_grpc_connections_closed_total` family as `reason="unauthenticated_lifetime"`, keeping that family's closed-set `listener` and `reason` labels, pre-seeded at 0; and a gauge, with no labels, of agent-listener connections that have not yet authenticated. The reaper is not told today when a connection authenticates, so the gauge needs a message to the reaper when a connection is marked authenticated (or a sampled count); counting every connection younger than the bound would show a reconnect storm as an attack. No label is ever a peer address or an `agent_id`, which an unauthenticated peer chooses. Both are dashboard-only; a sustained rate may open a ticket, never a page.
 - Storm peak memory joins D14's storm criteria.
 
 **Wave 1**
@@ -383,7 +383,7 @@ Each line is something the named wave must state, decide or test. None is decide
 - The runbooks: restarting gateways during a CA outage (D7); signing the offline root's CRL and rotating an intermediate (D4, D7); changing the trust domain (D3).
 
 **Wave 2**
-- A reconnect after a server restart under `--agent-reregistration-proof=enforce`, measured against the real server's Register path with D5's checks, not the instant-answer stand-in D14's storms used.
+- A reconnect after a server restart under `--agent-reregistration-proof=enforce`, measured against the real server's Register path with D5's checks, not the instant-answer stand-in D14's storms used. If ADR-0073 slice 7b reaches `dev` before wave 2, the same reconnect is measured against the real Register path without D5's checks before `enforce` is recommended.
 - The enrollment sequence: the CSR; which trust anchors admit a machine certificate; the challenge, single-use and with an expiry; how an unenrolled agent trusts the gateway; and how an enrollment credential names its tenant (D3), naming its row in the `tenants` table (D3).
 - How agents find an open enrollment port.
 - The fleet-recovery runbook after a long outage: the 30-day own-key window, mass re-enrollment, and enrollment-port capacity (D6).
