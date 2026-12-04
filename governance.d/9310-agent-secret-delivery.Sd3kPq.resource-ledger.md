@@ -11,10 +11,13 @@ mapped library, lock or temp path to the product. It adds six owners of secret p
 agent, four on the server), one `thread_local` pointer, one pooled Postgres lease taken per call, one
 `bool` under an existing lock, one hook closure and one shared atomic tally on a secret-bearing
 `ClassifiedCommand`. Every plaintext owner this diff adds wipes its bytes when its own scope ends, on
-every exit including a throw: the agent's bag also wipes the moment the plugin call returns (it is in
-memory from the command's arrival until then, through any queue wait and stagger or delay up to 600
-seconds), and reserves its whole capacity before the first add so a short secret is never left behind
-by a relocation. gRPC and protobuf buffers are outside this ledger's reach (ADR-3011 Residuals). None
+every exit including a plugin or parse throw. The one exception is an allocation failure while a
+plaintext-bearing message is being built or handed to its owner on the server (the
+`ClassifiedCommand` constructor, or `attach_dispatch_secrets` after the copy): that message is freed
+unwiped. It is tracked in a follow-up issue (number to be filled in when it is filed). The agent's bag
+also wipes the moment the plugin call returns (it is in memory from the command's arrival until then,
+through any queue wait and stagger or delay up to 600 seconds), and reserves its whole capacity
+before the first add so a short secret is never left behind by a relocation. gRPC and protobuf buffers are outside this ledger's reach (ADR-3011 Residuals). None
 is shared across threads except the agent's bag, which is read-only until the task wipes it on the
 thread that owns it.
 
