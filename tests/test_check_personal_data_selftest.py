@@ -144,6 +144,11 @@ class T(unittest.TestCase):
         self.hit("b.txt", TN6 + "\n", "tailnet-ip")
     def test_tailnet_placeholders(self):
         self.clean("a.txt", "100.64.0.7 100.100.100.100 100.128.0.1 100.63.1.1 fd7a:115c:a1e0::5 fd7a:115c:a1e0::2a\n")
+        # 100.100.100.200 is the public Alibaba Cloud metadata endpoint: allowed alone, and its
+        # neighbours stay flagged (the allowance is one address, not the /24).
+        self.clean("a.txt", "metadata 100.100.100.200 is refused\n")
+        self.hit("a.txt", "100.100.100." + "201\n", "tailnet-ip")  # built at run time: the self-test file itself is scanned
+        self.hit("a.txt", "100.100.100." + "199\n", "tailnet-ip")
 
     # mac-address
     def test_mac_in_scope_only(self):
