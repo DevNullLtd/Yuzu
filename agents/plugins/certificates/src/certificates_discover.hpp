@@ -1055,7 +1055,7 @@ struct SourceRun {
     if (env.device_busy && env.device_busy()) {
         if (!req.cursor.empty())
             write(sc::cursor_row(req.cursor));
-        trailer("busy", "device_busy", cur.sequence, false); // nothing was read: never `complete`
+        trailer("busy", "device_busy", cur.sequence, false); // no object was read: never `complete`
         return result;
     }
 
