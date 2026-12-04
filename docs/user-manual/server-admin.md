@@ -5125,11 +5125,19 @@ below for a failed concurrent rebuild and verify every affected index is valid.
 A version refresh records the version only. Sorting can change while the reported version
 stays the same, in which case this check can pass before the indexes have been repaired.
 
-If maintenance was missed, disable schedules that use potentially affected sets and pause
-ad hoc use of their IDs, including in `NOT from_result_set` exclusions. Use host package
-or image deployment history to bound the interval from the first possible locale change
-until the last affected index was rebuilt. If the start is unknown, include all earlier
-retained sets. Before expiry or deletion, export set metadata and member lists. In
+If maintenance was missed, preserve the potentially affected sets before pausing use.
+Unpinned sets expire by default one hour after last use. Pin retained sets as their owner
+(up to 50 per owner) and prevent deletion during the comparison, or immediately take a
+consistent PostgreSQL backup of both `result_sets` and `result_set_members` and compare
+from that snapshot. Use the backup when there are too many sets to pin or deletion cannot
+be excluded. Keep exported membership under the same access and retention controls as the
+source data. Disable schedules that use potentially affected sets and pause ad hoc use
+of their IDs, including in `NOT from_result_set` exclusions. Bound the interval using
+the PostgreSQL server hosts' libc or ICU package/image histories, including every host
+that served the database after failover. For a managed service use its database
+maintenance and failover records. Start at the first possible locale change and end at
+the last affected index rebuild. If that history is incomplete, include all earlier
+retained sets. In
 `result_set_store.result_sets`, `created_at` is Unix epoch seconds and
 `source_kind = 'inventory_query'` identifies inventory queries. Include query sets created
 in that interval and follow `parent_id` through all subsequent children, including children
@@ -5138,9 +5146,12 @@ An empty parent field cannot establish that a set was independent. Where lineage
 incomplete, treat every later set whose independence cannot be established as suspect.
 Use `result_set.create` audit events to identify the operators involved.
 
-After repair, recreate queries from verified inputs in dependency order. With the same
-owner and visibility, follow every page of `GET /api/v1/result-sets/{id}/members` for the
-old and replacement IDs and compare the complete lists. A missing set, a failed page or
+After repair, recreate queries from verified inputs in dependency order. For sets kept
+pinned and protected from deletion, have the owner follow every page of
+`GET /api/v1/result-sets/{id}/members` for both the old and replacement IDs with the
+same visibility, then compare the complete lists. Deletion during a page request
+can produce a successful empty final page. If deletion cannot be ruled out, use the
+consistent backup for the old membership or treat it as unverifiable. A missing set, a failed page or
 a change in visibility prevents historical verification. Inventory may also have changed.
 For unverifiable results, use a freshly verified replacement for subsequent work. Update
 ad hoc exclusions and scopes and recreate dependent schedules with the replacement IDs
