@@ -57,8 +57,9 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueCertific
         .action = "discover",
         // Reads the OS certificate stores of the device that runs it (and the trust directories and keychains
         // of that OS) and reports every certificate with every decoded data point. It writes nothing and
-        // opens no key. It declares NO continuation_param: its sealed `cursor` is agent-issued, checked by
-        // the agent and never retained by the server, and the action is an ordinary read at `Security:Read`.
+        // opens no key. It declares NO continuation_param: its sealed `cursor` is agent-issued and checked by
+        // the agent, the server never retains the `cursor` request parameter, and the action is an ordinary
+        // read at `Security:Read`.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",

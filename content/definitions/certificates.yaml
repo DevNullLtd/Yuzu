@@ -452,7 +452,7 @@ spec:
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one from
           before an agent restart and one carried to a changed request are refused with bad_cursor
-          before anything is read.
+          before any certificate is read.
         validation:
           maxLength: 12288
       issuer:

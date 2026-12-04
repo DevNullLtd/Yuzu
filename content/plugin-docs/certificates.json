@@ -279,7 +279,7 @@
       },
       "default": null,
       "definition_id": "security.certificates.discover",
-      "description": "The token of the cursor row of the previous slice of this same discovery; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (source kinds, filters and as_of): a token the agent did not issue, one from before an agent restart and one carried to a changed request are refused with bad_cursor before anything is read.\n",
+      "description": "The token of the cursor row of the previous slice of this same discovery; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (source kinds, filters and as_of): a token the agent did not issue, one from before an agent restart and one carried to a changed request are refused with bad_cursor before any certificate is read.\n",
       "name": "cursor",
       "required": false,
       "type": "string"
