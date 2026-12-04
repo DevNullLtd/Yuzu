@@ -823,9 +823,9 @@ struct ProbeJob {
     /// brace-initialised at the three construction sites, where an omitted trailing member would
     /// value-initialise to `false` SILENTLY (the lexical gate counts the initialisers).
     /// `want_chain` asks arm_chain to run after a successful probe (the mechanism's one predicate,
-    /// want_chain_locked, decides it at each site; false for every production watch while the
-    /// chain seed is FALSE); `create_chain_wait` asks it to create the chain's (never armed)
-    /// TP_WAIT;
+    /// want_chain_locked, decides it at each site; true for every watch with a positive
+    /// verification interval, the seed being TRUE); `create_chain_wait` asks it to create the
+    /// chain's (never armed) TP_WAIT;
     /// `chain_budget` is the wall-clock budget of one arm; `chain_hook` is the test seam (may be
     /// null).
     bool want_chain{false};
@@ -2428,8 +2428,8 @@ private:
     }
 
     /// The enablement predicate of the ancestor event chain (#7877 R3 PR-A): ONE function, under
-    /// mu_ (it reads `chain_control_`). The first term is the seed (FALSE until a later commit
-    /// seeds it TRUE), unless the `chain` test control overrides it; the seed is the ONLY thing
+    /// mu_ (it reads `chain_control_`). The first term is the seed (TRUE), unless the `chain`
+    /// test control overrides it; the seed is the ONLY thing
     /// the control overrides. The second term is the one-switch ruling (D2): an interval of 0
     /// means no chain, so the agent opens no watched key for rename detection when the sampled
     /// check is off. The last two are per-watch structural terms, fixed at watch(): a
@@ -4913,11 +4913,12 @@ private:
     /// OFF (0) until the constructor seeds it from the factory argument or a test
     /// control sets a non-zero value; every use is guarded by `count() > 0`.
     std::atomic<std::int64_t> path_verify_ms_{0};
-    /// The SEED of the chain switch (#7877 R3 PR-A), read by chain_enabled(). FALSE: with it
-    /// false every production watch carries `want_chain = false` and nothing about the chain is
-    /// observable; a later commit seeds it TRUE. The `chain` test control overrides it (and only
-    /// it) through `chain_control_`.
-    std::atomic<bool> chain_enabled_{false};
+    /// The SEED of the chain switch (#7877 R3 PR-A), read by chain_enabled(). TRUE (A-6c): a
+    /// watch with a positive verification interval arms the ancestor event chain, so it is live
+    /// for any Spark-enabled agent that sets an interval; the factory default interval stays 0,
+    /// which keeps every production watch chain-free (the one switch, D2). The `chain` test
+    /// control overrides it (and only it) through `chain_control_`.
+    std::atomic<bool> chain_enabled_{true};
 };
 
 void CALLBACK reg_on_wait_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WAIT, TP_WAIT_RESULT) {

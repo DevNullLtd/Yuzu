@@ -54,8 +54,8 @@ agents/core/src/spark_registry.cpp:
      top-level initialisers (the 12 of the job plus `want_chain`, `create_chain_wait`,
      `chain_budget`, `chain_hook`): an omitted trailing member value-initialises to `false`
      SILENTLY, and there are exactly 3 sites (a fourth is a new construction site to review). The
-     value of `want_chain` at each site (the one predicate `want_chain_locked`, false for every
-     production watch while the chain seed is FALSE) is not pinned here: pin 9 counts
+     value of `want_chain` at each site (the one predicate `want_chain_locked`) is not pinned
+     here: pin 9 counts
      initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
      template argument list with a comma would be miscounted (none occurs at the sites).
 
@@ -97,6 +97,18 @@ agents/core/src/spark_registry.cpp:
      or after the guard makes the chain a function of the interval, the one coupling D2 rules out
      (M11). The bodies are read from the first Idle case of `sweep_locked` up to its first `break;`
      and of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
+
+  7. The probe launch (#7877 R3 commit A-6c; the design record's pin 11, the pin-9 shape for the
+     other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
+     `work.probe_launches.push_back({...})` in sweep_locked's Deferred case, with its seven
+     members positionally: key, generation, job, status, call, `verify` and `event`. `event` is
+     the LAST member and has a default member initialiser, so an omitted trailing initialiser
+     value-initialises to `false` SILENTLY, and the consequence is an event verification counted
+     as a periodic one (`launched()` never called, the floor anchor never moved, the debt's floor
+     never held). The pin counts `probe_launches.push_back({` sites (exactly 1: a second is a new
+     construction site to review) and the top-level initialisers of each (exactly 7). The value
+     of `event` is not pinned (the runtime net is W3: `verify_launched == 0` with
+     `chain_verify_launched >= 1`).
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -165,6 +177,9 @@ _WOW64 = re.compile(r"KEY_WOW64_(?:32|64)KEY")
 _PROBE_JOB_SITE = re.compile(r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob ?\{")
 PROBE_JOB_SITES = 3
 PROBE_JOB_INITIALISERS = 16  # the 12 of the job, then want_chain, create_chain_wait, chain_budget, chain_hook
+_PROBE_LAUNCH_SITE = re.compile(r"probe_launches\.push_back\(\s*\{")
+PROBE_LAUNCH_SITES = 1
+PROBE_LAUNCH_INITIALISERS = 7  # key, gen, job, status, call, verify, event
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -450,6 +465,20 @@ def chain_problems(t):
                        f" {'unbalanced braces' if args is None else len(args)} initialisers,"
                        f" expected {PROBE_JOB_INITIALISERS}: an omitted trailing member"
                        f" (want_chain) value-initialises to false SILENTLY (chain pin 9)")
+
+    launch_sites = [m.end() - 1 for m in _PROBE_LAUNCH_SITE.finditer(t)]
+    if len(launch_sites) != PROBE_LAUNCH_SITES:
+        out.append(f"{SOURCE}: expected exactly {PROBE_LAUNCH_SITES} `probe_launches.push_back({{`"
+                   f" construction site of ProbeLaunch, found {len(launch_sites)}: a new site is one"
+                   f" to review, then update this pin (chain pin 11)")
+    for i, brace in enumerate(launch_sites, 1):
+        args = brace_args(t, brace)
+        if args is None or len(args) != PROBE_LAUNCH_INITIALISERS:
+            out.append(f"{SOURCE}: the ProbeLaunch site {i} has"
+                       f" {'unbalanced braces' if args is None else len(args)} initialisers,"
+                       f" expected {PROBE_LAUNCH_INITIALISERS}: an omitted trailing member (event)"
+                       f" value-initialises to false SILENTLY and an event verification would be"
+                       f" counted as a periodic one (chain pin 11)")
     return out
 
 
@@ -667,7 +696,8 @@ public:
                       /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
                       /*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,
                       /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_},
-             DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe});
+             DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
+             /*event=*/w.verify_probe && w.chain.snap != 0});
     }
     // The chain install (chain pin 10): defined once, inline. The wait is repointed or disarmed
     // BEFORE the superseded chain is retired, in both branches; the result-side disposal of the
@@ -982,6 +1012,15 @@ class RegistryRootGuardPin(unittest.TestCase):
                 GOOD + "\nvoid x() { ProbeJob {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
             "a ProbeJob site removed":
                 mutate(GOOD, "job.emplace(ProbeJob{root, std::move(subkey_w)", "job.emplace(ProbeJobX{root, std::move(subkey_w)"),
+            # pin 11: the ProbeLaunch initialiser count
+            "the ProbeLaunch site with 6 initialisers (the event dropped)":
+                mutate(GOOD, "/*event=*/w.verify_probe && w.chain.snap != 0}", "}"),
+            "the ProbeLaunch site with 8 initialisers":
+                mutate(GOOD, "/*event=*/w.verify_probe && w.chain.snap != 0}", "/*event=*/w.verify_probe && w.chain.snap != 0, 0}"),
+            "a second ProbeLaunch site":
+                GOOD + "\nvoid x() { work.probe_launches.push_back({1,2,3,4,5,6,7}); }\n",
+            "the ProbeLaunch site removed":
+                mutate(GOOD, "work.probe_launches.push_back(", "work.probe_launches.emplace_back("),
             # the body lookup itself
             "arm_chain renamed away": mutate(GOOD, CHAIN_HEADER, "void arm_it(ProbeResult& r) noexcept"),
             "arm_chain forward-declared before its definition":
@@ -1058,6 +1097,14 @@ class RegistryRootGuardPin(unittest.TestCase):
                 'chain pin 9',
             'a ProbeJob site removed':
                 'chain pin 9',
+            'the ProbeLaunch site with 6 initialisers (the event dropped)':
+                'chain pin 11',
+            'the ProbeLaunch site with 8 initialisers':
+                'chain pin 11',
+            'a second ProbeLaunch site':
+                'chain pin 11',
+            'the ProbeLaunch site removed':
+                'chain pin 11',
             'arm_chain renamed away':
                 'chain pin 1',
             'arm_chain forward-declared before its definition':
@@ -1397,6 +1444,15 @@ class RegistryRootGuardPin(unittest.TestCase):
             "a fourth ProbeJob construction site":
                 (src + "\nvoid x() { ProbeJob{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
                  "chain pin 9"),
+            # Pin 11 (A-6c), planted in memory in the real ProbeLaunch site.
+            "the ProbeLaunch site with 6 initialisers (the event dropped)":
+                (mutate(src, "/*event=*/w.verify_probe && w.chain.snap != 0}", "}"), "chain pin 11"),
+            "the ProbeLaunch site with 8 initialisers":
+                (mutate(src, "/*event=*/w.verify_probe && w.chain.snap != 0}", "/*event=*/w.verify_probe && w.chain.snap != 0, 0}"),
+                 "chain pin 11"),
+            "a second ProbeLaunch construction site":
+                (src + "\nvoid x() { work.probe_launches.push_back({1,2,3,4,5,6,7}); }\n",
+                 "chain pin 11"),
             # Pin 10 (A-5), M35, planted in memory in the real install.
             "the keys retire moved ahead of the repoint branch (M35)":
                 (move_before(src, retire_keys, first_branch), "chain pin 10"),

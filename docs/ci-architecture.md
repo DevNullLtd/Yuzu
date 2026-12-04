@@ -5287,14 +5287,14 @@ Shard F (#7877 R3 A-9) is the dedicated `[r3chain]` shard for the Registry ances
 cases, carved after E and before D. Shard D measured 118 s standalone on the Windows rig with
 134 cases before the chain cases, then 117 s, 132 s, 138 s and 163 s (176 cases) as they joined
 it, against the 120 s trigger (the 50% budget rule applied to D's 240 s). F holds the Windows
-chain cases of `test_spark_mechanism.cpp` (40 at A-9, 47 with the A-7 refusal and hive cases) and the 36 cross-platform pure model cases of
+chain cases of `test_spark_mechanism.cpp` (40 at A-9, 47 with the A-7 refusal and hive cases, 49 with the A-6c seed and floor cases) and the 36 cross-platform pure model cases of
 `test_spark_registry_chain.cpp`, so it is non-empty on Linux and macOS (36 cases) and the
 checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
 other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F only, and F
 carries `~[f2sentinel]`, so E stays first. Standalone wall times on the Windows rig (weecolin,
 quiet box, 2026-12-03, commit `ffbca72d3a`): D 118 s (100 cases, 98 passed, 2 skipped) and F
 45 s (76 cases: the 40 Windows chain cases and the 36 model cases, every case under 3 s), with E
-unchanged at 77 s. With the seven A-7 cases in F (quiet box, 2026-12-04): F 69 s (83 cases: the 47 Windows chain cases and the 36 model cases, every case under 3 s) and D 118 s unchanged (100 cases). The ffbca72d3a commit's concurrent `meson test --suite agent --num-processes 4` run
+unchanged at 77 s. With the seven A-7 cases in F (quiet box, 2026-12-04): F 69 s (83 cases: the 47 Windows chain cases and the 36 model cases, every case under 3 s); with the two A-6c cases (the seed positive with its interval-0 control, and the E2-12 floor case) F is 85 cases and 73 s in the concurrent arrangement (three runs: 73.1, 73.7, 73.4 s) and D 118 s unchanged (100 cases). The ffbca72d3a commit's concurrent `meson test --suite agent --num-processes 4` run
 passed 44 of 44 in 411 s (A 105 s, B 124 s, C 405 s, D 118 s, E 77 s, F 45 s). The figures are
 re-measured whenever a chain case is added; the budget for each is at most 120 s standalone, and
 past that the shard is split, never given a longer timeout. D at 118 s has almost no headroom,

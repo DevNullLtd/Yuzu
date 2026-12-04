@@ -969,9 +969,9 @@ file_debug_counters_for_test(const ISparkMechanism& mech);
 /// Install side: `install` runs at the entry of the chain install under the mechanism's lock on
 /// the calling thread (it may throw or park); `repoint`, `disarm` and `retire` RECORD only (they
 /// never throw and never park). The worker stages run from the chain arm and the install stages
-/// from the chain install; while the chain seed is FALSE and no test control turns it on, no
-/// production watch carries a chain and none of them is reached (`install` alone is also called
-/// at the entry of the install's keep branch, for a test that installed a hook).
+/// from the chain install; they are reached only for a watch with a positive verification
+/// interval (the seed is TRUE, the one switch keeps interval 0 chain-free), and `install` alone is
+/// also called at the entry of the install's keep branch, for a test that installed a hook.
 enum class RegistryChainStage : std::uint8_t {
     reserve,
     event,
@@ -1086,9 +1086,8 @@ struct RegistryMechanismTestControls {
     std::uint64_t staged_fault_serial_skew{0};
     /// Overrides the SEED of the chain switch only (#7877 R3 PR-A): `false` pins the pre-chain
     /// behaviour, `true` lets the chain run where its structural conditions hold, unset leaves the
-    /// seed. The seed is FALSE until a later commit seeds it TRUE, and the structural terms (a
-    /// non-HKCR root, a non-empty subkey, a positive verification interval) hold under `true`
-    /// too. Assigned (not "leave unchanged") on every control call, so a later call that leaves
+    /// seed. The seed is TRUE, and the structural terms (a non-HKCR root, a non-empty subkey, a
+    /// positive verification interval) hold under `true` too. Assigned (not "leave unchanged") on every control call, so a later call that leaves
     /// it unset restores the seed.
     std::optional<bool> chain{};
     /// The floor between two event verifications of one watch. Zero leaves the current value
