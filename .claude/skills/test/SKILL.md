@@ -394,7 +394,7 @@ is not reachable); the engine ID seen through the throwaway
 config must match the one seen through yours. That needs no secret: the
 public pull just works. If the throwaway config cannot be built (a context
 with TLS material, compose not reachable through it, ...), Phase 2 prints a
-`ghcr-auth: warning` and pulls through your own config, as before (unless `GHCR_TOKEN` is set: see below). Your
+`ghcr-auth: warning` and pulls through your own config, as before (unless `GHCR_TOKEN` is set and non-empty: see below). Your
 `~/.docker/config.json` is never written. Supported on macOS and Linux.
 
 **`GHCR_TOKEN` (optional).** Only for a private image or the anonymous rate
@@ -408,7 +408,7 @@ into a local and unsets it, so no Phase 2 child process inherits it; the token i
 builtin into a pipe and a file, never into an argv; xtrace is suspended
 while it is in scope; it is never written to the log or the test-runs DB.
 The EXIT trap scrubs the credential first and removes the directory last.
-With `GHCR_TOKEN` set, any setup failure stops Phase 2 instead of falling
+With a non-empty `GHCR_TOKEN`, any setup failure stops Phase 2 instead of falling
 back. A pull that ghcr.io refuses prints a hint naming `read:packages` (an
 invalid token is refused even for the public image).
 
