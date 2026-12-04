@@ -4012,6 +4012,15 @@ public:
                 // per-connection reset here.
                 pb::CommandRequest cmd;
                 while (stream->Read(&cmd)) {
+                    // ADR-3011: take any delivered secrets out of the message BEFORE anything
+                    // that can leave the iteration (the stop check, a refusal, a dedup replay, a
+                    // full queue), so a value is never left behind in the message, and wiped by
+                    // the bag's own destructor on every exit. The owner is a local until the
+                    // task is submitted: a throw while making its shared owner still wipes it.
+                    CommandSecrets taken;
+                    const bool secrets_well_formed =
+                        cmd.secrets_size() == 0 || take_command_secrets(cmd, taken);
+
                     if (stop_requested_.load(std::memory_order_acquire))
                         break;
 
@@ -4034,21 +4043,13 @@ public:
                         stream->Write(refused, grpc::WriteOptions());
                     };
 
-                    // ADR-3011: take any delivered secrets out of the message FIRST, so a later
-                    // refusal, a dedup replay or a full queue can never leave a value behind in
-                    // the message the task would otherwise copy. The ONE owner is destroyed (and
-                    // wiped) on every exit from this iteration unless the task takes it.
-                    std::shared_ptr<CommandSecrets> secrets;
-                    if (cmd.secrets_size() > 0) {
-                        secrets = std::make_shared<CommandSecrets>();
-                        if (!take_command_secrets(cmd, *secrets)) {
-                            spdlog::warn("Command {} refused: a delivered secret is malformed",
-                                         cmd.command_id());
-                            metrics_.counter("yuzu_agent_commands_refused_bad_secret_total")
-                                .increment();
-                            refuse_unclaimed("command refused: a delivered secret is malformed");
-                            continue;
-                        }
+                    if (!secrets_well_formed) {
+                        spdlog::warn("Command {} refused: a delivered secret is malformed",
+                                     cmd.command_id());
+                        metrics_.counter("yuzu_agent_commands_refused_bad_secret_total")
+                            .increment();
+                        refuse_unclaimed("command refused: a delivered secret is malformed");
+                        continue;
                     }
 
                     // sg10 / UP-1: a parameter key or value with a NUL byte would be truncated by
@@ -4347,6 +4348,11 @@ public:
                     // but never reaches the pool: it is answered inline in this loop, above.
                     const bool protective_lane =
                         yuzu::protective::is_protective_action(cmd.plugin(), cmd.action());
+                    // ADR-3011: the one shared owner the task copies; null when the command
+                    // carried no secret. Made only here, so every earlier exit wipes `taken`.
+                    std::shared_ptr<CommandSecrets> secrets;
+                    if (!taken.empty())
+                        secrets = std::make_shared<CommandSecrets>(std::move(taken));
                     bool submitted = thread_pool_->submit([this, target, cmd, stream, claimed_here, secrets]() {
                         // Outer exception firewall (#2037). The ThreadPool worker
                         // already contains any escaped exception so the agent

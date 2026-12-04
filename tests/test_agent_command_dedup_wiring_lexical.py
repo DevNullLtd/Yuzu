@@ -123,10 +123,17 @@ def problems(src):
                    "stored.ParseFromString(claim.response) (#3668)")
 
     # 3. ownership
-    if not re.search(r"while \( ?stream->Read\( ?&cmd ?\) ?\) \{ if \( ?stop_requested_\.load\(std::memory_order_acquire\) ?\) "
+    # The ADR-3011 secret take is the one statement pair allowed ahead of it: it runs before the
+    # stop check so a message read at shutdown is never destroyed holding a secret, and it is a
+    # per-iteration local, so it cannot carry state across commands.
+    if not re.search(r"while \( ?stream->Read\( ?&cmd ?\) ?\) \{ "
+                     r"CommandSecrets taken; const bool secrets_well_formed = "
+                     r"cmd\.secrets_size\(\) == 0 \|\| take_command_secrets\( ?cmd, ?taken ?\); "
+                     r"if \( ?stop_requested_\.load\(std::memory_order_acquire\) ?\) "
                      r"break; bool claimed_here = false;", t):
-        out.append("`bool claimed_here = false;` is no longer the first statement of each loop iteration "
-                   "(it must reset per iteration, not persist across commands) (#3668)")
+        out.append("`bool claimed_here = false;` is no longer the first state of each loop iteration "
+                   "after the secret take and the stop check (it must reset per iteration, not persist "
+                   "across commands) (#3668)")
     if len(re.findall(r"claimed_here = ", t)) != 2:
         out.append("claimed_here is assigned more than its declaration and `claimed_here = decision.owns_claim;` "
                    "(#3668)")

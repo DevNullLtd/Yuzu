@@ -93,10 +93,19 @@ private:
 }
 
 /// Moves `msg.secrets()` (a `CommandRequest`) into `out`, then ALWAYS wipes and clears the
-/// message field, whatever the verdict. Returns false, leaving `out` empty, when there are more
-/// than 16 secrets or any one is malformed (the caller refuses the command).
+/// message field, whatever the verdict and however this function exits (a throw from an add
+/// included). Returns false, leaving `out` empty, when there are more than 16 secrets or any one
+/// is malformed (the caller refuses the command).
 template <typename Msg>
 [[nodiscard]] bool take_command_secrets(Msg& msg, CommandSecrets& out) {
+    struct CleanseMessage {
+        Msg& m;
+        ~CleanseMessage() {
+            for (int i = 0; i < m.secrets_size(); ++i)
+                yuzu::secure_zero(*m.mutable_secrets(i)->mutable_value());
+            m.clear_secrets();
+        }
+    } cleanse{msg};
     bool ok = static_cast<std::size_t>(msg.secrets_size()) <= kMaxCommandSecrets;
     for (int i = 0; ok && i < msg.secrets_size(); ++i) {
         auto* s = msg.mutable_secrets(i);
@@ -106,9 +115,6 @@ template <typename Msg>
         }
         out.add(s->key(), *s->mutable_value());
     }
-    for (int i = 0; i < msg.secrets_size(); ++i)
-        yuzu::secure_zero(*msg.mutable_secrets(i)->mutable_value());
-    msg.clear_secrets();
     if (!ok)
         out.wipe();
     return ok;

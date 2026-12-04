@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <span>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -211,6 +212,49 @@ TEST_CASE("command secrets: take refuses a malformed delivery and still clears t
         CommandSecrets bag;
         CHECK(take_command_secrets(r, bag));
     }
+}
+
+namespace {
+// The smallest message the template reads: enough to make the take throw mid-way. The second
+// entry's key() throws, as an allocation failure inside an add would.
+struct FakeSecret {
+    std::string k;
+    std::string v;
+    bool throw_on_key = false;
+    const std::string& key() const {
+        if (throw_on_key)
+            throw std::runtime_error("injected");
+        return k;
+    }
+    const std::string& value() const { return v; }
+    std::string* mutable_value() { return &v; }
+};
+struct FakeMessage {
+    std::vector<FakeSecret> items;
+    bool cleared = false;
+    bool all_zero_at_clear = false;
+    int secrets_size() const { return static_cast<int>(items.size()); }
+    FakeSecret* mutable_secrets(int i) { return &items[static_cast<std::size_t>(i)]; }
+    void clear_secrets() {
+        cleared = true;
+        all_zero_at_clear = true;
+        for (const auto& it : items)
+            for (const char c : it.v)
+                if (c != '\0')
+                    all_zero_at_clear = false;
+    }
+};
+} // namespace
+
+TEST_CASE("command secrets: take wipes and clears the message when it throws part-way",
+          "[command_secrets]") {
+    FakeMessage msg;
+    msg.items.push_back({"a", std::string(20, 'x'), false});
+    msg.items.push_back({"b", std::string(20, 'y'), true}); // key() throws on the second entry
+    CommandSecrets bag;
+    CHECK_THROWS_AS(take_command_secrets(msg, bag), std::runtime_error);
+    CHECK(msg.cleared);
+    CHECK(msg.all_zero_at_clear); // the first entry was copied into the bag, then zeroed in place
 }
 
 // The real reference plugin through LocalDispatcher: the whole read path, plugin side included.
