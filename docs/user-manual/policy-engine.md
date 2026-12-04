@@ -366,7 +366,7 @@ What this means in use:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of seven of
-  the eight Forensics-tier plugins; `certificates` has no gate, so its check is dispatched and reads
+  the eight Forensics-tier plugins; the read actions of `certificates` carry no gate, so a check on one is dispatched and reads
   `unknown`) is refused. A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
@@ -426,8 +426,9 @@ groups for policy evaluation.
   anything is sent (see [Action approval and the `blocked`
   status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
   `gated` and no check output; it does not show `unknown`.
-- `certificates` has no execute gate (its actions are on the `Security` securable), so a policy check on a
-  certificates action IS dispatched to the targets. The answer is withheld from the evaluator, and the policy
+- The read actions of `certificates` (`list`, `details`, `discover`) have no execute gate (they are on the
+  `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on a
+  certificates read action IS dispatched to the targets. The answer is withheld from the evaluator, and the policy
   shows `unknown` for every target. Neither group gives a verdict.
 
 The evaluator also reads each check's stored response with every Forensics-tier plugin excluded, because the

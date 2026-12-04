@@ -63,11 +63,6 @@
 /// secret-carrying parameter or tool argument must be added to the list under the exact name it
 /// is sent as (`tests/unit/server/test_sensitive_instruction_params.cpp` pins this rule), and
 /// widening the matcher itself (case folding, separators, substrings) is a security decision.
-
-///
-/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
-/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
-/// in it bind one subject. Add a name here only knowing that.
 ///
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
 /// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
@@ -87,6 +82,10 @@
 /// second list is reserved for every plugin: it is keyed by bare parameter name, so any instruction
 /// parameter with that name is erased from the execution record and refused in a schedule,
 /// whichever plugin declares it.
+///
+/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
+/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
+/// in it bind one subject. Add a name here only knowing that.
 ///
 /// What still holds a token: the cursor each slice issues is stored as its `cursor` result row in the
 /// Forensics tier. The agent seals the token, so no stored copy of it shows a name the search found.

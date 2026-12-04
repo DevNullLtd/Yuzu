@@ -6438,7 +6438,7 @@ field rather than a header/status code.
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
 `certificates`,
-`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every one of them but `certificates`), so the
+`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every action of the tier except the read actions of `certificates`), so the
 check is refused and the agent's `status` is `blocked` with a `check_result` of
 `{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A `certificates` check has no
 execute gate: it is dispatched, its answer is withheld from the evaluator, and the agent's `status` is `unknown`.
