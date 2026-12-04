@@ -321,6 +321,49 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
     CHECK(wrong.end.reason == reason::malformed_xml);
 }
 
+TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth, or a plist past its own, ends partial and walks on",
+          "[protocols][ipsec]") {
+    const auto nest = [](std::string_view open, std::string_view close, int n) {
+        std::string s, e;
+        for (int i = 0; i < n; ++i) {
+            s += open;
+            e += close;
+        }
+        return std::pair{s, e};
+    };
+    // The deep branch comes first; the EapMethod sibling after it is still read.
+    const auto [wo, wc] = nest("<a>", "</a>", detail::kMaxEapDepth + 2);
+    const std::string wlan = "<WLANProfile>" + wo + "<EapMethod><Type>99</Type></EapMethod>" + wc +
+                             "<EapMethod><Type>13</Type></EapMethod></WLANProfile>";
+    const auto w = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml(wlan, ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
+    });
+    CHECK(w.end.state == CoverageState::partial);
+    CHECK(w.end.reason == reason::config_over_parse_bound);
+    REQUIRE(w.rows.size() == 1);
+    CHECK(S(w.rows[0]).value == "13"); // the sibling beyond the deep branch; the cut branch's own Type is not read
+
+    // Exactly at the depth is a complete walk.
+    const auto [wo2, wc2] = nest("<a>", "</a>", detail::kMaxEapDepth);
+    const auto at = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<WLANProfile>" + wo2 + "<EapMethod><Type>7</Type></EapMethod>" + wc2 + "</WLANProfile>",
+                                      ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
+    });
+    CHECK(at.end.state == CoverageState::complete);
+    CHECK(at.rows.size() == 1);
+
+    const auto [po, pc] = nest("<array>", "</array>", detail::kMaxPlistDepth + 2);
+    const std::string plist = "<plist><dict><key>deep</key>" + po + pc +
+                              "<key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
+    const auto p = run([&](Emitter& out) {
+        REQUIRE(parse_plist_tls_keys(plist, ctx("mac.profiles", "profiles", Family::tls, "p"), "profile", out));
+    });
+    CHECK(p.end.state == CoverageState::partial);
+    CHECK(p.end.reason == reason::config_over_parse_bound);
+    REQUIRE(p.rows.size() == 1);
+    CHECK(S(p.rows[0]).value == "1.2");
+}
+
 TEST_CASE("protocols ipsec: a macOS profile plist yields its allow-listed keys under their payload type (unverified)",
           "[protocols][ipsec]") {
     const std::string xml =

@@ -350,9 +350,15 @@ inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitte
 
 namespace detail {
 
+/// How deep a WLAN or wired profile is walked; a deeper element ends the source partial (a cut walk is never a
+/// complete one) and its siblings are still walked.
+inline constexpr int kMaxEapDepth = 64;
+
 inline bool eap_walk(xmlNodePtr n, const FileCtx& f, Emitter& out, int depth) {
-    if (depth > 64)
+    if (depth > kMaxEapDepth) {
+        out.end().partial(reason::config_over_parse_bound);
         return true;
+    }
     for (auto* c = xmlFirstElementChild(n); c != nullptr; c = xmlNextElementSibling(c)) {
         // The Wi-Fi key lives under sharedKey/keyMaterial: never descended into, never read.
         if (xml_is(c, "sharedKey") || xml_is(c, "keyMaterial"))
@@ -421,6 +427,9 @@ inline std::optional<std::string> plist_scalar(xmlNodePtr v) {
     return out;
 }
 
+/// How deep a plist is walked; same rule as kMaxEapDepth.
+inline constexpr int kMaxPlistDepth = 32;
+
 inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth);
 
 inline bool plist_dict(xmlNodePtr dict, const FileCtx& f, std::string scope, Emitter& out, int depth) {
@@ -452,8 +461,10 @@ inline bool plist_dict(xmlNodePtr dict, const FileCtx& f, std::string scope, Emi
 }
 
 inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth) {
-    if (depth > 32)
+    if (depth > kMaxPlistDepth) {
+        out.end().partial(reason::config_over_parse_bound);
         return true;
+    }
     if (xml_is(n, "dict"))
         return plist_dict(n, f, std::move(scope), out, depth);
     if (xml_is(n, "array"))
