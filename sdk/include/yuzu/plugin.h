@@ -323,7 +323,9 @@ YUZU_EXPORT const char* yuzu_ctx_get_config(YuzuPluginContext* ctx, const char* 
  * (ADR-3011). Scope: this plugin and this command only. An action opts in by naming the request
  * parameter that carries the secret's KEY (a reference, never a value), and the operator
  * configures the secret for the plugin beforehand; the plugin reads the reference parameter and
- * passes it as `key`.
+ * passes it as `key`. The opt-in is the action's SERVER catalogue row
+ * (`CommandCapability::secret_param`): an action whose row names none always reads NULL here, so
+ * a plugin cannot enable delivery for itself.
  *
  * Lifetime: the returned pointer is a NUL-terminated string valid until `execute` returns, on the
  * execute thread only. Use it inside `execute`; never keep it, log it, store it or return it.

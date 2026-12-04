@@ -107,7 +107,9 @@ public:
 
     /**
      * The secret delivered with the command being executed under `key` (a reference the action
-     * took from a request parameter), or an empty view when none was (ADR-3011). The view points
+     * took from a request parameter), or an empty view when none was (ADR-3011). Delivery is
+     * opted into by the action's SERVER catalogue row (`CommandCapability::secret_param`); an
+     * action whose row names none always reads empty. The view points
      * at agent memory valid until `execute` returns, on the execute thread only: use it inside
      * `execute`, and never keep, log, store or return it. See `yuzu_ctx_get_secret` for every
      * case that answers empty.
