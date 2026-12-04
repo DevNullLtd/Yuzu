@@ -188,6 +188,7 @@ inline constexpr std::string_view registry_child_cap = "registry_child_cap";
 inline constexpr std::string_view registry_unanswered = "registry_unanswered";
 inline constexpr std::string_view malformed_config = "malformed_config";
 inline constexpr std::string_view malformed_xml = "malformed_xml";
+inline constexpr std::string_view block_ref_cap = "block_ref_cap";
 inline constexpr std::string_view source_work_budget = "source_work_budget";
 inline constexpr std::string_view no_fixed_location = "no_fixed_location";
 inline constexpr std::string_view implicit_certificate_selection = "implicit_certificate_selection";
@@ -280,6 +281,7 @@ public:
         return true;
     }
     [[nodiscard]] std::size_t rows() const { return rows_; }
+    [[nodiscard]] ParseEnd& end() { return end_; }
 
 private:
     const RowSink& sink_;

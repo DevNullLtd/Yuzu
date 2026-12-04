@@ -1,0 +1,380 @@
+/**
+ * test_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
+ * Apache configuration (nested blocks, include), IIS applicationHost.config joined to HTTP.sys
+ * records, and the HTTP.sys, RDP, WinRM and SQL Server registry records. Portable, no I/O.
+ *
+ * Fixture provenance: CONSTRUCTED from the vendors' documentation (nginx ngx_http_ssl_module, Apache
+ * mod_ssl, IIS configuration reference, HTTP.sys SslBindingInfo, Terminal Server and SQL Server
+ * configuration values); none is a capture. The WinRM value names are UNVERIFIED until their spike.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "protocols_parsers_servers.hpp"
+
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace yuzu::certificates_protocols;
+
+namespace {
+namespace win = yuzu::agent::win;
+
+struct Run {
+    std::vector<Row> rows;
+    ParseEnd end;
+};
+
+template <class F>
+Run run(F&& f) {
+    Run r;
+    const RowSink sink = [&r](const Row& row) {
+        r.rows.push_back(row);
+        return true;
+    };
+    Emitter out(sink, r.end);
+    f(out);
+    return r;
+}
+
+const Setting& S(const Row& r) { return std::get<Setting>(r); }
+const Binding& B(const Row& r) { return std::get<Binding>(r); }
+
+FileCtx ctx(std::string_view id, std::string_view impl, std::string path) {
+    return FileCtx{id, impl, Family::tls, std::move(path)};
+}
+
+IncludeFn files_inc(const std::map<std::string, std::string>& files, std::vector<std::string>* asked = nullptr) {
+    return [&files, asked](std::string_view pattern, const IncludeParse& one) {
+        if (asked != nullptr)
+            asked->emplace_back(pattern);
+        const auto it = files.find(std::string(pattern));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+}
+
+win::RegValue dword(std::string name, std::uint64_t n) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 4;
+    v.number = n;
+    return v;
+}
+win::RegValue bin(std::string name, std::vector<std::uint8_t> b) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 3;
+    v.bytes = std::move(b);
+    return v;
+}
+win::RegValue sz(std::string name, std::string t) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 1;
+    v.text = std::move(t);
+    return v;
+}
+win::RegKeyValues key(std::string child, std::vector<win::RegValue> values) {
+    win::RegKeyValues k;
+    k.child = std::move(child);
+    k.values = std::move(values);
+    return k;
+}
+std::vector<std::uint8_t> sha1_bytes() {
+    std::vector<std::uint8_t> b(20);
+    for (std::size_t i = 0; i < b.size(); ++i)
+        b[i] = static_cast<std::uint8_t>(0xA0 + i);
+    return b;
+}
+const std::string kSha1Hex = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3";
+
+constexpr const char* kNginx =
+    "user nginx;\n"
+    "events { worker_connections 64; }\n"
+    "http {\n"
+    "    ssl_protocols TLSv1.2 TLSv1.3;\n"
+    "    include /etc/nginx/conf.d/*.conf;\n"
+    "    server {\n"
+    "        server_name old.example.com;\n"
+    "        ssl_protocols TLSv1 TLSv1.1;\n"
+    "        ssl_certificate /etc/ssl/old.pem;\n"
+    "        ssl_certificate_key /etc/ssl/private/old.key;\n"
+    "        listen 443 ssl;\n"
+    "    }\n"
+    "    server {\n"
+    "        listen 8443 ssl http2;\n"
+    "        ssl_certificate certs/new.pem;\n"
+    "        ssl_trusted_certificate \"/etc/ssl/chain.pem\";\n"
+    "    }\n"
+    "}\n";
+} // namespace
+
+TEST_CASE("protocols servers: nginx scopes each server block and binds the TLSv1 block's certificate",
+          "[protocols][servers]") {
+    const std::map<std::string, std::string> files = {
+        {"/etc/nginx/conf.d/*.conf", "server { listen 9443 ssl; ssl_certificate /etc/ssl/inc.pem; }\n"}};
+    std::vector<std::string> asked;
+    NginxState st;
+    st.conf_prefix = "/etc/nginx";
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto inc = files_inc(files, &asked);
+    auto r = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(kNginx, f, st, out, inc)); });
+    finish_nginx_conf(st, r.end);
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(asked.size() == 1);
+
+    std::vector<std::string> flat;
+    for (const auto& row : r.rows)
+        flat.push_back(format_row(row));
+    // http-level setting, then the include's server block, then the two servers in file order.
+    REQUIRE(r.rows.size() == 7);
+    CHECK(S(r.rows[0]).scope == "http");
+    CHECK(S(r.rows[0]).value == "TLSv1.2 TLSv1.3");
+    CHECK(B(r.rows[1]).scope == "server:1");
+    CHECK(B(r.rows[1]).ref == "/etc/ssl/inc.pem");
+    CHECK(B(r.rows[1]).locator == "/etc/nginx/conf.d/*.conf:1");
+    CHECK(B(r.rows[1]).endpoint == "9443");
+    // The TLSv1 server: its own scope, its own protocols, a binding at close with the listen as endpoint.
+    CHECK(S(r.rows[2]).key == "server_name");
+    CHECK(S(r.rows[2]).scope == "server:6");
+    CHECK(S(r.rows[3]).key == "ssl_protocols");
+    CHECK(S(r.rows[3]).value == "TLSv1 TLSv1.1");
+    CHECK(S(r.rows[3]).scope == "server:6");
+    CHECK(S(r.rows[3]).source_id == "linux.nginx");
+    CHECK(B(r.rows[4]).scope == "server:6");
+    CHECK(B(r.rows[4]).ref == "/etc/ssl/old.pem");
+    CHECK(B(r.rows[4]).endpoint == "443");
+    CHECK(B(r.rows[4]).role == Role::server);
+    // The second server sets nothing of its own and http set ssl_protocols: no default row; a relative
+    // reference resolves against the nginx prefix.
+    CHECK(B(r.rows[5]).ref == "/etc/nginx/certs/new.pem");
+    CHECK(B(r.rows[5]).endpoint == "8443");
+    CHECK(B(r.rows[6]).ref == "/etc/ssl/chain.pem");
+    // A private key directive is never followed and never emitted.
+    for (const auto& line : flat) {
+        CHECK(line.find("old.key") == std::string::npos);
+        CHECK(line.find("private") == std::string::npos);
+    }
+}
+
+TEST_CASE("protocols servers: nginx says so when a TLS server never sets ssl_protocols", "[protocols][servers]") {
+    NginxState st;
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http { server { listen 443 ssl; ssl_certificate $ssl_cert; } }\n", f, st, out, nullptr));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(B(r.rows[0]).resolve == Resolve::unsupported_ref); // a variable is not a readable reference
+    CHECK(S(r.rows[1]).origin == Origin::default_);
+    CHECK(S(r.rows[1]).value == "implementation_default");
+    CHECK(S(r.rows[1]).key == "ssl_protocols");
+}
+
+TEST_CASE("protocols servers: an unterminated nginx block is a coverage reason, never a complete source",
+          "[protocols][servers]") {
+    NginxState st;
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http {\n server {\n  ssl_protocols TLSv1;\n", f, st, out, nullptr));
+    });
+    finish_nginx_conf(st, r.end);
+    CHECK(r.end.state == CoverageState::partial);
+    CHECK(r.end.reason == reason::malformed_config);
+
+    NginxState st2;
+    auto r2 = run([&](Emitter& out) { REQUIRE(parse_nginx_conf("http { } }\n", f, st2, out, nullptr)); });
+    CHECK(r2.end.reason == reason::malformed_config);
+}
+
+TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and keeps the minus and plus forms",
+          "[protocols][servers]") {
+    const std::string conf =
+        "ServerRoot \"/etc/httpd\"\n"
+        "SSLProtocol all -SSLv3\n"
+        "<IfModule ssl_module>\n"
+        "Include conf.d/ssl.conf\n"
+        "</IfModule>\n"
+        "<VirtualHost *:443>\n"
+        "  SSLEngine on\n"
+        "  SSLProtocol +TLSv1 +TLSv1.1 \\\n"
+        "      +TLSv1.2\n"
+        "  SSLCertificateFile \"conf/certs/a.pem\"\n"
+        "  SSLCertificateKeyFile /etc/pki/private/a.key\n"
+        "  SSLCACertificateFile /etc/pki/ca.pem\n"
+        "</VirtualHost>\n"
+        "<VirtualHost *:8443>\n"
+        "  SSLEngine on\n"
+        "  SSLCertificateFile /x.pem\n"
+        "</VirtualHost>\n";
+    const std::map<std::string, std::string> files = {{"conf.d/ssl.conf", "SSLHonorCipherOrder on\nSSLCipherSuite HIGH:!aNULL\n"}};
+    ApacheState st;
+    const auto f = ctx("linux.apache", "apache", "/etc/httpd/conf/httpd.conf");
+    const auto inc = files_inc(files);
+    auto r = run([&](Emitter& out) { REQUIRE(parse_apache_conf(conf, f, st, out, inc)); });
+    finish_apache_conf(st, r.end);
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(r.rows.size() == 7);
+    CHECK(S(r.rows[0]).scope == "global");
+    CHECK(S(r.rows[0]).value == "all -SSLv3");
+    CHECK(S(r.rows[1]).key == "sslhonorcipherorder");
+    CHECK(S(r.rows[1]).locator == "conf.d/ssl.conf:1");
+    CHECK(S(r.rows[3]).scope == "vhost:6");
+    CHECK(S(r.rows[3]).value == "+TLSv1 +TLSv1.1 +TLSv1.2");
+    CHECK(B(r.rows[4]).scope == "vhost:6");
+    CHECK(B(r.rows[4]).endpoint == "*:443");
+    CHECK(B(r.rows[4]).ref == "/etc/httpd/conf/certs/a.pem");
+    CHECK(B(r.rows[5]).ref == "/etc/pki/ca.pem");
+    CHECK(B(r.rows[6]).scope == "vhost:14");
+    CHECK(B(r.rows[6]).ref == "/x.pem");
+    for (const auto& row : r.rows)
+        if (std::holds_alternative<Binding>(row))
+            CHECK(B(row).ref.find(".key") == std::string::npos);
+}
+
+TEST_CASE("protocols servers: an Apache TLS host that never sets SSLProtocol gets one default row and a bad close is malformed",
+          "[protocols][servers]") {
+    ApacheState st;
+    const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n", f, st, out, nullptr));
+    });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(S(r.rows[0]).origin == Origin::default_);
+    CHECK(S(r.rows[0]).scope == "vhost:1");
+
+    ApacheState st2;
+    auto r2 = run([&](Emitter& out) { REQUIRE(parse_apache_conf("<VirtualHost *:443>\n</Directory>\n", f, st2, out, nullptr)); });
+    finish_apache_conf(st2, r2.end);
+    CHECK(r2.end.reason == reason::malformed_config);
+}
+
+TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoint", "[protocols][servers]") {
+    const std::vector<win::RegKeyValues> ip_kids = {
+        key("0.0.0.0:443", {bin("SslCertHash", sha1_bytes()), sz("SslCertStoreName", "MY"), bin("AppId", {1, 2, 3, 4})}),
+        key("10.0.0.5:8443", {bin("SslCertHash", std::vector<std::uint8_t>(20, 0x11)), sz("SslCertStoreName", "WebHosting")})};
+    const std::vector<win::RegKeyValues> sni_kids = {
+        key("shop.example.com:443", {bin("SslCertHash", std::vector<std::uint8_t>(20, 0x22)), sz("SslCertStoreName", "MY")})};
+    const auto ip = read_httpsys_records(ip_kids);
+    const auto sni = read_httpsys_records(sni_kids);
+
+    const std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<configuration><system.applicationHost><sites>\n"
+        "<site name=\"Default Web Site\" id=\"1\"><bindings>\n"
+        "<binding protocol=\"http\" bindingInformation=\"*:80:\" />\n"
+        "<binding protocol=\"https\" bindingInformation=\"*:443:\" sslFlags=\"0\" />\n"
+        "</bindings></site>\n"
+        "<site name=\"Shop\" id=\"2\"><bindings>\n"
+        "<binding protocol=\"https\" bindingInformation=\"*:443:shop.example.com\" sslFlags=\"1\" />\n"
+        "<binding protocol=\"https\" bindingInformation=\"10.0.0.5:8443:\" />\n"
+        "<binding protocol=\"https\" bindingInformation=\"*:9999:\" />\n"
+        "</bindings></site></sites></system.applicationHost></configuration>\n";
+    const auto f = ctx("win.iis", "schannel:iis", "C:\\Windows\\System32\\inetsrv\\config\\applicationHost.config");
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_iis_application_host(xml, f, ip, sni, out)); });
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(r.rows.size() == 4);
+    CHECK(B(r.rows[0]).ref == kSha1Hex);
+    CHECK(B(r.rows[0]).ref_kind == RefKind::sha1);
+    CHECK(B(r.rows[0]).scope == "site=Default Web Site;store=MY;httpsys=0.0.0.0:443");
+    CHECK(B(r.rows[0]).implementation == "schannel:iis");
+    CHECK(B(r.rows[1]).ref == std::string(40, '2'));
+    CHECK(B(r.rows[1]).endpoint == "*:443:shop.example.com");
+    CHECK(B(r.rows[2]).ref == std::string(40, '1'));
+    CHECK(B(r.rows[2]).scope.find("store=WebHosting") != std::string::npos);
+    CHECK(B(r.rows[3]).ref_kind == RefKind::none); // no HTTP.sys record for :9999
+    CHECK(B(r.rows[3]).ref == "-");
+}
+
+TEST_CASE("protocols servers: malformed or hostile XML is a coverage reason, never a partial success", "[protocols][servers]") {
+    const auto f = ctx("win.iis", "schannel:iis", "applicationHost.config");
+    const auto bad = run([&](Emitter& out) { REQUIRE(parse_iis_application_host("<configuration><sites>", f, {}, {}, out)); });
+    CHECK(bad.rows.empty());
+    CHECK(bad.end.state == CoverageState::partial);
+    CHECK(bad.end.reason == reason::malformed_xml);
+
+    const auto dtd = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host("<?xml version=\"1.0\"?><!DOCTYPE c [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><configuration/>",
+                                           f, {}, {}, out));
+    });
+    CHECK(dtd.end.reason == reason::malformed_xml);
+
+    const auto wrong = run([&](Emitter& out) { REQUIRE(parse_iis_application_host("<other/>", f, {}, {}, out)); });
+    CHECK(wrong.end.reason == reason::malformed_xml);
+
+    const std::string big = "<configuration>" + std::string(kMaxXmlBytes, ' ') + "</configuration>";
+    const auto over = run([&](Emitter& out) { REQUIRE(parse_iis_application_host(big, f, {}, {}, out)); });
+    CHECK(over.end.reason == reason::config_over_parse_bound);
+}
+
+TEST_CASE("protocols servers: HTTP.sys records become sha1 bindings carrying their store", "[protocols][servers]") {
+    const std::vector<win::RegKeyValues> kids = {
+        key("[::]:443", {bin("SslCertHash", sha1_bytes()), sz("SslCertStoreName", "MY"), bin("AppId", {0xAB, 0xCD})}),
+        key("0.0.0.0:444", {bin("SslCertHash", {1, 2, 3}), sz("SslCertStoreName", "MY")})};
+    const auto f = ctx("win.httpsys", "schannel:httpsys", "SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\SslBindingInfo");
+    const auto recs = read_httpsys_records(kids);
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_httpsys(f, recs, out)); });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(B(r.rows[0]).endpoint == "[::]:443");
+    CHECK(B(r.rows[0]).scope == "store=MY;appid=abcd");
+    CHECK(B(r.rows[0]).ref == kSha1Hex);
+    CHECK(B(r.rows[1]).ref_kind == RefKind::none); // a hash that is not 20 bytes is not a reference
+}
+
+TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][servers]") {
+    const auto rdp = run([&](Emitter& out) {
+        REQUIRE(parse_rdp(ctx("win.rdp", "schannel:rdp", "SYSTEM\\x\\RDP-Tcp"),
+                          key("", {dword("SecurityLayer", 2), dword("UserAuthentication", 1), bin("SSLCertificateSHA1Hash", sha1_bytes())}), out));
+    });
+    REQUIRE(rdp.rows.size() == 4);
+    CHECK(S(rdp.rows[0]).value == "tls");
+    CHECK(S(rdp.rows[1]).origin == Origin::default_); // MinEncryptionLevel absent
+    CHECK(S(rdp.rows[2]).value == "yes");
+    CHECK(B(rdp.rows[3]).ref == kSha1Hex);
+    CHECK(B(rdp.rows[3]).scope == "store=Remote Desktop");
+
+    const auto winrm = run([&](Emitter& out) {
+        REQUIRE(parse_winrm_listeners(
+            ctx("win.winrm", "schannel:winrm", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"),
+            std::vector<win::RegKeyValues>{key("*+HTTP", {}), key("*+HTTPS", {sz("CertificateThumbprint", "A0 A1:a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3")})},
+            out));
+    });
+    REQUIRE(winrm.rows.size() == 3);
+    CHECK(S(winrm.rows[0]).value == "http");
+    CHECK(S(winrm.rows[1]).value == "https");
+    CHECK(B(winrm.rows[2]).ref == kSha1Hex);
+    CHECK(B(winrm.rows[2]).implementation == "schannel:winrm");
+
+    const auto sql = run([&](Emitter& out) {
+        REQUIRE(parse_sql_server(ctx("win.sqlserver", "schannel:sqlserver", "SOFTWARE\\x\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib"),
+                                 "MSSQL16.MSSQLSERVER", key("", {dword("ForceEncryption", 1), sz("Certificate", kSha1Hex)}), out));
+    });
+    REQUIRE(sql.rows.size() == 2);
+    CHECK(S(sql.rows[0]).value == "yes");
+    CHECK(S(sql.rows[0]).scope == "instance=MSSQL16.MSSQLSERVER");
+    CHECK(B(sql.rows[1]).ref == kSha1Hex);
+
+    const auto none = run([&](Emitter& out) {
+        REQUIRE(parse_sql_server(ctx("win.sqlserver", "schannel:sqlserver", "k"), "MSSQLSERVER", key("", {sz("Certificate", "not a thumbprint")}), out));
+    });
+    REQUIRE(none.rows.size() == 1); // no usable certificate: no binding, ForceEncryption default
+    CHECK(S(none.rows[0]).origin == Origin::default_);
+}
+
+TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",
+          "[protocols][servers]") {
+    CHECK(valid_sql_instance_key("MSSQL16.MSSQLSERVER"));
+    CHECK(valid_sql_instance_key("MSSQL$SQLEXPRESS"));
+    CHECK_FALSE(valid_sql_instance_key(""));
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16\\MSSQLSERVER"));
+    CHECK_FALSE(valid_sql_instance_key("a/b"));
+    CHECK_FALSE(valid_sql_instance_key(std::string_view("ab\0c", 4)));
+    CHECK_FALSE(valid_sql_instance_key(".."));
+    CHECK_FALSE(valid_sql_instance_key("a..b"));
+    CHECK_FALSE(valid_sql_instance_key(".hidden"));
+    CHECK_FALSE(valid_sql_instance_key("MSSQL 16"));
+    CHECK(valid_sql_instance_key(std::string(64, 'a')));
+    CHECK_FALSE(valid_sql_instance_key(std::string(65, 'a')));
+}

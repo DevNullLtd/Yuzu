@@ -1,0 +1,803 @@
+#pragma once
+
+// protocols_parsers_servers.hpp -- pure parsers for the common servers' TLS settings and certificate
+// bindings: nginx and Apache configuration (nested blocks, include), IIS applicationHost.config
+// (libxml2), and the Windows HTTP.sys, RDP, WinRM and SQL Server registry records. Strings and
+// registry records in, rows out through the Emitter; no I/O, no retained row list beyond one
+// server block's pending certificate references.
+//
+// What a parser cannot evaluate (variables, macros, conditional includes) is emitted as written
+// with origin explicit; a certificate reference the model cannot read (a variable, an inline
+// `data:` literal) is a binding whose resolve is `unsupported_ref`. A private-key directive
+// (`ssl_certificate_key`, `SSLCertificateKeyFile`) is never followed and never emitted.
+
+#include "protocols_model.hpp"
+
+#include <yuzu/agent/win_registry_read.hpp>
+
+#include <libxml/parser.h>
+#include <libxml/tree.h>
+
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::certificates_protocols {
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+/// Pending certificate references one server block may hold before its close.
+inline constexpr std::size_t kMaxPendingRefs = 64;
+/// XML sources (applicationHost.config, WLAN profiles) are parsed into a DOM, so they get a smaller
+/// bound than the general config bound; over it the source is partial, reason config_over_parse_bound.
+inline constexpr std::size_t kMaxXmlBytes = 2 * 1024 * 1024;
+
+namespace detail {
+
+[[nodiscard]] inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const auto b : bytes) {
+        out += kHex[b >> 4];
+        out += kHex[b & 0xF];
+    }
+    return out;
+}
+
+/// A certificate thumbprint as the registry or a UI shows it (hex, optionally spaced or colon
+/// separated, either case) -> 40 lowercase hex; nullopt when it is not exactly a SHA-1.
+[[nodiscard]] inline std::optional<std::string> normalize_thumbprint(std::string_view s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == ' ' || c == ':')
+            continue;
+        if (std::isxdigit(static_cast<unsigned char>(c)) == 0)
+            return std::nullopt;
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (out.size() != 40)
+        return std::nullopt;
+    return out;
+}
+
+[[nodiscard]] inline const yuzu::agent::win::RegValue* find_value(const yuzu::agent::win::RegKeyValues& k,
+                                                                  std::string_view name) {
+    for (const auto& v : k.values)
+        if (v.name == name && v.present && v.win_error == 0)
+            return &v;
+    return nullptr;
+}
+
+[[nodiscard]] inline std::optional<std::uint64_t> value_number(const yuzu::agent::win::RegKeyValues& k,
+                                                               std::string_view name) {
+    const auto* v = find_value(k, name);
+    if (v == nullptr || (v->type != 4 && v->type != 11))
+        return std::nullopt;
+    return v->number;
+}
+
+/// A SHA-1 held either as 20 binary bytes or as a hex string value.
+[[nodiscard]] inline std::optional<std::string> value_sha1(const yuzu::agent::win::RegKeyValues& k,
+                                                           std::string_view name) {
+    const auto* v = find_value(k, name);
+    if (v == nullptr)
+        return std::nullopt;
+    if (v->type == 3) // REG_BINARY
+        return v->bytes.size() == 20 ? std::optional<std::string>(hex_lower(v->bytes)) : std::nullopt;
+    if (v->type == 1)
+        return normalize_thumbprint(v->text);
+    return std::nullopt;
+}
+
+[[nodiscard]] inline bool is_absolute_ref(std::string_view p) {
+    return !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 2 && p[1] == ':'));
+}
+
+/// A relative reference resolves against the configuration's own root (nginx prefix, Apache
+/// ServerRoot); with no root it stays as written.
+[[nodiscard]] inline std::string join_ref(std::string_view root, std::string_view ref) {
+    if (root.empty() || is_absolute_ref(ref))
+        return std::string(ref);
+    std::string out(root);
+    if (out.back() != '/' && out.back() != '\\')
+        out += '/';
+    out += ref;
+    return out;
+}
+
+/// A reference no read can follow: a variable, an inline literal or an engine key.
+[[nodiscard]] inline bool is_unreadable_ref(std::string_view r) {
+    return r.empty() || r[0] == '$' || r.starts_with("data:") || r.starts_with("engine:");
+}
+
+inline std::string join_args(const std::vector<std::string>& args, std::size_t from = 0) {
+    std::string out;
+    for (std::size_t i = from; i < args.size(); ++i) {
+        if (!out.empty())
+            out += ' ';
+        out += args[i];
+    }
+    return out;
+}
+
+[[nodiscard]] inline Binding path_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
+                                          std::string endpoint, std::string_view root, std::string_view ref) {
+    const bool unreadable = is_unreadable_ref(ref);
+    auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path,
+                          unreadable ? std::string(ref) : join_ref(root, ref));
+    if (unreadable)
+        b.resolve = Resolve::unsupported_ref;
+    return b;
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// nginx
+// ---------------------------------------------------------------------------
+
+inline constexpr std::array<std::string_view, 5> kNginxKeys = {"ssl_protocols", "ssl_ciphers", "ssl_conf_command",
+                                                               "ssl_prefer_server_ciphers", "ssl_ecdh_curve"};
+
+struct NginxServer {
+    struct Ref {
+        std::size_t line = 0;
+        std::string ref;
+    };
+    std::size_t line = 0;
+    std::string first_listen; ///< the first `listen ... ssl` argument: the bindings' endpoint
+    bool tls = false;
+    bool set_protocols = false;
+    std::vector<Ref> refs;
+};
+
+/// What one nginx parse remembers across its files. `conf_prefix` is the directory relative
+/// certificate paths resolve against (set by the leg).
+struct NginxState {
+    std::string conf_prefix;
+    std::vector<std::string> blocks; ///< open block names, innermost last
+    std::optional<NginxServer> server;
+    bool outer_protocols_set = false; ///< ssl_protocols seen at http or stream level
+};
+
+namespace detail {
+
+struct NginxTok {
+    enum class K { word, semi, open, close, end } kind = K::end;
+    std::string text;
+    std::size_t line = 0;
+};
+
+class NginxLexer {
+public:
+    explicit NginxLexer(std::string_view t) : t_(t) {}
+    NginxTok next() {
+        skip();
+        NginxTok tok;
+        tok.line = line_;
+        if (i_ >= t_.size())
+            return tok;
+        const char c = t_[i_];
+        if (c == ';' || c == '{' || c == '}') {
+            ++i_;
+            tok.kind = c == ';' ? NginxTok::K::semi : c == '{' ? NginxTok::K::open : NginxTok::K::close;
+            return tok;
+        }
+        tok.kind = NginxTok::K::word;
+        if (c == '"' || c == '\'') {
+            ++i_;
+            while (i_ < t_.size() && t_[i_] != c) {
+                if (t_[i_] == '\\' && i_ + 1 < t_.size())
+                    ++i_;
+                if (t_[i_] == '\n')
+                    ++line_;
+                tok.text += t_[i_++];
+            }
+            if (i_ < t_.size())
+                ++i_;
+            return tok;
+        }
+        while (i_ < t_.size()) {
+            const char d = t_[i_];
+            if (std::isspace(static_cast<unsigned char>(d)) != 0 || d == ';' || d == '"' || d == '\'')
+                break;
+            if (d == '{' || d == '}') {
+                if (tok.text.ends_with('$')) { // ${var}
+                    while (i_ < t_.size() && t_[i_] != '}')
+                        tok.text += t_[i_++];
+                    if (i_ < t_.size())
+                        tok.text += t_[i_++];
+                    continue;
+                }
+                break;
+            }
+            tok.text += d;
+            ++i_;
+        }
+        return tok;
+    }
+
+private:
+    void skip() {
+        while (i_ < t_.size()) {
+            const char c = t_[i_];
+            if (c == '\n') {
+                ++line_;
+                ++i_;
+            } else if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+                ++i_;
+            } else if (c == '#') {
+                while (i_ < t_.size() && t_[i_] != '\n')
+                    ++i_;
+            } else {
+                break;
+            }
+        }
+    }
+    std::string_view t_;
+    std::size_t i_ = 0;
+    std::size_t line_ = 1;
+};
+
+inline std::string nginx_scope(const NginxState& st) {
+    if (st.server)
+        return "server:" + std::to_string(st.server->line);
+    for (auto it = st.blocks.rbegin(); it != st.blocks.rend(); ++it)
+        if (*it == "http" || *it == "stream" || *it == "mail")
+            return *it;
+    return "main";
+}
+
+inline bool nginx_close_server(NginxState& st, const FileCtx& f, Emitter& out) {
+    const auto srv = std::move(*st.server);
+    st.server.reset();
+    const std::string scope = "server:" + std::to_string(srv.line);
+    for (const auto& r : srv.refs)
+        if (!out.emit(path_binding(f, Role::server, r.line, scope, srv.first_listen.empty() ? "-" : srv.first_listen,
+                                   st.conf_prefix, r.ref)))
+            return false;
+    if (srv.tls && !srv.set_protocols && !st.outer_protocols_set)
+        return out.emit(make_default(f, Role::server, scope, "ssl_protocols", kImplementationDefault));
+    return true;
+}
+
+} // namespace detail
+
+/// One nginx configuration text (the main file or an included one). Includes are inlined at their
+/// point through `inc`, in the context they appear in. Each `server` block yields its settings as
+/// they appear and its certificate bindings when it closes (so `listen` may follow them); both carry
+/// scope `server:<line of the block>`.
+inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState& st, Emitter& out,
+                             const IncludeFn& inc) {
+    detail::NginxLexer lex(text);
+    std::vector<detail::NginxTok> stmt;
+    for (;;) {
+        auto tok = lex.next();
+        using K = detail::NginxTok::K;
+        if (tok.kind == K::end) {
+            if (!stmt.empty())
+                out.end().partial(reason::malformed_config); // a statement with no `;`
+            return true;
+        }
+        if (tok.kind == K::word) {
+            stmt.push_back(std::move(tok));
+            continue;
+        }
+        if (tok.kind == K::close) {
+            if (st.blocks.empty()) {
+                out.end().partial(reason::malformed_config);
+                stmt.clear();
+                continue;
+            }
+            const bool was_server = st.blocks.back() == "server";
+            st.blocks.pop_back();
+            stmt.clear();
+            if (was_server && st.server && !detail::nginx_close_server(st, f, out))
+                return false;
+            continue;
+        }
+        if (stmt.empty()) { // a stray `;` or `{`
+            if (tok.kind == K::open)
+                st.blocks.emplace_back();
+            continue;
+        }
+        const auto name = lower_ascii(stmt[0].text);
+        const auto line = stmt[0].line;
+        std::vector<std::string> args;
+        for (std::size_t i = 1; i < stmt.size(); ++i)
+            args.push_back(stmt[i].text);
+        stmt.clear();
+        if (tok.kind == K::open) {
+            st.blocks.push_back(name);
+            if (name == "server")
+                st.server = NginxServer{.line = line};
+            continue;
+        }
+        // a directive
+        if (name == "include") {
+            if (args.empty() || !inc)
+                continue;
+            const auto depth = st.blocks.size();
+            const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
+                FileCtx child = f;
+                child.path = std::string(path);
+                return parse_nginx_conf(sub, child, st, out, inc);
+            });
+            if (!more)
+                return false;
+            if (st.blocks.size() != depth)
+                out.end().partial(reason::malformed_config); // an included file left a block open or closed one
+            continue;
+        }
+        if (st.server && name == "listen") {
+            for (std::size_t i = 1; i < args.size(); ++i)
+                if (args[i] == "ssl") {
+                    st.server->tls = true;
+                    if (st.server->first_listen.empty() && !args.empty())
+                        st.server->first_listen = args[0];
+                }
+            continue;
+        }
+        if (st.server && name == "ssl" && !args.empty() && args[0] == "on") {
+            st.server->tls = true;
+            continue;
+        }
+        if (name == "ssl_certificate" || name == "ssl_client_certificate" || name == "ssl_trusted_certificate") {
+            if (args.empty())
+                continue;
+            if (st.server) {
+                if (st.server->refs.size() >= kMaxPendingRefs)
+                    out.end().partial(reason::block_ref_cap);
+                else
+                    st.server->refs.push_back({line, args[0]});
+            } else if (!out.emit(detail::path_binding(f, Role::server, line, detail::nginx_scope(st), "-",
+                                                      st.conf_prefix, args[0]))) {
+                return false;
+            }
+            continue;
+        }
+        if (st.server && name == "server_name") {
+            if (!out.emit(make_setting(f, Role::server, Origin::explicit_, line, detail::nginx_scope(st), name,
+                                       detail::join_args(args))))
+                return false;
+            continue;
+        }
+        if (allow_listed(kNginxKeys, name)) {
+            if (name == "ssl_protocols") {
+                if (st.server)
+                    st.server->set_protocols = true;
+                else
+                    st.outer_protocols_set = true;
+            }
+            if (!out.emit(make_setting(f, Role::server, Origin::explicit_, line, detail::nginx_scope(st), name,
+                                       detail::join_args(args))))
+                return false;
+        }
+    }
+}
+
+/// After every file of an nginx source: a block still open is malformed, never a complete source.
+inline void finish_nginx_conf(const NginxState& st, ParseEnd& end) {
+    if (!st.blocks.empty())
+        end.partial(reason::malformed_config);
+}
+
+// ---------------------------------------------------------------------------
+// Apache httpd
+// ---------------------------------------------------------------------------
+
+inline constexpr std::array<std::string_view, 4> kApacheKeys = {"sslprotocol", "sslciphersuite", "sslopensslconfcmd",
+                                                                "sslhonorcipherorder"};
+
+struct ApacheSection {
+    std::string name; ///< lowercase
+    std::size_t line = 0;
+    std::string endpoint; ///< a VirtualHost's first address
+    bool ssl_engine = false;
+    bool set_protocols = false;
+};
+
+struct ApacheState {
+    std::string server_root; ///< `ServerRoot`; the leg seeds it with the configured root
+    std::vector<ApacheSection> sections;
+    bool global_protocols_set = false;
+};
+
+namespace detail {
+
+/// Apache argument splitting: whitespace separated, double or single quotes group.
+inline std::vector<std::string> apache_args(std::string_view s) {
+    std::vector<std::string> out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) != 0)
+            ++i;
+        if (i >= s.size())
+            break;
+        std::string a;
+        if (s[i] == '"' || s[i] == '\'') {
+            const char q = s[i++];
+            while (i < s.size() && s[i] != q) {
+                if (s[i] == '\\' && i + 1 < s.size())
+                    ++i;
+                a += s[i++];
+            }
+            if (i < s.size())
+                ++i;
+        } else {
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0)
+                a += s[i++];
+        }
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+inline ApacheSection* apache_vhost(ApacheState& st) {
+    for (auto it = st.sections.rbegin(); it != st.sections.rend(); ++it)
+        if (it->name == "virtualhost")
+            return &*it;
+    return nullptr;
+}
+
+} // namespace detail
+
+/// One Apache configuration text (httpd.conf or an Include). Settings and bindings carry scope
+/// `global` or `vhost:<line of the VirtualHost>`; a binding's endpoint is the VirtualHost's first
+/// address. Conditional sections (`IfModule`, `IfDefine`) are transparent: their content is emitted
+/// as written.
+inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheState& st, Emitter& out,
+                              const IncludeFn& inc) {
+    return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
+        const auto line = trim(raw);
+        if (line.empty() || line[0] == '#')
+            return true;
+        if (line[0] == '<') {
+            const auto close = line.find('>');
+            if (close == std::string_view::npos) {
+                out.end().partial(reason::malformed_config);
+                return true;
+            }
+            if (line.size() > 1 && line[1] == '/') {
+                const auto name = lower_ascii(trim(line.substr(2, close - 2)));
+                if (st.sections.empty() || st.sections.back().name != name) {
+                    out.end().partial(reason::malformed_config);
+                    return true;
+                }
+                const auto sec = std::move(st.sections.back());
+                st.sections.pop_back();
+                if (sec.name == "virtualhost" && sec.ssl_engine && !sec.set_protocols && !st.global_protocols_set)
+                    return out.emit(make_default(f, Role::server, "vhost:" + std::to_string(sec.line),
+                                                 "sslprotocol", kImplementationDefault));
+                return true;
+            }
+            const auto inner = trim(line.substr(1, close - 1));
+            const auto sp = inner.find_first_of(" \t");
+            ApacheSection sec;
+            sec.name = lower_ascii(sp == std::string_view::npos ? inner : inner.substr(0, sp));
+            sec.line = no;
+            if (sp != std::string_view::npos) {
+                const auto a = detail::apache_args(inner.substr(sp));
+                if (!a.empty())
+                    sec.endpoint = a[0];
+            }
+            st.sections.push_back(std::move(sec));
+            return true;
+        }
+        const auto sp = line.find_first_of(" \t");
+        const auto name = lower_ascii(sp == std::string_view::npos ? line : line.substr(0, sp));
+        const auto args = sp == std::string_view::npos ? std::vector<std::string>{} : detail::apache_args(line.substr(sp));
+        auto* vh = detail::apache_vhost(st);
+        const std::string scope = vh ? "vhost:" + std::to_string(vh->line) : "global";
+        if (name == "serverroot" && !args.empty()) {
+            st.server_root = args[0];
+        } else if ((name == "include" || name == "includeoptional") && !args.empty() && inc) {
+            const auto depth = st.sections.size();
+            const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
+                FileCtx child = f;
+                child.path = std::string(path);
+                return parse_apache_conf(sub, child, st, out, inc);
+            });
+            if (!more)
+                return false;
+            if (st.sections.size() != depth)
+                out.end().partial(reason::malformed_config);
+        } else if (name == "sslengine" && vh != nullptr && !args.empty()) {
+            vh->ssl_engine = lower_ascii(args[0]) == "on";
+        } else if ((name == "sslcertificatefile" || name == "sslcacertificatefile") && !args.empty()) {
+            return out.emit(detail::path_binding(f, Role::server, no, scope, vh ? vh->endpoint : "-", st.server_root,
+                                                 args[0]));
+        } else if (allow_listed(kApacheKeys, name)) {
+            if (name == "sslprotocol") {
+                if (vh)
+                    vh->set_protocols = true;
+                else
+                    st.global_protocols_set = true;
+            }
+            return out.emit(make_setting(f, Role::server, Origin::explicit_, no, scope, name, detail::join_args(args)));
+        }
+        return true;
+    });
+}
+
+inline void finish_apache_conf(const ApacheState& st, ParseEnd& end) {
+    if (!st.sections.empty())
+        end.partial(reason::malformed_config);
+}
+
+// ---------------------------------------------------------------------------
+// Windows registry records: HTTP.sys, RDP, WinRM, SQL Server
+// ---------------------------------------------------------------------------
+
+/// What the IIS join needs of an HTTP.sys binding: its endpoint (the child name), certificate hash
+/// and store.
+struct HttpSysRecord {
+    std::string endpoint;
+    std::string sha1;  ///< 40 lowercase hex, or empty when the hash was not a SHA-1
+    std::string store; ///< SslCertStoreName
+    std::string app_id;
+};
+
+/// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`.
+[[nodiscard]] inline std::vector<HttpSysRecord> read_httpsys_records(
+    std::span<const yuzu::agent::win::RegKeyValues> children) {
+    std::vector<HttpSysRecord> out;
+    for (const auto& k : children) {
+        HttpSysRecord r;
+        r.endpoint = k.child;
+        r.sha1 = detail::value_sha1(k, "SslCertHash").value_or("");
+        if (const auto* s = detail::find_value(k, "SslCertStoreName"); s != nullptr && s->type == 1)
+            r.store = s->text;
+        if (const auto* a = detail::find_value(k, "AppId"); a != nullptr && a->type == 3)
+            r.app_id = detail::hex_lower(a->bytes);
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+namespace detail {
+inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const std::string& sha1) {
+    auto b = make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
+                          sha1.empty() ? "-" : sha1);
+    return b;
+}
+} // namespace detail
+
+/// HTTP.sys certificate bindings: one binding row per record; scope `store=<name>;appid=<hex>`
+/// (the follow-up resolver reads the store from the scope).
+inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {
+    for (const auto& r : records)
+        if (!out.emit(detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +
+                                                              (r.app_id.empty() ? "-" : r.app_id),
+                                           r.endpoint, r.sha1)))
+            return false;
+    return true;
+}
+
+/// RDP-Tcp: the security layer and encryption level settings and, when one is configured, the
+/// certificate binding (SSLCertificateSHA1Hash; RDP otherwise generates its own certificate).
+inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& key, Emitter& out) {
+    const auto emit_num = [&](std::string_view value_name, std::string_view k, auto&& words) {
+        FileCtx where = f;
+        where.path = f.path + "\\" + std::string(value_name);
+        if (const auto n = detail::value_number(key, value_name))
+            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(*n)));
+        return out.emit(make_default(where, Role::server, "rdp-tcp", std::string(k), kOsDefault));
+    };
+    const auto layer = [](std::uint64_t n) -> std::string {
+        return n == 0 ? "rdp" : n == 1 ? "negotiate" : n == 2 ? "tls" : "unknown:" + std::to_string(n);
+    };
+    const auto number = [](std::uint64_t n) { return std::to_string(n); };
+    const auto nla = [](std::uint64_t n) -> std::string { return n == 0 ? "no" : "yes"; };
+    if (!emit_num("SecurityLayer", "security_layer", layer) || !emit_num("MinEncryptionLevel", "min_encryption_level", number) ||
+        !emit_num("UserAuthentication", "user_authentication", nla))
+        return false;
+    if (const auto sha1 = detail::value_sha1(key, "SSLCertificateSHA1Hash")) {
+        FileCtx where = f;
+        where.path = f.path + "\\SSLCertificateSHA1Hash";
+        return out.emit(detail::sha1_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", *sha1));
+    }
+    return true;
+}
+
+/// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
+/// (`*+HTTPS`). UNVERIFIED: the value names (`CertificateThumbprint`, `Port`) are from documentation
+/// and still need their spike on a Windows host (README).
+inline constexpr std::string_view kWinrmValueNamesUnverified = "CertificateThumbprint,Port";
+
+inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent::win::RegKeyValues> children,
+                                  Emitter& out) {
+    for (const auto& k : children) {
+        const auto plus = k.child.rfind('+');
+        const auto transport = plus == std::string::npos ? std::string{} : lower_ascii(k.child.substr(plus + 1));
+        FileCtx where = f;
+        where.path = f.path + "\\" + k.child;
+        const std::string scope = "listener=" + k.child;
+        if (!out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "transport",
+                                   transport.empty() ? "unknown" : transport)))
+            return false;
+        if (transport != "https")
+            continue;
+        const auto sha1 = detail::value_sha1(k, "CertificateThumbprint");
+        if (!out.emit(detail::sha1_binding(where, Role::server, "store=My;" + scope, k.child, sha1.value_or(""))))
+            return false;
+    }
+    return true;
+}
+
+/// An instance key under `SOFTWARE\Microsoft\Microsoft SQL Server` that may be put into a registry
+/// path: letters, digits, `_`, `.`, `$`, one to 64 bytes, and never a parent or empty component.
+[[nodiscard]] inline bool valid_sql_instance_key(std::string_view k) {
+    if (k.empty() || k.size() > 64 || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos)
+        return false;
+    for (const char c : k)
+        if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '.' && c != '$')
+            return false;
+    return true;
+}
+
+/// SQL Server `SuperSocketNetLib` of one instance: ForceEncryption and the configured certificate.
+inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const yuzu::agent::win::RegKeyValues& key,
+                             Emitter& out) {
+    const std::string scope = "instance=" + std::string(instance);
+    FileCtx where = f;
+    where.path = f.path + "\\ForceEncryption";
+    if (const auto n = detail::value_number(key, "ForceEncryption")) {
+        if (!out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
+                                   *n == 0 ? "no" : "yes")))
+            return false;
+    } else if (!out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault))) {
+        return false;
+    }
+    if (const auto sha1 = detail::value_sha1(key, "Certificate")) {
+        where.path = f.path + "\\Certificate";
+        return out.emit(detail::sha1_binding(where, Role::server, "store=My;" + scope, "-", *sha1));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// XML (libxml2) and IIS applicationHost.config
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+struct XmlDocGuard {
+    xmlDocPtr d = nullptr;
+    explicit XmlDocGuard(xmlDocPtr doc) : d(doc) {}
+    ~XmlDocGuard() {
+        if (d != nullptr)
+            xmlFreeDoc(d);
+    }
+    XmlDocGuard(XmlDocGuard&& o) noexcept : d(o.d) { o.d = nullptr; }
+    XmlDocGuard(const XmlDocGuard&) = delete;
+    XmlDocGuard& operator=(const XmlDocGuard&) = delete;
+    XmlDocGuard& operator=(XmlDocGuard&&) = delete;
+};
+
+/// The same XXE-safe posture as the autoruns and SAML parsers: no network, no entity expansion, a
+/// DOCTYPE refused. A document over kMaxXmlBytes, or one that does not parse, is a coverage reason
+/// and returns a null guard.
+[[nodiscard]] inline XmlDocGuard parse_xml(std::string_view text, ParseEnd& end) {
+    if (text.size() > kMaxXmlBytes) {
+        end.partial(reason::config_over_parse_bound);
+        return XmlDocGuard{nullptr};
+    }
+    XmlDocGuard g{xmlReadMemory(text.data(), static_cast<int>(text.size()), "config.xml", nullptr,
+                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)};
+    if (g.d == nullptr || g.d->intSubset != nullptr || g.d->extSubset != nullptr) {
+        end.partial(reason::malformed_xml);
+        return XmlDocGuard{nullptr};
+    }
+    return g;
+}
+
+[[nodiscard]] inline xmlNodePtr xml_child(xmlNodePtr parent, const char* local) {
+    if (parent == nullptr)
+        return nullptr;
+    for (auto* n = xmlFirstElementChild(parent); n != nullptr; n = xmlNextElementSibling(n))
+        if (n->name != nullptr && xmlStrEqual(n->name, reinterpret_cast<const xmlChar*>(local)) != 0)
+            return n;
+    return nullptr;
+}
+
+[[nodiscard]] inline std::string xml_attr(xmlNodePtr n, const char* name) {
+    xmlChar* v = xmlGetProp(n, reinterpret_cast<const xmlChar*>(name));
+    if (v == nullptr)
+        return {};
+    std::string out(reinterpret_cast<const char*>(v));
+    xmlFree(v);
+    return out;
+}
+
+[[nodiscard]] inline bool xml_is(xmlNodePtr n, const char* local) {
+    return n != nullptr && n->name != nullptr && xmlStrEqual(n->name, reinterpret_cast<const xmlChar*>(local)) != 0;
+}
+
+/// Splits `ip:port:host` (the host may be empty; an IPv6 literal is bracketed).
+inline void split_iis_binding(std::string_view info, std::string& ip, std::string& port, std::string& host) {
+    std::size_t i = 0;
+    if (!info.empty() && info[0] == '[') {
+        const auto close = info.find(']');
+        i = close == std::string_view::npos ? info.size() : close + 1;
+    } else {
+        i = info.find(':');
+        if (i == std::string_view::npos)
+            i = info.size();
+    }
+    ip = std::string(info.substr(0, i));
+    const auto rest = i < info.size() ? info.substr(i + 1) : std::string_view{};
+    const auto colon = rest.find(':');
+    port = std::string(rest.substr(0, colon));
+    host = colon == std::string_view::npos ? std::string{} : std::string(rest.substr(colon + 1));
+}
+
+} // namespace detail
+
+/// IIS `applicationHost.config`: each https binding of each site becomes a binding row whose
+/// certificate is the HTTP.sys record of the same endpoint: the SNI record `host:port` for a binding
+/// with the SNI flag (sslFlags bit 0) and a host name, otherwise the `ip:port` record (`*` is
+/// `0.0.0.0`), else `0.0.0.0:port`. No record: ref_kind none. `sites` is bounded by the XML bound.
+inline bool parse_iis_application_host(std::string_view xml, const FileCtx& f, std::span<const HttpSysRecord> ip_records,
+                                       std::span<const HttpSysRecord> sni_records, Emitter& out) {
+    const auto doc = detail::parse_xml(xml, out.end());
+    if (doc.d == nullptr)
+        return true;
+    auto* root = xmlDocGetRootElement(doc.d);
+    if (!detail::xml_is(root, "configuration")) {
+        out.end().partial(reason::malformed_xml);
+        return true;
+    }
+    auto* sites = detail::xml_child(detail::xml_child(root, "system.applicationHost"), "sites");
+    if (sites == nullptr)
+        return true;
+    const auto find = [](std::span<const HttpSysRecord> recs, const std::string& endpoint) -> const HttpSysRecord* {
+        for (const auto& r : recs)
+            if (r.endpoint == endpoint)
+                return &r;
+        return nullptr;
+    };
+    for (auto* site = xmlFirstElementChild(sites); site != nullptr; site = xmlNextElementSibling(site)) {
+        if (!detail::xml_is(site, "site"))
+            continue;
+        const auto name = detail::xml_attr(site, "name");
+        auto* bindings = detail::xml_child(site, "bindings");
+        for (auto* b = bindings ? xmlFirstElementChild(bindings) : nullptr; b != nullptr; b = xmlNextElementSibling(b)) {
+            if (!detail::xml_is(b, "binding") || lower_ascii(detail::xml_attr(b, "protocol")) != "https")
+                continue;
+            const auto info = detail::xml_attr(b, "bindingInformation");
+            std::string ip, port, host;
+            detail::split_iis_binding(info, ip, port, host);
+            const std::string ip_key = (ip == "*" ? "0.0.0.0" : ip) + ":" + port;
+            const bool sni = (std::strtoul(detail::xml_attr(b, "sslFlags").c_str(), nullptr, 10) & 1U) != 0 && !host.empty();
+            const HttpSysRecord* rec = nullptr;
+            std::string key_used;
+            if (sni && (rec = find(sni_records, host + ":" + port)) != nullptr)
+                key_used = host + ":" + port;
+            else if ((rec = find(ip_records, ip_key)) != nullptr)
+                key_used = ip_key;
+            else if ((rec = find(ip_records, "0.0.0.0:" + port)) != nullptr)
+                key_used = "0.0.0.0:" + port;
+            else if (!ip.empty() && ip != "*" && (rec = find(ip_records, "[::]:" + port)) != nullptr)
+                key_used = "[::]:" + port;
+            const std::string scope =
+                "site=" + name + ";store=" + (rec && !rec->store.empty() ? rec->store : std::string("-")) +
+                (key_used.empty() ? "" : ";httpsys=" + key_used);
+            auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{});
+            row.locator = locator_of(f, static_cast<std::size_t>(xmlGetLineNo(b)));
+            if (!out.emit(std::move(row)))
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace yuzu::certificates_protocols
