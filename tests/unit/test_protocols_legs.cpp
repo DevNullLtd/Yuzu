@@ -672,7 +672,8 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     g = collect(find(plan_linux(), "linux.nginx"), many);
     CHECK(g.end.state == CoverageState::partial);
     CHECK(g.end.reason == reason::include_files);
-    CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
+    // the main file and the glob's listing each took one unit of the bound, so 62 of the matches were read
+    CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 63);
 
     // file count: 65 includes of files that are not there still stop at 64 reads, not at the clock; each file
     // that is not there is itself a reason, and the first reason of a source is the one it keeps
@@ -738,6 +739,71 @@ TEST_CASE("protocols legs: a file a config names, or a listing returned, that is
     jvm.subdirs["/usr/lib/jvm"] = {"jdk-17"}; // the tail java.security is fixed, not listed
     g = collect(find(plan_linux(), "linux.java"), jvm);
     CHECK(g.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: a listing is matched without regard to ASCII case on macOS and Windows, with it on Linux",
+          "[protocols][legs]") {
+    // `*.ovpn` against `X.OVPN`: the Windows and macOS volumes are case-insensitive by default.
+    Fake w;
+    w.dirs["C:\\Program Files\\OpenVPN\\config"] = {"X.OVPN"};
+    w.files["C:\\Program Files\\OpenVPN\\config\\X.OVPN"] = "client\ntls-version-min 1.2\n";
+    const auto g = collect(find(plan_windows(), "win.openvpn"), w);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("tls-version-min|1.2") != std::string::npos);
+    CHECK(g.rows[0].find("X.OVPN") != std::string::npos); // the name keeps its case
+
+    Fake m;
+    m.dirs["/opt/homebrew/etc/openvpn"] = {"X.CONF"};
+    m.files["/opt/homebrew/etc/openvpn/X.CONF"] = "client\ntls-version-min 1.2\n";
+    CHECK(collect(find(plan_macos(), "mac.openvpn"), m).rows.size() == 1);
+
+    // On Linux the same names are different names: nothing matches, and the source is simply absent.
+    Fake l;
+    l.dirs["/etc/openvpn"] = {"X.CONF"};
+    l.files["/etc/openvpn/X.CONF"] = "client\ntls-version-min 1.2\n";
+    const auto lg = collect(find(plan_linux(), "linux.openvpn"), l);
+    CHECK(lg.rows.empty());
+    CHECK(std::count(l.calls.begin(), l.calls.end(), "read /etc/openvpn/X.CONF") == 0);
+
+    // An include glob folds the same way on Windows (and the listing is the only difference between hosts).
+    Fake s;
+    s.files["C:\\ProgramData\\ssh\\sshd_config"] = "Include sshd_config.d/*.CONF\n";
+    s.dirs["C:/ProgramData/ssh/sshd_config.d"] = {"50-x.conf"}; // an include is spelled with `/` on every OS
+    s.files["C:/ProgramData/ssh/sshd_config.d/50-x.conf"] = "Ciphers aes256-ctr\n";
+    const auto sg = collect(find(plan_windows(), "win.sshd"), s);
+    bool saw = false;
+    for (const auto& row : sg.rows)
+        saw |= row.find("|ciphers|aes256-ctr") != std::string::npos;
+    CHECK(saw);
+}
+
+TEST_CASE("protocols legs: every include glob spends the file bound, and a huge glob pattern is refused", "[protocols][legs]") {
+    // 70 includes of directories that are not there: the listings stop at the bound, not at the clock.
+    Fake f;
+    std::string conf = "http {\n";
+    for (int i = 0; i < 70; ++i)
+        conf += " include /gone/" + std::to_string(i) + "/*.conf;\n";
+    f.files["/etc/nginx/nginx.conf"] = conf + "}\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_files);
+    // the main file took one unit, so 63 listings, and the rest made no call
+    CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("list "); }) ==
+          static_cast<long>(kMaxSourceFiles - 1));
+
+    // A pattern over kMaxGlobLeafBytes is refused before any listing (its match costs pattern x name).
+    Fake h;
+    h.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/" + std::string(kMaxGlobLeafBytes + 1, 'a') + "*.conf");
+    const auto hg = collect(find(plan_linux(), "linux.nginx"), h);
+    CHECK(hg.end.state == CoverageState::partial);
+    CHECK(hg.end.reason == reason::include_unsupported);
+    CHECK(std::count_if(h.calls.begin(), h.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 0);
+
+    // At the cap exactly is still listed.
+    Fake k;
+    k.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/" + std::string(kMaxGlobLeafBytes - 1, 'a') + "*");
+    (void)collect(find(plan_linux(), "linux.nginx"), k);
+    CHECK(std::count_if(k.calls.begin(), k.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 1);
 }
 
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {

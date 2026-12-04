@@ -10,7 +10,8 @@
 // coverage reason (config_over_parse_bound) when larger; includes nest at most kMaxIncludeDepth
 // deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
 // files, each a coverage reason when hit. A path a config names through an include spends the file
-// bound whether or not it exists; a plan candidate that is not there does not. Memory held by a leg is
+// bound whether or not it exists, and so does the listing of an include glob; a plan candidate that is not
+// there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
 // the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
 // released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
 //
@@ -79,6 +80,7 @@ inline constexpr std::size_t kMaxConfigBytes = 8 * 1024 * 1024; ///< one config 
 inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
+inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one include glob; longer is refused
 
 /// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
 /// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
@@ -597,6 +599,10 @@ public:
                                                                bool want_dirs = false) {
         if (files_dead_ || !alive())
             return std::nullopt;
+        if (leaf.size() > kMaxGlobLeafBytes) { // a pattern is host text: its match costs pattern x name, so it is capped
+            end_.partial(reason::include_unsupported);
+            return std::nullopt;
+        }
         if (refuses(dir))
             return std::nullopt;
         const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
@@ -627,12 +633,17 @@ public:
         }
         if (r.truncated)
             end_.partial(reason::include_entries);
+        // macOS and Windows volumes are case-insensitive by default, so a pattern and an entry name are compared
+        // with ASCII case folded there (the same predicate names_secret uses); the names returned keep their case.
+        const bool fold = macos_ || windows_;
+        const std::string pattern = fold ? lower_ascii(leaf) : std::string(leaf);
+        const auto matches = [&](const std::string& name) { return glob_match(pattern, fold ? lower_ascii(name) : name); };
         for (const auto& k : r.skipped) // a matching entry that is not entered is a coverage reason, never silence
-            if (glob_match(leaf, k.name))
+            if (matches(k.name))
                 end_.partial(k.why);
         std::vector<std::string> names;
         for (const auto& n : want_dirs ? r.dirs : r.names)
-            if (glob_match(leaf, n))
+            if (matches(n))
                 names.push_back(n);
         std::sort(names.begin(), names.end());
         return names;
@@ -689,9 +700,17 @@ public:
             std::vector<std::string> paths;
             if (spec.kind == K::single) {
                 paths.push_back(spec.path);
-            } else if (const auto names = list(spec.dir, spec.leaf)) {
-                for (const auto& n : *names)
-                    paths.push_back(spec.dir + (spec.dir.ends_with('/') ? "" : "/") + n);
+            } else {
+                // A glob spends one unit of the file bound for its listing, whether or not the directory is
+                // there: a config of many includes of absent directories ends at the bound, not at the clock.
+                if (files_read_ >= kMaxSourceFiles) {
+                    end_.partial(reason::include_files);
+                    return true;
+                }
+                ++files_read_;
+                if (const auto names = list(spec.dir, spec.leaf))
+                    for (const auto& n : *names)
+                        paths.push_back(spec.dir + (spec.dir.ends_with('/') ? "" : "/") + n);
             }
             for (auto& p : paths) {
                 ++depth_;
