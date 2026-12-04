@@ -3337,8 +3337,9 @@ next_replay_entry(State) ->
 
 %% One chunk of the walk: {AgentId, SessionId} of up to ?REPLAY_CHUNK rows. The
 %% two columns are positions 1 and 4 of yuzu_gw_registry's row ({AgentId, Pid,
-%% Node, SessionId, Plugins, ConnectedAt, Hostname, RegisterReq}); the stored
-%% request (position 8) is NOT read here, the worker reads it through
+%% Node, SessionId, Plugins, ConnectedAt, Hostname, Stored}); the stored
+%% request (position 8, or the owner-table row it names) is NOT read here, the
+%% worker reads it through
 %% yuzu_gw_registry:entries_for_sessions/1, so this process never holds more
 %% than a chunk of small pairs. `unavailable' when the table is gone.
 walk_chunk(start) ->
