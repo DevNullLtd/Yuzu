@@ -1201,7 +1201,7 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 371,
+          "row_count": 360,
           "rows": [
             "occ|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|machine|win:LocalMachine\\Root|LocalMachine\\Root|LocalMachine\\Root||||0|-",
             "prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.92|bytes|00100000|4",
