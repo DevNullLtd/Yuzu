@@ -274,8 +274,7 @@ namespace detail {
 inline void nm_canon(std::string& key, std::string& value) {
     if (allow_listed(kNmKeys, key))
         return;
-    std::fill(value.begin(), value.end(), '\0');
-    value.clear();
+    wipe(value);
     key.clear();
 }
 } // namespace detail

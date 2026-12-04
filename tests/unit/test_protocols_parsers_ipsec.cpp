@@ -248,6 +248,20 @@ TEST_CASE("protocols ipsec: NetworkManager 802-1x, wifi-security and vpn section
     CHECK(B(blob.rows[0]).resolve == Resolve::unsupported_ref);
 }
 
+TEST_CASE("protocols ipsec: the NetworkManager canonicaliser wipes and drops every key that is not allow-listed",
+          "[protocols][ipsec]") {
+    std::string key = "psk";
+    std::string value{kSecret};
+    detail::nm_canon(key, value);
+    CHECK(key.empty());
+    CHECK(value.empty());
+    std::string keep_key = "ca-cert";
+    std::string keep_value = "/etc/ca.pem";
+    detail::nm_canon(keep_key, keep_value);
+    CHECK(keep_key == "ca-cert");
+    CHECK(keep_value == "/etc/ca.pem");
+}
+
 TEST_CASE("protocols ipsec: wpa_supplicant network blocks keep their own scope", "[protocols][ipsec]") {
     const std::string text =
         "ctrl_interface=/run/wpa_supplicant\n"

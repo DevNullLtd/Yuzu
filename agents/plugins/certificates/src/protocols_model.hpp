@@ -225,6 +225,24 @@ struct ParseEnd {
 // ---------------------------------------------------------------------------
 
 namespace detail {
+/// Overwrites a text buffer through a volatile pointer, so a compiler cannot drop the stores as dead, then
+/// empties it. Used for every buffer that may hold a secret before it is released.
+inline void wipe(std::string& s) {
+    volatile char* p = s.data();
+    for (std::size_t i = 0; i < s.size(); ++i)
+        p[i] = 0;
+    s.clear();
+}
+
+/// Wipes a buffer when the scope ends, by return or by an exception.
+struct WipeOnExit {
+    std::string& s;
+    explicit WipeOnExit(std::string& buffer) : s(buffer) {}
+    WipeOnExit(const WipeOnExit&) = delete;
+    WipeOnExit& operator=(const WipeOnExit&) = delete;
+    ~WipeOnExit() { wipe(s); }
+};
+
 // Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced.
 inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& scope) {
     if (field.size() <= max)

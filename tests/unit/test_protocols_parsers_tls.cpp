@@ -12,6 +12,7 @@
 
 #include <array>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -157,6 +158,21 @@ TEST_CASE("protocols model: a sink that answers false stops the emitter at once"
     CHECK_FALSE(out.emit(sample_setting())); // never offered again
     CHECK(seen == 1);
     CHECK(out.rows() == 0);
+}
+
+TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held it ends by an exception",
+          "[protocols][model]") {
+    std::string s(64, 'k');
+    detail::wipe(s);
+    CHECK(s.empty());
+
+    std::string t = "secret";
+    try {
+        const detail::WipeOnExit guard{t};
+        throw std::runtime_error("a parser threw");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(t.empty());
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {

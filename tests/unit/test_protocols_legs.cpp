@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -876,6 +877,18 @@ TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and
     CHECK(h.end.reason == reason::binary_plist_unsupported);
     REQUIRE(h.rows.size() == 1);
     CHECK(h.rows[0].find("|com.example|") != std::string::npos);
+}
+
+TEST_CASE("protocols legs: a parser that throws propagates out of the file read, which wipes its buffer on the way",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/gnutls/config"] = "[priorities]\nSYSTEM=NORMAL\n";
+    auto spec = detail::file_source("t.throws", Family::tls, "t", {"/etc/gnutls/config"},
+                                    [](Src&, const std::string&, std::string_view) -> bool {
+                                        throw std::runtime_error("a parser threw");
+                                    });
+    CHECK_THROWS_AS(collect(spec, f), std::runtime_error);
+    CHECK(f.calls == std::vector<std::string>{"read /etc/gnutls/config"});
 }
 
 TEST_CASE("protocols legs: a file read maps every reader answer to one leg status", "[protocols][legs][boundary]") {

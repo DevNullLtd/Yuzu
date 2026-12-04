@@ -11,7 +11,8 @@
 // deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
 // files, each a coverage reason when hit. A path a config names through an include spends the file
 // bound whether or not it exists; a plan candidate that is not there does not. Memory held by a leg is
-// the row in hand plus one file buffer per include level; the buffer is wiped before it is released.
+// the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
+// released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
 //
 // STOP RULES. The leg asks out_of_time() before every boundary call; when it answers true, or the
 // sink answers false, the leg makes no further call and returns `interrupted`. A call in flight is
@@ -292,13 +293,6 @@ struct SourceSpec {
 
 namespace detail {
 
-inline void wipe(std::string& s) {
-    volatile char* p = s.data();
-    for (std::size_t i = 0; i < s.size(); ++i)
-        p[i] = 0;
-    s.clear();
-}
-
 [[nodiscard]] inline bool has_wild(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
 
 } // namespace detail
@@ -331,7 +325,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
 }
 
 /// One regular file, read whole through `reader` up to kMaxConfigBytes, every chunk against `deadline`;
-/// the bytes of a read that did not complete are wiped, never returned. Answers
+/// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
+/// copies are not wiped here). Answers
 /// mount_table_unreadable, with no call, when the mount table could not be read.
 [[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
@@ -380,7 +375,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = ReadStatus::out_of_time;
         break;
     }
-    detail::wipe(r.bytes); // a partial read never leaves its bytes behind
+    detail::wipe(r.bytes); // the assembled buffer of a read that did not complete; the chunk copies are the reader's
     return out;
 }
 
@@ -527,7 +522,7 @@ public:
     }
 
     /// One file, held for the duration of `use(path, text)`: the dot-dot, file-count and clock checks
-    /// run first and make no call when they refuse; the text is wiped when `use` returns. Returns false
+    /// run first and make no call when they refuse; the text is wiped when `use` returns or throws. Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
     /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
     /// further file call. `named`: a path a config file names (an include) spends the file bound whether or
@@ -581,11 +576,11 @@ public:
             break;
         }
         present_ = true;
+        const detail::WipeOnExit wipe_text{fr.text}; // wiped when `use` returns or throws
         live_ += fr.text.size();
         peak_ = std::max(peak_, live_);
         const bool more = use(std::as_const(path), std::string_view(fr.text));
         live_ -= fr.text.size();
-        detail::wipe(fr.text);
         return more && !end_.interrupted;
     }
 
