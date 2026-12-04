@@ -4,7 +4,7 @@
 // bindings: nginx and Apache configuration (nested blocks, include), IIS applicationHost.config
 // (libxml2), and the Windows HTTP.sys, RDP, WinRM and SQL Server registry records. Strings and
 // registry records in, rows out through the Emitter; no I/O, no retained row list beyond one
-// server block's pending certificate references.
+// server block's pending certificate bindings (each already built and bounded).
 //
 // What a parser cannot evaluate (variables, macros, conditional includes) is emitted as written
 // with origin explicit; a certificate reference the model cannot read (a variable, an inline
@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,7 +36,7 @@ namespace yuzu::certificates_protocols {
 // Small shared helpers
 // ---------------------------------------------------------------------------
 
-/// Pending certificate references one server block may hold before its close.
+/// Pending certificate bindings one server block may hold before its close.
 inline constexpr std::size_t kMaxPendingRefs = 64;
 /// XML sources (applicationHost.config, WLAN profiles) are parsed into a DOM, so they get a smaller
 /// bound than the general config bound; over it the source is partial, reason config_over_parse_bound.
@@ -152,16 +153,20 @@ inline constexpr std::array<std::string_view, 5> kNginxKeys = {"ssl_protocols", 
                                                                "ssl_prefer_server_ciphers", "ssl_ecdh_curve"};
 
 struct NginxServer {
-    struct Ref {
-        std::size_t line = 0;
-        std::string ref;
-        Use use = Use::presented;
-    };
-    std::size_t line = 0;
+    std::size_t ordinal = 0;  ///< 1-based position of this block among the source's server blocks
+    std::string context;      ///< http, stream or mail (main outside all three): where it inherits from
     std::string first_listen; ///< the first `listen ... ssl` argument: the bindings' endpoint
     bool tls = false;
     bool set_protocols = false;
-    std::vector<Ref> refs;
+    /// Each binding is finished at its directive, so its locator is that directive's own file and line, and
+    /// bounded there; only the endpoint is filled when the block closes (`listen` may follow the directive).
+    std::vector<Binding> refs;
+};
+
+/// What the source says about ssl_protocols at one level (http, stream, mail or main).
+struct NginxLevelFacts {
+    bool tls_server_without_protocols = false; ///< a TLS server closed without its own ssl_protocols
+    bool protocols_set = false;                ///< ssl_protocols seen directly at this level
 };
 
 /// What one nginx parse remembers across its files. `conf_prefix` is the directory relative
@@ -170,7 +175,8 @@ struct NginxState {
     std::string conf_prefix;
     std::vector<std::string> blocks; ///< open block names, innermost last
     std::optional<NginxServer> server;
-    bool outer_protocols_set = false; ///< ssl_protocols seen at http or stream level
+    std::size_t servers_opened = 0; ///< counted across every file of the source: a block's scope is its ordinal
+    std::map<std::string, NginxLevelFacts> levels; ///< by level name; the default row is decided at the end
 };
 
 namespace detail {
@@ -252,25 +258,32 @@ private:
     std::size_t line_ = 1;
 };
 
-inline std::string nginx_scope(const NginxState& st) {
-    if (st.server)
-        return "server:" + std::to_string(st.server->line);
+/// The nearest enclosing http, stream or mail block: the level a server block inherits ssl_protocols from.
+inline std::string nginx_level(const NginxState& st) {
     for (auto it = st.blocks.rbegin(); it != st.blocks.rend(); ++it)
         if (*it == "http" || *it == "stream" || *it == "mail")
             return *it;
     return "main";
 }
 
-inline bool nginx_close_server(NginxState& st, const FileCtx& f, Emitter& out) {
-    const auto srv = std::move(*st.server);
+inline std::string nginx_scope(const NginxState& st) {
+    return st.server ? "server:" + std::to_string(st.server->ordinal) : nginx_level(st);
+}
+
+/// Emits the block's bindings with the endpoint now known, and records on its level whether it relied on an
+/// inherited ssl_protocols. No default row here: an http-level directive applies wherever it sits in the
+/// source, so the row is decided once, at the end (finish_nginx_conf).
+inline bool nginx_close_server(NginxState& st, Emitter& out) {
+    auto srv = std::move(*st.server);
     st.server.reset();
-    const std::string scope = "server:" + std::to_string(srv.line);
-    for (const auto& r : srv.refs)
-        if (!out.emit(path_binding(f, Role::server, r.line, scope, srv.first_listen.empty() ? "-" : srv.first_listen,
-                                   st.conf_prefix, r.ref, r.use)))
+    const std::string endpoint = srv.first_listen.empty() ? "-" : srv.first_listen;
+    for (auto& b : srv.refs) {
+        b.endpoint = endpoint;
+        if (!out.emit(std::move(b)))
             return false;
-    if (srv.tls && !srv.set_protocols && !st.outer_protocols_set)
-        return out.emit(make_default(f, Role::server, scope, "ssl_protocols", kImplementationDefault));
+    }
+    if (srv.tls && !srv.set_protocols)
+        st.levels[srv.context].tls_server_without_protocols = true;
     return true;
 }
 
@@ -279,7 +292,9 @@ inline bool nginx_close_server(NginxState& st, const FileCtx& f, Emitter& out) {
 /// One nginx configuration text (the main file or an included one). Includes are inlined at their
 /// point through `inc`, in the context they appear in. Each `server` block yields its settings as
 /// they appear and its certificate bindings when it closes (so `listen` may follow them); both carry
-/// scope `server:<line of the block>`.
+/// scope `server:<n>`, n the block's ordinal among the source's server blocks across every file (a line
+/// number restarts in each included file, so it cannot name a block), and each binding's locator is its own
+/// directive's file and line.
 inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState& st, Emitter& out,
                              const IncludeFn& inc) {
     detail::NginxLexer lex(text);
@@ -305,7 +320,7 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             const bool was_server = st.blocks.back() == "server";
             st.blocks.pop_back();
             stmt.clear();
-            if (was_server && st.server && !detail::nginx_close_server(st, f, out))
+            if (was_server && st.server && !detail::nginx_close_server(st, out))
                 return false;
             continue;
         }
@@ -321,9 +336,9 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             args.push_back(stmt[i].text);
         stmt.clear();
         if (tok.kind == K::open) {
-            st.blocks.push_back(name);
             if (name == "server")
-                st.server = NginxServer{.line = line};
+                st.server = NginxServer{.ordinal = ++st.servers_opened, .context = detail::nginx_level(st)};
+            st.blocks.push_back(name);
             continue;
         }
         // a directive
@@ -358,15 +373,17 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         if (name == "ssl_certificate" || name == "ssl_client_certificate" || name == "ssl_trusted_certificate") {
             if (args.empty())
                 continue;
-            const auto use = name == "ssl_certificate" ? Use::presented : Use::trust_anchor;
-            if (st.server) {
-                if (st.server->refs.size() >= kMaxPendingRefs)
-                    out.end().partial(reason::block_ref_cap);
-                else
-                    st.server->refs.push_back({line, args[0], use});
-            } else if (!out.emit(detail::path_binding(f, Role::server, line, detail::nginx_scope(st), "-",
-                                                      st.conf_prefix, args[0], use))) {
-                return false;
+            auto b = detail::path_binding(f, Role::server, line, detail::nginx_scope(st), "-", st.conf_prefix, args[0],
+                                          name == "ssl_certificate" ? Use::presented : Use::trust_anchor);
+            if (!st.server) {
+                if (!out.emit(std::move(b)))
+                    return false;
+            } else if (st.server->refs.size() >= kMaxPendingRefs) {
+                out.end().partial(reason::block_ref_cap);
+            } else {
+                if (bound_row(b)) // bounded before it is retained: what a block holds is never larger than its row
+                    out.end().partial(reason::value_over_bound);
+                st.server->refs.push_back(std::move(b));
             }
             continue;
         }
@@ -381,7 +398,7 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
                 if (st.server)
                     st.server->set_protocols = true;
                 else
-                    st.outer_protocols_set = true;
+                    st.levels[detail::nginx_level(st)].protocols_set = true;
             }
             if (!out.emit(make_setting(f, Role::server, Origin::explicit_, line, detail::nginx_scope(st), name,
                                        detail::join_args(args))))
@@ -390,10 +407,19 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
     }
 }
 
-/// After every file of an nginx source: a block still open is malformed, never a complete source.
-inline void finish_nginx_conf(const NginxState& st, ParseEnd& end) {
+/// After every file of an nginx source, when the parse ran to its end: a block still open is malformed,
+/// never a complete source; and a level (http, stream, mail) whose TLS server blocks relied on an inherited
+/// ssl_protocols that the whole source never set there gets ONE default row at that level, the same as any
+/// other key a source does not set. Decided here, not at the block's close, because the directive applies
+/// wherever it sits: after the block, or in a later file.
+inline bool finish_nginx_conf(const FileCtx& f, const NginxState& st, Emitter& out) {
     if (!st.blocks.empty())
-        end.partial(reason::malformed_config);
+        out.end().partial(reason::malformed_config);
+    for (const auto& [level, facts] : st.levels)
+        if (facts.tls_server_without_protocols && !facts.protocols_set &&
+            !out.emit(make_default(f, Role::server, level, "ssl_protocols", kImplementationDefault)))
+            return false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -404,9 +430,9 @@ inline constexpr std::array<std::string_view, 4> kApacheKeys = {"sslprotocol", "
                                                                 "sslhonorcipherorder"};
 
 struct ApacheSection {
-    std::string name; ///< lowercase
-    std::size_t line = 0;
-    std::string endpoint; ///< a VirtualHost's first address
+    std::string name;         ///< lowercase
+    std::size_t ordinal = 0;  ///< a VirtualHost's 1-based position among the source's VirtualHosts
+    std::string endpoint;     ///< a VirtualHost's first address
     bool ssl_engine = false;
     bool set_protocols = false;
 };
@@ -414,7 +440,9 @@ struct ApacheSection {
 struct ApacheState {
     std::string server_root; ///< `ServerRoot`; the leg seeds it with the configured root
     std::vector<ApacheSection> sections;
-    bool global_protocols_set = false;
+    std::size_t vhosts_opened = 0; ///< counted across every file of the source: a block's scope is its ordinal
+    bool vhost_without_protocols = false; ///< a TLS VirtualHost closed without its own SSLProtocol
+    bool global_protocols_set = false;    ///< SSLProtocol seen outside every VirtualHost
 };
 
 namespace detail {
@@ -457,7 +485,8 @@ inline ApacheSection* apache_vhost(ApacheState& st) {
 } // namespace detail
 
 /// One Apache configuration text (httpd.conf or an Include). Settings and bindings carry scope
-/// `global` or `vhost:<line of the VirtualHost>`; a binding's endpoint is the VirtualHost's first
+/// `global` or `vhost:<n>`, n the VirtualHost's ordinal among the source's VirtualHosts across every file (a
+/// line number restarts in each included file); a binding's endpoint is the VirtualHost's first
 /// address. Conditional sections (`IfModule`, `IfDefine`) are transparent: their content is emitted
 /// as written.
 inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheState& st, Emitter& out,
@@ -480,16 +509,17 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 }
                 const auto sec = std::move(st.sections.back());
                 st.sections.pop_back();
-                if (sec.name == "virtualhost" && sec.ssl_engine && !sec.set_protocols && !st.global_protocols_set)
-                    return out.emit(make_default(f, Role::server, "vhost:" + std::to_string(sec.line),
-                                                 "sslprotocol", kImplementationDefault));
+                // No default row here: a global SSLProtocol applies wherever it sits (finish_apache_conf).
+                if (sec.name == "virtualhost" && sec.ssl_engine && !sec.set_protocols)
+                    st.vhost_without_protocols = true;
                 return true;
             }
             const auto inner = trim(line.substr(1, close - 1));
             const auto sp = inner.find_first_of(" \t");
             ApacheSection sec;
             sec.name = lower_ascii(sp == std::string_view::npos ? inner : inner.substr(0, sp));
-            sec.line = no;
+            if (sec.name == "virtualhost")
+                sec.ordinal = ++st.vhosts_opened;
             if (sp != std::string_view::npos) {
                 const auto a = detail::apache_args(inner.substr(sp));
                 if (!a.empty())
@@ -502,7 +532,7 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         const auto name = lower_ascii(sp == std::string_view::npos ? line : line.substr(0, sp));
         const auto args = sp == std::string_view::npos ? std::vector<std::string>{} : detail::apache_args(line.substr(sp));
         auto* vh = detail::apache_vhost(st);
-        const std::string scope = vh ? "vhost:" + std::to_string(vh->line) : "global";
+        const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
             st.server_root = args[0];
         } else if ((name == "include" || name == "includeoptional") && !args.empty() && inc) {
@@ -534,9 +564,15 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
     });
 }
 
-inline void finish_apache_conf(const ApacheState& st, ParseEnd& end) {
+/// After every file of an Apache source, when the parse ran to its end: a section still open is malformed;
+/// and TLS VirtualHosts that relied on an inherited SSLProtocol the whole source never set globally give ONE
+/// default row at scope `global` (decided here because the directive applies wherever it sits).
+inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter& out) {
     if (!st.sections.empty())
-        end.partial(reason::malformed_config);
+        out.end().partial(reason::malformed_config);
+    if (st.vhost_without_protocols && !st.global_protocols_set)
+        return out.emit(make_default(f, Role::server, "global", "sslprotocol", kImplementationDefault));
+    return true;
 }
 
 // ---------------------------------------------------------------------------

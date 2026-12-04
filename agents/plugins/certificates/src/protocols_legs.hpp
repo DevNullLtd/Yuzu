@@ -806,9 +806,8 @@ inline FileParse nginx_parse(std::string conf_prefix) {
     return [conf_prefix](Src& s, const std::string& path, std::string_view text) {
         NginxState st;
         st.conf_prefix = conf_prefix;
-        const bool ok = parse_nginx_conf(text, s.ctx(path), st, s.out(), s.include_fn({conf_prefix, false}));
-        finish_nginx_conf(st, s.end());
-        return ok;
+        const auto f = s.ctx(path);
+        return parse_nginx_conf(text, f, st, s.out(), s.include_fn({conf_prefix, false})) && finish_nginx_conf(f, st, s.out());
     };
 }
 
@@ -816,9 +815,8 @@ inline FileParse apache_parse(std::string server_root) {
     return [server_root](Src& s, const std::string& path, std::string_view text) {
         ApacheState st;
         st.server_root = server_root;
-        const bool ok = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}));
-        finish_apache_conf(st, s.end());
-        return ok;
+        const auto f = s.ctx(path);
+        return parse_apache_conf(text, f, st, s.out(), s.include_fn({server_root, false})) && finish_apache_conf(f, st, s.out());
     };
 }
 

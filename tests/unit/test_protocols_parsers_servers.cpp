@@ -121,8 +121,10 @@ TEST_CASE("protocols servers: nginx scopes each server block and binds the TLSv1
     st.conf_prefix = "/etc/nginx";
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
     const auto inc = files_inc(files, &asked);
-    auto r = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(kNginx, f, st, out, inc)); });
-    finish_nginx_conf(st, r.end);
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf(kNginx, f, st, out, inc));
+        REQUIRE(finish_nginx_conf(f, st, out));
+    });
     CHECK(r.end.state == CoverageState::complete);
     REQUIRE(asked.size() == 1);
 
@@ -133,18 +135,18 @@ TEST_CASE("protocols servers: nginx scopes each server block and binds the TLSv1
     REQUIRE(r.rows.size() == 7);
     CHECK(S(r.rows[0]).scope == "http");
     CHECK(S(r.rows[0]).value == "TLSv1.2 TLSv1.3");
-    CHECK(B(r.rows[1]).scope == "server:1");
+    CHECK(B(r.rows[1]).scope == "server:1"); // the include's block is the first one the source opens
     CHECK(B(r.rows[1]).ref == "/etc/ssl/inc.pem");
     CHECK(B(r.rows[1]).locator == "/etc/nginx/conf.d/*.conf:1");
     CHECK(B(r.rows[1]).endpoint == "9443");
     // The TLSv1 server: its own scope, its own protocols, a binding at close with the listen as endpoint.
     CHECK(S(r.rows[2]).key == "server_name");
-    CHECK(S(r.rows[2]).scope == "server:6");
+    CHECK(S(r.rows[2]).scope == "server:2");
     CHECK(S(r.rows[3]).key == "ssl_protocols");
     CHECK(S(r.rows[3]).value == "TLSv1 TLSv1.1");
-    CHECK(S(r.rows[3]).scope == "server:6");
+    CHECK(S(r.rows[3]).scope == "server:2");
     CHECK(S(r.rows[3]).source_id == "linux.nginx");
-    CHECK(B(r.rows[4]).scope == "server:6");
+    CHECK(B(r.rows[4]).scope == "server:2");
     CHECK(B(r.rows[4]).ref == "/etc/ssl/old.pem");
     CHECK(B(r.rows[4]).endpoint == "443");
     CHECK(B(r.rows[4]).role == Role::server);
@@ -195,12 +197,14 @@ TEST_CASE("protocols servers: nginx says so when a TLS server never sets ssl_pro
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
     const auto r = run([&](Emitter& out) {
         REQUIRE(parse_nginx_conf("http { server { listen 443 ssl; ssl_certificate $ssl_cert; } }\n", f, st, out, nullptr));
+        REQUIRE(finish_nginx_conf(f, st, out));
     });
     REQUIRE(r.rows.size() == 2);
     CHECK(B(r.rows[0]).resolve == Resolve::unsupported_ref); // a variable is not a readable reference
     CHECK(S(r.rows[1]).origin == Origin::default_);
     CHECK(S(r.rows[1]).value == "implementation_default");
     CHECK(S(r.rows[1]).key == "ssl_protocols");
+    CHECK(S(r.rows[1]).scope == "http"); // the level that was relied on, not a block
 }
 
 TEST_CASE("protocols servers: an unterminated nginx block is a coverage reason, never a complete source",
@@ -209,14 +213,154 @@ TEST_CASE("protocols servers: an unterminated nginx block is a coverage reason, 
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
     auto r = run([&](Emitter& out) {
         REQUIRE(parse_nginx_conf("http {\n server {\n  ssl_protocols TLSv1;\n", f, st, out, nullptr));
+        REQUIRE(finish_nginx_conf(f, st, out));
     });
-    finish_nginx_conf(st, r.end);
     CHECK(r.end.state == CoverageState::partial);
     CHECK(r.end.reason == reason::malformed_config);
 
     NginxState st2;
     auto r2 = run([&](Emitter& out) { REQUIRE(parse_nginx_conf("http { } }\n", f, st2, out, nullptr)); });
     CHECK(r2.end.reason == reason::malformed_config);
+}
+
+TEST_CASE("protocols servers: a block's scope is its ordinal in the source, so two included files cannot share one",
+          "[protocols][servers]") {
+    // Each included file opens its server (and VirtualHost) on its own line 1: a line number would collide.
+    const std::map<std::string, std::string> files = {
+        {"a.conf", "server { listen 443 ssl; ssl_certificate /a.pem; }\n"},
+        {"b.conf", "server { listen 444 ssl; ssl_certificate /b.pem; }\n"}};
+    NginxState st;
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto inc = files_inc(files);
+    const auto n = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http { include a.conf; include b.conf; }\n", f, st, out, inc));
+    });
+    REQUIRE(n.rows.size() == 2);
+    CHECK(B(n.rows[0]).scope == "server:1");
+    CHECK(B(n.rows[0]).ref == "/a.pem");
+    CHECK(B(n.rows[1]).scope == "server:2");
+    CHECK(B(n.rows[1]).ref == "/b.pem");
+
+    const std::map<std::string, std::string> afiles = {
+        {"a.conf", "<VirtualHost *:443>\nSSLEngine on\nSSLProtocol all\nSSLCertificateFile /a.pem\n</VirtualHost>\n"},
+        {"b.conf", "<VirtualHost *:444>\nSSLEngine on\nSSLProtocol all\nSSLCertificateFile /b.pem\n</VirtualHost>\n"}};
+    ApacheState as;
+    const auto af = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    const auto ainc = files_inc(afiles);
+    const auto a = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("Include a.conf\nInclude b.conf\n", af, as, out, ainc));
+    });
+    // setting, binding per host: each binding shares ITS block's scope
+    REQUIRE(a.rows.size() == 4);
+    CHECK(S(a.rows[0]).scope == "vhost:1");
+    CHECK(B(a.rows[1]).scope == "vhost:1");
+    CHECK(S(a.rows[2]).scope == "vhost:2");
+    CHECK(B(a.rows[3]).scope == "vhost:2");
+}
+
+TEST_CASE("protocols servers: a pending nginx binding names the file and line of its own directive",
+          "[protocols][servers]") {
+    const std::map<std::string, std::string> files = {{"snippets/cert.conf", "\n\nssl_certificate /etc/ssl/s.pem;\n"}};
+    NginxState st;
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto inc = files_inc(files);
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http {\n server {\n  include snippets/cert.conf;\n  listen 443 ssl;\n }\n}\n", f, st, out, inc));
+    });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(B(r.rows[0]).locator == "snippets/cert.conf:3"); // the snippet, not nginx.conf and not the closing line
+    CHECK(B(r.rows[0]).endpoint == "443");                // filled at the close, once listen was seen
+    CHECK(B(r.rows[0]).scope == "server:1");
+}
+
+TEST_CASE("protocols servers: a pending nginx binding is bounded before it is kept, and a block holds at most 64",
+          "[protocols][servers]") {
+    // 63 includes inside one open server, each naming a certificate far over the reference bound: what the
+    // block retains is the bounded row, never the token.
+    std::map<std::string, std::string> files;
+    std::string text = "http { server { listen 443 ssl;\n";
+    for (int i = 0; i < 63; ++i) {
+        const auto name = "c" + std::to_string(i) + ".conf";
+        files[name] = "ssl_certificate " + std::string(kMaxProtoValueBytes + 1000, 'p') + ";\n";
+        text += "include " + name + ";\n";
+    }
+    NginxState st;
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto inc = files_inc(files);
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(text, f, st, out, inc)); });
+    REQUIRE(st.server.has_value());
+    REQUIRE(st.server->refs.size() == 63);
+    std::size_t held = 0;
+    for (const auto& b : st.server->refs) {
+        CHECK(b.ref == "-");
+        CHECK(b.scope.find(";ref_bytes=") != std::string::npos);
+        held += b.ref.size() + b.scope.size() + b.locator.size();
+    }
+    CHECK(held < 63 * 200);
+    CHECK(r.end.state == CoverageState::partial);
+    CHECK(r.end.reason == reason::value_over_bound);
+
+    // The 65th reference of one block is a named reason and is not kept; the first 64 are.
+    std::string many = "http { server { listen 443 ssl;\n";
+    for (int i = 0; i < 65; ++i)
+        many += "ssl_certificate /c" + std::to_string(i) + ".pem;\n";
+    many += "} }\n";
+    NginxState st2;
+    const auto m = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(many, f, st2, out, nullptr)); });
+    CHECK(m.rows.size() == kMaxPendingRefs);
+    CHECK(m.end.state == CoverageState::partial);
+    CHECK(m.end.reason == reason::block_ref_cap);
+}
+
+TEST_CASE("protocols servers: the default ssl_protocols row is decided from the whole source, at the outer level",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto rows_of = [&](const std::string& text, const std::map<std::string, std::string>& files) {
+        NginxState st;
+        const auto inc = files_inc(files);
+        return run([&](Emitter& out) {
+            REQUIRE(parse_nginx_conf(text, f, st, out, inc));
+            REQUIRE(finish_nginx_conf(f, st, out));
+        });
+    };
+    const auto defaults = [](const Run& r) {
+        std::size_t n = 0;
+        for (const auto& row : r.rows)
+            if (const auto* s = std::get_if<Setting>(&row); s != nullptr && s->origin == Origin::default_)
+                ++n;
+        return n;
+    };
+    // The http-level directive AFTER the TLS block: still set for it.
+    CHECK(defaults(rows_of("http { server { listen 443 ssl; } ssl_protocols TLSv1.2; }\n", {})) == 0);
+    // ...and in a later include.
+    CHECK(defaults(rows_of("http { server { listen 443 ssl; } include later.conf; }\n", {{"later.conf", "ssl_protocols TLSv1.2;\n"}})) == 0);
+    // Set nowhere: exactly one row, at the level, however many blocks relied on it.
+    const auto none = rows_of("http { server { listen 443 ssl; } server { listen 444 ssl; } }\n", {});
+    REQUIRE(defaults(none) == 1);
+    CHECK(S(none.rows[0]).scope == "http");
+    CHECK(S(none.rows[0]).locator == "/etc/nginx/nginx.conf");
+    // A level with no TLS block asks for nothing; a block with its own directive relies on nothing.
+    CHECK(defaults(rows_of("http { server { listen 80; } server { listen 443 ssl; ssl_protocols TLSv1.3; } }\n", {})) == 0);
+    // Levels are separate: a stream block is not covered by an http directive.
+    const auto mixed = rows_of("http { ssl_protocols TLSv1.2; }\nstream { server { listen 853 ssl; } }\n", {});
+    REQUIRE(defaults(mixed) == 1);
+    CHECK(S(mixed.rows[1]).scope == "stream");
+
+    // Apache: the global directive after, or in a later file, covers the TLS host; set nowhere is one `global` row.
+    const auto af = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    const auto apache = [&](const std::string& text, const std::map<std::string, std::string>& files) {
+        ApacheState st;
+        const auto inc = files_inc(files);
+        return run([&](Emitter& out) {
+            REQUIRE(parse_apache_conf(text, af, st, out, inc));
+            REQUIRE(finish_apache_conf(af, st, out));
+        });
+    };
+    CHECK(defaults(apache("<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\nSSLProtocol all\n", {})) == 0);
+    CHECK(defaults(apache("<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\nInclude z.conf\n", {{"z.conf", "SSLProtocol all\n"}})) == 0);
+    const auto a_none = apache("<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n<VirtualHost *:444>\nSSLEngine on\n</VirtualHost>\n", {});
+    REQUIRE(defaults(a_none) == 1);
+    CHECK(S(a_none.rows[0]).scope == "global");
 }
 
 TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and keeps the minus and plus forms",
@@ -243,21 +387,23 @@ TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and ke
     ApacheState st;
     const auto f = ctx("linux.apache", "apache", "/etc/httpd/conf/httpd.conf");
     const auto inc = files_inc(files);
-    auto r = run([&](Emitter& out) { REQUIRE(parse_apache_conf(conf, f, st, out, inc)); });
-    finish_apache_conf(st, r.end);
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf(conf, f, st, out, inc));
+        REQUIRE(finish_apache_conf(f, st, out));
+    });
     CHECK(r.end.state == CoverageState::complete);
     REQUIRE(r.rows.size() == 7);
     CHECK(S(r.rows[0]).scope == "global");
     CHECK(S(r.rows[0]).value == "all -SSLv3");
     CHECK(S(r.rows[1]).key == "sslhonorcipherorder");
     CHECK(S(r.rows[1]).locator == "conf.d/ssl.conf:1");
-    CHECK(S(r.rows[3]).scope == "vhost:6");
+    CHECK(S(r.rows[3]).scope == "vhost:1");
     CHECK(S(r.rows[3]).value == "+TLSv1 +TLSv1.1 +TLSv1.2");
-    CHECK(B(r.rows[4]).scope == "vhost:6");
+    CHECK(B(r.rows[4]).scope == "vhost:1");
     CHECK(B(r.rows[4]).endpoint == "*:443");
     CHECK(B(r.rows[4]).ref == "/etc/httpd/conf/certs/a.pem");
     CHECK(B(r.rows[5]).ref == "/etc/pki/ca.pem");
-    CHECK(B(r.rows[6]).scope == "vhost:14");
+    CHECK(B(r.rows[6]).scope == "vhost:2");
     CHECK(B(r.rows[6]).ref == "/x.pem");
     for (const auto& row : r.rows)
         if (std::holds_alternative<Binding>(row))
@@ -270,14 +416,17 @@ TEST_CASE("protocols servers: an Apache TLS host that never sets SSLProtocol get
     const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
     auto r = run([&](Emitter& out) {
         REQUIRE(parse_apache_conf("<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n", f, st, out, nullptr));
+        REQUIRE(finish_apache_conf(f, st, out));
     });
     REQUIRE(r.rows.size() == 1);
     CHECK(S(r.rows[0]).origin == Origin::default_);
-    CHECK(S(r.rows[0]).scope == "vhost:1");
+    CHECK(S(r.rows[0]).scope == "global"); // the level that was relied on, not a block
 
     ApacheState st2;
-    auto r2 = run([&](Emitter& out) { REQUIRE(parse_apache_conf("<VirtualHost *:443>\n</Directory>\n", f, st2, out, nullptr)); });
-    finish_apache_conf(st2, r2.end);
+    auto r2 = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("<VirtualHost *:443>\n</Directory>\n", f, st2, out, nullptr));
+        REQUIRE(finish_apache_conf(f, st2, out));
+    });
     CHECK(r2.end.reason == reason::malformed_config);
 }
 

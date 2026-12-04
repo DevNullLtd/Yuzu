@@ -271,21 +271,29 @@ inline bool bound_field(std::string& field, std::size_t max, std::string_view na
 }
 } // namespace detail
 
-/// Applies the bounds of this header to a row in place; true when any field was replaced.
-inline bool bound_row(Row& row) {
+/// Applies the bounds of this header to a setting in place; true when any field was replaced.
+inline bool bound_row(Setting& s) {
     bool cut = false;
-    if (auto* s = std::get_if<Setting>(&row)) {
-        cut |= detail::bound_field(s->scope, kMaxProtoMetaBytes, "scope", s->scope);
-        cut |= detail::bound_field(s->value, kMaxProtoValueBytes, "value", s->scope);
-        cut |= detail::bound_field(s->locator, kMaxProtoMetaBytes, "locator", s->scope);
-        cut |= detail::bound_field(s->key, kMaxProtoMetaBytes, "key", s->scope);
-    } else if (auto* b = std::get_if<Binding>(&row)) {
-        cut |= detail::bound_field(b->scope, kMaxProtoMetaBytes, "scope", b->scope);
-        cut |= detail::bound_field(b->ref, kMaxProtoValueBytes, "ref", b->scope);
-        cut |= detail::bound_field(b->locator, kMaxProtoMetaBytes, "locator", b->scope);
-        cut |= detail::bound_field(b->endpoint, kMaxProtoMetaBytes, "endpoint", b->scope);
-    }
+    cut |= detail::bound_field(s.scope, kMaxProtoMetaBytes, "scope", s.scope);
+    cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", s.scope);
+    cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", s.scope);
+    cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", s.scope);
     return cut;
+}
+
+/// The same for a binding. A parser that must RETAIN a binding (a pending certificate reference) bounds it
+/// with this before keeping it, so what it holds is never larger than the row it will become.
+inline bool bound_row(Binding& b) {
+    bool cut = false;
+    cut |= detail::bound_field(b.scope, kMaxProtoMetaBytes, "scope", b.scope);
+    cut |= detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope);
+    cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", b.scope);
+    cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", b.scope);
+    return cut;
+}
+
+inline bool bound_row(Row& row) {
+    return std::visit([](auto& r) { return bound_row(r); }, row);
 }
 
 /// The one way a parser leaves a row: bounds it, notes value_over_bound, offers it to the sink.
