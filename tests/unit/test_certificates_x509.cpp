@@ -632,8 +632,8 @@ TEST_CASE("parse_der_cert: rejects trailing bytes after a valid certificate",
 
     // Arbitrary trailing garbage.
     auto junk = der;
-    for (unsigned char b : {0x00u, 0xFFu, 0xDEu, 0xADu, 0xBEu, 0xEFu})
-        junk.push_back(b);
+    for (const unsigned int b : {0x00u, 0xFFu, 0xDEu, 0xADu, 0xBEu, 0xEFu})
+        junk.push_back(static_cast<unsigned char>(b));
     CHECK_FALSE(
         parse_der_cert(std::span<const unsigned char>(junk.data(), junk.size())).has_value());
 
