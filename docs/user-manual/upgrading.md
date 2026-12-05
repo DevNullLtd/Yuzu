@@ -308,7 +308,7 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-**What changed.** Additive: `docs/prometheus/yuzu-alerts.yml` gains the group `yuzu-fleet-spark-mechanism` with the alerts `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, both severity warning. The alert rules add no metric and change no agent or server behaviour themselves; the one agent change in this release that the File alert can see, a stalled File worker now reading inert, is under "What you may see" below.
+**What changed.** Additive: `docs/prometheus/yuzu-alerts.yml` gains the group `yuzu-fleet-spark-mechanism` with the alerts `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, both severity warning. The alert rules add no metric and change no agent or server behaviour themselves; an agent change this release adds that the File alert can see, a stalled File worker now reading inert, is under "What you may see" below.
 
 **What to do.** To get the alerts, load `docs/prometheus/yuzu-alerts.yml` into your Prometheus and route `severity=warning` in Alertmanager; no compose file the project ships loads it. Loading the file enables every active rule in it, not only these two. Each Yuzu deployment needs its own scrape job, because these two rules add up everything under one `job`.
 

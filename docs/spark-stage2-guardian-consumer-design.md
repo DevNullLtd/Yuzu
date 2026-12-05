@@ -371,15 +371,18 @@ Verified safe to change now:
   is neither refused nor completed until the lock is released).
   Where Guardian records such a refused arm, and whether a later reconcile retries it, has not
   been verified: a check for the flip.
-  At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall shows up as a
-  failed arm, not only as a wait: the runtime gives each arm `backend_op_deadline` (5 s by default,
-  `guardian_spark_runtime.hpp`), an arm still unresolved when it passes is failed and the rule is
-  left errored, not handled by the legacy path (the code comments say a timed-out arm retries on the
-  next push like any other arm failure), and the blocked arm holds the engine's per-type mechanism-
-  operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it. The
-  engine's own arm is the non-waiting one, so the deadline is applied when the maintenance pass on
-  the heartbeat cadence expires the claim. This is read from the code and comments and was not
-  measured with a stalled worker.
+  At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as
+  a refused arm. The engine's arm is the non-waiting attach (`attach_rule(NonWaiting{}, ...)`,
+  `guardian_engine.cpp`), so the backend call runs on a detached runtime worker. A claim still
+  unresolved after `backend_op_deadline` (5 s by default, `guardian_spark_runtime.hpp`) is
+  abandoned as Wedged by the maintenance pass on the next heartbeat tick: it is counted as a failed
+  resolution in the arm-acknowledgment ledger, the policy generation is held and not acknowledged,
+  an identical re-push is Suppressed for up to `kWedgeSuppressMaxDecisions` (10) decisions, and a
+  forced Reapply after that does not unstick the wedged claim (`guardian_arm_ack.hpp`). The claim
+  is released only when the blocked worker returns: a late success is adopted, a late failure lets
+  the next push re-arm the rule. The blocked worker also holds the engine's per-type
+  mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
+  This is read from the code and comments and was not measured with a stalled worker.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
   (§Health/status surface), so no server code validates status tokens yet. This is the
   cheapest moment to introduce one; rung 4 owns its wiring.
@@ -2070,15 +2073,16 @@ consumer of `inert` needs and two further recorded limits.
    mechanism's lock is held across the stalled interval, by the worker's own pass or by a caller thread
    the worker is waiting on, `watch()` waits for the lock rather than failing, neither refused nor
    completed until the lock is released.
-   At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall shows up as a
-   failed arm, not only as a wait: the runtime gives each arm `backend_op_deadline` (5 s by default,
-   `guardian_spark_runtime.hpp`), an arm still unresolved when it passes is failed and the rule is
-   left errored, not handled by the legacy path (the code comments say a timed-out arm retries on
-   the next push like any other arm failure), and the blocked arm holds the engine's per-type
-   mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
-   The engine's own arm is the non-waiting one, so the deadline is applied when the maintenance pass
-   on the heartbeat cadence expires the claim. This is read from the code and comments and was not
-   measured with a stalled worker.
+   At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall is not seen as a
+   refused arm: the engine's arm is the non-waiting attach, so the backend call runs on a detached
+   runtime worker, and a claim unresolved after `backend_op_deadline` (5 s by default) is abandoned
+   as Wedged on the next heartbeat maintenance tick (counted as a failed resolution, the generation
+   held and not acknowledged, identical re-pushes Suppressed for a bounded number of decisions; a
+   forced Reapply does not unstick it). The claim is released only when the blocked worker returns,
+   a late success being adopted and a late failure re-armed on the next push, and the blocked worker
+   holds the engine's per-type mechanism-operations mutex (`spark_engine.cpp`), so other File arms
+   and disarms queue behind it. This is read from the code and comments and was not measured with a
+   stalled worker.
    The state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
    one pass for N ms (stall deadline M ms): the file mechanism read inert from the deadline until the pass
    ended`). Nothing is logged at onset, so a stall that never ends shows only as `file` missing with no
