@@ -242,6 +242,9 @@ coverage|linux:p11kit:/etc/pki/ca-trust/source|trust|complete|absent|objects=0
 discover|ok|-|seq=1|q=bdafbed5|as_of=-|coverage=complete
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=scan
+[not captured] hardware-absent: no Linux capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on a lab host and replaces this marker with the capture
+
 == action=delete
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN / 

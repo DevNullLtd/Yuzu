@@ -7,13 +7,12 @@ deciders: >-
   2026-12-04). Ratified by PR approval from the engineering colleagues under the dev-branch
   protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the `certificates` plugin: the `discover` action, the `protocols` action
-  (D10), the restricted stored-row tier of every certificates action, and the shared extractor
-  under `agents/shared/cert_*.hpp`.
+  Binding on merge for the `certificates` plugin: the `discover`, `scan` and `protocols` actions (D10 and D11), the
+  restricted stored-row tier of every certificates action, and the shared extractor under `agents/shared/cert_*.hpp`.
 scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
   may read the stored answer, how long it is kept, what personal data it carries, and the bounds
-  every read keeps; and (D10) what a device is configured to speak and which certificate each of
+  every read keeps; and (D11) what a device is configured to speak and which certificate each of
   its services presents
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
@@ -49,7 +48,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`) carries
+Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
@@ -62,9 +61,9 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates action is dispatched, but its answer is withheld from the evaluator, so
-  the target reads `unknown`; a refusal reason that shows such a check as `blocked` is a separate change
-  to the policy engine.
+- A policy check on a certificates read action (`list`, `details` or `discover`) is dispatched, but its answer
+  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` is gated
+  (D10) and shows `blocked`, because it is refused before anything is sent.
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -78,7 +77,7 @@ A per-user row carries the user (a name on Linux and macOS, a SID and profile na
 the `user` column of its `occ` row, and the container name for a per-user store. Subject and issuer
 names of a certificate can hold a person's name or e-mail address; they are the certificate's own
 content and are stored as read. Properties are bounded and never include key material (D6). The `protocols`
-action (D10) adds connection, site, instance and listener names and certificate paths, stored as the
+action (D11) adds connection, site, instance and listener names and certificate paths, stored as the
 configuration writes them: the owner ruled on 2026-12-04 that they stay in the rows, at the Forensics read
 tier, with the wording in the plugin README.
 
@@ -158,7 +157,7 @@ operating system.
   the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
   profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
-  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS). A shared
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
   bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
@@ -210,7 +209,92 @@ before the validity period) is not delivered: no row and no byte of it leaves th
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
 
-### D10. The `protocols` action
+### D10. `scan` searches the places a certificate is likely to have been left
+
+`scan` is `discover`'s driver (slices, sealed cursor, coverage rows, filters, `as_of`) over a different plan, in
+the same plugin and under the same tier: every `scan` row is `StoredRowTier::ForensicsRead` (D2). The plan is a
+list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
+vocabulary: `discover` refuses `file` and `scan` refuses discover's six, both with `bad_source_kinds`, so neither
+silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
+Linux a changed list of local users is a changed plan (`bad_cursor`).
+
+**Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
+`StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
+another). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
+the gate answers. It is on by default; the plugin-config kill switch turns it off (`?action=scan`).
+
+**Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
+`/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
+read from `/etc/passwd` by a size-capped no-follow read that has no deadline of its own, ADR-3008 D7) the NSS, Firefox, snap Firefox and Thunderbird profile
+directories. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
+directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
+system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
+measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
+`not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
+exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
+file counts and times per root on the lab hosts go in the pull request and any change is recorded in the pull request.
+
+**Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
+extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
+block at the start of a line, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; a file with the extension `.key` and every unlisted name is
+never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, NSS
+cert9; BKS has no magic and is read only under a keystore name (`.bks`, `.keystore`, `.truststore`, `.ks`, `cacerts`,
+`jssecacerts`). **NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
+reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
+reported the same way until a Windows-written file exists to read against.
+
+**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A PKCS#12 is tried with no
+password, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default (a null password
+skips a Java store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
+opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
+secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
+by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
+reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
+each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
+chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
+when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
+expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
+tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
+keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
+parsed or returned, not that none is read and not that every copy is wiped.
+
+**Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
+runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
+could hold a command worker far past the action's deadline. One seam, `KdfBudget`, stands in front of every
+derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one derivation at most 1,000,000
+iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
+stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
+whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
+file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. One derivation
+cannot be interrupted: the action's deadline can be overshot by one, and the per-call limit was not measured on a
+slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
+
+**The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
+default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
+`partial|legacy_cipher_unavailable` on every OS: the module is not shipped with the vcpkg static OpenSSL and the only other
+route is an internal symbol, so legacy cannot be proved on all three OSes, and the same bytes must give the same
+answer on all three. Widening it is one decision once it is measured on all three.
+
+**Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
+one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
+time and the two reads compared byte for byte; a mismatch is `partial` with `store_changed_during_read` and
+nothing from that file is reported (a first read cut by the deadline, and a second read that fails or is cut by it, is reported as that, never as a
+change; the one exception is a second read that finds the file gone or no longer a regular file, which is
+`store_changed_during_read`). The rule is keyed on how the bytes were assembled, never on file size, and a
+tier 2 file that hits the sniff is read from offset 0 again through the same path. It cannot see a rewrite that
+lands identically twice. `paged_dirs` stays off (#9314): a directory over the entry cap is `partial` with
+`walk_budget`.
+
+**What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
+read is a gap, never `absent` (a file that is gone, or has become a link or a non-regular file, between its listing and its
+first read is not reported, as a link at listing is not); a certificate that does not decode is a `cert` row with decode `failed`; a text that
+names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
+safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
+not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+build the secret-plane parameter.
+
+### D11. The `protocols` action
 
 `protocols` reports what a device is configured to speak (a `proto` row: one setting of one source) and which
 certificate each service is configured to present (a `binding` row), read from the fixed configuration of TLS,
@@ -279,4 +363,7 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
 - A reader of stored certificates results who does not hold global `Forensics:Read` loses the
   read; `docs/user-manual/upgrading.md` records it.
 - A later reader of the daily sync can reuse the extractor without a second decoder.
+- `scan` opens files on the device that an operator did not name: it is gated (D10), restricted like every other
+  certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
+  legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.
 - A source whose root a lab host lacks is proved by seeding it there, not by removing it.

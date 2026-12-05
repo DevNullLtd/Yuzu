@@ -14,7 +14,10 @@
 ///
 /// `list` and `details` read one store or keychain; `discover` reads every store, keychain and trust
 /// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
-/// the device (ADR-3010); `delete` removes a certificate from a system/user store or keychain.
+/// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
+/// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
+/// named, so a dispatch needs an administrator or an approval; `delete` removes a certificate from a
+/// system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -85,6 +88,24 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .operation = authz::Operation::Read,
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
+        .stored_rows = StoredRowTier::ForensicsRead,
+    },
+    {
+        .plugin = "certificates",
+        .action = "scan",
+        // Reads files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) at fixed locations
+        // of the device that runs it, and reports the certificates in them with every decoded data point. It
+        // writes nothing, never parses or returns a private key and fetches no secret: the keystore passwords it tries are
+        // none, empty and Java's default. Gated AdminOrApproval because it opens files nobody named, unlike
+        // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param: its sealed `cursor`
+        // is agent-issued, the server never retains the `cursor` request parameter, and an approval ticket is
+        // spent by one dispatch (a resumed slice is a new dispatch).
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .execute_gate = ExecuteGate::AdminOrApproval,
         .stored_rows = StoredRowTier::ForensicsRead,
     },
     {

@@ -112,6 +112,13 @@ class ContractShapedParameters(unittest.TestCase):
         self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
         self.assertIn(params["family"], accepted)
 
+    def test_certificates_scan_gets_its_own_source_kind_and_discover_keeps_its_own(self):
+        # scan refuses discover's kinds (bad_source_kinds) and discover refuses scan's: each is synthesised its own
+        scan = ir.synthesise_params(self.real("security.certificates.scan").parameters,
+                                    def_id="security.certificates.scan")
+        self.assertEqual(scan, {"source_kinds": "file"})
+        self.assertEqual(ir._contract_string("source_kinds", "security.certificates.discover"), "trust")
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.
