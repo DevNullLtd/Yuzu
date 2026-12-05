@@ -9,7 +9,7 @@
  *   version|<dev:id>|<source>|<version|->|<product version|->|<product name|->|signature=not_checked
  *                                                        (only with a version or product filter, after the
  *                                                        match and extents rows of the file it names)
- *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
+ *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>[,source=<..>]   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
  *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>|load_busy=<set>
