@@ -500,7 +500,8 @@ private:
     /// walk_dir over FsOps::list_page (WalkLimits::paged_dirs): the same checks, over sorted pages of at most
     /// max_dir_entries names above a floor, one page held at a time. Every page is a fresh listing; the Position
     /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. A page
-    /// ends the slice only between two pages, at the position of the last completed entry.
+    /// ends the slice between two pages or, when the leg's stop hook fires while it reads the page, in the middle of
+    /// one (the page is dropped unused); either way at the position of the last completed entry.
     bool walk_dir_paged(const std::string& path, std::size_t depth, const fsr::Frame* recorded) {
         ListFloor floor = resume_floor(depth, recorded);
         bool first = true;           // the page to fetch is the first of this directory (or of its restart)
@@ -755,7 +756,10 @@ private:
  * BUDGETS. fs.now() >= deadline is checked before every listing AND before every entry's visit (one
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice
  * past its deadline): Stop::budget_time. stats.entries >= limits.max_entries is checked before each new
- * entry: Stop::budget_entries. rows reaching limits.max_rows ends the slice immediately after the visit
+ * entry: Stop::budget_entries. In the paged mode all three (the deadline, the entry budget and the row cap
+ * below) are also checked before every page after the first, a restart included, so no further page is asked
+ * for once one is spent; and the leg is handed a stop hook (the deadline or the row cap) that it asks while it
+ * reads a page (see PAGED DIRECTORIES for how often). rows reaching limits.max_rows ends the slice immediately after the visit
  * that produced the last row: Stop::section_rows. `rows_full`, when set, is a second row cap the caller
  * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
  * before every listing, before every new entry and after every visit; once true the slice ends with that
@@ -814,7 +818,14 @@ private:
  * reports a gap (the restart test compares only (device, file id); the NOT DETECTED paragraph above says the same
  * of resumed slices). The Position is unchanged: its `after` and frame names are the floor, so there is no cursor
  * or wire change. A slice may end between two pages, at
- * the position of the last completed entry; the next slice resumes above it. A page that does not fit
+ * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
+ * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
+ * or not; Windows: before each 64 KiB directory batch, so at most one batch, about 600 records at the smallest
+ * record size, is read after it turns true) and answers `interrupted` with no entries. The walk then drops the
+ * page, visits none of it, records no gap and ends the slice at the last completed entry: Stop::budget_time when
+ * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice re-reads that page. A
+ * single call already in flight (one readdir or stat, one batch read) is never interrupted, and a leg given an
+ * empty hook is never cut part-way. A page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
  * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the
