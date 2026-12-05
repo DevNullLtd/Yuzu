@@ -4086,13 +4086,17 @@ the cost on 2026-12-03.
   re-enrolment), and reattach counts the same session again on each restart, so it never reaches
   zero and is read per path, not as "must be 0".
 - Upgrade notes, `docs/user-manual/upgrading.md` and `docs/user-manual/gateway.md`: before
-  `enforce`, set `witness_client_cert` on every gateway's agent listener and restart each gateway;
-  upgrade gateways to the release that ships `ProxyReattach` with both fields (an older gateway, or
-  a missing field, reads as `unattested_gateway`, a restart lockout under `enforce`); expect agents
-  whose session connected without a certificate to disconnect once at each server restart under
-  `enforce`; verify in `audit` that `YuzuAgentReregistrationUnattestedGateway` is silent, then turn
-  on `enforce`. `gateway.md`'s description of the breaker-neutral WP01 replay refusal is updated for
-  reattach's disconnect.
+  `enforce`, set `witness_client_cert` on every gateway's agent listener (the listener reads it at
+  start) and upgrade gateways to the release that ships `ProxyReattach` with both fields (an older
+  gateway, or a missing field, reads as `unattested_gateway`, a restart lockout under `enforce`).
+  Restart each gateway, for its upgrade and to load the setting (one restart can do both), only if
+  every agent it holds runs a build with the #5183 reconnect fix (0.15.0 or later), and otherwise
+  upgrade those agents first: a gateway restart disconnects every agent on that node, and an agent
+  without the fix stays wedged afterwards. Do not turn on `enforce` until every gateway has
+  restarted with the setting. Expect agents whose session connected without a certificate to
+  disconnect once at each server restart under `enforce`; verify in `audit` that
+  `YuzuAgentReregistrationUnattestedGateway` is silent, then turn on `enforce`. `gateway.md`'s
+  description of the breaker-neutral WP01 replay refusal is updated for reattach's disconnect.
 - `docs/enterprise-readiness-soc2-first-customer.md`'s WP01 control text adds `ProxyReattach`, the
   restart wave and the `agent.reattach` rows, and keeps its rule of naming the mode whenever it
   claims proof is required.
