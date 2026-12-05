@@ -31,6 +31,13 @@
 // 0 is exactly four bytes (the WHERE clause is an equality on it), and a trust column is copied and dropped before the
 // next one is read, so the most this adds is ONE copy of at most kNssValueLimit (SQLite's own length limit) at a time,
 // never retained, under the trust-row cap and the read's time budget.
+//
+// THE DATA QUERY HAS NO ORDER BY, ON PURPOSE (kNssDataQuery). On an image with no index on `id`, SQLite plans a
+// temporary sorter for `ORDER BY id` (and for `ORDER BY rowid` when a column is named rowid): it materialises every
+// row, and may spill to a temporary file, before the retained-byte budget can charge a single one. With no ORDER BY
+// no sorter can be planned on any schema, so the rows are read in table order and the budget holds. Nothing needs
+// `id` order: a trust row joins by issuer and serial, and a certificate's per-row index is its place in the table,
+// which one SQLite build keeps for one image.
 #pragma once
 
 #include <sqlite3.h>
@@ -73,6 +80,12 @@ inline constexpr std::string_view kSqliteMagic("SQLite format 3\0", 16);
 inline constexpr std::chrono::seconds kNssReadBudget{5};
 inline constexpr int kNssProgressSteps = 100;
 inline constexpr int kNssValueLimit = 4 * 1024 * 1024 + 1024; // one value: a certificate is at most 4 MiB
+
+/// Certificates (class 1) and trust records (class 0x0b) only: a key row is never selected. No ORDER BY (see the
+/// banner): a test pins that its plan holds no temporary sorter.
+inline constexpr std::string_view kNssDataQuery =
+    "SELECT a0, a3, a11, a81, a82, a62c, a62d, a62e, a62f FROM nssPublic "
+    "WHERE a0 = x'00000001' OR a0 = x'0000000b'";
 
 namespace nss_detail {
 
@@ -194,12 +207,9 @@ struct Budget {
         return out;
     }
 
-    // certificates (class 1) and trust records (class 0x0b) only: a key row is never selected
     sqlite3_stmt* raw_stmt = nullptr;
-    if (sqlite3_prepare_v2(db.get(),
-                           "SELECT a0, a3, a11, a81, a82, a62c, a62d, a62e, a62f FROM nssPublic "
-                           "WHERE a0 = x'00000001' OR a0 = x'0000000b' ORDER BY id",
-                           -1, &raw_stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()), &raw_stmt,
+                           nullptr) != SQLITE_OK) {
         sqlite3_finalize(raw_stmt);
         out.end = NssEnd::unreadable; // not an NSS certificate database, or one SQLite will not plan
         return out;

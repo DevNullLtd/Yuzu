@@ -12,7 +12,8 @@
  *    certificate, or a WAL-mode header read as a clean file fails [cert9].
  *  - bounds: a corrupt or cut image that reads as complete, a stop predicate that is not asked, more
  *    certificates (or trust rows) than the cap that are delivered or dropped silently, a view or a computed value
- *    that makes the reader retain more than the image's own size fails [cert9][bounds].
+ *    that makes the reader retain more than the image's own size, or an ORDER BY back in the data query (its plan
+ *    would hold a temporary sorter) fails [cert9][bounds].
  *  - recognised: a name that is parsed instead of reported, or an SST file read as certificates, fails
  *    [unsupported].
  */
@@ -69,6 +70,23 @@ std::string image_of(const char* sql) {
     sqlite3_free(image);
     sqlite3_close(db);
     return out;
+}
+
+/// The EXPLAIN QUERY PLAN detail lines of `query` over the database `schema` makes (test code only: in memory).
+std::string plan_of(const std::string& schema, const std::string& query) {
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, schema.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db, ("EXPLAIN QUERY PLAN " + query).c_str(), -1, &st, nullptr) == SQLITE_OK);
+    std::string plan;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const auto* detail = reinterpret_cast<const char*>(sqlite3_column_text(st, 3));
+        plan += (detail != nullptr ? detail : "") + std::string("\n");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return plan;
 }
 
 /// The columns the reader selects; a11 is the certificate value, a0 the class (1 certificate, 0x0b trust).
@@ -244,6 +262,26 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     REQUIRE(fine.has_value());
     CHECK(fine->end == ks::NssEnd::complete);
     CHECK(fine->certs.size() == 8);
+}
+
+TEST_CASE("cert9: the data query plans no temporary sorter on any schema, so the retained-byte budget holds",
+          "[certificates_keystore][cert9][bounds]") {
+    // `ORDER BY id` plans a TEMP B-TREE whenever the image has no index on id: the sorter materialises every row
+    // before the reader can charge one. The query has no ORDER BY, so no schema can make it plan a sorter.
+    const std::string cols = "a0 BLOB, a3 BLOB, a11 BLOB, a81 BLOB, a82 BLOB, a62c BLOB, a62d BLOB, a62e BLOB, a62f BLOB)";
+    const std::map<std::string, std::string> schemas = {
+        {"no index on id", "CREATE TABLE nssPublic (id, " + cols + ";"},
+        {"a column named rowid", "CREATE TABLE nssPublic (rowid, id, " + cols + ";"},
+        {"an index on a0", "CREATE TABLE nssPublic (id, " + cols + "; CREATE INDEX nssA0 ON nssPublic (a0);"},
+    };
+    const std::string query(ks::kNssDataQuery);
+    for (const auto& [name, schema] : schemas) {
+        DYNAMIC_SECTION(name) {
+            CHECK(plan_of(schema, query).find("TEMP B-TREE") == std::string::npos);
+            // the control: the same text with the old ORDER BY id does plan one, so the check above can fail
+            CHECK(plan_of(schema, query + " ORDER BY id").find("TEMP B-TREE") != std::string::npos);
+        }
+    }
 }
 
 TEST_CASE("cert9: the same certificate in two rows is two places, with no file offset", "[certificates_keystore][cert9]") {
