@@ -871,3 +871,36 @@ TEST_CASE("protocols ipsec: a wpa_supplicant network block left open at the end 
     CHECK(closed.rows.size() == 2);
     CHECK(closed.end.state == CoverageState::complete);
 }
+
+TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity is refused, never expanded",
+          "[protocols][ipsec]") {
+    const std::string entity = "<!DOCTYPE WLANProfile [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>";
+    const std::string internal = "<!DOCTYPE WLANProfile [<!ENTITY y \"EXPANDED-IN-A-ROW\">]>";
+    struct Profile {
+        const char* id;
+        const char* impl;
+        const char* tag;
+    };
+    for (const Profile& p : {Profile{"win.wlan", "wlansvc", "WLANProfile"}, Profile{"win.dot3", "dot3svc", "LANProfile"}}) {
+        for (const auto& doctype : {entity, internal}) {
+            const std::string xml = std::string("<?xml version=\"1.0\"?>") + doctype + "<" + p.tag +
+                                    "><EapMethod><Type>13</Type></EapMethod>&x;&y;</" + p.tag + ">";
+            INFO(p.id << " " << doctype);
+            const auto r = run([&](Emitter& out) {
+                REQUIRE(parse_eap_profile_xml(xml, ctx(p.id, p.impl, Family::tls, "C:\\ProgramData\\p.xml"), out));
+            });
+            CHECK(r.rows.empty()); // nothing of a document with a DTD is read
+            CHECK(r.end.state == CoverageState::partial);
+            CHECK(r.end.reason == reason::malformed_xml);
+            CHECK(everything(r).find("EXPANDED-IN-A-ROW") == std::string::npos);
+            CHECK(everything(r).find("root:") == std::string::npos);
+        }
+    }
+    // the control: the same profile without a DOCTYPE is read
+    const auto ok = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>",
+                                      ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
+    });
+    CHECK(ok.rows.size() == 1);
+    CHECK(ok.end.state == CoverageState::complete);
+}
