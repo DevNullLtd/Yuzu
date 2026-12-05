@@ -120,10 +120,18 @@ struct ResultSetResponseAttempt {
             return true;
         };
         failed |= row.status != 0 && row.status != rs_matcher::kStatusSuccess;
-        if (row.output.find(kResponseIngestTruncation) != std::string::npos ||
-            row.output.find(kResponseRowsTruncation) != std::string::npos ||
-            row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
-            row.output == "duplicate command still in flight") {
+        // Older rows use text sentinels for loss. A stamped, successfully finalized Full
+        // frame can legitimately contain these strings: both host and store mark actual
+        // truncation Partial, independently of the bytes. Preserve its original rows.
+        const bool attested_full = !row.response_attempt_id.empty() && row.response_frame_count &&
+                                   row.response_completeness == 1 &&
+                                   row.plugin_result_status == rs_matcher::kPluginResultOk &&
+                                   row.status == rs_matcher::kStatusSuccess;
+        if (!attested_full &&
+            (row.output.find(kResponseIngestTruncation) != std::string::npos ||
+             row.output.find(kResponseRowsTruncation) != std::string::npos ||
+             row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
+             row.output == "duplicate command still in flight")) {
             invalid = true;
             return;
         }

@@ -535,6 +535,9 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
         deliver("repeat", first[i]);
     put_echo_frame(responses, exec, "partial", "__schema__|name\nbeta\n__total__|1", 1, 1, 2);
     put_echo_frame(responses, exec, "no-terminal", "__schema__|name\nbeta\n__total__|1", 1);
+    put_echo_frame(responses, exec, "literal", "__schema__|name", 1);
+    put_echo_frame(responses, exec, "literal", "duplicate command still in flight", 2);
+    put_echo_frame(responses, exec, "literal", "__total__|1", 3, 3);
     const auto members = result_set_members(
         responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
     REQUIRE(members);
@@ -544,7 +547,7 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     REQUIRE(read);
     REQUIRE(read->status == 200);
     CHECK(nlohmann::json::parse(read->body).at("data").at("device_ids") ==
-          std::vector<std::string>{"empty", "repeat"});
+          std::vector<std::string>{"empty", "literal", "repeat"});
     auto verify_count = [&](const char* op, std::vector<std::string> expected) {
         auto counted = pending.front();
         counted.matcher = nlohmann::json{{"kind", "count_where"}, {"op", op}, {"n", 2},
