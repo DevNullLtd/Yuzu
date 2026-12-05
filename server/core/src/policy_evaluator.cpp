@@ -1707,9 +1707,11 @@ void PolicyEvaluator::collect_ready() {
         // #4990: the verdict and the first bytes of a check's output (`make_check_result`) are
         // served by the compliance routes and MCP to readers below the Forensics tier. So this
         // read EXCLUDES the Forensics plugins outright (`deny_all()`), so a Forensics row never
-        // yields a verdict or a stored copy of its output, whichever way it got here. Policy
-        // evaluation does not dispatch such a check at all: every Forensics action carries an
-        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`.
+        // yields a verdict or a stored copy of its output, whichever way it got here. A check of a
+        // plugin on the Forensics securable is not dispatched at all: every such action carries an
+        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`. A check
+        // of `certificates`, flagged by the stored-row tier but ungated, IS dispatched; its answer is
+        // withheld by this exclusion and every target reads `unknown`.
         const auto tier = d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();

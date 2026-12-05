@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""test_certificates_definition.py -- pins the `security.certificates.discover` definition to the plugin
+that answers it (ADR-3010): the row_kind-first field_1..field_N columns against the row shapes
+agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
+against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
+added there without a definition entry fails here), the approval mode against the catalogue gate, the
+wording that must not drift, and the roadmap acceptance that nothing shipped under content/ seeds a result
+set from the certificates plugin (the plugin's stored rows are in the Forensics read tier, which a
+result-set membership read never serves).
+
+Runnable standalone: `python3 tests/test_certificates_definition.py` (how meson runs it; a bare
+pytest-style file with no runner would execute zero assertions and always exit 0).
+"""
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONTENT = REPO_ROOT / "content"
+DEFINITION = CONTENT / "definitions" / "certificates.yaml"
+FRAGMENT = (REPO_ROOT / "server" / "core" / "src" / "capability_decls"
+            / "plugin_action_catalogue_certificates.hpp")
+SHARED = REPO_ROOT / "agents" / "shared"
+PLUGIN_SRC = REPO_ROOT / "agents" / "plugins" / "certificates" / "src"
+CERT_ROWS = SHARED / "cert_rows.hpp"
+CERT_FILTER = SHARED / "cert_filter.hpp"
+DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
+BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
+README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
+
+DISCOVER_ID = "security.certificates.discover"
+ALL_OS = ["windows", "linux", "darwin"]
+# The window of an RFC 3339 UTC instant (YYYY-MM-DDTHH:MM:SSZ): certificates_discover.hpp parse_as_of
+# takes either this or up to twelve digits, and spells the 20 as a literal.
+AS_OF_MAX_LENGTH = 20
+# A count parameter is at most nine digits: cert_filter.hpp `v.size() <= 9`.
+COUNT_MAX = 999_999_999
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _int_constant(path: Path, name: str) -> int:
+    """The value of `name = <digits>` or `name = <a> * <b>` (digit separators allowed) in `path`;
+    a missing constant is a failure, never a vacuous pass."""
+    m = re.search(rf"\b{name}\s*=\s*([0-9']+)(?:\s*\*\s*([0-9']+))?\s*;", _text(path))
+    assert m, f"{name} not found in {path.name}"
+    value = int(m.group(1).replace("'", ""))
+    if m.group(2):
+        value *= int(m.group(2).replace("'", ""))
+    return value
+
+
+def _definitions() -> list:
+    docs = [d for d in yaml.safe_load_all(_text(DEFINITION)) if d]
+    assert [d["metadata"]["id"] for d in docs] == [
+        "security.certificates.list", "security.certificates.details",
+        "security.certificates.delete", DISCOVER_ID], "certificates.yaml defines list, details, delete, discover"
+    return docs
+
+
+def _definition() -> dict:
+    return _definitions()[-1]
+
+
+def _row_shapes() -> dict:
+    """{row kind: [column names after the kind]} from the ROW SHAPES block of cert_rows.hpp's banner."""
+    shapes = {}
+    for m in re.finditer(r"^ \*   (\w+)((?:\|[^|\n]+)*)\s*$", _text(CERT_ROWS), re.M):
+        shapes[m.group(1)] = [c for c in m.group(2).split("|") if c]
+    assert shapes, "no row shapes found in the cert_rows.hpp banner"
+    return shapes
+
+
+def _row_kinds() -> list:
+    m = re.search(r"kRowKinds\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(CERT_ROWS))
+    assert m, "kRowKinds not found in cert_rows.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
+
+
+def _convenience() -> list:
+    """[(parameter, rewrite)] from the kConvenience table of cert_filter.hpp."""
+    m = re.search(r"kConvenience\[\]\s*=\s*\{(.*?)\n\};", _text(CERT_FILTER), re.S)
+    assert m, "kConvenience not found in cert_filter.hpp"
+    rows = re.findall(r'\{"(\w+)",\s*"[^"]+",\s*Op::\w+,\s*Rewrite::(\w+)\}', m.group(1))
+    assert rows, "no kConvenience rows parsed"
+    return rows
+
+
+def _source_kinds() -> list:
+    m = re.search(r"kSourceKinds\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(DISCOVER))
+    assert m, "kSourceKinds not found in certificates_discover.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
+
+
+def _coverage_reasons() -> list:
+    m = re.search(r"kCoverageReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(DISCOVER))
+    assert m, "kCoverageReasons not found in certificates_discover.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
+
+
+def _eku_names() -> list:
+    m = re.search(r"kEkuNames\[\]\s*=\s*\{(.*?)\n\};", _text(CERT_FILTER), re.S)
+    assert m, "kEkuNames not found in cert_filter.hpp"
+    return re.findall(r'\{"(\w+)",\s*"[0-9.]+"\}', m.group(1))
+
+
+def _key_table() -> list:
+    """[(key, type, where, meaning)] from kKeyTable in cert_rows.hpp, spelled as the README table spells them."""
+    m = re.search(r"kKeyTable\[\]\s*=\s*\{(.*?)\n\};", _text(CERT_ROWS), re.S)
+    assert m, "kKeyTable not found in cert_rows.hpp"
+    rows = re.findall(r'\{"([^"]+)",\s*FieldType::(\w+),\s*KeyWhere::(\w+),\s*"([^"]*)"\}', m.group(1))
+    assert len(rows) > 100, "kKeyTable parsed to too few rows"
+    types = {"text": "text", "integer": "int", "time": "time", "oid": "oid", "bytes": "bytes", "boolean": "bool"}
+    where = {"field": "`field` row", "prop": "`prop` row", "occ_column": "`occ` column", "object": "the object"}
+    return [(k, types[ty], where[w], d.replace("|", "\\|")) for k, ty, w, d in rows]
+
+
+def _words(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+class CertificatesDiscoverColumns(unittest.TestCase):
+    def test_row_kind_leads_and_the_columns_are_the_widest_row(self):
+        shapes = _row_shapes()
+        widest = max(len(cols) for cols in shapes.values())
+        names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
+        self.assertEqual(names, ["row_kind"] + [f"field_{i}" for i in range(1, widest + 1)])
+
+    def test_row_kind_values_are_the_eleven_shapes_cert_rows_writes(self):
+        kinds = _row_kinds()
+        self.assertEqual(len(kinds), 11)
+        row_kind = _definition()["spec"]["result"]["columns"][0]
+        self.assertEqual(row_kind["values"], kinds)
+        self.assertEqual(sorted(_row_shapes()), sorted(kinds), "the banner documents every kind and no other")
+
+    def test_every_row_kind_is_written_by_cert_rows(self):
+        text = _text(CERT_ROWS)
+        for kind in _row_kinds():
+            with self.subTest(kind=kind):
+                self.assertRegex(text, rf'std::string row = "{kind}"', f"no writer starts a `{kind}` row")
+
+    def test_each_column_names_every_kind_that_fills_it(self):
+        columns = {c["name"]: c for c in _definition()["spec"]["result"]["columns"]}
+        for kind, cols in _row_shapes().items():
+            for i in range(1, len(cols) + 1):
+                with self.subTest(kind=kind, field=i):
+                    self.assertRegex(columns[f"field_{i}"]["description"], rf"(?<![\w]){kind}(?![\w])",
+                                     f"field_{i} does not describe {kind}")
+
+    def test_every_column_is_on_every_os(self):
+        for column in _definition()["spec"]["result"]["columns"]:
+            with self.subTest(column=column["name"]):
+                self.assertEqual(column["platforms"], ALL_OS)
+
+
+class CertificatesDiscoverParameters(unittest.TestCase):
+    def _params(self) -> dict:
+        return _definition()["spec"]["parameters"]
+
+    def test_the_parameters_are_the_four_fixed_ones_and_the_convenience_table(self):
+        convenience = [name for name, _ in _convenience()]
+        self.assertEqual(len(convenience), 16, "the description says sixteen convenience parameters")
+        self.assertEqual(sorted(self._params()["properties"]),
+                         sorted(["source_kinds", "where", "as_of", "cursor"] + convenience))
+        self.assertNotIn("required", self._params())
+
+    def test_no_parameter_has_a_default(self):
+        # An absent parameter is not sent; a default would put a predicate (or a cursor) in every request.
+        for name, prop in self._params()["properties"].items():
+            with self.subTest(parameter=name):
+                self.assertNotIn("default", prop)
+
+    def test_bounds_equal_the_ones_the_agent_enforces(self):
+        props = self._params()["properties"]
+        self.assertEqual(props["where"]["validation"]["maxLength"], _int_constant(CERT_FILTER, "kMaxWhereBytes"))
+        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(DISCOVER, "kMaxCursorBytes"))
+        self.assertEqual(props["as_of"]["validation"]["maxLength"], AS_OF_MAX_LENGTH)
+        self.assertIn("text.size() != 20", _text(DISCOVER), "the as_of length literal moved")
+        # A cursor the definition admits must be one a client can pass back through every execute surface.
+        self.assertLessEqual(props["cursor"]["validation"]["maxLength"],
+                             _int_constant(BUNDLE_SERVICE, "kMaxParamValueLen"))
+        value_cap = _int_constant(CERT_FILTER, "kMaxPredicateValueBytes")
+        for name, rewrite in _convenience():
+            prop = props[name]
+            with self.subTest(parameter=name):
+                if rewrite in ("count", "count_plus_one"):
+                    self.assertEqual(prop["type"], "int32")
+                    self.assertEqual(prop["validation"], {"minimum": 0, "maximum": COUNT_MAX})
+                elif rewrite in ("boolean", "kind", "key_present"):
+                    self.assertEqual(prop["type"], "string")
+                    self.assertIn("enum", prop["validation"])
+                else:
+                    self.assertEqual(prop["type"], "string")
+                    self.assertEqual(prop["validation"]["maxLength"], value_cap)
+        self.assertIn("v.size() <= 9", _text(CERT_FILTER), "the count digit bound moved")
+
+    def test_enums_are_the_spellings_the_table_accepts(self):
+        props = self._params()["properties"]
+        filt = _text(CERT_FILTER)
+        self.assertEqual(props["ca"]["validation"]["enum"], ["true", "false"])
+        self.assertEqual(props["self_signed"]["validation"]["enum"], ["true", "false"])
+        self.assertEqual(props["kind"]["validation"]["enum"], ["x509"])
+        self.assertIn('detail::lower(v) != "x509"', filt)
+        self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
+        for spelling in ("true", "present", "false", "none", "unknown"):
+            with self.subTest(spelling=spelling):
+                self.assertIn(f'l == "{spelling}"', filt)
+
+    def test_descriptions_name_the_closed_vocabularies(self):
+        props = self._params()["properties"]
+        kinds = _words(props["source_kinds"]["description"])
+        for kind in _source_kinds():
+            with self.subTest(source_kind=kind):
+                self.assertIn(kind, kinds)
+        eku = _words(props["eku"]["description"])
+        for name in _eku_names():
+            with self.subTest(eku=name):
+                self.assertIn(name, eku)
+        where = _words(props["where"]["description"])
+        for token in ("too_many_predicates", "unknown_operator", "unknown_key", "bad_predicate", "bad_escape",
+                      "bad_value", "operator_not_for_type", "where_too_long"):
+            with self.subTest(token=token):
+                self.assertIn(token, where)
+                self.assertIn(token, _text(CERT_FILTER))
+        for token in ("bad_source_kinds", "as_of_required"):
+            with self.subTest(token=token):
+                self.assertIn(token, _words(props["source_kinds"]["description"] + props["as_of"]["description"]))
+                self.assertIn(token, _text(DISCOVER))
+        self.assertIn("bad_cursor", _words(props["cursor"]["description"]))
+
+    def test_as_of_is_demanded_where_the_agent_demands_it(self):
+        text = _words(self._params()["properties"]["as_of"]["description"])
+        for token in ("expires_within_days", "age_over_days", "x509.age_days", "x509.expires_in_days"):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+        self.assertIn('p.key == "x509.age_days" || p.key == "x509.expires_in_days"', _text(DISCOVER))
+
+
+class CertificatesDiscoverContract(unittest.TestCase):
+    def test_identity_platforms_gather_and_compatibility_are_pinned(self):
+        doc = _definition()
+        spec = doc["spec"]
+        self.assertEqual(spec["execution"], {"plugin": "certificates", "action": "discover",
+                                             "concurrency": "per-device"})
+        self.assertEqual(spec["platforms"], ALL_OS)
+        self.assertEqual(spec["gather"]["ttlSeconds"], 300)
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["certificates"])
+        self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
+        self.assertEqual(doc["status"]["phase"], "active")
+        self.assertEqual(spec["permissions"]["executeRoles"], ["endpoint-admin", "endpoint-operator", "security-admin"])
+
+    def test_the_other_three_definitions_are_untouched_in_identity(self):
+        docs = _definitions()
+        self.assertEqual([d["spec"]["execution"]["action"] for d in docs], ["list", "details", "delete", "discover"])
+        self.assertEqual(docs[2]["spec"]["approval"]["mode"], "role-gated")
+
+    def test_approval_mode_matches_the_catalogue_gate(self):
+        fragment = _text(FRAGMENT)
+        row = re.search(r'\.action = "discover",(.*?)\n    \},', fragment, re.S)
+        self.assertTrue(row, "no discover row in the certificates fragment")
+        gate = re.search(r"\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,", row.group(1))
+        self.assertTrue(gate, "the discover row has no .execute_gate")
+        # auto <-> ExecuteGate::None (test_capability_gate_consistency.py maps it)
+        self.assertEqual(gate.group(1), "None")
+        self.assertEqual(_definition()["spec"]["approval"]["mode"], "auto")
+        self.assertIn("DispatchClass::ReadOnly", row.group(1))
+        self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
+
+    def test_description_states_the_wording_that_must_not_drift(self):
+        text = _words(_definition()["metadata"]["description"])
+        for phrase in (
+            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default",
+            "forensics:read", "personal data", "profile_hive_not_loaded",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertIn("profile_hive_not_loaded", _coverage_reasons())
+        # What must not be claimed: a complete or exhaustive answer, and any export of a key.
+        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
+            with self.subTest(forbidden=phrase):
+                self.assertNotIn(phrase, text)
+
+
+class CertificatesReadmeKeyTable(unittest.TestCase):
+    def test_the_readme_key_table_is_the_key_table_of_the_header(self):
+        lines = _text(README).splitlines()
+        start = lines.index("| Key | Type | Read from | Meaning |") + 2
+        got = []
+        for line in lines[start:]:
+            if not line.startswith("| `"):
+                break
+            cells = re.match(r"\| `([^`]+)` \| (\S+) \| (.+?) \| (.*) \|$", line)
+            self.assertTrue(cells, line)
+            got.append(cells.groups())
+        self.assertEqual(got, _key_table(), "regenerate the README key table from kKeyTable (cert_rows.hpp)")
+
+    def test_every_dynamic_key_family_is_named_in_the_readme(self):
+        text = _text(README)
+        for family in ("ext.<oid>", "ext.<oid>.critical", "name.<subject|issuer>.<oid>", "win.prop.<id>"):
+            with self.subTest(family=family):
+                self.assertIn(family, text)
+        prefixes = re.search(r"kDynamicKeyPrefixes\[\]\s*=\s*\{(.*?)\};", _text(CERT_ROWS), re.S)
+        self.assertEqual(re.findall(r'"([^"]+)"', prefixes.group(1)),
+                         ["x509.ext.aia.", "x509.ext.sia.", "win.prop.", "ext.", "name."])
+
+
+def _walk_keys(node, path=()):
+    """Yield (path, key) for every mapping key in a parsed YAML document."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield path, str(k)
+            yield from _walk_keys(v, path + (str(k),))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _walk_keys(v, path + (str(i),))
+
+
+def _walk_strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for v in node.values():
+            yield from _walk_strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk_strings(v)
+
+
+RESULT_SET_KEY = re.compile(r"result[_-]?set", re.I)
+
+
+def seeds_result_set_from_certificates(doc: dict) -> bool:
+    """True when one parsed document both names a result set (any mapping key spelled result_set,
+    resultSet or result-set, at any depth) and the certificates plugin (the plugin name as a string
+    value, or a security.certificates. definition id)."""
+    if not any(RESULT_SET_KEY.search(key) for _, key in _walk_keys(doc)):
+        return False
+    return any(s == "certificates" or s.startswith("security.certificates.") for s in _walk_strings(doc))
+
+
+class CertificatesNeverSeedsAResultSet(unittest.TestCase):
+    """Roadmap PR 2 acceptance: no shipped definition, set or pack uses `certificates` as a result-set
+    source. A result set cannot be built from a Forensics-tier plugin (RESULT_SET_SOURCE_NOT_SUPPORTED), and
+    every certificates row is in that tier."""
+
+    def test_nothing_under_content_seeds_a_result_set_from_certificates(self):
+        files = sorted(p for root in ("definitions", "packs") for p in (CONTENT / root).rglob("*.yaml"))
+        self.assertGreater(len(files), 50, "the content walk found too few files to mean anything")
+        seen_certificates = False
+        for path in files:
+            for doc in (d for d in yaml.safe_load_all(_text(path)) if isinstance(d, dict)):
+                if any(s == "certificates" or s.startswith("security.certificates.") for s in _walk_strings(doc)):
+                    seen_certificates = True
+                with self.subTest(file=path.name, id=(doc.get("metadata") or {}).get("id")):
+                    self.assertFalse(seeds_result_set_from_certificates(doc))
+        self.assertTrue(seen_certificates, "the walk never saw a certificates reference: it is looking at nothing")
+
+    def test_the_detector_flags_the_bad_shapes_and_passes_the_good_ones(self):
+        bad = (
+            {"spec": {"resultSet": {"source": "security.certificates.list"}}},
+            {"spec": {"execution": {"plugin": "certificates"}, "from_result_set": "x"}},
+            {"steps": [{"result-set": {"definition": "security.certificates.discover"}}]},
+        )
+        for doc in bad:
+            self.assertTrue(seeds_result_set_from_certificates(doc), doc)
+        good = (
+            {"spec": {"execution": {"plugin": "certificates"}}},
+            {"contents": {"instructionDefinitions": ["security.certificates.list"]}},
+            {"spec": {"resultSet": {"source": "device.os_info.os_name"}}},
+        )
+        for doc in good:
+            self.assertFalse(seeds_result_set_from_certificates(doc), doc)
+
+
+if __name__ == "__main__":
+    unittest.main()
