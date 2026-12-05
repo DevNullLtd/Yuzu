@@ -507,7 +507,21 @@ private:
         bool on_path = false;        // only the first page can still be on the resume path
         std::uint64_t dev0 = 0;      // the identity the first page reported
         std::uint64_t id0 = 0;
+        bool listed = false;         // a page has been asked for: every pass after that is a further page
         for (;;) {
+            // Before every page but the first (walk_dir asked for that one): the deadline, the entry budget and the
+            // row cap. This is the one place a restart (a directory replaced between pages) and the move to the next
+            // page both pass, so a directory that is replaced on every page ends at the deadline instead of being
+            // listed again for ever. The position already names the last completed entry (or the directory's start).
+            if (listed) {
+                if (time_up())
+                    return stop(Stop::budget_time);
+                if (out_.stats.entries >= limits_.max_entries)
+                    return stop(Stop::budget_entries);
+                if (rows_capped())
+                    return stop(Stop::section_rows);
+            }
+            listed = true;
             ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
                                           [this] { return time_up() || rows_capped(); });
             if (lr.interrupted) // cut by the deadline or the row cap part-way through the page: nothing of it was used
@@ -579,11 +593,7 @@ private:
             if (!lr.truncated)
                 return true; // the last page: the directory is complete
 
-            // More follows. The slice may end here: the position already names the last completed entry.
-            if (time_up())
-                return stop(Stop::budget_time);
-            if (rows_capped())
-                return stop(Stop::section_rows);
+            // More follows: the next pass checks the budgets before it asks for the page (top of the loop).
             floor = {last, false};
             on_path = false;
         }

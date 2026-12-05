@@ -1902,3 +1902,102 @@ TEST_CASE("walk_ordered paged: a page cut by the row cap is a section_rows stop;
     CHECK(whole.fs.page_calls.size() == 3);
     CHECK(whole.visits == paths_of("/r", whole.fs.dirs["/r"]));
 }
+
+// ---- the deadline, the entry budget and the row cap are checked before every page, restarts included (#9314) ----
+
+TEST_CASE("walk_ordered paged: the clock and row-hook reads of a whole multi-page walk are what they were before "
+          "the per-page checks",
+          "[fs_walk][paged][budgets]") {
+    Rig r;
+    paged_root(r, 25); // pages of 10, 10, 5: two page boundaries
+    auto ops = r.ops();
+    int clock_reads = 0;
+    int row_hook_reads = 0;
+    const auto inner_now = ops.now;
+    ops.now = [&] {
+        ++clock_reads;
+        return inner_now();
+    };
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes,
+                                  [&row_hook_reads] {
+                                      ++row_hook_reads;
+                                      return false;
+                                  });
+    CHECK(res.stop == Stop::complete);
+    CHECK(r.visits.size() == 25);
+    // The walk's first check, then one clock read per entry, then one per page boundary; the row hook is asked at
+    // the same points and once more after every visit.
+    CHECK(clock_reads == 1 + 25 + 2);
+    CHECK(row_hook_reads == 1 + 25 * 2 + 2);
+}
+
+TEST_CASE("walk_ordered paged: a directory replaced on every page stops at the deadline before it is listed again",
+          "[fs_walk][paged][budgets]") {
+    Rig r;
+    paged_root(r, 25);
+    int calls = 0;
+    bool fixed_identity = false;
+    auto ops = r.ops();
+    const auto inner = ops.list_page;
+    ops.list_page = [&](const std::string& d, const ListFloor& floor, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        ++calls;
+        r.fs.clock += 10ms;
+        ListResult page = inner(d, floor, cap, stop);
+        if (calls > 30) { // a walk that does not stop ends here, as a fault, instead of looping the test
+            page.error = true;
+            return page;
+        }
+        if (!fixed_identity)
+            page.file_id = 100 + static_cast<std::uint64_t>(calls); // another directory on every page
+        return page;
+    };
+    // Page 1 ends at 10 ms, page 2 (a different identity: a restart) at 20 ms, past the 15 ms deadline.
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 15ms, r.visitor());
+    CHECK(res.stop == Stop::budget_time);
+    CHECK(res.restarted);
+    CHECK(calls == 2); // the restart did not list the directory a third time
+    CHECK(r.visits.size() == 10);
+
+    // Positive control: the identity stays put and the same deadline-free walk completes in three pages.
+    calls = 0;
+    fixed_identity = true;
+    r.visits.clear();
+    const auto whole = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor());
+    CHECK(whole.stop == Stop::complete);
+    CHECK_FALSE(whole.restarted);
+    CHECK(calls == 3);
+    CHECK(r.visits.size() == 25);
+}
+
+TEST_CASE("walk_ordered paged: a spent entry budget starts no further page and the next slice resumes above the "
+          "last entry",
+          "[fs_walk][paged][budgets]") {
+    Rig r;
+    paged_root(r, 25);
+    WalkLimits lim = paged(10);
+    lim.max_entries = 10; // exactly the first page
+    const auto cut = slice(r, {}, lim);
+    CHECK(cut.stop == Stop::budget_entries);
+    CHECK(cut.advanced);
+    CHECK(r.fs.page_calls.size() == 1); // the second page was never asked for
+    CHECK(r.visits.size() == 10);
+
+    // Positive control: one entry more budget reaches the second page.
+    Rig more;
+    paged_root(more, 25);
+    lim.max_entries = 11;
+    const auto next = slice(more, {}, lim);
+    CHECK(next.stop == Stop::budget_entries);
+    CHECK(more.fs.page_calls.size() == 2);
+    CHECK(more.visits.size() == 11);
+
+    // The cut slice resumes where it ended and every entry is visited once across the two slices.
+    Strs all = r.visits;
+    r.visits.clear();
+    lim.max_entries = 1000;
+    const auto rest = slice(r, cut.position, lim);
+    CHECK(rest.stop == Stop::complete);
+    all.insert(all.end(), r.visits.begin(), r.visits.end());
+    CHECK(all == paths_of("/r", r.fs.dirs["/r"]));
+}
