@@ -121,7 +121,7 @@ struct Rig {
     bool audit_ok{true};
     std::vector<RawAuditCall> audit_calls; // what the ROUTE handed the audit seam, pre-sanitise
 
-    explicit Rig(const std::string& dsn_in)
+    explicit Rig(const std::string& dsn_in, bool wire_gate = true)
         : rig{dsn_in}, policy{rig.pool}, tags{rig.pool}, audit_pool{{.conninfo = dsn_in, .size = 2}},
           audit_store{audit_pool}, dsn{dsn_in} {
         REQUIRE(policy.is_open());
@@ -167,11 +167,11 @@ struct Rig {
                                             &audit_store, &rig.mgmt, &tags, nullptr, rig.oidc_mu,
                                             rig.oidc_provider);
         api = make_local_compliance_api(policy);
-        register_routes();
+        register_routes(wire_gate);
         seed();
     }
 
-    void register_routes() {
+    void register_routes(bool wire_gate) {
         auto auth_fn = [this](const httplib::Request& req,
                               httplib::Response& res) -> std::optional<auth::Session> {
             return auth->require_auth(req, res);
@@ -207,7 +207,9 @@ struct Rig {
             return {true, result->visible_for_query()};
         };
         routes.register_routes(sink, auth_fn, perm_fn, audit_fn, api,
-                               []() -> std::string { return "[]"; }, fleet_read_fn);
+                               []() -> std::string { return "[]"; },
+                               wire_gate ? ComplianceRoutes::FleetReadFn{fleet_read_fn}
+                                         : ComplianceRoutes::FleetReadFn{});
     }
 
     // Seven devices, one policy. Fleet totals: compliant 2 (bob-agent, frank-a), non_compliant 2
@@ -254,6 +256,7 @@ struct Rig {
         std::string body;
         json j;
         std::vector<std::string> agent_ids; // sorted
+        bool audit_failed_header{false};    // `Sec-Audit-Failed: true` present
     };
     Resp get(const std::string& token, const std::string& path) {
         std::unordered_map<std::string, std::string> hdrs;
@@ -264,6 +267,7 @@ struct Rig {
         Resp r;
         r.status = res->status;
         r.body = res->body;
+        r.audit_failed_header = res->get_header_value("Sec-Audit-Failed") == "true";
         r.j = json::parse(res->body, nullptr, false);
         if (r.status == 200 && r.j.is_object() && r.j.contains("agents"))
             for (const auto& a : r.j["agents"])
@@ -438,6 +442,7 @@ TEST_CASE("legacy /api/compliance/{id}: an audit-persist failure is a retryable 
 
     auto res = r.get_policy(r.mint("gary"));
     CHECK(res.status == 503);
+    CHECK(res.audit_failed_header);
     CHECK(res.body.find("\"retry_after_ms\":5000") != std::string::npos);
     CHECK(has_none_of(res.body, {kBobMarker, kAliceMarker, kCarlMarker, "alice-agent", "bob-agent",
                                  "\"agents\""}));
@@ -525,9 +530,111 @@ TEST_CASE("legacy /api/compliance/{id}: a control byte in the policy id never re
         CHECK_FALSE(has_control(c.detail));
     }
     CHECK(res.status == 400);
-    CHECK(r.view_calls() == 0);
+    CHECK(r.audit_calls.empty()); // no row of any kind, not only no view row
     CHECK(res.body.find("evil") == std::string::npos); // never echoes the id back
     CHECK(res.body.find('\x01') == std::string::npos);
+}
+
+// SEC-1 (governance, ruling 1). The floor runs BEFORE every row the route can write, the
+// service-scoped denial row included: a service-scoped token used to reach `deny_service_scoped_`
+// first, whose denial detail carries the decoded path, so a CR/LF in the id reached the audit
+// store. Every caller class is driven, because each one reaches a different first row.
+TEST_CASE("legacy /api/compliance/{id}: an unsafe id is refused before ANY audit row, for every caller",
+          "[compliance][rest][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn()};
+    // What httplib routes on after decoding `x%0D%0AINJECTED-ROW`.
+    const std::string hostile = std::string("x") + "\r\n" + "INJECTED-ROW";
+
+    auto check_refused = [&](const Rig::Resp& res) {
+        CHECK(res.status == 400);
+        CHECK(r.audit_calls.empty());
+        CHECK(res.body.find("INJECTED-ROW") == std::string::npos);
+        CHECK(has_none_of(res.body, {kBobMarker, "bob-agent", "\"agents\""}));
+    };
+
+    SECTION("service-scoped token (still refused, now before its denial row)") {
+        check_refused(r.get(r.mint("bob", "printers"), "/api/compliance/" + hostile));
+        CHECK(r.audit_rows("compliance.fragment.access_denied").empty());
+    }
+    SECTION("group-only caller") {
+        check_refused(r.get(r.mint("bob"), "/api/compliance/" + hostile));
+    }
+    SECTION("caller with no grant") {
+        check_refused(r.get(r.mint("dave"), "/api/compliance/" + hostile));
+        CHECK(r.audit_rows("auth.fleet_read_required").empty());
+    }
+}
+
+// SEC-1: a safe id from a service-scoped token is still refused with the fragment denial row.
+TEST_CASE("legacy /api/compliance/{id}: PIN - a safe id from a service-scoped token keeps its denial row",
+          "[compliance][rest][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn()};
+
+    auto res = r.get_policy(r.mint("bob", "printers"));
+    CHECK(res.status == 403);
+    auto denied = r.audit_rows("compliance.fragment.access_denied");
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0].result == "denied");
+}
+
+// QE-3: the length floor is 256 bytes, inclusive.
+TEST_CASE("legacy /api/compliance/{id}: a 256-byte id is served, a 257-byte id is refused",
+          "[compliance][rest][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn()};
+    const auto gary = r.mint("gary");
+
+    auto at = r.get(gary, "/api/compliance/" + std::string(256, 'p'));
+    CHECK(at.status == 200); // an unknown id: no rows, and the read is audited
+    CHECK(at.agent_ids.empty());
+    CHECK(r.view_calls() == 1);
+
+    r.audit_calls.clear();
+    auto over = r.get(gary, "/api/compliance/" + std::string(257, 'p'));
+    CHECK(over.status == 400);
+    CHECK(r.audit_calls.empty());
+}
+
+// QE-3 + AR-3: an unwired read gate is a 503 in the standard error envelope, never an ungated read.
+TEST_CASE("legacy /api/compliance/{id}: an unwired fleet-read gate is an A4 503 with no row data",
+          "[compliance][rest][authz][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn(), /*wire_gate=*/false};
+
+    auto res = r.get_policy(r.mint("gary"));
+    CHECK(res.status == 503);
+    REQUIRE(res.j.is_object());
+    CHECK(res.j["error"]["code"] == 503);
+    CHECK(res.j["error"].contains("correlation_id"));
+    CHECK(has_none_of(res.body, {kBobMarker, kAliceMarker, "bob-agent", "\"agents\""}));
+    CHECK(r.view_calls() == 0);
+}
+
+// QE-3 + AR-3: a policy store that cannot answer is a retryable A4 503, with no view row (nothing
+// was read) and no row data.
+TEST_CASE("legacy /api/compliance/{id}: a degraded policy store is an A4 503 with no view row",
+          "[compliance][rest][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
+    Rig r{db.dsn()};
+    {
+        pg::PgConn conn{PQconnectdb(r.dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult rn = pg::exec_params(
+            conn.get(), "ALTER TABLE policy_store.policy_status RENAME TO policy_status_gone_s3",
+            std::vector<std::string>{});
+        REQUIRE(rn.status() == PGRES_COMMAND_OK);
+    }
+
+    auto res = r.get_policy(r.mint("gary"));
+    CHECK(res.status == 503);
+    REQUIRE(res.j.is_object());
+    CHECK(res.j["error"]["code"] == 503);
+    CHECK(res.j["error"].contains("correlation_id"));
+    CHECK(res.j["error"]["retry_after_ms"].is_number());
+    CHECK(has_none_of(res.body, {kBobMarker, kAliceMarker, "bob-agent", "\"agents\""}));
+    CHECK(r.view_calls() == 0);
 }
 
 // PIN (holds today, no database): a status the model has no bucket for is counted in `total` and

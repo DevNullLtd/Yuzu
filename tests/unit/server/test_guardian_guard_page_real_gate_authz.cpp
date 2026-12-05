@@ -120,6 +120,7 @@ struct Rig {
     std::string bob_child_group, frank_group, frank_deny_group, empty_group;
     std::string agents_json{kRegistry};
     std::vector<RawAuditCall> audit_calls;
+    bool audit_ok{true}; // false models a sink that cannot persist
     std::string baseline_id{"bl-s3"};
 
     explicit Rig(const std::string& dsn, bool wire_gate = true)
@@ -195,6 +196,8 @@ struct Rig {
                                const std::string& result, const std::string& target_type,
                                const std::string& target_id, const std::string& detail) -> bool {
             audit_calls.push_back({action, result, target_type, target_id, detail});
+            if (!audit_ok)
+                return false;
             httplib::Response scratch;
             auto session = auth->require_auth(req, scratch);
             AuditEvent ev;
@@ -238,8 +241,8 @@ struct Rig {
     // 6 status rows (compliant: bob-child, alice, alice-b, frank-a; drifted: bob, frank-denied)
     // plus 2 not-implemented folds (bob-mac and zed-mac, darwin: the registry-change Guard is
     // Windows-only) = 8 device(s), 4 compliant = 50%. Bob's scope (his group, its child group and
-    // bob-mac): bob (drifted), bob-child (compliant), bob-mac (not implemented) = 3 device(s), 1
-    // compliant = 33%.
+    // bob-mac): bob (drifted), bob-child (compliant) = 2 device(s), 1 compliant = 50%. bob-mac is
+    // in his scope but is never shown: the reduced page carries no not-implemented row (SEC-2).
     void seed() {
         GuaranteedStateRuleRow r;
         r.rule_id = kGuardId;
@@ -290,6 +293,7 @@ struct Rig {
     struct Resp {
         int status{0};
         std::string body;
+        bool audit_failed_header{false}; // `Sec-Audit-Failed: true` present
     };
     Resp get(const std::string& token, const std::string& path) {
         std::unordered_map<std::string, std::string> hdrs;
@@ -297,7 +301,7 @@ struct Rig {
             hdrs = {{"Authorization", "Bearer " + token}};
         auto res = sink.dispatch("GET", path, {}, "application/json", hdrs);
         REQUIRE(res);
-        return {res->status, res->body};
+        return {res->status, res->body, res->get_header_value("Sec-Audit-Failed") == "true"};
     }
     Resp page(const std::string& token) {
         return get(token, std::string("/fragments/guardian/guard/") + kGuardId + "/page");
@@ -370,26 +374,30 @@ TEST_CASE("guard page: a group-only caller sees exactly its own devices",
 
     auto res = r.page(r.mint("bob"));
     REQUIRE(res.status == 200);
-    // His group's device, the device only in the CHILD group, and his group's darwin device.
-    CHECK(has_all_of(res.body, {"bob-host", "bob-child-host", "bob-macbook", "bob-agent",
-                                "bob-child-agent"}));
+    // His group's device and the device only in the CHILD group.
+    CHECK(has_all_of(res.body, {"bob-host", "bob-child-host", "bob-agent", "bob-child-agent"}));
     CHECK(has_none_of(res.body, kOutsideBob));
 }
 
-// G2. The not-implemented fold derives rows from the REGISTRY, not from status rows, so filtering
-// the status rows alone leaves an out-of-scope connected darwin agent on the page.
-TEST_CASE("guard page: the not-implemented fold is filtered by scope too",
+// G2 (SEC-2/AR-2). The not-implemented fold derives rows from the REGISTRY and only for a DEPLOYED
+// Guard, filtered by the Guard's OS target, so a row there tells a confined caller the Guard sits
+// in a deployed Baseline and which OS it targets: facts the reduced page otherwise withholds and
+// that the REST and MCP twins never give. The reduced page carries no such row, in scope or not.
+TEST_CASE("guard page: a confined page carries no not-implemented row",
           "[guardian][guard_page][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
     Rig r{db.dsn()};
 
     auto res = r.page(r.mint("bob"));
     REQUIRE(res.status == 200);
-    // Positive control: the in-scope darwin device IS folded in as not implemented ...
-    CHECK(res.body.find("bob-macbook") != std::string::npos);
-    CHECK(res.body.find("not yet implemented") != std::string::npos);
-    // ... and the out-of-scope one (registry only, no status row) is not.
-    CHECK(has_none_of(res.body, {"zed-mac", "zed-macbook"}));
+    CHECK(res.body.find("bob-host") != std::string::npos); // positive control: a status row
+    CHECK(has_none_of(res.body, {"bob-mac", "bob-macbook", "zed-mac", "zed-macbook",
+                                 "not yet implemented", "Not impl", "Not implemented"}));
+
+    // The global page still folds them in (and is pinned byte-for-byte by the golden).
+    auto global = r.page(r.mint("gary"));
+    REQUIRE(global.status == 200);
+    CHECK(has_all_of(global.body, {"bob-macbook", "zed-macbook", "not yet implemented"}));
 }
 
 // G3. Tallies and the percentage are over exactly the visible rows.
@@ -400,13 +408,13 @@ TEST_CASE("guard page: tallies and percentage are over the visible rows only",
 
     auto res = r.page(r.mint("bob"));
     REQUIRE(res.status == 200);
-    // 3 devices, 1 compliant: 33%. The fleet is 8 devices at 50%.
-    CHECK(res.body.find("33%<small>compliant &middot; 3 device(s)</small>") != std::string::npos);
-    CHECK(has_none_of(res.body, {"8 device(s)", "50%"}));
-    // The filter chips carry the same counts: All 3, Compliant 1, Not impl 1.
-    CHECK(res.body.find(">All 3<") != std::string::npos);
+    // 2 devices, 1 compliant: 50%. The fleet is 8 devices.
+    CHECK(res.body.find("50%<small>compliant &middot; 2 device(s)</small>") != std::string::npos);
+    CHECK(has_none_of(res.body, {"8 device(s)", "3 device(s)"}));
+    // The filter chips carry the same counts: All 2, Compliant 1, and no Not impl chip.
+    CHECK(res.body.find(">All 2<") != std::string::npos);
     CHECK(res.body.find(">Compliant 1<") != std::string::npos);
-    CHECK(res.body.find(">Not impl 1<") != std::string::npos);
+    CHECK(res.body.find("Not impl") == std::string::npos);
 }
 
 // G4. A confined caller gets the reduced page: no definition, no activity, no controls.
@@ -527,9 +535,47 @@ TEST_CASE("guard page: guaranteed_state.rule.view is audited for both shapes, th
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].principal == "bob");
         CHECK(rows[0].target_id == kGuardId);
-        CHECK(rows[0].detail.find("scope=confined") != std::string::npos);
-        CHECK(rows[0].detail.find("agents=") != std::string::npos);
+        CHECK(rows[0].detail.find("scope=confined agents=2") != std::string::npos);
     }
+}
+
+// SEC-3 (ruling: confined page only). A view row that cannot persist still renders the confined
+// page (set-and-proceed) but says so in `Sec-Audit-Failed: true`. The global page is unchanged:
+// it renders and sets no header.
+TEST_CASE("guard page: a failed view audit sets Sec-Audit-Failed on the confined page only",
+          "[guardian][guard_page][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
+    Rig r{db.dsn()};
+    r.audit_ok = false;
+
+    SECTION("confined caller: rendered, header set") {
+        auto res = r.page(r.mint("bob"));
+        CHECK(res.status == 200);
+        CHECK(res.body.find("bob-host") != std::string::npos);
+        CHECK(res.audit_failed_header);
+    }
+    SECTION("global caller: rendered, unchanged, no header") {
+        auto res = r.page(r.mint("gary"));
+        CHECK(res.status == 200);
+        CHECK(res.body.find("8 device(s)") != std::string::npos);
+        CHECK_FALSE(res.audit_failed_header);
+    }
+}
+
+// QE-2. RBAC off is the default configuration: the list-read gate answers unfiltered for a
+// legacy administrator, so the page is the full (global) page and the view row is not marked.
+TEST_CASE("guard page: with RBAC off a legacy administrator gets the full page",
+          "[guardian][guard_page][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
+    Rig r{db.dsn()};
+    r.rig.rbac.set_rbac_enabled(false);
+
+    auto res = r.page(r.mint("bob")); // bob's legacy role is admin
+    REQUIRE(res.status == 200);
+    CHECK(has_all_of(res.body, {kNameMarker, "alice-host", "zed-macbook", "8 device(s)"}));
+    auto rows = r.audit_rows("guaranteed_state.rule.view");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("scope=confined") == std::string::npos);
 }
 
 // G7b. An unknown guard id for a confined caller: the existence answer is the same one the REST
