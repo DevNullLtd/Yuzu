@@ -1,0 +1,44 @@
+// certificates_file_leg.hpp -- the POSIX construction of a FileLeg (certificates_discover.hpp), shared by the
+// `discover` and `scan` shells: the ordered walker over PosixFs (links never followed, a refused-mount list), the
+// bounded one-call content reader with the same list, and the monotonic clock. The shell supplies the mounts it
+// refuses (Linux: /proc/self/mountinfo) and the action's stop predicate.
+#pragma once
+
+#if !defined(_WIN32)
+
+#include "certificates_discover.hpp"
+
+#include <fs_walk_posix.hpp>
+
+#include <yuzu/agent/file_content_read.hpp>
+
+#include <chrono>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace yuzu::certificates_discover {
+
+[[nodiscard]] inline FileLeg make_posix_file_leg(std::vector<std::string> mounts, std::function<bool()> stop) {
+    namespace fsw = ::yuzu::shared::fs_walk;
+    const auto posix = std::make_shared<const fsw::PosixFs>(mounts);
+    FileLeg leg;
+    leg.fs.list = [posix](const std::string& dir, std::size_t cap) { return posix->list(dir, cap); };
+    leg.fs.list_page = [posix](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
+        return posix->list_page(dir, floor, cap);
+    };
+    leg.fs.open_file = [posix](const std::string& path) { return posix->open_file(path); };
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    leg.root_state = [posix](const std::string& path) { return posix->root_state(path); };
+    leg.read_chunk = [mounts = std::move(mounts)](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+        return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, mounts, offset, max_bytes,
+                                                                          yuzu::agent::kFileContentDeadline));
+    };
+    leg.now = [] { return std::chrono::steady_clock::now(); };
+    leg.stop = std::move(stop);
+    return leg;
+}
+
+} // namespace yuzu::certificates_discover
+
+#endif // !_WIN32
