@@ -457,10 +457,11 @@ struct LocalUser {
 }
 
 /// The local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once. A home is stripped of ONE
-/// trailing `/`; `/`, `/nonexistent` and an empty home are accounts with no home and stay silent; any other home that
-/// is not a valid root (relative, a `.` or `..` component, `//`) is counted in `dropped`, so the shell can say a user
-/// was left out. At most `max_users` users; past it `truncated` is set and the rest are not read. Pure: the shell
-/// reads the file (a bounded no-follow read: this host has no enumeration call that avoids a name-service lookup).
+/// trailing `/`; `/`, `//` (stripped to `/`), `/nonexistent` and an empty home are accounts with no home and stay
+/// silent; any other home that is not a valid root (relative, a `.` or `..` component, an empty component inside the
+/// path such as `/a//b`) is counted in `dropped`, so the shell can say a user was left out. At most `max_users` users;
+/// past it `truncated` is set and the rest are not read. Pure: the shell reads the file (a size-capped no-follow read
+/// with no deadline of its own, ADR-3008 D7: this host has no enumeration call that avoids a name-service lookup).
 struct LocalUsers {
     std::vector<LocalUser> users;
     bool truncated = false;
@@ -558,7 +559,8 @@ struct LocalUsers {
 }
 
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it
-/// (certificates_scan_{linux,macos,win}.cpp). Reads only names and listings (bounded), never an object.
+/// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
+/// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
 [[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx);
 
 } // namespace yuzu::certificates_scan

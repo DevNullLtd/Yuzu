@@ -221,7 +221,7 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
 `/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
-read from `/etc/passwd` by a bounded no-follow read) the NSS, Firefox, snap Firefox and Thunderbird profile
+read from `/etc/passwd` by a size-capped no-follow read that has no deadline of its own, ADR-3008 D7) the NSS, Firefox, snap Firefox and Thunderbird profile
 directories. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
