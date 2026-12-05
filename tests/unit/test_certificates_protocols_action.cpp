@@ -251,6 +251,32 @@ TEST_CASE("protocols resolver: a file holding a private key and a certificate re
         CHECK(t.buffer_seen[i] == '\0');
 }
 
+TEST_CASE("protocols wipe: detail::wipe zeroes the whole capacity, so a cleared string and an erased front are wiped too",
+          "[protocols][action]") {
+    std::string secret;
+    for (std::size_t i = 0; i < 200; ++i)
+        secret += static_cast<char>('a' + i % 26);
+
+    // A read that failed clears its string before the wipe sees it: the secret sits past size().
+    std::string cleared = secret;
+    const char* at = cleared.data();
+    cleared.clear();
+    CHECK(at[secret.size() - 1] == secret.back()); // the control: clear() left the bytes where they were
+    detail::wipe(cleared);
+    for (std::size_t i = 0; i < secret.size(); ++i)
+        CHECK(at[i] == '\0');
+
+    // A byte-order mark erased from the front shifts the text left and leaves its last three bytes past size().
+    std::string bom = std::string("\xEF\xBB\xBF") + secret;
+    const char* at2 = bom.data();
+    const std::size_t n2 = bom.size();
+    bom.erase(0, 3);
+    CHECK(at2[n2 - 1] == secret.back()); // the control: the stale tail is still the secret
+    detail::wipe(bom);
+    for (std::size_t i = 0; i < n2; ++i)
+        CHECK(at2[i] == '\0');
+}
+
 TEST_CASE("protocols resolver: one two-certificate file answers by use, in either directive order, with one read",
           "[protocols][action]") {
     const std::string bundle = pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", kCa);

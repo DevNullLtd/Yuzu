@@ -332,8 +332,12 @@ struct ParseEnd {
 
 namespace detail {
 /// Overwrites a text buffer through a volatile pointer, so a compiler cannot drop the stores as dead, then
-/// empties it. Used for every buffer that may hold a secret before it is released.
+/// empties it. Used for every buffer that may hold a secret before it is released. It zeroes the whole
+/// CAPACITY, not just size(): a failed read clears the string before the wipe and a BOM is erased from the
+/// front, and in both the secret bytes sit past size(). (Earlier heap blocks the string grew out of are freed,
+/// not wiped: #9493.)
 inline void wipe(std::string& s) {
+    s.resize(s.capacity());
     volatile char* p = s.data();
     for (std::size_t i = 0; i < s.size(); ++i)
         p[i] = 0;
