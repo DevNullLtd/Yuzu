@@ -88,7 +88,10 @@ struct NoOwnerCheck {};
 struct RequireOwner {
     RecordOwnerAdmitsFn fn;
 };
-using OwnerPolicy = std::variant<NoOwnerCheck, RequireOwner>;
+// RequireOwner is the FIRST alternative on purpose: a default-constructed or `{}` policy is a
+// `RequireOwner` with an empty predicate, which the helper refuses (fail closed), never a silent
+// `NoOwnerCheck`. Do not reorder.
+using OwnerPolicy = std::variant<RequireOwner, NoOwnerCheck>;
 
 /// The owner-admits closure of a route that holds the polling SESSION: `(session, record)`. The
 /// server builds ONE of these (`execution_owner_key(session).owns(record)`) and injects the same
