@@ -126,12 +126,12 @@ covers the wait for the slot and the call together.
 - Production functions take no default argument and no `std::function`. The `_for_test` seams are
   for test binaries.
 - `read_hklm_values` is a generic read-only `HKEY_LOCAL_MACHINE` reader, not an allow-list. Its key
-  and value names are compile-time constants in the caller, never operator input. One exception, and only
-  this one: a child name the reader itself listed under a constant key and the caller then reads below it
-  (the certificates `protocols` SQL Server source builds `<constant root>\<instance>\<constant tail>` from an
-  instance name it listed with this reader, in both registry views). Such a name is admitted only through a
-  closed validator in the caller (`valid_sql_instance_key`: letters, digits, `_`, `.` and `$`, 1 to 64 bytes,
-  no `..`, no leading or trailing dot), a test pins the validator, and the name is never operator input.
+  and value names are compile-time constants in the caller, never operator input. There is one exception, the
+  certificates `protocols` SQL Server source: it builds `<constant root>\<instance>\<constant tail>` from a child
+  name it listed under the constant root with this reader, in both registry views. That name is admitted only
+  through a closed validator in the caller (`valid_sql_instance_key`: letters, digits, `_`, `.` and `$`, 1 to 64
+  bytes, no `..`, no leading or trailing dot), a test pins the validator, and the name is never operator input. A
+  second consumer of a host-listed child name is a new decision, not a use of this exception.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
