@@ -61,6 +61,7 @@
 #include "certificates_p11kit.hpp"
 
 #include <openssl/crypto.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -533,6 +534,8 @@ namespace rd = ::yuzu::shared::fs_read;
 
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
+/// The time one file's sniff or whole read may take before the read itself stops.
+inline constexpr std::chrono::seconds kFileReadDeadline{30};
 inline constexpr std::size_t kWalkDepth = 2;
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
@@ -739,50 +742,43 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         std::optional<Found> found;
         fsw::WalkLimits limits;
         limits.max_depth = root.depth; // a directory is listed whole: paged_dirs waits for #9314
-        const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
-            if (entry.type != fsw::DirEntry::Type::file)
-                return false;
-            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
-            if (admit == Admit::skip)
-                return false;
-            const std::string path = fsw::walk_detail::join(dir, entry.name);
-            if (admit == Admit::unsupported) { // recognised by name, never read
-                Found u;
-                u.path = path;
-                u.parsed.gaps.push_back({"unsupported", "format_unsupported"});
-                found = std::move(u);
-                return true;
-            }
+        const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
+            rd::ReadBudget b;
+            b.max_bytes = max_bytes;
+            b.chunk_bytes = chunk_bytes;
+            b.deadline = leg.now() + kFileReadDeadline;
+            return b;
+        };
+        // a file that yields a coverage gap and nothing else: the walk stops on it, the cursor passes it
+        const auto emit_gap = [&](const std::string& path, SourceStatus gap) {
+            Found g;
+            g.path = path;
+            g.parsed.gaps.push_back(std::move(gap));
+            found = std::move(g);
+            return true;
+        };
+        // The sniff and the read of ONE file. Every buffer that held its bytes is wiped by a guard declared with it,
+        // so no exit (a return, a refusal, a throw from the reader or the parser) skips the wipe. True: the walk
+        // stops at this file (it yields objects or a gap).
+        const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
             if (admit == Admit::sniff) {
-                rd::ReadBudget sniff_budget;
-                sniff_budget.max_bytes = kSniffBytes;
-                sniff_budget.chunk_bytes = kSniffBytes;
-                sniff_budget.deadline = leg.now() + std::chrono::seconds(30);
                 rd::ReadResult sniff = rd::read_bounded(
-                    [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0, sniff_budget,
-                    leg.now, leg.stop);
-                const bool sniff_failed = sniff.stop == rd::ReadStop::failed;
-                const bool hit = !sniff_failed && root.sniff_hit && root.sniff_hit(sniff.bytes);
-                OPENSSL_cleanse(sniff.bytes.data(), sniff.bytes.size());
-                if (sniff_failed) { // a file that could not be sniffed is a gap, never a clean miss
-                    if (const auto gap = detail::read_gap(sniff.status)) {
-                        Found g;
-                        g.path = path;
-                        g.parsed.gaps.push_back(*gap);
-                        found = std::move(g);
-                        return true;
-                    }
+                    [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
+                    budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
+                const WipeOnExit wipe_sniff{sniff.bytes};
+                if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
+                    if (const auto gap = detail::read_gap(sniff.status))
+                        return emit_gap(path, *gap);
                     return false;
                 }
-                if (!hit)
+                // out of time or stopped before the window was read: the file is neither read nor skipped for good
+                if (sniff.stop == rd::ReadStop::budget_time || sniff.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
                     return false;
             }
             std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
             const auto read_whole = [&] {
-                rd::ReadBudget budget;
-                budget.max_bytes = kFileWindowBytes;
-                budget.chunk_bytes = kFileChunkBytes;
-                budget.deadline = leg.now() + std::chrono::seconds(30);
                 return rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) {
                         rd::Chunk c = leg.read_chunk(path, off, n);
@@ -790,9 +786,10 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                             ++chunk_calls;
                         return c;
                     },
-                    0, budget, leg.now, leg.stop);
+                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
             };
             rd::ReadResult read = read_whole();
+            const WipeOnExit wipe_read{read.bytes};
             Found f;
             f.path = path;
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
@@ -806,23 +803,18 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 const bool same = again.stop == read.stop && again.bytes.size() == read.bytes.size() &&
                                   digest(again.bytes) == digest(read.bytes);
                 OPENSSL_cleanse(again.bytes.data(), again.bytes.size());
-                if (!same) { // nothing from a file that did not read the same twice is parsed or emitted
-                    OPENSSL_cleanse(read.bytes.data(), read.bytes.size());
-                    f.parsed.gaps.push_back({"partial", "store_changed_during_read"});
-                    found = std::move(f);
-                    return true;
-                }
+                if (!same) // nothing from a file that did not read the same twice is parsed or emitted
+                    return emit_gap(path, {"partial", "store_changed_during_read"});
             }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
                 if (const auto gap = detail::read_gap(read.status))
-                    f.parsed.gaps.push_back(*gap);
-                OPENSSL_cleanse(read.bytes.data(), read.bytes.size()); // what a failed read left is not parsed
+                    f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
-                    ParsedFile parsed = parse_and_wipe(root.parse, entry.name, read.bytes);
+                    ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
                     for (auto& g : f.parsed.gaps)
                         parsed.gaps.push_back(std::move(g));
                     return parsed;
@@ -832,6 +824,26 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 return false; // not a certificate file: nothing to report
             found = std::move(f);
             return true;
+        };
+        const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
+            if (entry.type != fsw::DirEntry::Type::file)
+                return false;
+            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
+            if (admit == Admit::skip)
+                return false;
+            const std::string path = fsw::walk_detail::join(dir, entry.name);
+            if (admit == Admit::unsupported) // recognised by name, never read
+                return emit_gap(path, {"unsupported", "format_unsupported"});
+            // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
+            // the cursor it was given (every retry would fail the same way and spend an approval)
+            try {
+                return process(entry.name, path, admit);
+            } catch (const std::exception& e) {
+                spdlog::warn("certificates: a file's read or parse threw: {}", e.what()); // no path, no file name
+            } catch (...) {
+                spdlog::warn("certificates: a file's read or parse threw a non-standard exception");
+            }
+            return emit_gap(path, {"partial", "unreadable_file"});
         };
         const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + std::chrono::seconds(20),
                                            visit, fsw::kMaxOrderedRetainedBytes,

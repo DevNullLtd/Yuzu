@@ -25,6 +25,8 @@
  *    that discover believes fails [rows].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
  *    still emits fails [integrity].
+ *  - stop and throw: a sniff cut by the deadline that reads as a clean miss, or a throw from the reader or the parser
+ *    of one file that ends the slice instead of being that file's gap, fails [stop][throw].
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -53,6 +55,7 @@
 #include <sstream>
 #include <functional>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -452,6 +455,141 @@ TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when i
         REQUIRE(walked.gaps.size() == 1);
         CHECK(walked.gaps[0].state == "partial");
         CHECK(walked.gaps[0].reason == "permission_denied");
+    }
+}
+
+TEST_CASE("scan stop: a stop inside the tier 2 sniff or the read is a gap for that file, never a clean miss",
+          "[certificates_scan][stop][sniff]") {
+    // a tier 2 PEM file and a tier 1 PKCS#12: the stop turns true from the K-th call of a slice on, for every K. Every
+    // slice that made no progress is retried with no stop, as the driver retries a slice with a fresh clock.
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    bool saw_cut = false;
+    bool saw_whole = false;
+    for (int from = 1; from <= 24; ++from) {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = leaf;
+        tree.files["/r/store.p12"] = fx::kP12ModernKey;
+        std::vector<cd::Item> items;
+        std::vector<cd::SourceStatus> gaps;
+        std::string position;
+        bool limited = true;
+        for (int slice = 0; slice < 100; ++slice) {
+            int calls = 0;
+            cd::FileLeg sliced = tree.leg();
+            sliced.stop = [&, limited] { return limited && ++calls >= from; };
+            const cd::Chunk c = scan::scan_source({"/r", 2}, sliced).read(position, 256, 1u << 24);
+            REQUIRE(c.ok);
+            for (const auto& g : c.gaps)
+                gaps.push_back(g);
+            for (const auto& i : c.items)
+                items.push_back(i);
+            if (c.finished)
+                break;
+            limited = c.end_position != position; // a slice that went nowhere is retried with no stop
+            position = c.end_position;
+        }
+        const bool cut = std::ranges::any_of(gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; });
+        // every file is parsed or reported: the answer is both certificates, or a gap says what was cut
+        CHECK((items.size() == 2 || !gaps.empty()));
+        saw_cut = saw_cut || cut;
+        saw_whole = saw_whole || (items.size() == 2 && gaps.empty());
+    }
+    CHECK(saw_cut);   // the sweep did reach a cut sniff or read (the negative is exercised)
+    CHECK(saw_whole); // and a stop that came too late to cut anything left a clean answer (the control)
+}
+
+TEST_CASE("scan stop: a sniff that is stopped answers deadline_exceeded for that file", "[certificates_scan][stop][sniff]") {
+    FakeTree tree;
+    tree.files["/r/app.conf"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileLeg leg = tree.leg();
+    // the stop turns true as the file source decides what to do with the file: after the walk's own check for it and
+    // before the sniff's first chunk (the bounded reader asks the stop hook before every chunk)
+    bool stop = false;
+    leg.stop = [&] { return stop; };
+    cd::FileRoot root = scan_root("/r");
+    root.admit = [&](const std::string& name) {
+        stop = true;
+        return scan::candidate(name);
+    };
+    const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
+    REQUIRE(c.ok);
+    CHECK(c.items.empty());
+    REQUIRE_FALSE(c.gaps.empty());
+    CHECK(c.gaps[0].state == "partial");
+    CHECK(c.gaps[0].reason == "deadline_exceeded");
+    CHECK(tree.reads.empty()); // nothing was read: the cut came first
+}
+
+TEST_CASE("scan throw: a throw from the reader or the parser of one file is that file's gap and the walk goes on",
+          "[certificates_scan][throw]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto throw_kind = [](int kind) {
+        switch (kind) {
+        case 0: throw std::bad_alloc();
+        case 1: throw std::runtime_error("parser failed");
+        default: throw 7;
+        }
+    };
+    for (int kind = 0; kind < 3; ++kind) {
+        SECTION("the parser throws for the second of three files, kind " + std::to_string(kind)) {
+            FakeTree tree;
+            tree.files["/r/a.pem"] = leaf;
+            tree.files["/r/b.pem"] = leaf;
+            tree.files["/r/c.pem"] = leaf;
+            cd::FileRoot root = scan_root("/r");
+            root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+                if (name == "b.pem")
+                    throw_kind(kind);
+                return cd::parse_cert_file(name, bytes);
+            };
+            const Walked walked = walk_all(cd::file_reader(root, tree.leg())); // finishes: the cursor passed b.pem
+            std::vector<std::string> paths;
+            for (const auto& item : walked.items)
+                paths.push_back(item.occ.store_or_path);
+            CHECK(paths == std::vector<std::string>{"/r/a.pem", "/r/c.pem"}); // the files around it are answered
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "partial");
+            CHECK(walked.gaps[0].reason == "unreadable_file");
+        }
+    }
+    SECTION("the reader throws on the second read of a multi-chunk file") {
+        FakeTree tree;
+        tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls: the control reads it twice
+        tree.files["/r/z.pem"] = leaf;
+        tree.mutate = [](const std::string& path, std::size_t read_number, std::string&) {
+            if (path == "/r/big.pem" && read_number == 2)
+                throw std::runtime_error("read failed");
+        };
+        cd::FileRoot root = scan_root("/r");
+        root.verify_multi_chunk = true;
+        const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+        REQUIRE(walked.items.size() == 1);
+        CHECK(walked.items[0].occ.store_or_path == "/r/z.pem");
+        REQUIRE(walked.gaps.size() == 1);
+        CHECK(walked.gaps[0].reason == "unreadable_file");
+    }
+    SECTION("the reader throws during a tier 2 sniff") {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = leaf;
+        tree.files["/r/z.pem"] = leaf;
+        tree.mutate = [](const std::string& path, std::size_t, std::string&) {
+            if (path == "/r/app.conf")
+                throw std::bad_alloc();
+        };
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r"), tree.leg()));
+        REQUIRE(walked.items.size() == 1);
+        CHECK(walked.items[0].occ.store_or_path == "/r/z.pem");
+        REQUIRE(walked.gaps.size() == 1);
+        CHECK(walked.gaps[0].reason == "unreadable_file");
+    }
+    SECTION("the control: with no throw all three files are answered and nothing is a gap") {
+        FakeTree tree;
+        tree.files["/r/a.pem"] = leaf;
+        tree.files["/r/b.pem"] = leaf;
+        tree.files["/r/c.pem"] = leaf;
+        const Walked walked = walk_all(cd::file_reader(scan_root("/r"), tree.leg()));
+        CHECK(walked.items.size() == 3);
+        CHECK(walked.gaps.empty());
     }
 }
 
