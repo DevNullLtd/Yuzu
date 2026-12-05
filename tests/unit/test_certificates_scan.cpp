@@ -353,6 +353,26 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         CHECK(c.gaps[0].state == "partial");
         CHECK(c.gaps[0].reason == "deadline_exceeded");
     }
+    SECTION("the first read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+        FakeTree longer;
+        longer.files["/r/big.pem"] = padded_pem(2560 * 1024); // three chunk calls
+        bool fired = false;
+        cd::FileLeg leg = longer.leg();
+        // the clock runs out once, as the third chunk of the first read is asked for: a second read would be whole
+        leg.stop = [&] {
+            if (fired || longer.reads["/r/big.pem"] < 2)
+                return false;
+            fired = true;
+            return true;
+        };
+        const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.empty());
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].state == "partial");
+        CHECK(c.gaps[0].reason == "deadline_exceeded");
+        CHECK(longer.reads_from_zero == 1); // it was not read a second time
+    }
     SECTION("the second read fails: its own reason, not a content change, and no object") {
         tree.deny_from_read["/r/big.pem"] = 2;
         const Walked walked = walk_all(cd::file_reader(root, tree.leg()));

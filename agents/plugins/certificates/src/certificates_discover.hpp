@@ -812,6 +812,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             Found f;
             f.path = path;
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
+                // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
+                if (read.stop == rd::ReadStop::budget_time || read.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
                 const WipeOnExit wipe_again{again.bytes};
