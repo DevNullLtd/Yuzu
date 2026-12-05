@@ -130,6 +130,109 @@ TEST_CASE("response provenance: the decision over a record source",
     }
 }
 
+// The shared poll bind decision (the stored rows of a command id are read only when its server
+// record binds the poll). Table-driven: every fail-closed branch and every bound shape.
+namespace {
+struct BindLookup {
+    std::optional<CommandRecord> rec;
+    std::string degrade; // non-empty: the lookup reports a degrade (rec may still be returned)
+    int calls = 0;
+    CommandRecordLookupFn fn() {
+        return [this](const std::string&, std::string* d) -> std::optional<CommandRecord> {
+            ++calls;
+            if (!degrade.empty() && d)
+                *d = degrade;
+            return rec;
+        };
+    }
+};
+const CommandRecord kBindRec{.plugin = "echo", .execution_id = "e1", .action = "tree",
+                             .owner_key = "owner-a"};
+} // namespace
+
+TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade only for a real one",
+          "[server][provenance][poll_bind][security]") {
+    const RecordOwnerAdmitsFn owner_a = [](const CommandRecord& r) { return r.owner_key == "owner-a"; };
+
+    struct Row {
+        const char* name;
+        std::string id;
+        std::optional<CommandRecord> rec;
+        std::string degrade;
+        std::optional<std::string_view> plugin;
+        std::optional<std::string_view> action;
+        RecordOwnerAdmitsFn owner;
+        bool bound;
+        std::string reported;
+        bool lookup_called;
+        bool owner_called;
+    };
+    CommandRecord legacy = kBindRec;
+    legacy.action = ""; // a record written before the action was recorded
+    CommandRecord other_owner = kBindRec;
+    other_owner.owner_key = "owner-b";
+    CommandRecord no_owner = kBindRec;
+    no_owner.owner_key = "";
+    CommandRecord other_plugin = kBindRec;
+    other_plugin.plugin = "sql";
+    CommandRecord other_action = kBindRec;
+    other_action.action = "sql";
+
+    const std::vector<Row> rows = {
+        // fail closed, nothing reported
+        {"empty id", "", kBindRec, "", "echo", "tree", owner_a, false, "", false, false},
+        {"no expected plugin", "c", kBindRec, "", std::nullopt, "tree", owner_a, false, "", false,
+         false},
+        {"empty expected plugin", "c", kBindRec, "", "", "tree", owner_a, false, "", false, false},
+        {"empty expected action", "c", kBindRec, "", "echo", "", owner_a, false, "", false, false},
+        {"miss", "c", std::nullopt, "", "echo", "tree", owner_a, false, "", true, false},
+        {"plugin mismatch", "c", other_plugin, "", "echo", "tree", owner_a, false, "", true, false},
+        {"action mismatch", "c", other_action, "", "echo", "tree", owner_a, false, "", true, false},
+        {"legacy record with no action", "c", legacy, "", "echo", "tree", owner_a, false, "", true,
+         false},
+        {"owner mismatch", "c", other_owner, "", "echo", "tree", owner_a, false, "", true, true},
+        {"record with no owner", "c", no_owner, "", "echo", "tree", owner_a, false, "", true, true},
+        // a degrade is reported, with or without a record
+        {"degrade, no record", "c", std::nullopt, "query_failed", "echo", "tree", owner_a, false,
+         "query_failed", true, false},
+        {"degrade with the matching record returned", "c", kBindRec, "pool_exhausted", "echo",
+         "tree", owner_a, false, "pool_exhausted", true, false},
+        {"degrade with the matching record, no owner predicate", "c", kBindRec, "pool_exhausted",
+         "echo", "tree", {}, false, "pool_exhausted", true, false},
+        // bound
+        {"plugin only", "c", kBindRec, "", "echo", std::nullopt, {}, true, "", true, false},
+        {"plugin and action", "c", kBindRec, "", "echo", "tree", {}, true, "", true, false},
+        {"plugin and owner", "c", kBindRec, "", "echo", std::nullopt, owner_a, true, "", true, true},
+        {"plugin, action and owner", "c", kBindRec, "", "echo", "tree", owner_a, true, "", true,
+         true},
+        {"plugin only, legacy record without an action", "c", legacy, "", "echo", std::nullopt, {},
+         true, "", true, false},
+    };
+    for (const auto& r : rows) {
+        INFO(r.name);
+        BindLookup lk{.rec = r.rec, .degrade = r.degrade};
+        bool owner_called = false;
+        RecordOwnerAdmitsFn owner;
+        if (r.owner)
+            owner = [&](const CommandRecord& rec) {
+                owner_called = true;
+                return r.owner(rec);
+            };
+        const auto v = decide_poll_record_bind(lk.fn(), r.id, r.plugin, r.action, owner);
+        CHECK(v.bound == r.bound);
+        CHECK(v.degrade_reason == r.reported);
+        CHECK((lk.calls > 0) == r.lookup_called);
+        CHECK(owner_called == r.owner_called);
+    }
+}
+
+TEST_CASE("poll bind: an unwired lookup binds nothing and is not a degrade",
+          "[server][provenance][poll_bind][security]") {
+    const auto v = decide_poll_record_bind(CommandRecordLookupFn{}, "c", "echo", "tree", {});
+    CHECK_FALSE(v.bound);
+    CHECK(v.degrade_reason.empty());
+}
+
 TEST_CASE("response provenance: the sentinel is in the Forensics set and can never be a plugin name",
           "[server][forensics_tier][provenance][security]") {
     const auto& set = test::forensics_plugin_set();

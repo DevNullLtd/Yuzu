@@ -69,6 +69,64 @@ using CommandRecordLookupFn =
     std::function<std::optional<CommandRecord>(const std::string& command_id,
                                                std::string* degrade_reason)>;
 
+/// The owner-admits predicate of a poll bind: decides, over the FOUND record, whether the polling
+/// session owns it. The caller binds the session into it (`ExecutionOwnerKey::owns`), so this
+/// header names no session or owner type. An EMPTY function means "no owner check" (a surface that
+/// has not adopted owner binding yet); a present function that returns false refuses.
+using RecordOwnerAdmitsFn = std::function<bool(const CommandRecord&)>;
+
+/// The verdict of `decide_poll_record_bind`.
+struct PollBindVerdict {
+    /// True only when the record was found, the read did not degrade, the plugin (and the action,
+    /// when one is expected) match, and the owner predicate (when present) admitted it.
+    bool bound{false};
+    /// Non-empty ONLY for a real lookup degrade (the text the lookup reported). A miss, a mismatch
+    /// and an owner refusal leave it empty: a count of those would signal which command ids exist.
+    std::string degrade_reason{};
+};
+
+/// The ONE decision whether a result poll may read the stored rows of `command_id`: the server's
+/// own dispatch record must name the plugin (and the action, when one is expected) the poll is for
+/// and, when `owner_admits` is present, be owned by the polling session. Pure: no I/O of its own
+/// beyond the one `lookup`, no metrics, no logging, no surface name; the caller counts a returned
+/// `degrade_reason` on its own surface. FAILS CLOSED, with no stored row read, for: an empty id; an
+/// unwired lookup; no expected plugin (or an empty one: a bind needs something to bind to); an
+/// expected action that is empty; a lookup miss; a lookup that reported a degrade (even when it
+/// also returned a record); a plugin mismatch; an action mismatch (a legacy record with
+/// `action == ""` never equals a non-empty expectation); and an owner predicate that returns
+/// false (an empty or different owner included, because the predicate refuses them).
+/// `owner_admits` is called only after every earlier check passed. It has no default argument so
+/// every call site states whether it checks an owner.
+[[nodiscard]] inline PollBindVerdict
+decide_poll_record_bind(const CommandRecordLookupFn& lookup, const std::string& command_id,
+                        std::optional<std::string_view> expected_plugin,
+                        std::optional<std::string_view> expected_action,
+                        const RecordOwnerAdmitsFn& owner_admits) {
+    PollBindVerdict out;
+    if (command_id.empty() || !lookup)
+        return out;
+    if (!expected_plugin || expected_plugin->empty())
+        return out;
+    if (expected_action && expected_action->empty())
+        return out;
+    std::string degrade;
+    const std::optional<CommandRecord> rec = lookup(command_id, &degrade);
+    if (!degrade.empty()) {
+        out.degrade_reason = std::move(degrade);
+        return out;
+    }
+    if (!rec)
+        return out;
+    if (rec->plugin != *expected_plugin)
+        return out;
+    if (expected_action && rec->action != *expected_action)
+        return out;
+    if (owner_admits && !owner_admits(*rec))
+        return out;
+    out.bound = true;
+    return out;
+}
+
 enum class ProvenanceOutcome {
     kVerified,       ///< a usable server record was found
     kUnrecorded,     ///< no record (forged id, failed record write, reaped, empty id, unwired)

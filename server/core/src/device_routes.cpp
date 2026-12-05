@@ -699,18 +699,20 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // a degraded read, a record with no action (written before the action was recorded) and
         // any mismatch all read no row, and the caller sees the same pending/timeout card as for a
         // command with no rows yet, so the answer is no oracle for which ids exist.
+        // The verdict is the ONE shared `decide_poll_record_bind` (response_provenance.hpp); this
+        // surface passes NO owner predicate (it binds the plugin and the action only).
         const auto record_binds = [this](const std::string& cid, const std::string& plugin,
                                          const std::string& action) -> bool {
-            if (cid.empty() || action.empty()) return false;
-            std::string degrade;
-            const auto rec = command_record_fn_(cid, &degrade);
+            const auto verdict = yuzu::server::decide_poll_record_bind(
+                command_record_fn_, cid, plugin, action, /*owner_admits=*/{});
             // Only a degraded read is counted: a miss or a mismatch would signal which command
             // ids exist. The reason is mapped onto the closed label set.
-            if (!degrade.empty())
+            if (!verdict.degrade_reason.empty())
                 count_live_signal(metrics_, yuzu::server::live::kLiveRecordLookupDegradedMetric,
                                   "reason",
-                                  yuzu::server::live::record_lookup_degrade_label(degrade));
-            return rec && degrade.empty() && rec->plugin == plugin && rec->action == action;
+                                  yuzu::server::live::record_lookup_degrade_label(
+                                      verdict.degrade_reason));
+            return verdict.bound;
         };
         const bool primary_bound = record_binds(command_id, lk->plugin, lk->action);
         // Poll budget: hashing every running binary (processes/list_tree) can
