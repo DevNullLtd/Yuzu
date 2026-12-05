@@ -178,6 +178,8 @@ struct StoredResponse {
     uint64_t response_frame_position{0};
     std::optional<uint64_t> response_frame_count;
     int response_completeness{0};
+    /// The persisted output is readable, but altered bytes cannot witness a source row.
+    bool response_frame_repaired{false};
 };
 
 /// A facet value from the response_facets index.

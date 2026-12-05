@@ -851,3 +851,46 @@ TEST_CASE("numbered plugin output matching control text survives both ingest pat
         CHECK((row.output == "__keepalive__" || row.output == "__timing__|10"));
     }
 }
+
+TEST_CASE("only RUNNING plugin frames can carry repaired output through either ingest path",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    INFO((direct ? "direct Subscribe path" : "gateway path"));
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70004";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    auto data = running(id, "readable");
+    data.set_response_frame_repaired(true);
+    h.ingest(data); // An agent unable to create an attempt UUID still supplies readable output.
+    data.set_response_attempt_id(attempt);
+    data.set_response_frame_position(1);
+    h.ingest(data);
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_response_attempt_id(attempt);
+    terminal.set_response_frame_position(1);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    terminal.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    terminal.set_response_frame_repaired(true);
+    h.ingest(terminal);
+    auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_frame_repaired);
+        CHECK(row.output == "readable");
+        CHECK_FALSE(row.response_frame_count.has_value());
+    }
+    terminal.set_response_frame_repaired(false);
+    h.ingest(terminal);
+    h.ingest(terminal);
+    rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_frame_repaired);
+        if (row.response_attempt_id == attempt) {
+            CHECK(row.response_frame_count == 1);
+            CHECK(row.response_completeness == 2);
+        }
+    }
+}
