@@ -32123,7 +32123,12 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
     check_establishment_stands(h);
     CHECK(c0.chain_nodes_live == 2);
     CHECK(c0.chain_partial_now == 1);
-    CHECK(chain_partial_of(c0, registry_chain::ChainCause::denied_pair) == 1);
+    // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the chain,
+    // so the cumulative install count holds only without one.
+    if (c0.chain_signals != 0)
+        chain_exact_counts_skipped("W9b establishment: a shared-node signal arrived");
+    else
+        CHECK(chain_partial_of(c0, registry_chain::ChainCause::denied_pair) == 1);
     REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
     if (!quiet) {
         REQUIRE(eventually(
@@ -32164,7 +32169,11 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
     check_establishment_stands(h);
     CHECK(c0.chain_nodes_live == 2);
     CHECK(c0.chain_partial_now == 1);
-    CHECK(chain_partial_sum(c0) == 1);
+    // As in W9b: the cumulative install count holds only without a shared-node signal.
+    if (c0.chain_signals != 0)
+        chain_exact_counts_skipped("W31 establishment: a shared-node signal arrived");
+    else
+        CHECK(chain_partial_sum(c0) == 1);
     REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
     if (!quiet) {
         REQUIRE(eventually(
@@ -32569,8 +32578,9 @@ TEST_CASE("Registry chain (real mechanism): an unreadable top node on a scratch 
 //   W20b: the same unload with every event verification PARKED at its held-name read: the unload's
 //   signal reaches on_fire and clears `armed` before the parked worker returns, so the harvest takes
 //   the fire-converted path, not the row-3 hive-unloaded verdict (which cannot be forced without a
-//   test-only hold inside on_fire). The case asserts convergence and no permanent fault and RECORDS
-//   which path was taken. Both through skip_or_fail_registry.
+//   test-only hold inside on_fire). The case asserts no permanent fault and recovery BY THE SAMPLED
+//   VERIFICATION within a few intervals (1 s interval, like W20a), and RECORDS which path was taken.
+//   Both through skip_or_fail_registry.
 TEST_CASE("Registry chain (real mechanism): a hive unloaded under three armed dependents converges "
           "with a root chain and no permanent fault (#7877 R3 A-7, W20a)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -32631,7 +32641,16 @@ TEST_CASE("Registry chain (real mechanism): a hive unloaded while event verifica
     const std::vector<std::string> keys{hive.key("A\\T1"), hive.key("A\\T2"), hive.key("A\\T3")};
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
     auto st = std::make_shared<ChainHookState>();
-    auto ctl = ev_controls(86400s, st, 200ms);
+    // The interval is 1 s, as in W20a. The contract (spark_registry.cpp, the header block on the chain: "After
+    // a hive RELOAD alone no notification brings a root-sheltered watch back ... recovered by the SAMPLED
+    // verification") is that a watch that sheltered on the hive root while the hive was gone comes back
+    // through the sampled verification, within about an interval. An earlier version of this case set 86400 s
+    // (the sampled check off) and still asserted recovery: it then passed only when the load's notification
+    // or an owed event verification happened to reach each watch, and failed about 5 percent of isolated
+    // runs with a watch left at coverage None, no fault and nothing owed (a pre-existing, documented
+    // residual, not something this case may assert away). With the check on, the recovery asserted below is
+    // the one the mechanism promises.
+    auto ctl = ev_controls(1000ms, st, 200ms);
     ctl.name_hook = gate.hook();
     ctl.health_grace = 30000ms;
     RegVerifyHarness h(keys, ctl, nullptr, "HKU");
@@ -32653,8 +32672,11 @@ TEST_CASE("Registry chain (real mechanism): a hive unloaded while event verifica
     else
         WARN("W20b path taken: the fire-converted path (no fault edge)");
     REQUIRE(hive.load());
+    // Recovery by the SAMPLED verification: a bounded window of a few intervals (8 s against the 1 s
+    // interval, which also covers the sweep wake, the probe latency and a lane-refusal backoff), not by
+    // the load's own notification, which is not promised.
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
-                       kDeafBound * 4));
+                       kDeafBound));
     CHECK(h.engine.stats().armed_faulted == 0); // no permanent fault
     h.engine.stop();
 }

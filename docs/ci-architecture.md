@@ -5308,7 +5308,9 @@ rounds added twelve. Run alone, one at a time, F took 117 to 119 s in five runs,
 cost F nothing measurable (a ratio of about 1.0): its time is mostly fixed waits, and the 2.1x
 estimate below is therefore a worst case taken from another suite, not an observation of F. Three
 runs were slower (146.8 s concurrent, 149 s and 150 s serial); both serial ones failed in the
-hive-unload case W20b (see the chain row of docs/spark-flip-gate.md), an open intermittent result.
+hive-unload case W20b, which then ran with the sampled check off and asserted a recovery the
+mechanism does not promise (a root-sheltered watch after a hive reload is recovered by the sampled
+check only; the case now runs it on at a 1 s interval, see the chain row of docs/spark-flip-gate.md).
 F is under the 120 s budget by about 3 s in the other runs. Against its 240 s
 timeout 117 s is 49%, the same margin D has. At the 2.1x contention factor this document uses for
 the server suite (an estimate carried over, not a measurement of the agent shards), 104 s becomes

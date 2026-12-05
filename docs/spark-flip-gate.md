@@ -1897,14 +1897,21 @@ flip, with a red-first test each:
     - Ancestor event chain (#7877 R3 PR-A). It is dormant through TWO independent layers: no Registry spark
       watch is armed while `prefer_spark_` is false, AND the factory interval is 0, which keeps the chain off.
       PR-B is the interval-default change (it flips the Registry verification default); it removes ONLY the
-      interval layer, and flipping `prefer_spark_` is a separate sign-off decision. Before the chain is
+      interval layer, and flipping `prefer_spark_` is a separate sign-off decision. RESIDUAL (pre-existing, not caused
+      by the chain): after a hive reload alone a root-sheltered Registry watch is recovered by the sampled verification
+      only. With interval 0 there is none, so such a watch stays deaf, reading as healthy with coverage none, until the
+      next change among the names directly under the HKU root (the next profile hive load or unload on that machine);
+      with a positive interval the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, the probe
+      latency and the lane-refusal backoff. FOLLOW-UP: a bounded post-reload recheck for root-sheltered watches (a
+      design decision, experiment E2, one more audited open per Ancestor commit): filed at push time; it is a named
+      PR-B precondition. Before the chain is
       relied on the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at
       depth; the sibling-churn wake rate under a shared writable ancestor; the Security-log events per chain open on an
       audited subtree; the end-to-end latency and the rename-loop throughput; the sweeper cost at 50, 200 and 500
       watches; an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
       the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
       removes the sampled check; the `docs/user-manual/server-admin.md` Registry variable paragraph (about
-      `:7058`), which PR-B updates; the agent shard F split (a named PR-B precondition: F is one shard, about 117 s of
+      `:7058`), which PR-B updates; the post-reload residual below (a decision, with experiment E2); the agent shard F split (a named PR-B precondition: F is one shard, about 117 s of
       its 240 s on the rig in the latest concurrent runs, and the rule is to split it when any run exceeds 120 s, or before PR-B adds cases; see
       `docs/ci-architecture.md`, the Shard F paragraph); and a Windows ASan run plus an Application Verifier run. They catch different
       things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
@@ -1924,12 +1931,12 @@ flip, with a red-first test each:
       with the existing seams); a registry path with a doubled separator is not cut specially; the warn-slot
       lookup has no `std::unreachable`; one lexical pin reads only the first occurrence of its token; and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate or
-      the one-component early return (the Windows cases do). An OPEN, unexplained intermittent result: the scratch-hive
-      case W20b (a hive force-unloaded while event verifications are parked) ended in 2 of 40 and 5 of 60 isolated rig
-      runs with one of three watches reporting coverage `None`, no fault and no retry, and never converged within
-      152 s (the case's verification interval is 86400 s, so no sampled check could repair it); it also failed once in 60
-      runs on the round 3 tree (923a5d469e), so it is not new in round 4. Whether it is a defect of the fire-converted
-      path or a test artefact is not decided; evidence in the round 5 record (outside the repo).
+      the one-component early return (the Windows cases do). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
+      sampled check off (86400 s) and assert that the watches return; in 7 of 100 isolated rig runs one watch stayed at
+      coverage none with no fault, because after a hive reload alone a root-sheltered watch is recovered by the
+      sampled verification only (the cases that came back earlier were rescued by the load's signal or by an owed
+      event verification). W20b now runs at a 1 s interval like W20a and asserts the sampled recovery; see the
+      residual below.
     - File default (#7877 item 48): decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
       a runtime off switch (#7876) alone does not stop the check being on by default at the flip.
     - The pre-flip measurement of Security-log behaviour (#7877 item 39) covers watched DIRECTORIES (File: default ON,

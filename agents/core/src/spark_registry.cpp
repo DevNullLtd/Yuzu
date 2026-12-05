@@ -222,8 +222,13 @@
  *     answer on a Target watch pushes a resync, and only the resync that same harvest set. NO rate bound is enforced on commits or confirming opens
  *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn
  *     hold-off (kRegWarnHoldOff, 1 h) bounds the log lines only. After a hive RELOAD alone no
- *     notification brings a root-sheltered watch back (measured on the rig, case W20a): it is
- *     recovered by the SAMPLED verification (case W20a), not by a reload signal.
+ *     notification is PROMISED to bring a root-sheltered watch back (measured on the rig, cases
+ *     W20a and W20b: in some runs the load's signal or an owed event verification does, in some
+ *     nothing does): it is recovered by the SAMPLED verification only. With interval 0 there is no
+ *     sampled verification, so such a watch stays deaf until the next change among the names
+ *     directly under the HKU root; with a positive interval the deaf window is bounded by the
+ *     interval (at least 5 s) plus the sweep wake, the probe latency and the lane-refusal backoff.
+ *     A bounded post-reload recheck is a recorded follow-up (docs/spark-flip-gate.md, chain row).
  *
  * OWNERSHIP / DISPATCH PROTOCOL (plan amendment 5 - the same rules PR-B2/B3
  * apply to File/Service):
