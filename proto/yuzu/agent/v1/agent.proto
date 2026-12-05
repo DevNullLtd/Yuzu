@@ -287,6 +287,20 @@ message CommandResponse {
     PLUGIN_RESULT_CONSTRAINED       = 4;
   }
   PluginResultStatus plugin_result_status = 10;
+
+  // A fresh UUID for each actual plugin execution. A replay keeps the original UUID.
+  string response_attempt_id = 11;
+  // Output frames are numbered from one. The terminal repeats the number of output
+  // frames produced (zero for empty output). Side-channel frames are excluded.
+  uint64 response_frame_position = 12;
+  enum ResponseCompleteness {
+    RESPONSE_COMPLETENESS_UNKNOWN = 0;
+    RESPONSE_COMPLETENESS_FULL = 1;
+    RESPONSE_COMPLETENESS_PARTIAL = 2;
+  }
+  // Terminal-only SDK declaration. A consumer must also verify the persisted frames.
+  ResponseCompleteness response_completeness = 13;
+
 }
 
 // ── Inventory ─────────────────────────────────────────────────────────────────

@@ -9,6 +9,9 @@
 
 namespace yuzu::agent {
 
+/// Generate a fresh UUID using the platform cryptographic random source.
+[[nodiscard]] std::string generate_uuid_v4();
+
 struct IdentityError {
     std::string message;
 };

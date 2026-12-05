@@ -19,6 +19,7 @@ __declspec(allocate(".CRT$XCB"))
 #include <yuzu/agent/dex_observer.hpp>
 #include <yuzu/agent/echo_db_legacy_rename.hpp> // tar.db -> echo.db adoption (boot, upgrade window)
 #include <yuzu/agent/guardian_engine.hpp>
+#include <yuzu/agent/identity_store.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/reconnect_backoff.hpp>
@@ -330,6 +331,8 @@ struct CommandContextImpl {
     // the dispatched action, stamped on every plugin-output flush; the final frame stamps
     // cmd.action() itself (command_frames.hpp; proto CommandResponse.action)
     std::string action;
+    std::string response_attempt_id;
+    std::uint64_t response_frame_position{};
     std::chrono::steady_clock::time_point start_time;
     std::atomic<bool> first_output_sent{false};
 
@@ -464,6 +467,7 @@ struct CommandContextImpl {
         }
         // One plugin line is bounded so a frame never exceeds the server's receive limit.
         if (len > yuzu::agent::kMaxOutputLineBytes) {
+            note_output_dropped();
             output_buffer.push_back(yuzu::agent::clamp_output_line(std::string_view{text, len}));
             output_buffer_bytes += output_buffer.back().size();
         } else {
@@ -510,10 +514,13 @@ private:
         output_buffer_bytes = 0;
 
         maybe_inject_alloc_failure(); // TEST SEAM: a failure AFTER the buffer was cleared
-        const auto resp = yuzu::agent::make_output_frame(command_id, action, std::move(combined));
+        auto resp = yuzu::agent::make_output_frame(command_id, action, std::move(combined));
+        resp.set_response_attempt_id(response_attempt_id);
+        resp.set_response_frame_position(++response_frame_position);
 
         std::lock_guard lock(*write_mu);
-        stream->Write(resp, grpc::WriteOptions());
+        if (!stream->Write(resp, grpc::WriteOptions()))
+            note_output_dropped();
     }
 };
 
@@ -4926,6 +4933,7 @@ private:
             .write_mu = &stream_write_mu_,
             .command_id = cmd.command_id(),
             .action = cmd.action(),
+            .response_attempt_id = generate_uuid_v4(),
             .start_time = std::chrono::steady_clock::now(),
         };
         auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
@@ -5028,6 +5036,18 @@ private:
             // outcome is already carried by status + exit_code. Consumers that
             // want a coarse status derive it at read time.
             final_resp.set_plugin_result_status(to_proto_result_status(ctx_impl.result_status));
+            final_resp.set_response_attempt_id(ctx_impl.response_attempt_id);
+            final_resp.set_response_frame_position(ctx_impl.response_frame_position);
+            switch (ctx_impl.result_completeness) {
+            case YUZU_RESULT_COMPLETENESS_FULL:
+                final_resp.set_response_completeness(pb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+                break;
+            case YUZU_RESULT_COMPLETENESS_PARTIAL:
+                final_resp.set_response_completeness(pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL);
+                break;
+            default:
+                break;
+            }
 
             auto now_epoch = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
