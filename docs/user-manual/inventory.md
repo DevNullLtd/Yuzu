@@ -1415,7 +1415,12 @@ place, **Hardware** and **Software**, each its own page:
     underlying action itself succeeded) — see [Audit log](audit-log.md). The reply of
     a Forensics-tier plugin is shown only to a caller who also holds a global `Forensics:Read`
     (there is no per-device or management-group scoped read tier); any other caller sees a note naming that
-    permission instead of the reply.
+    permission instead of the reply. A result is shown only to the operator who dispatched
+    the command: another operator who opens the same result URL, and a command with no
+    dispatch record the server can match, stay on the waiting note and then the timeout note,
+    as for a command with no reply yet. A service-scoped API token never sees a result here
+    for the same reason (its dispatch records no owner). The `__sync__-` result poll of the
+    same page is not bound this way.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,

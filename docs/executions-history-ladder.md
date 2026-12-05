@@ -19,7 +19,42 @@ action are first-writer-wins: a repeated write for the same command id never
 changes either, and an empty action is stored as `''` (unknown; also what a row
 written before migration 12 reads back as), which can never satisfy a binding to
 a named action. `resolve_response_provenance` still decides the stored label
-from the plugin alone. `ExecutionTracker::record_command_dispatch` /
+from the plugin alone.
+
+The record also carries the OWNER (#9163, migration 13, `owner_key TEXT NOT NULL DEFAULT ''`): the
+opaque `execution_owner_key` of the operator session that dispatched the command. For a normal
+session that key is the session's username; it is empty for a service-scoped session and for an
+empty username. Like the plugin and the action, the owner is first-writer-wins (it is left out of the
+upsert's `DO UPDATE SET`), and an incoming empty owner never erases a stored one. One derivation stamps
+it: `ServerImpl::derive_dispatch_caller` sets `DispatchCaller::record_owner` through
+`record_owner_of(execution_owner_key(session))`, so a dispatch made through that function (for example
+`/api/command`) records its operator. Every hand-built caller records `''`: the scheduler and the
+other stored-username callers (`caller_for_stored_username`), the outbox replay, deployments, the
+bundle steps, and the system callers behind the device live cards and the DEX polls. A record whose
+owner is `''` owns nothing: `ExecutionOwnerKey::owns(const CommandRecord&)` is false for it, so it never
+renders to a poll that binds an owner. `record_owner` is read at one place, the record call in
+`build_classified_command`, and is never an authorization input.
+
+Owner conflict. When the id is already recorded with a non-empty owner and the incoming owner is
+non-empty and different, the upsert changes nothing (not `created_at`, not `execution_id`), the tracker
+logs it (the owner string is not logged) and `AgentServiceImpl::record_command_dispatch` counts it in
+`yuzu_exec_correlation_write_degrade_total`, like any record write that did not happen; the dispatch
+itself is not stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no
+age predicate, so the 24 hour reap window is retention of the row, not an expiry of the ownership it
+names.
+
+Which polls bind the record. The Echo tree result polls (`/result`, `/device-net`,
+`/capture-sources/load`) bind plugin `echo`, the action their own card dispatched and the owner; the
+Hardware Actions poll (`/fragments/hardware/ci/result`) binds the plugin its command id derives and the
+owner (no fixed action: the operator chose it). Both decide through the one `decide_poll_record_bind`
+(`response_provenance.hpp`). A miss, a mismatch and an owner refusal render exactly as a command with
+no rows yet and are never counted; a lookup degrade is counted in
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`. The device live cards still bind the
+plugin and the action only, and the DEX perf and process-perf polls bind nothing; the owner check on
+those follows in a later change. The Hardware Actions `__sync__-` poll is a fixed system command and
+stays unbound.
+
+`ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;
 `AgentServiceImpl::record_command_dispatch` / `::resolve_response_provenance`
 are the corresponding `AgentServiceImpl`-side wrappers, with
