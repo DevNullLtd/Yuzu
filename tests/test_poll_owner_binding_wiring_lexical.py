@@ -35,8 +35,28 @@ ECHO TREE (server/core/src/echo_tree_routes.{hpp,cpp} + server.cpp):
      dispatches a write whose result is never polled; it is not a run arm of this kind.)
   5. echo_tree_routes.cpp names neither `execution_owner_key` nor the headers that define it.
 
+HARDWARE ACTIONS (server/core/src/hardware_routes.{hpp,cpp} + server.cpp), the
+`/fragments/hardware/ci/result` poll:
+  H1. server.cpp hands the hardware routes the SAME three objects the Echo polls get, by name and
+      once each, inside the `HardwareRoutes::Deps{...}` block: `.command_record_fn =
+      poll_command_record_fn`, `.record_owner_admits_fn = record_owner_admits_fn`, `.poll_record_degrade_fn
+      = yuzu::server::live::make_poll_record_degrade_fn(&metrics_)`. No second owner closure and no
+      second `execution_owner_key(` in the hardware wiring.
+  H2. hardware_routes.cpp calls `decide_poll_record_bind(` exactly once, inside
+      `HardwareRoutes::poll_binds_`, after the unwired-seam refusal and the `command_id_chars_ok`
+      refusal, with the id-derived `plugin` and NO fixed action (`std::nullopt`: the operator chose
+      it); a degrade is counted only when the verdict names one, under the surface `hardware_ci`;
+      the body names no `execution_owner_key`.
+  H3. The ci/result route reads stored rows (`responses_fn(command_id, tier, id)`) only behind
+      `bound ?`, where `bound` is set from `poll_binds_(*poll_session, command_id, plugin)` BEFORE the
+      read, and nowhere else calls `responses_fn(`. The `__sync__-` poll (route `/fragments/hardware/ci`)
+      has no `poll_binds_(`: a fixed system command, out of scope by design ruling 5.
+  H4. HardwareRoutes has no dispatch arm for the Actions lens (it would need a service-scoped run
+      refusal): the only dispatch callback in hardware_routes.cpp is `sync_dispatch_fn`, the fixed
+      `__sync__` command. A new `dispatch_fn`-style seam must be reviewed against Decision A.
+
 The self-test mutates the real sources in memory and requires each mutation to be reported. A
-pattern that stops matching fails loudly. Step 5 of the PR (hardware CI) extends this file.
+pattern that stops matching fails loudly.
 """
 import pathlib
 import re
@@ -49,7 +69,9 @@ import cpp_lex_helper as lexh  # noqa: E402
 SERVER = "server/core/src/server.cpp"
 ECHO_CPP = "server/core/src/echo_tree_routes.cpp"
 ECHO_HPP = "server/core/src/echo_tree_routes.hpp"
-FILES = (SERVER, ECHO_CPP, ECHO_HPP)
+HW_CPP = "server/core/src/hardware_routes.cpp"
+HW_HPP = "server/core/src/hardware_routes.hpp"
+FILES = (SERVER, ECHO_CPP, ECHO_HPP, HW_CPP, HW_HPP)
 
 ECHO_POLL_PAIRS = {("pcmd", "sql"), ("tcmd", "sql"), ("hcmd", "sql"), ("dcmd", "sql"),
                    ("acmd", "sql"), ("scmd", "status"), ("ccmd", "compatibility")}
@@ -124,13 +146,16 @@ def problems(files: dict[str, str]) -> list[str]:
     if sets != ["record_owner_admits_fn"]:
         errs.append(f"{SERVER}: EchoTreeRoutes must be handed the shared `record_owner_admits_fn` by name, "
                     f"once (found {sets})")
-    if len(re.findall(r"echo_tree_routes_->set_command_record_fn\(", srv)) != 1:
-        errs.append(f"{SERVER}: echo_tree_routes_->set_command_record_fn( must be wired exactly once")
-    rec_set = re.search(r"echo_tree_routes_->set_command_record_fn\(.*?lookup_command_record\(command_id, "
-                        r"degrade_reason\); \}\);", srv)
-    if not rec_set:
-        errs.append(f"{SERVER}: the Echo record lookup must call execution_tracker_->lookup_command_record "
-                    f"with the degrade reason")
+    sets = re.findall(r"echo_tree_routes_->set_command_record_fn\(([^;]*)\);", srv)
+    if sets != ["poll_command_record_fn"]:
+        errs.append(f"{SERVER}: EchoTreeRoutes must be handed the shared `poll_command_record_fn` by name, "
+                    f"once (found {sets})")
+    rec_decl = re.findall(r"const yuzu::server::CommandRecordLookupFn poll_command_record_fn =", srv)
+    rec_set = re.search(r"const yuzu::server::CommandRecordLookupFn poll_command_record_fn =.*?"
+                        r"lookup_command_record\(command_id, degrade_reason\); \};", srv)
+    if len(rec_decl) != 1 or not rec_set:
+        errs.append(f"{SERVER}: the ONE record lookup must be the named local `poll_command_record_fn` "
+                    f"calling execution_tracker_->lookup_command_record with the degrade reason")
     deg = re.findall(r"echo_tree_routes_->set_poll_record_degrade_fn\(([^;]*)\);", srv)
     if [d.strip() for d in deg] != ["yuzu::server::live::make_poll_record_degrade_fn(&metrics_)"]:
         errs.append(f"{SERVER}: EchoTreeRoutes must get make_poll_record_degrade_fn(&metrics_) once "
@@ -232,6 +257,89 @@ def problems(files: dict[str, str]) -> list[str]:
                 errs.append(f"{rel}: must not include {inc} (the owner closure is injected)")
     if "SessionRecordOwnerAdmitsFn record_owner_admits_fn_;" not in hpp:
         errs.append(f"{ECHO_HPP}: the injected owner closure member record_owner_admits_fn_ is missing")
+    errs.extend(hardware_problems(files, srv))
+    return errs
+
+
+def hardware_problems(files: dict[str, str], srv: str) -> list[str]:
+    errs: list[str] = []
+    hcpp = text(files[HW_CPP])
+    hhpp = text(files[HW_HPP])
+
+    # H1. server.cpp: the same three objects, by name, once each, inside the Deps block.
+    i = srv.find("HardwareRoutes::Deps{")
+    block = None
+    if i >= 0:
+        o = srv.find("{", i)
+        e = balanced(srv, o)
+        block = srv[o:e + 1] if e > 0 else None
+    if block is None:
+        errs.append(f"{SERVER}: the HardwareRoutes::Deps{{...}} block was not found")
+    else:
+        for member, value in ((".command_record_fn", "poll_command_record_fn"),
+                              (".record_owner_admits_fn", "record_owner_admits_fn"),
+                              (".poll_record_degrade_fn", "yuzu::server::live::make_poll_record_degrade_fn(&metrics_)")):
+            got = re.findall(re.escape(member) + r" = ([^,]*(?:\([^)]*\))?),", block)
+            if [g.strip() for g in got] != [value]:
+                errs.append(f"{SERVER}: HardwareRoutes::Deps must set `{member} = {value}` exactly once "
+                            f"(found {got})")
+        if "execution_owner_key" in block:
+            errs.append(f"{SERVER}: the HardwareRoutes::Deps block must not build its own owner closure")
+
+    # H2. the one decision site.
+    if len(re.findall(r"\bdecide_poll_record_bind\(", hcpp)) != 1:
+        errs.append(f"{HW_CPP}: decide_poll_record_bind( must be called exactly once")
+    pb = body_after(hcpp, r"bool HardwareRoutes::poll_binds_\([^)]*\) const \{")
+    if pb is None:
+        errs.append(f"{HW_CPP}: HardwareRoutes::poll_binds_ not found")
+    else:
+        i_unwired = pb.find("if (!deps_.command_record_fn || !deps_.record_owner_admits_fn) return false;")
+        i_chars = pb.find("if (!command_id_chars_ok(command_id)) return false;")
+        i_dec = pb.find("decide_poll_record_bind(")
+        if not (0 <= i_unwired < i_chars < i_dec):
+            errs.append(f"{HW_CPP}: poll_binds_ must refuse an unwired lookup or owner closure, then a "
+                        f"malformed id, BEFORE decide_poll_record_bind")
+        if "deps_.record_owner_admits_fn(session, rec)" not in pb:
+            errs.append(f"{HW_CPP}: poll_binds_ must pass the injected owner closure bound to the session")
+        if "deps_.command_record_fn, command_id, plugin, std::nullopt" not in pb:
+            errs.append(f"{HW_CPP}: poll_binds_ must bind the id-derived plugin and NO fixed action")
+        if not re.search(r'if \(!verdict\.degrade_reason\.empty\(\) && deps_\.poll_record_degrade_fn\) '
+                         r'deps_\.poll_record_degrade_fn\("hardware_ci", verdict\.degrade_reason\);', pb):
+            errs.append(f"{HW_CPP}: poll_binds_ must count ONLY a verdict degrade, on surface hardware_ci")
+        if "return verdict.bound;" not in pb:
+            errs.append(f"{HW_CPP}: poll_binds_ must return verdict.bound")
+        if "execution_owner_key" in pb:
+            errs.append(f"{HW_CPP}: poll_binds_ must not derive an owner key (the closure is injected)")
+
+    # H3. the poll reads rows only behind the verdict; the sync poll is not bound.
+    rb = route_body(hcpp, "/fragments/hardware/ci/result")
+    if rb is None:
+        errs.append(f"{HW_CPP}: route /fragments/hardware/ci/result not found")
+    else:
+        if len(re.findall(r"\bresponses_fn\(", rb)) != 1:
+            errs.append(f"{HW_CPP}: the ci/result route must call responses_fn( exactly once")
+        i_bind = rb.find("bound = poll_binds_(*poll_session, command_id, plugin);")
+        i_read = rb.find("bound ? deps_.responses_fn(command_id, tier, id)")
+        if not (0 <= i_bind < i_read):
+            errs.append(f"{HW_CPP}: the ci/result route must set `bound` from poll_binds_(*poll_session, "
+                        f"command_id, plugin) BEFORE its only stored read, which must sit behind `bound ?`")
+        if "bool bound = false;" not in rb:
+            errs.append(f"{HW_CPP}: the ci/result route's verdict must start false (fail closed)")
+    sb = route_body(hcpp, "/fragments/hardware/ci")
+    if sb is None:
+        errs.append(f"{HW_CPP}: route /fragments/hardware/ci (the __sync__ poll) not found")
+    elif "poll_binds_(" in sb or "command_record_fn" in sb:
+        errs.append(f"{HW_CPP}: the __sync__- poll must stay unbound (design ruling 5)")
+
+    # H4. no Actions dispatch arm in this class.
+    disp = sorted(set(re.findall(r"deps_\.(\w*dispatch\w*)\(", hcpp)))
+    if disp != ["sync_dispatch_fn"]:
+        errs.append(f"{HW_CPP}: the only dispatch seam may be sync_dispatch_fn (found {disp}); a new run "
+                    f"arm needs the Decision A service-scoped refusal")
+    for member in ("CommandRecordLookupFn command_record_fn;", "SessionRecordOwnerAdmitsFn record_owner_admits_fn;",
+                   "live::PollRecordDegradeFn poll_record_degrade_fn;"):
+        if member not in hhpp:
+            errs.append(f"{HW_HPP}: Deps member `{member}` is missing")
     return errs
 
 
@@ -258,6 +366,9 @@ def self_test(files: dict[str, str]) -> list[str]:
                 "return yuzu::server::execution_owner_key(sess).owns(rec);", "return true;")
     expect_fail("the record lookup not wired", SERVER, "echo_tree_routes_->set_command_record_fn(",
                 "echo_tree_routes_->unused_command_record_fn(")
+    expect_fail("the record lookup no longer the tracker read", SERVER,
+                "return execution_tracker_->lookup_command_record(command_id, degrade_reason);\n        };",
+                "return std::nullopt;\n        };")
     expect_fail("the degrade fn not wired", SERVER,
                 "echo_tree_routes_->set_poll_record_degrade_fn(", "echo_tree_routes_->unused_degrade_fn(")
     # the decision site
@@ -306,6 +417,45 @@ def self_test(files: dict[str, str]) -> list[str]:
                 "static auto leak = execution_owner_key;\nbool EchoTreeRoutes::poll_binds_(")
     expect_fail("the route includes the tracker", ECHO_CPP, '#include "http_route_sink.hpp"',
                 '#include "http_route_sink.hpp"\n#include "execution_tracker.hpp"')
+    # hardware: server.cpp wiring
+    expect_fail("hardware not handed the record lookup", SERVER,
+                ".command_record_fn = poll_command_record_fn,", "")
+    expect_fail("hardware handed an inline owner closure", SERVER,
+                ".record_owner_admits_fn = record_owner_admits_fn,",
+                ".record_owner_admits_fn = [](const auto&, const auto&) { return true; },")
+    expect_fail("hardware not handed the degrade fn", SERVER,
+                ".poll_record_degrade_fn =\n                                 yuzu::server::live::make_poll_record_degrade_fn(&metrics_),",
+                "")
+    # hardware: the decision site
+    expect_fail("hardware unwired-seam refusal removed", HW_CPP,
+                "if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;",
+                "if (!deps_.command_record_fn)\n        return false;")
+    expect_fail("hardware malformed-id refusal removed", HW_CPP,
+                "if (!command_id_chars_ok(command_id))\n        return false;", "")
+    expect_fail("hardware owner closure dropped from the decision", HW_CPP,
+                "return deps_.record_owner_admits_fn(session, rec);", "return true;")
+    expect_fail("hardware plugin not bound", HW_CPP,
+                "deps_.command_record_fn, command_id, plugin, std::nullopt",
+                "deps_.command_record_fn, command_id, \"hardware\", std::nullopt")
+    expect_fail("hardware miss counted as a degrade", HW_CPP,
+                "if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)",
+                "if (deps_.poll_record_degrade_fn)")
+    expect_fail("hardware decision bypassed", HW_CPP, "return verdict.bound;", "return true;")
+    expect_fail("hardware derives its own owner key", HW_CPP,
+                "if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;",
+                "auto leak = execution_owner_key(session);\n    if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;")
+    # hardware: the poll
+    expect_fail("hardware poll reads without the verdict", HW_CPP,
+                "bound ? deps_.responses_fn(command_id, tier, id) : std::vector<DexAgentResponse>{}",
+                "deps_.responses_fn(command_id, tier, id)")
+    expect_fail("hardware verdict starts true", HW_CPP, "bool bound = false;", "bool bound = true;")
+    expect_fail("hardware verdict from the wrong id", HW_CPP,
+                "bound = poll_binds_(*poll_session, command_id, plugin);",
+                "bound = poll_binds_(*poll_session, id, plugin);")
+    expect_fail("the __sync__ poll bound", HW_CPP, "for (const auto& r : deps_.responses_fn(command_id, tier, id)) {",
+                "for (const auto& r : deps_.responses_fn(command_id, tier, id)) { (void)poll_binds_(*session, command_id, \"x\");")
+    expect_fail("a new hardware dispatch arm", HW_CPP, "const auto r = deps_.sync_dispatch_fn(id, source);",
+                "const auto r = deps_.sync_dispatch_fn(id, source); deps_.run_dispatch_fn(id);")
     return errs
 
 

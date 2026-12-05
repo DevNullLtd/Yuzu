@@ -423,10 +423,13 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
     else:
         expect_fail("a removed record wiring", server_problems,
                     server.replace(setter, "(void)(", 1))
-        expect_fail("a record wiring bound to another lookup", server_problems,
-                    server.replace("execution_tracker_->lookup_command_record(",
-                                   "execution_tracker_->other_lookup(", 1))
         at = server.find(setter)
+        # The tracker read the DEVICE setter calls (the shared Echo/hardware lookup is declared
+        # earlier in server.cpp, so mutate the first occurrence AFTER this setter, not the first).
+        lk_at = server.find("execution_tracker_->lookup_command_record(", at)
+        expect_fail("a record wiring bound to another lookup", server_problems,
+                    server[:lk_at] + "execution_tracker_->other_lookup(" +
+                    server[lk_at + len("execution_tracker_->lookup_command_record("):])
         reg_at = server.find("device_routes_->register_routes(", at)
         reg_end = server.find(";", reg_at)
         # Move the whole setter statement (it ends at the first `});` after it) after register_routes.

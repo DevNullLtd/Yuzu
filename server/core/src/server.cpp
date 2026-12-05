@@ -19826,6 +19826,20 @@ private:
             [](const yuzu::server::auth::Session& sess, const yuzu::server::CommandRecord& rec) {
                 return yuzu::server::execution_owner_key(sess).owns(rec);
             };
+        // The ONE record lookup of the result polls that bind to a dispatch record (#9163), shared
+        // by the Echo tree and the Hardware Actions poll: the same tracker read the device cards
+        // use. `execution_tracker_` is read per call and a missing tracker reports a degrade so a
+        // poll reads nothing.
+        const yuzu::server::CommandRecordLookupFn poll_command_record_fn =
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+            if (!execution_tracker_) {
+                if (degrade_reason)
+                    *degrade_reason = "tracker_unavailable";
+                return std::nullopt;
+            }
+            return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+        };
 
         // ADR-1007 — a deliberate SIBLING of command_dispatch_caller_fn, not
         // a widening of it (see workflow_routes.hpp's ConcurrencyDispatchFn
@@ -23120,6 +23134,15 @@ private:
                              // Execution:Execute) rather than only its own.
                              .sync_status_fn = sync_status_read_fn,
                              .sync_unfiltered_fn = sync_unfiltered_fn,
+                             // #9163: the Actions-lens result poll reads a stored row only for a
+                             // command id whose dispatch record names the plugin the id derives
+                             // and is owned by the polling session. The lookup and the owner
+                             // closure are the SAME objects the Echo polls get; none is wired
+                             // inline here. The `__sync__-` poll is deliberately not bound.
+                             .command_record_fn = poll_command_record_fn,
+                             .record_owner_admits_fn = record_owner_admits_fn,
+                             .poll_record_degrade_fn =
+                                 yuzu::server::live::make_poll_record_degrade_fn(&metrics_),
                              .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                              .forensics_visibility_fn = forensics_visibility_fn,
                              .forensics_plugins = forensics_plugins(),
@@ -23813,18 +23836,8 @@ private:
         // The result polls read a stored row only for a command id whose SERVER dispatch record
         // names the plugin and action that card dispatched and is owned by the polling session
         // (all three seams must be wired or no poll renders a result: fail closed). The lookup is
-        // the same tracker read the device cards use; `execution_tracker_` is read per call and a
-        // missing tracker reports a degrade so the poll reads nothing.
-        echo_tree_routes_->set_command_record_fn(
-            [this](const std::string& command_id,
-                   std::string* degrade_reason) -> std::optional<CommandRecord> {
-                if (!execution_tracker_) {
-                    if (degrade_reason)
-                        *degrade_reason = "tracker_unavailable";
-                    return std::nullopt;
-                }
-                return execution_tracker_->lookup_command_record(command_id, degrade_reason);
-            });
+        // the shared `poll_command_record_fn` declared with `record_owner_admits_fn`.
+        echo_tree_routes_->set_command_record_fn(poll_command_record_fn);
         echo_tree_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
         echo_tree_routes_->set_poll_record_degrade_fn(
             yuzu::server::live::make_poll_record_degrade_fn(&metrics_));

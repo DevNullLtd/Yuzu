@@ -11,9 +11,12 @@
 /// null-vs-value contract for the new fields, and the POST .../sync route matrix.
 
 #include "hardware_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
 #include "hardware_section_integrity.hpp"
+#include "live_outcome.hpp"
 #include "offline_endpoint_types.hpp"
 #include "pg/pg_pool.hpp"
+#include "poll_record_degrade_metric.hpp" // the real degrade callback, so the counter is asserted
 #include "response_store.hpp"
 #include "test_fake_ci_keyset_store.hpp"
 #include "test_forensics_tier_fixture.hpp"
@@ -138,6 +141,46 @@ struct HwHarness {
     // #4990: the caller's Forensics visibility for the Actions-lens result poll (admin by default).
     yuzu::server::test::ForensicsCaller forensics;
 
+    // -- The server's dispatch records the Actions-lens result poll binds to (#9163). --
+    /// The polling session: `session_user` is its username (the record owner a dispatch by this
+    /// operator stores), `service_scoped` makes it a service-scoped token (which owns nothing).
+    std::string session_user = "alice";
+    bool service_scoped = false;
+    /// command id -> the record the server wrote when `/api/command` dispatched it.
+    std::unordered_map<std::string, CommandRecord> records;
+    /// Command ids whose record lookup reports this degrade reason (and returns no record).
+    std::unordered_map<std::string, std::string> record_degrade;
+    std::vector<std::string> record_lookup_log; ///< every id handed to the record lookup, in order
+    int response_reads = 0;                     ///< every stored-row read (the responses seam)
+    /// Record that `owner` dispatched `command_id` (`<plugin>-<hex>`): the plugin is the prefix, the
+    /// action is operator-chosen so any value serves. Defaults to the polling session's operator.
+    void dispatched(const std::string& command_id, const std::string& owner = "alice") {
+        records[command_id] = CommandRecord{.plugin = command_id.substr(0, command_id.rfind('-')),
+                                            .execution_id = "",
+                                            .action = "list",
+                                            .owner_key = owner};
+    }
+    /// Sum of the degraded-record counter over every `surface`/`reason` series.
+    double poll_degrades() {
+        double n = 0;
+        for (const auto surface : live::kPollRecordDegradeSurfaces)
+            for (const auto reason : live::kRecordLookupDegradeReasons)
+                n += metrics
+                         .counter(live::kPollRecordLookupDegradedMetric,
+                                  {{"surface", std::string(surface)},
+                                   {"reason", std::string(reason)}})
+                         .value();
+        return n;
+    }
+    double poll_degrades(const char* surface, const char* reason) {
+        return metrics
+            .counter(live::kPollRecordLookupDegradedMetric,
+                     {{"surface", surface}, {"reason", reason}})
+            .value();
+    }
+    /// Which of the three poll-binding seams is left unwired (decided at construction).
+    enum class Unwire { None, RecordFn, OwnerClosure };
+
     // When non-empty, `audit_should_fail` fails ONLY this audit action (the row is still recorded).
     std::string audit_fail_only;
 
@@ -164,14 +207,19 @@ struct HwHarness {
                        bool quarantine_list_wired_ctor = false,
                        bool containment_ui_ctor = kContainmentUi,
                        ResponseStore* response_store = nullptr, bool unwire_ci_page_ctor = false,
-                       bool unwire_ci_gate_ctor = false, bool unwire_ci_watermark_ctor = false) {
+                       bool unwire_ci_gate_ctor = false, bool unwire_ci_watermark_ctor = false,
+                       Unwire unwire_poll_bind = Unwire::None) {
         ci_page_unwired = unwire_ci_page_ctor;
         ci_watermark_unwired = unwire_ci_watermark_ctor;
         quarantine_list_wired = quarantine_list_wired_ctor;
         unwire_sync_dispatch = unwire_sync_dispatch_ctor;
         unwire_agent_version_fn = unwire_agent_version_fn_ctor;
-        auto auth = [](const httplib::Request&, httplib::Response&) {
-            return std::optional<auth::Session>(auth::Session{});
+        auto auth = [this](const httplib::Request&, httplib::Response&) {
+            auth::Session sess;
+            sess.username = session_user;
+            if (service_scoped)
+                sess.token_scope_service = "svc";
+            return std::optional<auth::Session>(sess);
         };
         auto scoped_perm = [this](const httplib::Request&, httplib::Response& res,
                                   const std::string& type, const std::string& op,
@@ -303,9 +351,10 @@ struct HwHarness {
             static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
             return registry.knows_plugin(plugin);
         };
-        deps.responses_fn = [response_store](const std::string& command_id,
+        deps.responses_fn = [this, response_store](const std::string& command_id,
                                              const ResponseTierFilter& tier,
                                              const std::string& agent_id) {
+            ++response_reads;
             std::vector<DexAgentResponse> out;
             if (!response_store)
                 return out;
@@ -316,6 +365,27 @@ struct HwHarness {
                 out.push_back({r.agent_id, r.status, r.output, r.error_detail, r.plugin});
             return out;
         };
+        // The three poll-binding seams, wired as server.cpp wires them: the record lookup, ONE
+        // owner-admits closure built from the real owner key (empty for a service-scoped session or
+        // an empty username), and the real degrade counter.
+        if (unwire_poll_bind != Unwire::RecordFn)
+            deps.command_record_fn = [this](const std::string& id,
+                                            std::string* degrade) -> std::optional<CommandRecord> {
+                record_lookup_log.push_back(id);
+                if (const auto d = record_degrade.find(id); d != record_degrade.end()) {
+                    if (degrade)
+                        *degrade = d->second;
+                    return std::nullopt;
+                }
+                if (const auto it = records.find(id); it != records.end())
+                    return it->second;
+                return std::nullopt;
+            };
+        if (unwire_poll_bind != Unwire::OwnerClosure)
+            deps.record_owner_admits_fn = [](const auth::Session& s, const CommandRecord& r) {
+                return execution_owner_key(s).owns(r);
+            };
+        deps.poll_record_degrade_fn = live::make_poll_record_degrade_fn(&metrics);
         deps.actions_fn = [this](const std::string&) -> std::optional<std::vector<HwPluginActions>> {
             return actions_plugins;
         };
@@ -1552,6 +1622,8 @@ TEST_CASE("result poll: a Forensics-plugin reply is rendered only for a caller w
     put_hw_response(rs, "hardware-bbbb2222", "agent-1", "hardware", "TOKEN-HW-ORDINARY");
 
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("browser_inventory-aaaa1111"); // the server's records for the two ids polled
+    h.dispatched("hardware-bbbb2222");
 
     SECTION("a caller without Forensics:Read gets a permission notice, never the output") {
         h.forensics.viewer();
@@ -1675,6 +1747,8 @@ TEST_CASE("result poll: an Unknown Forensics decision ends a Forensics poll with
                     "TOKEN-HW-FORENSICS");
     put_hw_response(rs, "hardware-bbbb2222", "agent-1", "hardware", "TOKEN-HW-ORDINARY");
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("browser_inventory-aaaa1111");
+    h.dispatched("hardware-bbbb2222");
     h.forensics.unknown();
 
     for (const char* attempt : {"", "&n=40"}) {
@@ -1719,6 +1793,9 @@ TEST_CASE("result poll: the Forensics resolver runs once per poll of a Forensics
     // is not its command id's plugin; the filter still excludes it for a caller without the tier.
     put_hw_response(rs, "hardware-cccc3333", "agent-1", "browser_inventory", "TOKEN-HW-MISFILED");
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-bbbb2222");
+    h.dispatched("hardware-cccc3333"); // bound, so the misfiled row below is excluded by the tier filter
+    h.dispatched("browser_inventory-aaaa1111");
     h.forensics.viewer();
 
     for (int i = 0; i < 5; ++i) {
@@ -1785,6 +1862,9 @@ TEST_CASE("result poll: response.forensics.read is recorded only when a Forensic
     rs.store(failed);
 
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    for (const char* id : {"browser_inventory-aaaa1111", "browser_inventory-ffff6666",
+                           "browser_inventory-9999aaaa", "hardware-bbbb2222"})
+        h.dispatched(id);
     const auto forensics_url = poll_url("agent-1", "browser_inventory-aaaa1111", "browser_inventory");
 
     SECTION("a caller served nothing (no Forensics:Read) leaves no verb row") {
@@ -1862,6 +1942,213 @@ TEST_CASE("result poll: response.forensics.read is recorded only when a Forensic
         CHECK(contains(ord->body, "TOKEN-HW-ORDINARY"));
         CHECK(ord->get_header_value("Sec-Audit-Failed").empty());
     }
+}
+
+// ───────────────── Actions-lens result poll: owner binding (#9163) ──────────────────────────────
+//
+// The poll reads stored rows only when the server's dispatch record for the command id names the
+// plugin the id derives AND is owned by the polling session. Any other answer renders what a
+// command with no rows yet renders. Hardware actions are dispatched by /api/command, so the record
+// owner is the operator who pressed Run; HardwareRoutes has no run arm of its own.
+
+namespace {
+// What a poll for a command with NO rows yet renders: the reference an unbound poll must equal, at
+// the same attempt (the pending card, or the timeout from the 40th attempt on).
+std::string unbound_reference(const std::string& url) {
+    HwHarness none; // no record for any id
+    auto r = none.sink.Get(url);
+    REQUIRE(r);
+    return r->body;
+}
+constexpr const char* kHwOwnerToken = "TOKEN-HW-OWNER-BIND";
+} // namespace
+
+TEST_CASE("hardware owner bind: the owning operator still renders a non-echo plugin's reply",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-aaaa1111"); // alice dispatched it, alice polls
+    auto r = h.sink.Get(poll_url("agent-1", "hardware-aaaa1111", "hardware"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(contains(r->body, kHwOwnerToken));
+    CHECK(h.response_reads == 1);
+    CHECK(h.poll_degrades() == 0);
+    CHECK(h.record_lookup_log == std::vector<std::string>{"hardware-aaaa1111"});
+}
+
+TEST_CASE("hardware owner bind: another operator's command id renders pending and reads no stored row",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-aaaa1111", "bob"); // bob dispatched it; alice polls
+    for (const char* attempt : {"", "&n=39", "&n=40"}) {
+        INFO(attempt);
+        const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware") + attempt;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(r->body == unbound_reference(url)); // no new text: the card a command with no rows gets
+    }
+    CHECK(h.response_reads == 0);
+    CHECK(h.poll_degrades() == 0); // a refusal is never counted
+    // Control: bob, the operator who dispatched it, does read it.
+    h.session_user = "bob";
+    auto bob = h.sink.Get(poll_url("agent-1", "hardware-aaaa1111", "hardware"));
+    REQUIRE(bob);
+    CHECK(contains(bob->body, kHwOwnerToken));
+    CHECK(h.response_reads == 1);
+}
+
+TEST_CASE("hardware owner bind: a record whose plugin is not the id-derived plugin binds nothing",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    put_hw_response(rs, "echo-bbbb2222", "agent-1", "echo", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    // The any-plugin-by-id read: alice dispatched some OTHER plugin's command under this id, or
+    // holds an id minted for a different plugin and presents it under this one's name.
+    h.dispatched("hardware-aaaa1111");
+    h.records["hardware-aaaa1111"].plugin = "echo";
+    h.dispatched("echo-bbbb2222");
+    h.records["echo-bbbb2222"].plugin = "hardware";
+    for (const auto& [id, plugin] : {std::pair<std::string, std::string>{"hardware-aaaa1111", "hardware"},
+                                     {"echo-bbbb2222", "echo"}}) {
+        INFO(id);
+        const auto url = poll_url("agent-1", id, plugin);
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(r->body == unbound_reference(url));
+    }
+    CHECK(h.response_reads == 0);
+    CHECK(h.poll_degrades() == 0);
+}
+
+TEST_CASE("hardware owner bind: an empty-owner (legacy) record, a miss and a service-scoped session "
+          "all render pending and count nothing",
+          "[hardware][route][owner_bind]") {
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    SECTION("a record naming no owner owns nothing") {
+        HwHarness h;
+        h.dispatched("hardware-aaaa1111", "");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a record miss") {
+        HwHarness h;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a service-scoped session shares its minter's username but owns nothing") {
+        HwHarness h;
+        h.dispatched("hardware-aaaa1111"); // owned by alice, the token's minter
+        h.service_scoped = true;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("an empty username owns nothing, even against an empty-owner record") {
+        HwHarness h;
+        h.session_user.clear();
+        h.dispatched("hardware-aaaa1111", "");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+    }
+}
+
+TEST_CASE("hardware owner bind: a degraded record read renders pending and is counted once, on hardware_ci",
+          "[hardware][route][owner_bind]") {
+    HwHarness h;
+    h.dispatched("hardware-aaaa1111");
+    h.record_degrade["hardware-aaaa1111"] = "query_failed";
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    auto r = h.sink.Get(url);
+    REQUIRE(r);
+    CHECK(r->body == unbound_reference(url));
+    CHECK(h.poll_degrades("hardware_ci", "query_failed") == 1);
+    CHECK(h.poll_degrades() == 1);
+    CHECK(h.response_reads == 0);
+    // A reason outside the closed set lands on `other`, never as a label value.
+    h.record_degrade["hardware-aaaa1111"] = "totally new reason text";
+    (void)h.sink.Get(url);
+    CHECK(h.poll_degrades("hardware_ci", "other") == 1);
+    CHECK(h.poll_degrades() == 2);
+}
+
+TEST_CASE("hardware owner bind: an unwired record lookup or owner closure fails closed",
+          "[hardware][route][owner_bind]") {
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    for (const auto which : {HwHarness::Unwire::RecordFn, HwHarness::Unwire::OwnerClosure}) {
+        HwHarness h(false, false, false, kContainmentUi, nullptr, false, false, false, which);
+        h.dispatched("hardware-aaaa1111");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+        // Fail-closed is decided before the lookup: an unwired closure never reaches the record.
+        CHECK(h.record_lookup_log.empty());
+    }
+}
+
+TEST_CASE("hardware owner bind: a malformed command id does no record lookup",
+          "[hardware][route][owner_bind]") {
+    HwHarness h;
+    for (const char* bad : {"hardware-ab%00cd", "hardware-ab%20cd", "hardware-ab%C3%28cd", "hardware-ab.cd"}) {
+        INFO(bad);
+        auto r = h.sink.Get(poll_url("agent-1", bad, "hardware"));
+        REQUIRE(r);
+        CHECK(r->status == 200); // the derived plugin is valid, so it is a pending card, not a 400
+        CHECK(h.record_lookup_log.empty());
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0); // a malformed id never manufactures a degraded signal
+    }
+}
+
+TEST_CASE("hardware owner bind: the __sync__- poll is not bound to a record",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    StoredResponse ok;
+    ok.instruction_id = "__sync__-eeee5555";
+    ok.agent_id = "agent-1";
+    ok.status = 2;
+    ok.plugin = "hardware";
+    ok.output = "TOKEN-SYNC-UNBOUND";
+    rs.store(ok);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.forensics.admin();
+    // A fixed system command: no dispatch record, and none is looked up (design ruling 5).
+    auto res = h.sink.Get("/fragments/hardware/ci?id=agent-1&lens=overview&await_since=1&lens_only=1"
+                          "&command_id=__sync__-eeee5555");
+    REQUIRE(res);
+    CHECK(contains(res->body, "TOKEN-SYNC-UNBOUND"));
+    CHECK(h.record_lookup_log.empty());
 }
 
 TEST_CASE("sync await poll: a Forensics-plugin reply stored under a sync command id is never "
