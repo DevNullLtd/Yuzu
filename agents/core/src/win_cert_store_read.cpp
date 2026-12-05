@@ -219,7 +219,8 @@ CertStoreFind find_by_sha1_raw(CertStoreLocation location, const std::string& st
         out.win_error = static_cast<std::uint32_t>(GetLastError());
         return out;
     }
-    CRYPT_HASH_BLOB blob{static_cast<DWORD>(sha1.size()), const_cast<BYTE*>(sha1.data())};
+    std::array<std::uint8_t, 20> hash = sha1; // the blob wants a writable pointer; the worker's own copy, no cast
+    CRYPT_HASH_BLOB blob{static_cast<DWORD>(hash.size()), hash.data()};
     SetLastError(0);
     store.current = CertFindCertificateInStore(store.handle, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
                                                CERT_FIND_SHA1_HASH, &blob, nullptr);
