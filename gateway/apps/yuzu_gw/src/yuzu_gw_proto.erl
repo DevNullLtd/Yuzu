@@ -177,7 +177,9 @@ encode_command_response(Resp) ->
                                           maps:get(<<"response_frame_position">>, Resp, 0)),
       response_completeness => maps:get(response_completeness, Resp,
                                         maps:get(<<"response_completeness">>, Resp,
-                                                 'RESPONSE_COMPLETENESS_UNKNOWN'))}.
+                                                 'RESPONSE_COMPLETENESS_UNKNOWN')),
+      response_frame_repaired => maps:get(response_frame_repaired, Resp,
+                                          maps:get(<<"response_frame_repaired">>, Resp, false))}.
 
 %% @doc Build a SendCommandResponse message.
 -spec encode_send_command_response(binary(), map()) -> map().

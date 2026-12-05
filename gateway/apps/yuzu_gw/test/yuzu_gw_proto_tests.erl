@@ -198,7 +198,13 @@ response_provenance_wire_roundtrip_test() ->
     Decoded = gateway_pb:decode_msg(Wire, 'yuzu.agent.v1.CommandResponse'),
     ?assertEqual(Attempt, maps:get(response_attempt_id, Decoded)),
     ?assertEqual(7, maps:get(response_frame_position, Decoded)),
-    ?assertEqual('RESPONSE_COMPLETENESS_FULL', maps:get(response_completeness, Decoded)).
+    ?assertEqual('RESPONSE_COMPLETENESS_FULL', maps:get(response_completeness, Decoded)),
+    Data = Input#{status := 'RUNNING', response_frame_repaired => true,
+                  response_completeness := 'RESPONSE_COMPLETENESS_UNKNOWN'},
+    Repaired = agent_pb:encode_msg(yuzu_gw_proto:encode_command_response(Data),
+                                   'yuzu.agent.v1.CommandResponse'),
+    ?assertEqual(true, maps:get(response_frame_repaired,
+                               gateway_pb:decode_msg(Repaired, 'yuzu.agent.v1.CommandResponse'))).
 
 encode_agent_event_connected_test() ->
     E = yuzu_gw_proto:encode_agent_event(<<"a1">>, connected, #{session_id => <<"s1">>}),

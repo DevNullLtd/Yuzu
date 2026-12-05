@@ -38,16 +38,29 @@ inline constexpr std::string_view kOutputLineTruncatedMarker = "...[truncated: o
 struct ResponseFrameSequence {
     std::string attempt_id;
     std::uint64_t produced{};
+    bool buffered_repair{};
+    bool any_repair{};
+
+    void note_repair() noexcept {
+        buffered_repair = true;
+        any_repair = true;
+    }
 
     void stamp_output(::yuzu::agent::v1::CommandResponse& frame) {
-        frame.set_response_attempt_id(attempt_id);
-        frame.set_response_frame_position(++produced);
+        frame.set_response_frame_repaired(std::exchange(buffered_repair, false));
+        if (!attempt_id.empty()) {
+            frame.set_response_attempt_id(attempt_id);
+            frame.set_response_frame_position(++produced);
+        }
     }
     void stamp_terminal(::yuzu::agent::v1::CommandResponse& frame,
                         ::yuzu::agent::v1::CommandResponse::ResponseCompleteness completeness) const {
-        frame.set_response_attempt_id(attempt_id);
-        frame.set_response_frame_position(produced);
-        frame.set_response_completeness(completeness);
+        if (!attempt_id.empty()) {
+            frame.set_response_attempt_id(attempt_id);
+            frame.set_response_frame_position(produced);
+            frame.set_response_completeness(any_repair
+                ? ::yuzu::agent::v1::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL : completeness);
+        }
     }
 };
 

@@ -379,6 +379,8 @@ struct CommandContextImpl {
     // Read-time mapping: a dropped write is never reported OK/UNDECLARED. A worse reported status
     // (UNAVAILABLE / PERMISSION_DENIED) stands.
     void apply_output_drop() noexcept {
+        if (response_frames.any_repair)
+            result_completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         if (!output_dropped.load(std::memory_order_relaxed))
             return;
         if (result_status == YUZU_RESULT_STATUS_UNDECLARED ||
@@ -434,6 +436,8 @@ struct CommandContextImpl {
                              replaced, yuzu::log_id_token(command_id), n);
         }
         std::lock_guard lock(buf_mu);
+        if (!scrubbed.empty())
+            response_frames.note_repair();
         size_t len = std::strlen(text);
         if (capture) {
             // Capture mode: append directly to the operator-owned buffer
@@ -466,6 +470,7 @@ struct CommandContextImpl {
         }
         // One plugin line is bounded so a frame never exceeds the server's receive limit.
         if (len > yuzu::agent::kMaxOutputLineBytes) {
+            response_frames.note_repair();
             note_output_dropped();
             output_buffer.push_back(yuzu::agent::clamp_output_line(std::string_view{text, len}));
             output_buffer_bytes += output_buffer.back().size();
@@ -4926,12 +4931,21 @@ private:
 
         metrics_.counter("yuzu_agent_commands_executed_total", {{"plugin", cmd.plugin()}})
             .increment();
+        std::string response_attempt;
+        try {
+            response_attempt = generate_uuid_v4();
+        } catch (const std::runtime_error&) {
+            // RNG unavailability must not block a dispatched command. Its unstamped
+            // output remains readable and cannot prove Full.
+            spdlog::warn("Command {} proceeding without response provenance: UUID generation failed",
+                         yuzu::log_id_token(cmd.command_id()));
+        }
         CommandContextImpl ctx_impl{
             .stream = stream,
             .write_mu = &stream_write_mu_,
             .command_id = cmd.command_id(),
             .action = cmd.action(),
-            .response_frames = {generate_uuid_v4()},
+            .response_frames = {std::move(response_attempt)},
             .start_time = std::chrono::steady_clock::now(),
         };
         auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
