@@ -449,7 +449,7 @@ public:
     ///
     /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of the enumeration, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// abandons the page: ListResult{interrupted = true}, nothing else. A non-empty directory of fewer names is asked
+    /// abandons the page: the result is `interrupted`, nothing else. A non-empty directory of fewer names is asked
     /// once; an empty one is never asked.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) const {

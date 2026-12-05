@@ -469,7 +469,7 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
     ListResult out;
     for (;;) {
         // `stop` (may be empty) is asked before every batch, so a page is abandoned after at most one 64 KiB batch
-        // (about 600 records at the 106-byte minimum record) past the moment it turns true: ListResult{interrupted}.
+        // (about 600 records at the 106-byte minimum record) past the moment it turns true: an `interrupted` page.
         if (stop && stop())
             return ListResult{.interrupted = true};
         const auto batch = next_batch();

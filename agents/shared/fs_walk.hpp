@@ -755,9 +755,10 @@ private:
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice
  * past its deadline): Stop::budget_time. stats.entries >= limits.max_entries is checked before each new
  * entry: Stop::budget_entries. In the paged mode the entry budget is also checked before every page, the first
- * included, and the deadline and the row cap before every page after the first, a restart included; the leg
- * checks them again while it reads a page (see PAGED DIRECTORIES). rows reaching limits.max_rows ends the slice
- * immediately after the visit that produced the last row: Stop::section_rows.
+ * included (a spent budget ends the slice before the next page even when that page holds nothing walkable),
+ * and the deadline and the row cap before every page after the first, a restart included; the leg checks
+ * the deadline and the row cap again while it reads a page (see PAGED DIRECTORIES). rows reaching
+ * limits.max_rows ends the slice immediately after the visit that produced the last row: Stop::section_rows.
  * `rows_full`, when set, is a second row cap the caller
  * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
  * before every listing, before every new entry and after every visit; once true the slice ends with that
@@ -837,9 +838,11 @@ private:
  * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
  * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
  * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
- * million-entry directory is twenty passes): bounded, never silent. A run of more than max_dir_entries consecutive
- * entries whose names a Position cannot hold (valid_component false), met with a deadline shorter than one pass,
- * makes no progress and is reported by the caller's stall governor; no paging leg produces such names.
+ * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it reads, before
+ * any entry of the slice has completed, returns `resume` itself with advanced false and restarted false, which
+ * the caller's stall governor counts: a deadline or row cap that falls inside one pass over that page does
+ * this, and so does a run of more than max_dir_entries consecutive entries whose names a Position cannot hold
+ * (valid_component false) met with a deadline shorter than one pass; no paging leg produces such names.
  *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
