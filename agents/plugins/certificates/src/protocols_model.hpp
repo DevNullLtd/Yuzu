@@ -59,8 +59,9 @@ enum class Origin { explicit_, default_, unknown };
 enum class RefKind { sha1, path, none };
 /// What the action's resolver found when it read the certificate a binding names. `unsupported_ref`: a
 /// reference of a kind the report never reads: one make_binding cut (a URI form, a PIN), an ssh key or
-/// certificate path, a libreswan NSS nickname, or a hash that is not a SHA-1. `not_attempted`: nothing resolved it (a parser leaves
-/// it, a binding with no reference keeps it). The rest are the resolver's answers (protocols_action.hpp).
+/// certificate path, a libreswan NSS nickname, a hash that is not a SHA-1, or a reference bound_row cut for its
+/// size. `not_attempted`: nothing resolved it (a parser leaves it, a binding with no reference keeps it). The
+/// rest are the resolver's answers (protocols_action.hpp).
 enum class Resolve {
     unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates,
     link_not_followed, refused_path, over_object_bound

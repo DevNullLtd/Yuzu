@@ -815,7 +815,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_11
         type: string
-        description: 'binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not. unsupported_ref is a reference of a kind the report never reads (a URI form, an sshd key or certificate path, a libreswan nickname, or a hash that is not a SHA-1).'
+        description: 'binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not. unsupported_ref is a reference of a kind the report never reads (a URI form, an sshd key or certificate path, a libreswan nickname, a hash that is not a SHA-1, or a reference over 16 KiB that is shown as a dash).'
         example: resolved
         platforms: [windows, linux, darwin]
       - name: field_12
