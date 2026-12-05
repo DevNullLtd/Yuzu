@@ -1297,7 +1297,9 @@ TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked o
         return false;
     };
 
-    CHECK(ops.list_page((t.root / "empty").string(), {}, 10, never).entries.empty());
+    const auto none = ops.list_page((t.root / "empty").string(), {}, 10, never);
+    CHECK_FALSE(none.error);
+    CHECK(none.entries.empty());
     CHECK(asked == 0); // `.` and `..` are not names the hook is asked about
 
     // Names 0 to 1,023: the hook is asked on name 0 only.
