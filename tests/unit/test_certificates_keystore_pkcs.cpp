@@ -24,8 +24,9 @@
  *  - key answer: `none` claimed after a key bag with no localKeyID, a safe of another type or the certificate cap,
  *    or a certificate of another type dropped silently, fails [key_answer].
  *  - cap: more certificates than the cap in all (the cap per safe), or exactly the cap read as partial, fails [cap].
- *  - wipe: a scratch buffer left holding a decrypted safe, or the plaintext safes of a decoded file left holding
- *    their octets when the stack is released, fails [wipe]; each negative has its positive control.
+ *  - wipe: a scratch buffer left holding a decrypted safe, or a cleanse_safes that leaves a plaintext safe's octets,
+ *    fails [wipe]; each negative has its positive control. That SafesDeleter calls cleanse_safes is read in the code,
+ *    not tested: freed memory cannot be observed.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -695,7 +696,7 @@ TEST_CASE("pkcs12 occurrences: one certificate in two bags is two places, told a
     CHECK(cd::occurrence_discriminator(plain) == "11");
 }
 
-TEST_CASE("pkcs12 wipe: the safes stack cleanses every plaintext safe's octets whatever ended the walk",
+TEST_CASE("pkcs12 wipe: cleanse_safes zeroes the octets of every plaintext safe it is given",
           "[certificates_keystore][wipe]") {
     // a decoded file with one plaintext safe and one encrypted safe, as parse_pkcs12 holds it
     const std::string bytes = build_p12("changeit", 2048, {{kLeaf, -1}, {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
@@ -715,10 +716,11 @@ TEST_CASE("pkcs12 wipe: the safes stack cleanses every plaintext safe's octets w
     };
     REQUIRE(plaintext[0]->length > 100);
     CHECK_FALSE(all_zero_octets(plaintext[0])); // the control: the safe's plaintext is there
-    ks::detail::cleanse_safes(raw);             // what the deleter does before it frees, on every exit
+    ks::detail::cleanse_safes(raw); // the helper SafesDeleter calls before it frees; that the deleter calls it is read, not
+                                    // tested: freed memory cannot be observed
     CHECK(plaintext[0]->length > 100);
     CHECK(all_zero_octets(plaintext[0]));
-    // a refused file ends before any safe is read: the same deleter still owns the cleanse
+    // a refused file is still a gap with nothing delivered (it asserts the gap, not the cleanse on that exit)
     const Read refused = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
     CHECK(has_gap(refused.file, "partial", "kdf_over_bound"));
     CHECK(refused.file.objects.empty());
