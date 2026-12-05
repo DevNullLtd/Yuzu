@@ -326,7 +326,7 @@ std::optional<std::string> validate_matcher(std::string_view matcher_json) {
     // into the error body, not as a Guardian-id token (the SDK's safe_output_field folds only
     // backslash and CR/LF).
     if (kind != "echo_rows_ge")
-        return "matcher.kind must be \"any_response\" or \"echo_rows_ge\" (got \"" +
+        return "matcher.kind must be any_response, echo_rows_ge, any, none, all or count_where (got \"" +
                ::yuzu::log_id_token(kind) + "\")";
     const auto n = read_row_threshold(m);
     if (!n || *n < 1)
@@ -355,6 +355,8 @@ std::optional<std::string> validate_echo_matcher(const nlohmann::json& matcher) 
         return error;
     if (!matcher.contains("kind"))
         return "an explicit Echo matcher requires a kind";
+    if (matcher.at("kind") == "echo_rows_ge" && read_row_threshold(matcher) != 1)
+        return "Echo echo_rows_ge supports n=1; use count_where for a counted row predicate";
     return std::nullopt;
 }
 

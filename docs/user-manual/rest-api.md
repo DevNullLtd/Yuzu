@@ -9426,7 +9426,7 @@ Both producers accept a row matcher. For example, `{"kind":"none","where":{"colu
 
 A device absent from the set can have a false or unknown result. Echo SQL coverage requires a valid terminal row count and explicit OK status. An undeclared status from an older agent leaves coverage unknown.
 
-The HTTP 400 matcher refusals include an explicit Echo matcher without a recognized kind, `where` on a non-quantified kind, and fields beyond `kind` and `n` on `any_response` or `echo_rows_ge`. The instruction-result producer also rejects the latter two shapes. Undecidable device answers increase `agents_failed` and are excluded from membership.
+The Echo producer accepts its legacy `echo_rows_ge` matcher with a threshold of one. Use `count_where` for a counted row predicate. The HTTP 400 matcher refusals include an explicit Echo matcher without a recognized kind, `where` on a non-quantified kind, and fields beyond `kind` and `n` on `any_response` or `echo_rows_ge`. The instruction-result producer also rejects the latter two shapes. Undecidable device answers increase `agents_failed` and are excluded from membership.
 
 A NUL byte in the `name`, in the `sql` of `from-echo-query`, in an instruction parameter (name or value) of `from-instruction-result`, or in `parent_id` is refused with `400` (`RESULT_SET_BAD_REQUEST`) before an execution row is written or anything is dispatched, so a command is never run and then reported as failed because the result-set row could not be stored. The refusal is audited as `result_set.create` with `result=denied` and `reason=field_contains_nul`. The MCP twins refuse it as invalid params (-32602) with the same audit row, and report a lost row as `error.data` `{"audit_persisted":false}`.
 

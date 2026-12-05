@@ -844,7 +844,7 @@ admission check now prevents.
 
 A device absent from a quantified result set can have a false or unknown result. An older Echo SQL agent can provide a witnessed match, but its undeclared terminal status leaves coverage unknown.
 
-The asynchronous Echo and instruction-result producer tools reject malformed matchers with MCP invalid params (−32602) before dispatch. An explicit Echo matcher needs a recognized `kind`. A `where` clause needs a quantified kind. Both legacy kinds accept `kind` and `n`. As before, `any_response` ignores `n`. A device whose answer is undecidable contributes to `agents_failed` and is omitted from membership.
+The Echo producer accepts its legacy `echo_rows_ge` matcher with a threshold of one. Use `count_where` for a counted row predicate. The asynchronous Echo and instruction-result producer tools reject malformed matchers with MCP invalid params (−32602) before dispatch. An explicit Echo matcher needs a recognized `kind`. A `where` clause needs a quantified kind. Both legacy kinds accept `kind` and `n`. As before, `any_response` ignores `n`. A device whose answer is undecidable contributes to `agents_failed` and is omitted from membership.
 
 > The `list_echo_*` tools and `create_result_set_from_echo_query` were named `list_tar_*` and `create_result_set_from_tar_query` before 2026-10. There is no alias for the old names; see the Echo section of [Upgrading](upgrading.md).
 

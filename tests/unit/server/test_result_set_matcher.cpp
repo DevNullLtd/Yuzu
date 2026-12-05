@@ -1504,3 +1504,13 @@ TEST_CASE("Quantified predicates distinguish the exact Echo row limit from const
     for (const auto& value : nlohmann::json::array({-1, 1.5}))
         CHECK(validate_matcher_object({{"kind","count_where"},{"op","eq"},{"n",value},{"where",leaf}}));
 }
+
+TEST_CASE("Echo explicit legacy matchers preserve the existing one-row threshold",
+          "[result_set][matcher][quantified]") {
+    const nlohmann::json threshold{{"kind", "echo_rows_ge"}, {"n", 2}};
+    CHECK(validate_echo_matcher(threshold).has_value());
+    CHECK_FALSE(validate_matcher_object(threshold).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "echo_rows_ge"}}).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "echo_rows_ge"}, {"n", 1}}).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "any_response"}}).has_value());
+}
