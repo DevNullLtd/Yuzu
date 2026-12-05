@@ -178,7 +178,7 @@ struct DeviceRestHarness {
             /*quarantine_store=*/nullptr, /*response_store=*/response_store,
             /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
             /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr, /*tag_store=*/nullptr,
-            /*audit_store=*/nullptr, /*service_group_fn=*/{}, /*tag_push_fn=*/{},
+            /*audit_store=*/nullptr, /*tag_push_fn=*/{},
             /*inventory_store=*/nullptr, /*product_pack_store=*/nullptr,
             /*sw_deploy_store=*/nullptr, /*device_token_store=*/nullptr,
             /*license_store=*/nullptr, /*guaranteed_state_store=*/nullptr,

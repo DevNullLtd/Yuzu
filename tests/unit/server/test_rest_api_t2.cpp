@@ -715,7 +715,7 @@ TEST_CASE("T2 REST: POST /api/v1/license rejects a wrapped, negative or wrong-ty
         /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
         /*quarantine_store=*/nullptr, /*response_store=*/nullptr, /*instruction_store=*/nullptr,
         /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
-        /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+        /*tag_store=*/nullptr, /*audit_store=*/nullptr,
         /*tag_push_fn=*/{}, /*inventory_store=*/nullptr, /*product_pack_store=*/nullptr,
         /*sw_deploy_store=*/nullptr, /*device_token_store=*/nullptr, &store,
         /*guaranteed_state_store=*/nullptr, &metrics);

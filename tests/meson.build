@@ -777,6 +777,7 @@ agent_test_exe = executable(
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
+    'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
     'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
     'unit/test_file_search_rows.cpp',            # file search plugin: row arity, budgets, extents model and the user-directory tag (agents/plugins/file_search/src), portable
     'unit/test_file_search_win_rules.cpp',       # file search plugin: every pure Windows decision -- root normaliser, label, entry classifier, extents decision and mapper, id policy, volume tokens (agents/plugins/file_search/src/file_search_win_rules.hpp), portable
@@ -1066,9 +1067,13 @@ agent_test_exe = executable(
                 file_search_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
                 ],
 )
-# ONE agent test is [tsan-heavy] as of #4153 (down from three): the #3848 concurrency soak
-# against a BLOCKING Spark backend/send callback ("...TSan checkpoint, #3848)"). It is
-# SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
+# TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark
+# backend/send callback ("...TSan checkpoint, #3848)"; the only one as of #4153, down from
+# three), and the #5766 S1 race of stop() against the drain worker's orphan probe with traffic
+# on both lanes (test_guardian_outbox_drain_worker.cpp; a race test with no mutant, and a plain
+# build has no instrumentation to find a race with, so it gains nothing from it there). The rest
+# of this paragraph is about #3848.
+# It is SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
 # contention-dominated in the same way its two former siblings were - a real 60ms backend
 # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms) - ~4-15s under TSan, and the
 # reason it stays out of the plain/coverage suite: a PLAIN build has no instrumentation to
@@ -1094,7 +1099,7 @@ agent_test_exe = executable(
 # sanitizer ones.
 # #2373 (the split that first isolated [tsan-heavy] into its own budgeted entry, keeping a
 # stall here from timing out the fast suite) is superseded for those two tests by #4153's
-# redesign above; it remains the reason the sole survivor still gets its own entry. A
+# redesign above; it remains the reason the #3848 survivor still gets its own entry. A
 # wall-clock cap inside these tests was tried and backed out before either fix (a busy main
 # thread starving the workers it waited on) - #4153's fixed iteration counts are a different
 # shape, not a revival of that approach.
@@ -1241,14 +1246,16 @@ endif
 # reference spec carry the same `~[.]` explicitly. An exclusion-only spec drops
 # hidden `[.]` cases by Catch2's own rule (Linux-verified), but an inclusion term does NOT, so
 # without the suffix a carved tag pulls in cases the old single entry never ran.
-# Linux, 2026-10-01: the one `[tsan-heavy]` case (test_guardian_spark_runtime.cpp
-# ~2721, tagged [runtime][liveness], both carved here) would run twice, here and in
-# 'agent tsan-heavy checkpoints'. On Windows the
+# Linux, 2026-10-01: the one `[tsan-heavy]` case (the #3848 soak in
+# test_guardian_spark_runtime.cpp, tagged [runtime][liveness], both carved here) would run
+# twice, here and in 'agent tsan-heavy checkpoints'. On Windows the
 # `[.][flaky-4086][guardian][guard]...` case (test_guard_file.cpp ~1110, under
 # #ifdef _WIN32) carries [guard], which shard A carves, so there the suffix is what
 # keeps it out; that Windows leak was reasoned from the tags, NOT observed. The
 # `~[.]` on the complement is explicit because the exclusion-only hidden-case rule
 # was not reliably observed on real Windows hardware (comment below).
+# The #5766 S1 case, tagged [drain], is now a second [tsan-heavy] case (the sentence above
+# describes the one case that existed on 2026-10-01) and takes the same path.
 #
 # EXACTNESS IS PROVEN, BALANCE IS NOT: 'agent shard partition invariant' (below)
 # lists every shard with `--list-tests` against the real binary and fails on a
@@ -1355,7 +1362,7 @@ endif
 #
 # [tsan-heavy] is ALWAYS excluded from the shards (previously only in a plain build) - see
 # the #2373/#4153 split comment above and the dedicated 'agent tsan-heavy checkpoints' entry
-# below, which is the only place a sanitizer build runs the sole survivor now.
+# below, which is the only place a sanitizer build runs the two [tsan-heavy] cases now.
 #
 # [flaky-4086] is excluded the same way: a single quarantined case (test_guard_file.cpp,
 # "FileGuard rename: the compliant edge cache...") with a measured 9/10 standalone failure
@@ -1483,9 +1490,12 @@ test('agent shard partition invariant',
 )
 
 if get_option('b_sanitize') != 'none'
-  # #2373's split (below) still applies to the ONE remaining [tsan-heavy] case (#3848, a
-  # BLOCKING-backend soak, SQLite-free but genuinely contention-dominated: a real 60ms backend
-  # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended).
+  # #2373's split (below) still applies to the [tsan-heavy] cases: #3848 (a BLOCKING-backend
+  # soak, SQLite-free but genuinely contention-dominated: a real 60ms backend deadline, 30s
+  # watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended) and the later
+  # #5766 S1 (stop() against the orphan probe with traffic on both lanes; 10 iterations of about
+  # 0.21 s; its fixture opens an on-disk KvStore but every wait is bounded and a watchdog covers
+  # each iteration).
   # CORRECTION (#4153 round 3, governance-caught): #2345's ~8-minute Big Tam stall and #4018's
   # Wee Tam/Windows ASan recurrence were NEVER #3848 - #3848 wasn't added until 2026-09-04, six
   # weeks after #2345 merged, so it cannot have caused an incident that predates it. Both
@@ -1497,11 +1507,17 @@ if get_option('b_sanitize') != 'none'
   # (an in-memory FakeJournalStore) and off the unbounded stop-flag race that caused #2345/
   # #4018's stalls - they moved to [tsan] and now run in the fast shards above, in every build.
   # 600s here was ORIGINALLY sized off the measured ~480s (8-minute) stall when this entry held
-  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone now
+  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone then
   # runs against this budget with generous headroom (measured ~3s uncontended, within the ~4-15s
   # range above once real contention is added, both well under 600s) -
-  # left unchanged rather than tightened, since a single-test entry has no other case to protect
-  # from a stall's blast radius, and #3848's own 30s watchdogs already bound its own worst case.
+  # left unchanged rather than tightened. The entry is no longer a single-test entry: #5766 S1
+  # shares it, and S1's watchdog (yuzu::test::must_return_within, test_bounded_return.hpp) ENDS
+  # THE WHOLE PROCESS on a hang, so a hang in either case loses the other's result for that run
+  # (one blast radius, not two). S1's whole-iteration bound is 60s x kSpinScale (360s under a
+  # sanitizer), below this 600s, so a hang is reported by name rather than by this timeout.
+  # Measured under TSan, uncontended: both cases together 4.9s wall; the retained S1 timings are
+  # its TSan iterations of 0.207 to 0.213s each (about 2.1s for ten), so no per-case split of
+  # the 4.9s is stated. 4.9s is far below half of this 600s budget (300s). #3848's own 30s watchdogs still bound its own worst case.
   # Not the fast shards' budget above; nightly's own --timeout-multiplier 2
   # (Linux legs) / the windows-asan job's now-added multiplier scale 600s to 1200s under
   # sanitizer instrumentation plus contention. Do NOT replace this with a wall-clock cap inside
@@ -5021,9 +5037,9 @@ test('spark test-control export lexical gate (#8985)',
   timeout: 30,
 )
 
-# ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
-# plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
-# may spell. Lexical; the second entry runs its own mutation self-test.
+# ADR-3008: the NTFS volume reads are agent-core code, outside the file_search plugin tripwire's scope (that
+# tripwire pins only the plugin's calls to them). This pins the control codes, the two path opens and the rights
+# win_ntfs_enum.cpp may spell. Lexical; the second entry runs its own mutation self-test.
 test('agent-core NTFS volume read lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_win_ntfs_enum_lexical.py')],
@@ -5090,6 +5106,17 @@ test('live service ceiling wiring lexical gate (#2146)',
 test('bundle service ceiling wiring lexical gate (#9162)',
   _python3_test,
   args: [files('test_bundle_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
+# #9193: every DispatchCaller construction site under server/core/src is a recorded decision, stamped
+# with `service_scoped` or knowingly not. A new site (or a half-stamped one, or a stale row) fails, so
+# a hand-built caller cannot silently skip the service-token ceiling. Own in-memory mutation
+# self-test, no build.
+test('dispatch caller stamping sites lexical gate (#9193)',
+  _python3_test,
+  args: [files('test_dispatch_caller_stamping_sites_lexical.py')],
   suite: 'docs',
   timeout: 90,
 )
@@ -5504,6 +5531,15 @@ test('same-site gate production wiring lexical gate',
   args: [files('test_same_site_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+# ManagementGroupStore::set_commit_fault_for_test is a test-only fault injection into the group
+# delete transaction: nothing outside tests/ may call it (source-text only, so Python; carries its
+# own self-test).
+test('management group commit fault hook has no production caller lexical gate',
+  _python3_test,
+  args: [files('test_commit_fault_hook_callers_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 # The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
