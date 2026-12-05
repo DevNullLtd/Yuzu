@@ -230,8 +230,11 @@ approval and ships on, and opens no key, spawns nothing and follows no link.
   reference keys and withholding those values.
 - **Links (owner ruling, 2026-12-04).** A link is named `link_not_followed` and never followed, which includes the
   stock Debian and Ubuntu virtual-host directories, the Red Hat crypto-policies back-ends, a packaged JDK's `conf`
-  directory and certbot's `live` paths; the cost is stated in the README. A safe link-target read in the agent-core
-  reader is an ADR-3008 clause 6 change and its own pull request (#9495 stays open for it).
+  directory and certbot's `live` paths; the cost is stated in the README. Stock macOS is a further member the ruling
+  did not name: `/etc/ssh/crypto.conf` is a link that both default ssh configurations include, so `mac.sshd` and
+  `mac.ssh` end `inaccessible` with `link_not_followed` and no rows (measured on one macOS 27 host). A safe
+  link-target read in the agent-core reader is an ADR-3008 clause 6 change and its own pull request (#9495 stays
+  open for it).
 - **Binding identity.** The resolver frames a referenced file with discover's own `parse_cert_file`, counts an
   object only when discover's own decoder reads it as a certificate (D9: a body a label frames that no reader
   reads as one is never counted or hashed, and a file with such a block is `not_a_certificate`), and takes the
@@ -247,8 +250,9 @@ approval and ships on, and opens no key, spawns nothing and follows no link.
   trailer on purpose: with permanent unsupported sources, and certbot-style bindings that are links on every such
   host, a rule that counted them would make `complete` unreachable. The exemption is for BINDINGS only: a link met
   while reading a SOURCE (a link entry in a listing, a link as a configuration file or on its path) ends that source
-  `partial` on purpose, so a stock Debian or Ubuntu host (`sites-enabled`), a Red Hat host (the crypto-policies
-  back-ends) and a host with a packaged JDK answer `coverage=partial` on every call until a safe link-target read
+  with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
+  nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
+  JDK and a stock Mac (`/etc/ssh/crypto.conf`) answer `coverage=partial` on every call until a safe link-target read
   exists (#9495). One line (`is_gap`) reverses the binding rule.
 - **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
   validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
