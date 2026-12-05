@@ -350,6 +350,66 @@ TEST_CASE("pkcs12 budget: the stop predicate ends the file between two derivatio
     CHECK(*r.refused == ks::KdfBudget::Verdict::stopped);
 }
 
+TEST_CASE("pkcs12 legacy: a PBES2 safe whose encryption scheme needs the legacy provider is reported, never derived, and a later safe is still read",
+          "[certificates_keystore][legacy][kdf_budget]") {
+    const auto tlv = [](unsigned char tag, const std::string& content) {
+        std::string out(1, static_cast<char>(tag));
+        if (content.size() < 128) {
+            out += static_cast<char>(content.size());
+        } else if (content.size() < 256) {
+            out += static_cast<char>(0x81);
+            out += static_cast<char>(content.size());
+        } else {
+            out += static_cast<char>(0x82);
+            out += static_cast<char>(content.size() >> 8);
+            out += static_cast<char>(content.size() & 0xff);
+        }
+        return out + content;
+    };
+    const auto oid = [&](const std::string& content) { return tlv(0x06, content); };
+    const auto seq = [&](const std::string& content) { return tlv(0x30, content); };
+    const std::string pbes2 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0D", 9));
+    const std::string pbkdf2 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0C", 9));
+    const std::string aes256 = oid(std::string("\x60\x86\x48\x01\x65\x03\x04\x01\x2A", 9));
+    const std::string rc2_cbc = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x03\x02", 8));
+    const std::string des_cbc = oid(std::string("\x2B\x0E\x03\x02\x07", 5));
+    const std::string other_scheme = oid(std::string("\x2A\x03\x04\x05", 4)); // a cipher this reader does not know
+    const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
+    const std::string enc_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06", 9));
+    // one encrypted safe whose PBES2 names PBKDF2 and the given encryption scheme
+    const auto safe_with = [&](const std::string& scheme) {
+        const std::string alg = seq(pbes2 + seq(seq(pbkdf2 + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10"))) +
+                                                seq(scheme + tlv(0x04, std::string(16, 'i')))));
+        const std::string enc_content = seq(tlv(0x02, std::string(1, '\0')) +
+                                            seq(data_oid + alg + tlv(0x80, std::string(32, 'c'))));
+        return seq(enc_oid + tlv(0xA0, enc_content));
+    };
+    const auto pfx_of = [&](const std::string& safes) {
+        return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, seq(safes)))));
+    };
+    for (const std::string& legacy : {rc2_cbc, des_cbc}) {
+        const Read r = read_p12(pfx_of(safe_with(legacy)));
+        CHECK(r.file.objects.empty());
+        CHECK(has_gap(r.file, "partial", "legacy_cipher_unavailable"));
+        CHECK_FALSE(has_gap(r.file, "partial", "format_unsupported"));
+        CHECK(r.derivations == 0); // the scheme is read before the key function is run
+    }
+    // a scheme this reader cannot judge is never run either, but it is not named as the legacy provider
+    const Read unknown = read_p12(pfx_of(safe_with(other_scheme)));
+    CHECK(has_gap(unknown.file, "partial", "format_unsupported"));
+    CHECK_FALSE(has_gap(unknown.file, "partial", "legacy_cipher_unavailable"));
+    CHECK(unknown.derivations == 0);
+    // the control: the same bytes with a default-provider cipher reach a derivation
+    const Read modern = read_p12(pfx_of(safe_with(aes256)));
+    CHECK_FALSE(has_gap(modern.file, "partial", "legacy_cipher_unavailable"));
+    CHECK_FALSE(has_gap(modern.file, "partial", "format_unsupported"));
+    CHECK(modern.derivations >= 1);
+    // the legacy safe does not stop a later one: with no MAC the first safe must not count as a failed guess
+    const Read both = read_p12(pfx_of(safe_with(rc2_cbc) + safe_with(aes256)));
+    CHECK(has_gap(both.file, "partial", "legacy_cipher_unavailable"));
+    CHECK(both.derivations >= 1);
+}
+
 TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is format_unsupported and nothing is derived",
           "[certificates_keystore][kdf_budget]") {
     const auto tlv = [](unsigned char tag, const std::string& content) {

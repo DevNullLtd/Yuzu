@@ -391,6 +391,15 @@ inline constexpr std::string_view kOidX509Cert = "1.2.840.113549.1.9.22.1";
 inline constexpr std::string_view kOidFriendlyName = "1.2.840.113549.1.9.20";
 inline constexpr std::string_view kOidLocalKeyId = "1.2.840.113549.1.9.21";
 inline constexpr std::string_view kOidPbkdf2 = "1.2.840.113549.1.5.12";
+// PBES2 encryption schemes (the second element of its parameters): the ciphers the default provider runs ...
+inline constexpr std::array<std::string_view, 4> kOidPbes2Supported = {
+    "2.16.840.1.101.3.4.1.2",  // aes-128-cbc
+    "2.16.840.1.101.3.4.1.22", // aes-192-cbc
+    "2.16.840.1.101.3.4.1.42", // aes-256-cbc
+    "1.2.840.113549.3.7"};     // des-ede3-cbc
+// ... and the ciphers that need the legacy provider (rc2-cbc, rc5-cbc, des-cbc)
+inline constexpr std::array<std::string_view, 3> kOidPbes2Legacy = {"1.2.840.113549.3.2", "1.2.840.113549.3.9",
+                                                                    "1.3.14.3.2.7"};
 
 /// One certificate of a safe, with what its bag says about it.
 struct SafeCert {
@@ -581,9 +590,27 @@ struct PbeInfo {
     return info;
 }
 
+/// The encryption scheme (second element) of a PBES2 parameter sequence: a cipher the default provider runs is
+/// `supported`, one that needs the legacy provider is `legacy_cipher`, and any other (or an unreadable) scheme is
+/// `unknown`, so it is never run.
+[[nodiscard]] inline PbeKind pbes2_scheme_kind(std::span<const unsigned char> b, const std::optional<der::Tlv>& scheme) {
+    if (!scheme || !scheme->is_universal(der::kSequence))
+        return PbeKind::unknown;
+    der::Reader s = der::Reader::children(b, *scheme);
+    const auto id = s.next();
+    if (!id || !id->is_universal(der::kOid))
+        return PbeKind::unknown;
+    const std::string oid = oid_text(b, *id);
+    const auto in = [&](const auto& list) { return std::find(list.begin(), list.end(), oid) != list.end(); };
+    if (in(kOidPbes2Legacy))
+        return PbeKind::legacy_cipher;
+    return in(kOidPbes2Supported) ? PbeKind::supported : PbeKind::unknown;
+}
+
 /// What a safe's encryption algorithm is and how many iterations its derivation runs, read from the structure
-/// before anything is derived. PBES1 (PKCS#12 3DES) and PBES2 with PBKDF2 are supported; the legacy ciphers are
-/// named and never run; scrypt and any other key function cannot have their cost read, so they are never run.
+/// before anything is derived. PBES1 (PKCS#12 3DES) and PBES2 with PBKDF2 and a default-provider cipher are
+/// supported; the legacy ciphers (PBES1 or a PBES2 encryption scheme) are named and never run, whatever key function
+/// they pair with; scrypt, any other key function and any other scheme cannot be judged, so they are never run.
 [[nodiscard]] inline PbeInfo pbe_info(const X509_ALGOR* alg) {
     int nid = NID_undef;
     const std::span<const unsigned char> b = alg_params(alg, nid);
@@ -604,7 +631,13 @@ struct PbeInfo {
             info.iterations = iterations_of(b, *iter);
         }
     } else if (nid == NID_pbes2) {
-        return keyfunc_info(b, p.next());
+        const PbeInfo kdf = keyfunc_info(b, p.next());
+        const PbeKind scheme = pbes2_scheme_kind(b, p.next());
+        if (scheme == PbeKind::legacy_cipher) {
+            info.kind = scheme; // the cipher decides: it is reported as legacy whatever the key function is
+        } else if (scheme == PbeKind::supported) {
+            info = kdf;
+        }
     }
     return info;
 }
