@@ -48,6 +48,8 @@
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -652,6 +654,103 @@ TEST_CASE("scan candidates: the sniff magics", "[certificates_scan][candidates]"
     CHECK_FALSE(scan::sniff_hit(std::string_view("\x00\x01\x02\x03", 4)));
     CHECK_FALSE(scan::sniff_hit(""));
     CHECK_FALSE(scan::sniff_hit("-----BEGIN")); // not the marker with its space
+}
+
+TEST_CASE("scan sniff: only a certificate or PKCS#7 block at the start of a line is a hit, never a key",
+          "[certificates_scan][sniff][candidates]") {
+    // the positive controls: every label the PEM readers read, at the start of the text, of a line, after a CR
+    for (const char* label : {"CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE", "PKCS7"}) {
+        const std::string block = std::string("-----BEGIN ") + label + "-----\nMIIB\n";
+        CHECK(scan::sniff_hit(block));
+        CHECK(scan::sniff_hit("# comment\n" + block));
+        CHECK(scan::sniff_hit("# comment\r" + block));
+    }
+    // a key block, a request and every label that is not a certificate are no hit, alone or beside prose
+    for (const char* label : {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "OPENSSH PRIVATE KEY",
+                              "CERTIFICATE REQUEST", "PUBLIC KEY", "X509 CRL"}) {
+        const std::string block = std::string("-----BEGIN ") + label + "-----\nbody\n";
+        CHECK_FALSE(scan::sniff_hit(block));
+        CHECK_FALSE(scan::sniff_hit("# comment\n" + block));
+    }
+    // the same marker inside a line, or indented, is not at the start of one (the rule scan_pem applies)
+    CHECK_FALSE(scan::sniff_hit("cert = \"-----BEGIN CERTIFICATE-----\"\n"));
+    CHECK_FALSE(scan::sniff_hit("  -----BEGIN CERTIFICATE-----\nMIIB\n"));
+    // a key block first and a certificate later is a hit (the certificate is there to read)
+    CHECK(scan::sniff_hit("-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nMIIB\n"));
+    // a DER hit needs a SEQUENCE with a length byte a DER object can have: indefinite or one to four length bytes
+    for (const unsigned char len : {0x80, 0x81, 0x82, 0x83, 0x84})
+        CHECK(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
+    for (const unsigned char len : {0x00, 0x05, 0x7f, 0x85, 0x86, 0xff})
+        CHECK_FALSE(scan::sniff_hit(std::string("\x30") + static_cast<char>(len) + "\x01\x02"));
+}
+
+TEST_CASE("scan sniff: a file whose only PEM is a private key is read once, for the sniff, and never whole",
+          "[certificates_scan][sniff]") {
+    const std::string key_only = "-----BEGIN PRIVATE KEY-----\nplaceholder, not a key\n-----END PRIVATE KEY-----\n";
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    FakeTree tree;
+    tree.files["/r/ssh_host_key"] = key_only; // extensionless: a tier 2 candidate
+    int parses = 0;
+    const Walked walked = walk_all(cd::file_reader(scan_root("/r", nullptr, &parses), tree.leg()));
+    CHECK(walked.items.empty());
+    CHECK(walked.gaps.empty());
+    CHECK(parses == 0);
+    CHECK(tree.reads["/r/ssh_host_key"] == 1); // the sniff, and nothing after it
+    // the control: the same extensionless name holding a certificate is sniffed, then read whole and parsed
+    FakeTree cert;
+    cert.files["/r/host_cert"] = leaf;
+    int cert_parses = 0;
+    CHECK(walk_all(cd::file_reader(scan_root("/r", nullptr, &cert_parses), cert.leg())).items.size() == 1);
+    CHECK(cert_parses == 1);
+    CHECK(cert.reads["/r/host_cert"] == 2);
+    // a marker inside a line of configuration is not read whole either, and nothing is reported for it
+    FakeTree inline_pem;
+    inline_pem.files["/r/app.conf"] = "cert = \"" + leaf + "\"\n  " + leaf;
+    int inline_parses = 0;
+    const Walked inlined = walk_all(cd::file_reader(scan_root("/r", nullptr, &inline_parses), inline_pem.leg()));
+    CHECK(inlined.items.empty());
+    CHECK(inlined.gaps.empty());
+    CHECK(inline_parses == 0);
+    CHECK(inline_pem.reads["/r/app.conf"] == 1);
+}
+
+TEST_CASE("scan parser: a tier 2 file that no reader claims reports nothing, a tier 1 name keeps format_unsupported",
+          "[certificates_scan][parser][sniff]") {
+    const std::string der_like("\x30\x82\x00\x04\xde\xad\xbe\xef", 8);
+    const auto report = [](const std::string& name, std::string bytes) { return scan::parse_scan_file(name, bytes); };
+    // tier 2 (extensionless, .conf): the sniff hit on the bytes, nobody claims them: nothing said
+    for (const char* tier2 : {"data", "state.conf"}) {
+        const auto got = report(tier2, der_like);
+        CHECK(got.objects.empty());
+        CHECK(got.gaps.empty());
+    }
+    // tier 1 (a name that promises a certificate file): the same bytes are unsupported, never a clean answer
+    for (const char* tier1 : {"x.der", "x.p12", "x.pem"}) {
+        const auto got = report(tier1, der_like);
+        CHECK(got.objects.empty());
+        REQUIRE(got.gaps.size() == 1);
+        CHECK(got.gaps[0].reason == "format_unsupported");
+    }
+    // a SQLite database of another program: nothing for an extensionless name, a gap for the NSS name
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "CREATE TABLE t (a); INSERT INTO t VALUES (1)", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_int64 size = 0;
+    unsigned char* image = sqlite3_serialize(db, "main", &size, 0);
+    REQUIRE(image != nullptr);
+    const std::string other(reinterpret_cast<char*>(image), static_cast<std::size_t>(size));
+    sqlite3_free(image);
+    sqlite3_close(db);
+    const auto quiet = report("state", other);
+    CHECK(quiet.objects.empty());
+    CHECK(quiet.gaps.empty());
+    const auto named = report("cert9.db", other);
+    CHECK(named.objects.empty());
+    REQUIRE(named.gaps.size() == 1);
+    CHECK(named.gaps[0].reason == "unreadable_file");
+    // the control: a real NSS database is claimed under any name
+    const auto nss = report("state", fx::kCert9);
+    CHECK(nss.objects.size() == 3);
 }
 
 TEST_CASE("scan kdf budget: the checks, in order, and the first refusal is final", "[certificates_scan][kdf_budget]") {

@@ -10,9 +10,12 @@
 // never parsed is reported without a read (`unsupported|format_unsupported`). Every other name is not a candidate and
 // is never opened: a private key file and anything unlisted included.
 //
-// SNIFF. A tier 2 file is a hit when its first bytes hold a PEM marker or one of the keystore magics. A hit is read
-// again from offset 0 through the tier 1 path; the sniff bytes are wiped and never reach a parser, so every parse
-// rests on the one read whose integrity the file source checks.
+// SNIFF. A tier 2 file is a hit when its first bytes hold, at the start of a line, the BEGIN marker of a certificate or
+// PKCS#7 PEM block, or one of the binary magics (a JKS or JCEKS header, a SQLite header, a DER SEQUENCE with a valid
+// long-form length). A private key block, or a marker inside a line of configuration, is no hit: a file whose only PEM
+// is a key is never read whole. A hit is read again from offset 0 through the tier 1 path; the sniff bytes are wiped
+// and never reach a parser, so every parse rests on the one read whose integrity the file source checks. A tier 2 hit
+// that no reader claims reports nothing: only a tier 1 name, or a keystore name, is `unsupported` when unread.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
 // reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
@@ -63,12 +66,18 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
     return dot == std::string_view::npos || dot == 0 ? std::string_view{} : lower.substr(dot);
 }
 
-/// What the root does with a file named `name`: the whole candidate rule, from the name alone.
-[[nodiscard]] inline cd::Admit candidate(const std::string& name) {
+/// `name` in ASCII lower case: the one spelling every name rule compares.
+[[nodiscard]] inline std::string lower_of(const std::string& name) {
     std::string lower = name;
     for (char& c : lower)
         if (c >= 'A' && c <= 'Z')
             c = static_cast<char>(c - 'A' + 'a');
+    return lower;
+}
+
+/// What the root does with a file named `name`: the whole candidate rule, from the name alone.
+[[nodiscard]] inline cd::Admit candidate(const std::string& name) {
+    const std::string lower = lower_of(name);
     const auto in = [](const auto& table, std::string_view v) { return std::ranges::find(table, v) != table.end(); };
     if (in(kTier1Names, lower))
         return cd::Admit::read;
@@ -87,11 +96,28 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 // ---- magic ----
 
 inline constexpr std::string_view kPemMarker = "-----BEGIN ";
+/// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads) or a PKCS#7. Each
+/// is followed by its closing dashes, so `CERTIFICATE REQUEST` and `PRIVATE KEY` are none of them.
+inline constexpr std::array<std::string_view, 4> kCertificatePemLabels = {"CERTIFICATE-----", "TRUSTED CERTIFICATE-----",
+                                                                          "X509 CERTIFICATE-----", "PKCS7-----"};
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 /// What the first bytes of a file are.
 enum class Magic { none, pem, der, jks, jceks, sqlite };
+
+/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
+/// scan_pem applies), so the PEM readers would find a block to read.
+[[nodiscard]] inline bool has_certificate_pem(std::string_view text) noexcept {
+    for (std::size_t at = text.find(kPemMarker); at != std::string_view::npos; at = text.find(kPemMarker, at + 1)) {
+        if (at != 0 && text[at - 1] != '\n' && text[at - 1] != '\r')
+            continue;
+        const std::string_view label = text.substr(at + kPemMarker.size());
+        if (std::ranges::any_of(kCertificatePemLabels, [&](std::string_view l) { return label.starts_with(l); }))
+            return true;
+    }
+    return false;
+}
 
 [[nodiscard]] inline Magic sniff_magic(std::string_view b) noexcept {
     const auto starts = [&](std::string_view m) { return b.size() >= m.size() && b.substr(0, m.size()) == m; };
@@ -99,16 +125,21 @@ enum class Magic { none, pem, der, jks, jceks, sqlite };
         return Magic::jks;
     if (starts("\xCE\xCE\xCE\xCE"))
         return Magic::jceks;
-    if (starts(std::string_view("SQLite format 3\0", 16)))
+    if (starts(keystore::kSqliteMagic))
         return Magic::sqlite;
-    if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0x30 && (static_cast<unsigned char>(b[1]) & 0x80) != 0)
-        return Magic::der; // a SEQUENCE with a long-form length: a certificate, a PKCS#7 or a PKCS#12
+    // a SEQUENCE whose length is indefinite (0x80) or in one to four following bytes: a certificate, a PKCS#7 or a PKCS#12
+    if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0x30 &&
+        (static_cast<unsigned char>(b[1]) == 0x80 || (static_cast<unsigned char>(b[1]) >= 0x81 && static_cast<unsigned char>(b[1]) <= 0x84)))
+        return Magic::der;
     return b.find(kPemMarker) != std::string_view::npos ? Magic::pem : Magic::none;
 }
 
-/// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a magic.
+/// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic or
+/// a certificate or PKCS#7 PEM block at the start of a line. A PEM marker of any other label (a private key above
+/// all) is no hit, so such a file is never read whole.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) noexcept {
-    return sniff_magic(first_bytes) != Magic::none;
+    const Magic m = sniff_magic(first_bytes);
+    return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;
 }
 
 // ---- the key-derivation work budget ----
@@ -175,10 +206,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 }
 
 [[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
-    std::string lower = name;
-    for (char& c : lower)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
+    const std::string lower = lower_of(name);
     const std::string_view ext = extension_of(lower);
     return ext == ".bks" || ext == ".keystore" || ext == ".truststore" || ext == ".ks" || lower == "cacerts" ||
            lower == "jssecacerts";
@@ -194,7 +222,14 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
                                                     std::string& scratch) {
     cd::ParsedFile out;
-    const auto unsupported = [&] { cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"}); };
+    // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
+    // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
+    // certificate file or keystore, so an unread one is `unsupported`.
+    const bool tier2 = candidate(name) == cd::Admit::sniff;
+    const auto unsupported = [&] {
+        if (!tier2)
+            cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+    };
     switch (sniff_magic(bytes)) {
     case Magic::pem: {
         out = cd::parse_cert_file(name, bytes);
@@ -242,6 +277,8 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             unsupported();
             return out;
         }
+        if (tier2 && nss->end == keystore::NssEnd::unreadable && nss->certs.empty())
+            return out; // a SQLite file with no nssPublic table: some other program's database
         for (const keystore::NssCert& c : nss->certs) {
             cd::FileObject o;
             o.der.assign(c.der.begin(), c.der.end());
