@@ -674,8 +674,9 @@ metadata:
     validity, serial, key algorithm and size, signature algorithm, every extension, every name and
     subject alternative name, and the exact encoded bytes), the file it was found in, the format of that
     file and, for a keystore, how it was opened and the alias it gives the certificate. No private key is
-    opened and no key material is returned: a key entry of a keystore is skipped unparsed and is reported
-    only as a key answer from the keystore's own metadata. No secret is used or fetched: the keystore
+    parsed or returned: a key entry of a keystore is skipped unparsed and is reported only as a key
+    answer from the keystore's own metadata, and a file's bytes and a decrypted safe are held in memory
+    only while the file is read and are wiped after it. No secret is fetched: the keystore
     passwords tried are none, the empty password and the Java default, each against the integrity value
     or MAC only, and the row says which opened the file (ks.opened_with), never the password. Read-only:
     nothing is changed. Where it looks: Linux, /etc to four levels, /etc/pki/ca-trust/extracted/java,
@@ -690,7 +691,7 @@ metadata:
     spc, sst, p12, pfx, jks, jceks, keystore, truststore, bks and ks, and the names cacerts, jssecacerts
     and cert9.db) is read in full, at most 16 MiB; a file with no extension or a configuration, text,
     json, xml, yaml or similar extension is read only when its first 64 KiB hold a certificate or
-    keystore marker; every other file, and every file named .key, is never opened. Formats read: PEM and
+    PKCS#7 PEM block at the start of a line, a DER sequence or a keystore magic; every other file, and every file with the extension .key, is never opened. Formats read: PEM and
     DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9. Reported unsupported with the
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with

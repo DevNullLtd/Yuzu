@@ -232,8 +232,8 @@ exists there, and a network or autofs home is refused by the mount check). The t
 file counts and times per root on the lab hosts go in the pull request and any change is a decision-log entry.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
-extension or a configuration or text extension, read in full only when its first 64 KiB hold a PEM marker or a
-keystore magic; the sniff bytes are wiped and never reach a parser; a `.key` file and every unlisted name is never
+extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
+block at the start of a line, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; a `.key` file and every unlisted name is never
 opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS
 cert9. **D3 (ruling): NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
@@ -242,9 +242,12 @@ reported the same way until a Windows-written file exists to read against.
 **Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A keystore is tried with no
 password, the empty password and Java's default, each against the integrity value or MAC only; the row says which
 opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
-secret plane. **No private key is opened, decoded or exported:** key bags and key entries are skipped
+secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
 by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
-reader may call.
+reader may call. The bytes of a file and of a decrypted safe are held in memory only while it is read and are
+wiped when the parse ends; a tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a
+line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory until
+they are wiped: the claim is that none is parsed or returned, not that none is read.
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,

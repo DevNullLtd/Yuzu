@@ -369,7 +369,8 @@ class CertificatesScanDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_scan_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "no private key is parsed or returned", "held in memory only while the file is read", "are wiped after it",
+            "no secret is fetched", "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
@@ -381,7 +382,10 @@ class CertificatesScanDefinition(unittest.TestCase):
                       "kdf_over_bound", "store_changed_during_read"):
             with self.subTest(reason=token):
                 self.assertIn(token, _coverage_reasons())
-        for phrase in ("exhaustive", "no entry is skipped", "export the key", "snapshot of the device"):
+        # what the code does not do: it reads a key-bearing file into memory while it parses it, so it never "opens
+        # no private key" and never "holds no secret"
+        for phrase in ("exhaustive", "no entry is skipped", "export the key", "snapshot of the device",
+                       "no private key is opened", "holds no secret", "no key material is returned"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
 

@@ -76,7 +76,7 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .action = "scan",
         // Reads files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) at fixed locations
         // of the device that runs it, and reports the certificates in them with every decoded data point. It
-        // writes nothing, never opens a private key and holds no secret: the keystore passwords it tries are
+        // writes nothing, never parses or returns a private key and fetches no secret: the keystore passwords it tries are
         // none, empty and Java's default. Gated AdminOrApproval because it opens files nobody named, unlike
         // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param: its sealed `cursor`
         // is agent-issued, the server never retains the `cursor` request parameter, and an approval ticket is
