@@ -395,7 +395,7 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 - **`list` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
 - **`scan` / Windows** — per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore passwords and unsupported formats as on Linux
 - **`scan` / macOS** — per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore passwords and unsupported formats as on Linux
-- **`scan` / Linux** — reads files named like a certificate or keystore (16 MiB each; a name with no such extension is read only when its first 64 KiB hold a certificate or keystore marker); keystore passwords tried: none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported, never parsed
+- **`scan` / Linux** — reads files named like a certificate or keystore (16 MiB each; a name with no such extension is read only when its first 64 KiB hold a certificate or PKCS#7 PEM block at the start of a line, a DER sequence or a keystore magic); keystore passwords tried: none, empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported, never parsed
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
