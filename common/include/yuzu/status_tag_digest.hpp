@@ -24,8 +24,8 @@
 //
 // What it is NOT: an integrity, tamper-evidence or audit control. It is an
 // unkeyed, unsigned desync check; an agent can only describe its own tags,
-// which it could misreport anyway. 128 bits is
-// ample against accidental collisions, which is all a sync check needs.
+// which it could misreport anyway. 128 bits is ample against accidental
+// collisions, which is all a sync check needs.
 //
 // Versioning: the server verifies only the prefixes it implements. This file
 // defines "v1:". A new canonical form is a new prefix, a new function and new

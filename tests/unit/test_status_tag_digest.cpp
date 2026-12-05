@@ -419,8 +419,9 @@ TEST_CASE("apply_tag_caps: drop-reason precedence is key_oversize, value_oversiz
 TEST_CASE("apply_tag_caps: interval keys are admitted before state under the total cap",
           "[status_tags][caps]") {
     // Four LISTED state keys that sort BEFORE every interval key ("yuzu.a..." / "yuzu.c..." <
-    // "yuzu.net_..."), sized so the four alone reach the total exactly. A single byte-order pass
-    // (or any order that is not interval-first) would admit all four and drop the interval keys.
+    // "yuzu.net_..."), sized so the four alone fill the total to within 3 bytes. A single
+    // byte-order pass (or any order that is not interval-first) would admit all four and drop the
+    // interval keys.
     const std::vector<std::string> early{"yuzu.agent_version", "yuzu.arch",
                                          "yuzu.command_pool_busy", "yuzu.command_pool_queued"};
     std::map<std::string, std::string> tags;

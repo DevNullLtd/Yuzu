@@ -247,6 +247,9 @@ struct Classification {
 inline constexpr std::string_view kPluginFactPrefix = "yuzu.plugin.";
 static_assert(kStatePrefixes[0] == kPluginFactPrefix,
               "kPluginFactPrefix must be a declared prefix");
+static_assert(kStatePrefixes.size() == 3,
+              "a new declared prefix must be given its admission tier in apply_tag_caps(), which "
+              "otherwise ranks it with the agent-core prefixes");
 
 /// True for a key listed exactly in kStateKeys (not merely under a prefix).
 [[nodiscard]] constexpr bool is_exact_state_key(std::string_view key) noexcept {
@@ -373,10 +376,10 @@ struct CappedTags {
 ///   2. the rest are admitted in five tiers, each in key byte order: INTERVAL
 ///      keys; exactly listed STATE keys; STATE keys under an agent-core prefix
 ///      (`yuzu.spark_`, `yuzu.sync.`); plugin facts (`yuzu.plugin.`); unlisted
-///      STATE keys. Admission stops at the first key that
-///      would pass kMaxTags keys or kMaxTotalBytes of keys and values; that key
-///      and every key after it are dropped with the reason that stopped
-///      admission (count_cap or total_cap).
+///      STATE keys. Admission stops at the first key that would pass kMaxTags
+///      keys or kMaxTotalBytes of keys and values; that key and every key after
+///      it are dropped with the reason that stopped admission (count_cap or
+///      total_cap).
 /// The tiers keep every agent-core key the server reads (`yuzu.plugins_failed`,
 /// `yuzu.dedup_degraded`, the per-mechanism `yuzu.spark_<type>_*` keys, the
 /// `yuzu.sync.<source>.*` skip keys, ...) ahead of plugin facts, which sort
