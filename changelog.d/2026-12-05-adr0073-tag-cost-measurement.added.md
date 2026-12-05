@@ -9,8 +9,8 @@
   one INFO line beginning `adr0073_tag_cost`, in `key=value` form, with counts and byte
   means only, never a tag key or value. `f` is the share of beats that would carry a state
   change, the figure ADR-0073 open point 22 waits on; the `ex_movers_*` fields repeat the
-  figures with the tags that move on nearly every beat (`yuzu.dex_observed`, the
-  `yuzu.guardian_journal_*` family) priced as interval tags. The agent has no `/metrics`
+  figures with `yuzu.dex_observed` and the whole `yuzu.guardian_journal_*` family, which
+  hold the tags that move on nearly every beat, priced as interval tags. The agent has no `/metrics`
   endpoint, so the log line is the only way these figures leave the device; the five new
   `yuzu_agent_heartbeat_*` families stay in its local registry. See the user manual,
   metrics, "ADR-0073 tag-cost measurement". A failed measurement is contained and never

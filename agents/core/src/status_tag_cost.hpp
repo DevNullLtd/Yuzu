@@ -26,12 +26,16 @@
 // every beat a change). It is removed BEFORE the caps, as an agent with it retired would never
 // count it against them. Its replacement `yuzu.started_at` is static and not modelled.
 //
-// Per-beat movers. A few STATE keys are counters or gauges that move on nearly every beat
-// (`yuzu.dex_observed`, the Guardian journal family `yuzu.guardian_journal_*`): one of them makes
-// `f` about 1 by construction, whatever the facts do. So the agent runs a SECOND meter that prices
+// Per-beat movers. Some STATE keys are counters or gauges that move on nearly every beat: the
+// raw DEX sequence counter `yuzu.dex_observed`, and members of the Guardian journal family
+// `yuzu.guardian_journal_*` (its live gauges and activity counters; the family also holds failure
+// counters that are normally zero). One such key makes `f` about 1 by construction, whatever the
+// facts do. So the agent runs a SECOND meter that prices
 // those keys as interval keys (sent every beat, never a change) and logs it beside the first, as
-// `ex_movers_*`: the owner can then see both "the state as emitted today" and "the state if the
-// movers were reclassified" (open point 22).
+// `ex_movers_*`: the owner can then see both "the state as emitted today" and "the state if
+// `yuzu.dex_observed` and the WHOLE journal family were reclassified" (open point 22). Moving a
+// key between the two maps does not change `full` (both map fields have one-byte tags), so the
+// second meter logs no `full` figure of its own.
 //
 // What the figures are NOT (read them as steady-state lower bounds for delta and delta4_full5):
 //   - No recovery cost. A lost or coalesced delta forces a full resync under `delta`
@@ -80,11 +84,11 @@ inline constexpr std::uint64_t kSummaryEveryBeats = 120;
 /// The retired key D1 removes in slice 5.
 inline constexpr std::string_view kRetiredUptimeKey = "yuzu.uptime_s";
 
-/// STATE keys that move on nearly every beat by construction: the raw DEX sequence counter and
-/// the Guardian journal's counters and gauges (every exactly listed STATE key whose name, after
-/// the `yuzu.` namespace, starts with `guardian_journal_`). Fixed names from the class table,
-/// never a value. The journal family is matched by its stem after the namespace, so the class
-/// table gate (tests/test_status_tag_classes_complete.py), which reads every `yuzu.`-prefixed
+/// The keys the second meter reclassifies: the raw DEX sequence counter, and the Guardian
+/// journal family as a whole (some members move every beat; every exactly listed STATE key whose
+/// name, after the `yuzu.` namespace, starts with `guardian_journal_`). Fixed names from the class
+/// table, never a value. The journal family is matched by its stem after the namespace, so the
+/// class table gate (tests/test_status_tag_classes_complete.py), which reads every `yuzu.`-prefixed
 /// literal under agents/core as an emitted key or key prefix, does not mistake this read-only
 /// matcher for an emitter; the family itself is bounded by kStateKeys.
 inline constexpr std::string_view kPerBeatMoverKey = "yuzu.dex_observed";
@@ -95,7 +99,9 @@ inline constexpr std::size_t kTagNamespaceSize = kPerBeatMoverKey.find('.') + 1;
 [[nodiscard]] constexpr bool is_per_beat_mover(std::string_view key) noexcept {
     if (key == kPerBeatMoverKey)
         return true;
-    return yuzu::status_tags::is_exact_state_key(key) &&
+    // is_exact_state_key() first: every listed key is longer than the namespace, so substr()
+    // cannot throw here.
+    return key.size() > kTagNamespaceSize && yuzu::status_tags::is_exact_state_key(key) &&
            key.substr(kTagNamespaceSize).starts_with(kPerBeatMoverStem);
 }
 
@@ -314,15 +320,15 @@ private:
     std::snprintf(buf, sizeof buf,
                   "adr0073_tag_cost final=%d beats=%llu changed=%llu f=%.4f dropped_beats=%llu "
                   "mean_bytes_full=%llu mean_bytes_delta=%llu mean_bytes_full_on_change=%llu "
-                  "mean_bytes_delta4_full5=%llu ex_movers_changed=%llu ex_movers_f=%.4f "
-                  "ex_movers_mean_bytes_full=%llu ex_movers_mean_bytes_delta=%llu "
+                  "mean_bytes_delta4_full5=%llu ex_movers_beats=%llu ex_movers_changed=%llu "
+                  "ex_movers_f=%.4f ex_movers_mean_bytes_delta=%llu "
                   "ex_movers_mean_bytes_full_on_change=%llu ex_movers_mean_bytes_delta4_full5=%llu",
                   final ? 1 : 0, static_cast<unsigned long long>(all.beats),
                   static_cast<unsigned long long>(all.changed_beats), f(all),
                   static_cast<unsigned long long>(all.dropped_beats), mean(all, Policy::Full),
                   mean(all, Policy::Delta), mean(all, Policy::FullOnChange),
-                  mean(all, Policy::Delta4Full5), static_cast<unsigned long long>(ex.changed_beats),
-                  f(ex), mean(ex, Policy::Full), mean(ex, Policy::Delta),
+                  mean(all, Policy::Delta4Full5), static_cast<unsigned long long>(ex.beats),
+                  static_cast<unsigned long long>(ex.changed_beats), f(ex), mean(ex, Policy::Delta),
                   mean(ex, Policy::FullOnChange), mean(ex, Policy::Delta4Full5));
     return buf;
 }

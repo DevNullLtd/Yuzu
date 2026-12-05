@@ -232,8 +232,8 @@ TEST_CASE("summary_line: strict key=value, counts and per-beat means only", "[st
     CHECK(tc::summary_line(all, ex, false) ==
           "adr0073_tag_cost final=0 beats=4 changed=1 f=0.2500 dropped_beats=2 "
           "mean_bytes_full=1000 mean_bytes_delta=100 mean_bytes_full_on_change=250 "
-          "mean_bytes_delta4_full5=280 ex_movers_changed=0 ex_movers_f=0.0000 "
-          "ex_movers_mean_bytes_full=900 ex_movers_mean_bytes_delta=90 "
+          "mean_bytes_delta4_full5=280 ex_movers_beats=4 ex_movers_changed=0 "
+          "ex_movers_f=0.0000 ex_movers_mean_bytes_delta=90 "
           "ex_movers_mean_bytes_full_on_change=90 ex_movers_mean_bytes_delta4_full5=240");
     CHECK(tc::summary_line(tc::Totals{}, tc::Totals{}, true)
               .starts_with("adr0073_tag_cost final=1 beats=0 changed=0 f=0.0000"));
@@ -294,6 +294,10 @@ TEST_CASE("TagCostMeter: per-beat movers count as interval in the ex-movers mete
     CHECK(tc::is_per_beat_mover("yuzu.guardian_journal_bytes"));
     CHECK_FALSE(tc::is_per_beat_mover("yuzu.guardian_journal"));
     CHECK_FALSE(tc::is_per_beat_mover("yuzu.healthy"));
+    // Bounded by the class table: an unlisted key with the stem is not a mover.
+    CHECK_FALSE(tc::is_per_beat_mover("yuzu.guardian_journal_unlisted"));
+    CHECK_FALSE(tc::is_per_beat_mover("yuzu"));
+    CHECK_FALSE(tc::is_per_beat_mover(""));
 
     tc::TagCostMeter all;
     tc::TagCostMeter ex{tc::Movers::AsInterval};
