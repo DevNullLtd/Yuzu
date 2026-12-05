@@ -384,16 +384,11 @@ The authorization check follows this flow:
 3. No matching group-scoped role found → denied
 ```
 
-### Automatic service management groups
+### Service tags and management groups
 
-When you set a `service` tag on a device, Yuzu automatically creates a **management group** named `Service: <value>` if one doesn't already exist. For example:
+Setting a `service` tag on a device does **not** create a management group. The server no longer derives any management group from the `service` tag, and no later tag write adds a device to or removes it from a group. Management groups are created by an operator with `POST /api/v1/management-groups`, and membership is managed with `POST /api/v1/management-groups/{id}/members`.
 
-- Setting `service=payments` creates group "Service: payments"
-- Setting `service=hr-portal` creates group "Service: hr-portal"
-
-These groups are stored as `dynamic` groups with the scope expression `tag:service == "<value>"`, but membership is a snapshot. The group starts with the devices that carry that `service` tag at the moment it is created. If the group already exists, a later `service` tag write leaves it unchanged, so a device tagged afterwards is not added and a device untagged afterwards is not removed. Add or remove members with `POST /api/v1/management-groups/{id}/members`.
-
-This means an ITServiceOwner assigned to "Service: payments" has scoped access to the devices that are members of that group, which is not always the same set as the devices currently tagged `service=payments`.
+A dev or UAT stack you built earlier may carry groups named `Service: <value>` that an older build created. They are ordinary management groups now. This is not an upgrade procedure; a supported deployment starts from a fresh database. Tag changes do not update such a group, and its dynamic members are at most the snapshot an older build last wrote (a decommission removes a device from every group), plus any static member an operator added. Any grant held on it keeps reaching those members until an operator deletes the group, so check grants on groups named `Service: *` in your next periodic access review campaign. Remove one by hand with `DELETE /api/v1/management-groups/{id}` (requires `ManagementGroup:Delete`; the root group cannot be deleted). Before you do, `GET` the group and its roles to record what it held: the delete cascades to child groups, their memberships and their role assignments; it does not revoke service-scoped API tokens already minted (they are confined by the live `service` tag, not by a group); and it ends the `ITServiceOwner` holder's ability to mint a token for that service through either token-mint surface (REST `POST /api/v1/tokens` and MCP `create_api_token`; a caller with global `ManagementGroup:Write` is unaffected). The delete is audit-first on both routes (REST and the Settings page): a `management_group.delete` `attempted` row naming the group, its direct member count and its descendant-group count (each as read just before the delete) is stored before the delete, and if it cannot be stored the call answers `503` and deletes nothing, so retry once the audit log is available. The role grants the cascade removes (on the group and on every group below it) are read inside the delete's own transaction (a read that fails rolls the delete back: `503`, nothing deleted), and after the delete one `management_group.role_cascade_removed` row per grant records who lost which role (at most 500, then a `roles_truncated=<n>` row). See [Management Groups](user-manual/management-groups.md) "Service Groups (leftover)".
 
 **Two distinct confinement axes.** The ITServiceOwner *role* documented above confines a
 management-group-scoped user via RBAC — that is unaffected by, and independent of, a
@@ -421,7 +416,7 @@ for agent in agent-001 agent-002 agent-003; do
 done
 ```
 
-This automatically creates the "Service: payments" management group.
+Tagging a device does not create a management group.
 
 **Step 2: Find the management group ID.**
 
@@ -429,9 +424,11 @@ This automatically creates the "Service: payments" management group.
 curl -s http://localhost:8080/api/v1/management-groups -b "$COOKIE"
 ```
 
-Look for the group named "Service: payments" in the response and note its `id` (a hex string like `a1b2c3d4e5f6`).
+Look for the management group that holds the service's devices in the response and note its `id` (a hex string like `a1b2c3d4e5f6`). If none exists yet, create one with `POST /api/v1/management-groups` and add the devices with `POST /api/v1/management-groups/{id}/members`.
 
 **Step 3: Assign the ITServiceOwner role on that group.**
+
+> **Note:** the management group store now refuses to assign `ITServiceOwner` at group scope, so this step fails as written. This walkthrough is to be rewritten; the group-scope `ITServiceOwner` workflow is under rework.
 
 ```bash
 curl -s -X POST "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles" \
@@ -445,7 +442,7 @@ curl -s -X POST "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles"
   }'
 ```
 
-Now user `jane` has ITServiceOwner permissions over all devices in the "Service: payments" group.
+Now user `jane` has ITServiceOwner permissions over all devices in the management group you chose for the payments service.
 
 ---
 
@@ -458,11 +455,12 @@ IT Service Owners can **delegate** access within their scope. This allows them t
 - Only the **Operator** and **Viewer** roles can be delegated. ITServiceOwner and Administrator cannot be delegated through this API.
 - The caller must either be a **global Administrator** or hold the **ITServiceOwner** role on the target management group.
 - Delegated roles are scoped to the management group — they do not grant global access.
+- The `ITServiceOwner` caller path above rests on a group-scope `ITServiceOwner` assignment, which the store now refuses to create, so the walkthrough below fails as written for a new group (see the note in "Setting up an IT Service Owner", Step 3). It is to be rewritten (#7858).
 
 ### Delegate access
 
 ```bash
-# Jane (ITServiceOwner on "Service: payments") grants Bob Operator access
+# Jane (ITServiceOwner on the payments management group) grants Bob Operator access
 curl -s -X POST "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles" \
   -H "Origin: http://localhost:8080" \
   -b "$JANE_COOKIE" \
@@ -602,6 +600,8 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | POST | `/api/v1/management-groups/:id/roles` | ITServiceOwner on group or global Admin | Assign a role (Operator/Viewer) on a group |
 | DELETE | `/api/v1/management-groups/:id/roles` | ITServiceOwner on group or global Admin | Remove a role assignment from a group |
 
+The `ITServiceOwner on group` callers in this table need a group-scope `ITServiceOwner` assignment, which can no longer be created; see the note in "Setting up an IT Service Owner", Step 3.
+
 ### Request/Response Format
 
 All responses use a standard JSON envelope:
@@ -681,10 +681,12 @@ All three devices should be absent from the response (meaning they have all four
 
 ### 3. Appoint a service owner
 
+> **Note:** this walkthrough assumes an operator-created management group named `payments`, and the store now refuses to assign `ITServiceOwner` at group scope, so the assignment below fails as written. The walkthrough is to be rewritten with the group-scope `ITServiceOwner` rework.
+
 ```bash
-# Find the auto-created management group
+# Find the management group that holds the payments devices
 GROUP_ID=$(curl -s http://localhost:8080/api/v1/management-groups -b "$COOKIE" \
-  | python -c "import sys,json; groups=json.load(sys.stdin)['data']; print(next(g['id'] for g in groups if g['name']=='Service: payments'))")
+  | python -c "import sys,json; groups=json.load(sys.stdin)['data']; print(next(g['id'] for g in groups if g['name']=='payments'))")
 
 # Assign Jane as ITServiceOwner
 curl -s -X POST "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles" \
@@ -732,10 +734,10 @@ curl -s "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles" -b "$CO
 ```
 
 Now:
-- **Jane** can manage all devices tagged `service=payments`, run instructions, manage tags, and delegate access.
+- **Jane** can manage the devices that are members of the payments group, run instructions, manage tags, and delegate access.
 - **Bob** can execute operations on those devices (but not delegate further).
 - **Alice** can view device state and query results (read-only).
-- None of them can see or act on devices outside the "payments" service scope.
+- None of them can see or act on devices outside the payments group.
 
 ### 6. Confirm agents received their tags
 
@@ -890,11 +892,11 @@ The server will push a fresh sync the next time any structured category tag is u
 
 ### "forbidden" when delegating a role
 
-The caller must either be a global Administrator or hold ITServiceOwner on the target management group. Also, only Operator and Viewer can be delegated — attempting to delegate ITServiceOwner or Administrator returns a 403.
+The caller must either be a global Administrator or hold ITServiceOwner on the target management group. Also, only Operator and Viewer can be delegated — attempting to delegate ITServiceOwner or Administrator returns a 403. A new group-scope `ITServiceOwner` assignment is refused too, so the walkthrough in "Setting up an IT Service Owner" fails as written (see the note in Step 3).
 
 ### Management group not auto-created
 
-Auto-creation only happens when the `service` tag is set. The other three categories (`role`, `environment`, `location`) do not create management groups. If you need groups for those, create them manually via the management groups API.
+No tag category creates a management group, `service` included. Create the groups you need with the management groups API (`POST /api/v1/management-groups`). A group named `Service: <value>` that you find on a stack built earlier is an ordinary group; see "Service tags and management groups" above.
 
 ### Agent doesn't have the asset_tags plugin
 

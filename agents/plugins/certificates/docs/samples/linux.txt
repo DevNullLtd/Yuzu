@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash f9a4be0a217c
+captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 3cb24c016856
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
@@ -241,6 +241,9 @@ coverage|linux:p11kit:/usr/share/pki/ca-trust-source|trust|complete|absent|objec
 coverage|linux:p11kit:/etc/pki/ca-trust/source|trust|complete|absent|objects=0
 discover|ok|-|seq=1|q=bdafbed5|as_of=-|coverage=complete
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=scan
+[not captured] hardware-absent: no Linux capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on a lab host and replaces this marker with the capture
 
 == action=delete
 error|thumbprint parameter required
