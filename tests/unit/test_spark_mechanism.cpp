@@ -15456,6 +15456,50 @@ struct ThreadJoiner8985f {
     }
 };
 
+/// Shared-owned park state for a File probe hook (case 8). FileProbeGate (above) is a stack
+/// object whose hook captures `this`; the hook runs on a DETACHED probe worker, so a failed
+/// REQUIRE can unwind the test frame while a launched worker has not yet entered the hook, and
+/// a bounded drain is not a lifetime guarantee for a detached worker
+/// (docs/testing/unit-test-conventions.md). Here the hook captures a shared_ptr to this state, so
+/// the state lives as long as the last copy of the hook: the mechanism's probe_hook_ and every
+/// launched probe job each hold one. No test local is reachable from the hook.
+struct ProbeParkState8985f {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool open{false};
+    std::atomic<int> parked{0};
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            open = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// A probe_hook that parks ONLY the probe whose base directory equals `match_dir`, until the
+/// state is released. Captures the state and the directory by value.
+std::function<void(std::wstring_view)>
+probe_park_hook_8985f(std::shared_ptr<ProbeParkState8985f> st, std::wstring match_dir) {
+    return [st = std::move(st), match = std::move(match_dir)](std::wstring_view dir) {
+        if (dir != match)
+            return;
+        st->parked.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(st->mu);
+        st->cv.wait(lk, [&] { return st->open; });
+    };
+}
+
+/// Opens the park state on every exit path, so no probe worker is left parked past the test.
+/// Declared AFTER the mechanism, so it is destroyed before it.
+struct ProbeParkReleaser8985f {
+    std::shared_ptr<ProbeParkState8985f> st;
+    explicit ProbeParkReleaser8985f(std::shared_ptr<ProbeParkState8985f> s) : st(std::move(s)) {}
+    ~ProbeParkReleaser8985f() { st->release(); }
+    ProbeParkReleaser8985f(const ProbeParkReleaser8985f&) = delete;
+    ProbeParkReleaser8985f& operator=(const ProbeParkReleaser8985f&) = delete;
+};
+
 /// Captures the warn lines the File mechanism writes through the process default logger (those
 /// that carry "spark_file:"): the SvcLogCapture8985w technique, and the same precondition.
 /// Nothing else may log through spdlog's free functions while an instance is alive, and an
@@ -15900,14 +15944,19 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
     ScratchDir a("fs_wedge_a"), b("fs_wedge_b");
     HookGate8985f reg_gate;
     std::atomic<bool> reg_armed{false}; // the registration hook parks only once this is set
+    // Counts the passes that run the pass hook (worker thread, under mu_). Declared before the
+    // mechanism, so it outlives the worker that captures it by reference.
+    std::atomic<int> passes{0};
     // Everything the second thread touches is declared BEFORE its joiner, so it outlives the join.
     const auto spec_b = file_spec(b.file.string());
     std::atomic<int> second_result{-1}; // -1 running, 1 accepted, 0 refused
     auto mech = make_file_mechanism();
     REQUIRE(mech);
-    // Declared AFTER the mechanism, destroyed before it: FileProbeGate's destructor releases
-    // the parked probe and waits for it to drain, as every other File probe-gate case does.
-    FileProbeGate probe_gate;
+    // The probe hook runs on DETACHED probe workers, so its state is shared-owned by the hook
+    // itself (ProbeParkState8985f), never a stack object a worker could outlive.
+    const auto probe_state = std::make_shared<ProbeParkState8985f>();
+    // Declared AFTER the mechanism, destroyed before it: opens the parked probe on every exit.
+    ProbeParkReleaser8985f probe_release{probe_state};
     ThreadJoiner8985f second;
     // Destroyed first: frees the caller thread parked in the hook, then `second` joins it.
     GateReleaser8985f reg_release{reg_gate};
@@ -15915,8 +15964,11 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
     FileMechanismTestControls c;
     c.stall_deadline = 50ms;
     c.caller_wait_budget = 100ms; // the first watch() returns Pending after this
-    c.sweep_cadence = 50ms;
-    c.probe_hook = probe_gate.hook_for(a.dir); // parks ONLY a's probe
+    // Wide against the pass length and the 50 ms deadline: the worker idles in its wait for
+    // most of each cadence, which is the phase the second thread must take the lock in.
+    c.sweep_cadence = 400ms;
+    c.probe_hook = probe_park_hook_8985f(probe_state, a.dir.wstring()); // parks ONLY a's probe
+    c.pass_fail_hook = [&passes] { passes.fetch_add(1, std::memory_order_acq_rel); };
     c.watch_register_fail_hook = [&reg_gate, &reg_armed](std::wstring_view) {
         if (reg_armed.exchange(false, std::memory_order_acq_rel))
             reg_gate.park();
@@ -15927,9 +15979,21 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
 
     const auto spec_a = file_spec(a.file.string());
     REQUIRE(mech->watch(spark_key(spec_a), spec_a.params).has_value()); // Pending
-    REQUIRE(eventually([&] { return probe_gate.parked.load() == 1; }, 2000ms));
+    REQUIRE(eventually([&] { return probe_state->parked.load() == 1; }, 2000ms));
     REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
 
+    // Pin the worker's phase. The Pending watch keeps the wake at sweep_cadence, so timer-driven
+    // passes must keep arriving: two more passes prove it (measured, not read from
+    // wait_timeout_locked). Then wait for one pass to have just STARTED (the hook runs at the
+    // start of a pass, under mu_) and let it finish: the worker is then idle in its wait for
+    // nearly a whole cadence. A caller that takes mu_ now makes the worker's NEXT wake block on
+    // the lock. Without this the second thread could take mu_ in one of the unlocked windows
+    // INSIDE a pass, where the begin-after-relock mutant still reads stalled.
+    const int p0 = passes.load(std::memory_order_acquire);
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_acquire) >= p0 + 3; },
+                       5000ms * yuzu::test::kSpinScale));
+    const int pinned_at = passes.load(std::memory_order_acquire);
+    std::this_thread::sleep_for(40ms); // settle: assumes a pass is far shorter than this
     // The hook is armed only now, so the first watch's own registration passed through it.
     // Nothing needs mu_ from the test thread after this point, so arming here is safe.
     reg_armed.store(true, std::memory_order_release);
@@ -15938,6 +16002,11 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
         second_result.store(r.has_value() ? 1 : 0, std::memory_order_release);
     });
     REQUIRE(reg_gate.wait_entered()); // that thread now holds mu_
+    // A pass that started after the pin means the worker woke before the caller got the lock,
+    // so this run did not take it in the idle phase. Reported, never failed: it is timing noise
+    // in a correct build, and the rig rate is recorded in the PR.
+    if (passes.load(std::memory_order_acquire) != pinned_at)
+        WARN("case 8: the worker's phase pin was lost before the caller took the lock");
 
     // The test thread may call only stats() while mu_ is held elsewhere.
     CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
@@ -15947,23 +16016,6 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
                        5000ms * yuzu::test::kSpinScale));
     CHECK(second_result.load(std::memory_order_acquire) == 1);
     CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
-
-    // Lifetime: probe_gate lives on this stack, and its hook captures `this`. FileProbeGate's
-    // destructor waits only for probe workers already INSIDE the hook (`inside`), and a probe
-    // worker is detached, so a worker launched but not yet inside the hook could run it after
-    // the gate is destroyed. Two probes are launched in this case: a's (parked, counted above)
-    // and b's (launched by the second watch() before it returned, so before second_result was
-    // set). The hook is the first thing an ordinary probe job runs (the probe operator() in
-    // spark_file.cpp), and `seen` is its first effect, so seen >= 2 means both workers have
-    // entered the hook and the destructor's `inside` wait now covers each. Read from the code,
-    // not measured: up to the gate's release no third probe is launched (the only launches are
-    // a's and b's: the other staging paths need a failed read, a failed probe or an absent
-    // target, and none of those occurs on these quiet scratch directories). After
-    // ~FileProbeGate releases a's worker the mechanism stays alive until `mech` is destroyed, so
-    // a re-probe at that point would reach a hook whose gate is gone; that needs a probe failure
-    // that does not occur here, and every other FileProbeGate case relies on the same idiom.
-    REQUIRE(eventually([&] { return probe_gate.seen.load(std::memory_order_acquire) >= 2; },
-                       5000ms * yuzu::test::kSpinScale));
 }
 
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
