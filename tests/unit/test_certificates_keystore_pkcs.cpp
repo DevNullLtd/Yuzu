@@ -21,6 +21,9 @@
  *    function that is run, or a PBMAC1 MAC admitted by MacData's count instead of its own PBKDF2 count, fails
  *    [kdf_budget].
  *  - legacy: a safe that needs the legacy provider decrypted or silently skipped fails [legacy].
+ *  - key answer: `none` claimed after a key bag with no localKeyID, a safe of another type or the certificate cap,
+ *    or a certificate of another type dropped silently, fails [key_answer].
+ *  - cap: more certificates than the cap in all (the cap per safe), or exactly the cap read as partial, fails [cap].
  *  - wipe: a scratch buffer left holding a decrypted safe, or the plaintext safes of a decoded file left holding
  *    their octets when the stack is released, fails [wipe]; each negative has its positive control.
  */
@@ -33,7 +36,9 @@
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
 
+#include <openssl/evp.h>
 #include <openssl/pkcs12.h>
+#include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
 #include <algorithm>
@@ -104,12 +109,14 @@ struct SafeSpec {
     int nid = -1;          ///< the safe's encryption (a pbe NID), -1 for a plain safe
     int iterations = 2048; ///< the safe's derivation
     int copies = 1;        ///< the same encrypted safe repeated: one real encryption, many reads
+    int bags = 1;          ///< certificate bags in the safe (the same certificate each time)
+    bool key_bag = false;  ///< also a shrouded key bag with no localKeyID (an EC key made for the test, never read)
 };
 
 /// `pbmac1_iterations` > 0 makes the MAC a PBMAC1 (PBKDF2) one with that nested count instead of the PKCS#12 MAC of
 /// `mac_iterations`, and MacData's own count 1: the count OpenSSL derives with is the nested one.
 std::string build_p12(const char* password, int mac_iterations, const std::vector<SafeSpec>& specs,
-                      const char* friendly_name = nullptr, int pbmac1_iterations = 0) {
+                      const char* friendly_name = nullptr, int pbmac1_iterations = 0, bool enveloped_safe = false) {
     STACK_OF(PKCS7)* safes = nullptr;
     for (const SafeSpec& spec : specs) {
         const unsigned char* p = reinterpret_cast<const unsigned char*>(spec.der.data());
@@ -118,7 +125,14 @@ std::string build_p12(const char* password, int mac_iterations, const std::vecto
         if (friendly_name)
             X509_alias_set1(x, reinterpret_cast<const unsigned char*>(friendly_name), -1);
         STACK_OF(PKCS12_SAFEBAG)* bags = nullptr;
-        REQUIRE(PKCS12_add_cert(&bags, x) != nullptr);
+        for (int b = 0; b < spec.bags; ++b)
+            REQUIRE(PKCS12_add_cert(&bags, x) != nullptr);
+        if (spec.key_bag) {
+            EVP_PKEY* key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+            REQUIRE(key != nullptr);
+            REQUIRE(PKCS12_add_key(&bags, key, 0, 2048, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, password) != nullptr);
+            EVP_PKEY_free(key);
+        }
         const int before = safes ? sk_PKCS7_num(safes) : 0;
         REQUIRE(PKCS12_add_safe(&safes, bags, spec.nid, spec.iterations, password) == 1);
         REQUIRE(sk_PKCS7_num(safes) == before + 1);
@@ -126,6 +140,22 @@ std::string build_p12(const char* password, int mac_iterations, const std::vecto
             REQUIRE(sk_PKCS7_push(safes, PKCS7_dup(sk_PKCS7_value(safes, before))) > 0);
         sk_PKCS12_SAFEBAG_pop_free(bags, PKCS12_SAFEBAG_free);
         X509_free(x);
+    }
+    if (enveloped_safe) { // a safe of a type the reader does not read, beside the certificate safes (hand-built DER)
+        const auto tlv = [](unsigned char tag, const std::string& content) {
+            return std::string(1, static_cast<char>(tag)) + static_cast<char>(content.size()) + content; // all under 128 bytes
+        };
+        const std::string enveloped_oid = tlv(0x06, std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03", 9));
+        const std::string data_oid = tlv(0x06, std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
+        const std::string aes_oid = tlv(0x06, std::string("\x60\x86\x48\x01\x65\x03\x04\x01\x02", 9));
+        const std::string content_info = tlv(0x04, std::string(16, 'i'));
+        const std::string envelope = tlv(0x30, tlv(0x02, std::string(1, '\0')) + tlv(0x31, std::string()) +
+                                                   tlv(0x30, data_oid + tlv(0x30, aes_oid + content_info)));
+        const std::string der = tlv(0x30, enveloped_oid + tlv(0xA0, envelope));
+        const unsigned char* in = reinterpret_cast<const unsigned char*>(der.data());
+        PKCS7* env = d2i_PKCS7(nullptr, &in, static_cast<long>(der.size()));
+        REQUIRE(env != nullptr);
+        REQUIRE(sk_PKCS7_push(safes, env) > 0);
     }
     PKCS12* p12 = PKCS12_add_safes(safes, 0);
     REQUIRE(p12 != nullptr);
@@ -406,6 +436,82 @@ TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a mi
     REQUIRE(ok.has_value());
     CHECK(ok->objects.size() == 1);
     CHECK_FALSE(ks::parse_pkcs12("not a pkcs12", budget, scratch).has_value());
+}
+
+TEST_CASE("pkcs12 key answer: a key bag with no localKeyID, a safe of another type or the cap leave it unknown, never none",
+          "[certificates_keystore][pkcs12][key_answer]") {
+    // the controls: no key bag anywhere and every safe read is `none`; a key bag matched by its localKeyID is `present`
+    const Read none = read_p12(build_p12("changeit", 2048, {{kLeaf, -1}}));
+    REQUIRE(none.file.objects.size() == 1);
+    CHECK(none.file.objects[0].key_association == "none");
+    CHECK(read_p12(fx::kP12ModernKey).file.objects.at(0).key_association == "present");
+    // a key bag with no localKeyID: no certificate can be matched to it, so `none` is not proven
+    SafeSpec with_key{kLeaf, -1};
+    with_key.key_bag = true;
+    const Read unmatched = read_p12(build_p12("changeit", 2048, {with_key}));
+    REQUIRE(unmatched.file.objects.size() == 1);
+    CHECK(unmatched.file.objects[0].key_association == "unknown");
+    CHECK(unmatched.file.gaps.empty()); // the certificate is read; only the key answer is withheld
+    // an envelopedData safe beside the certificate safe is not read: the walk is not whole
+    const Read enveloped = read_p12(build_p12("changeit", 2048, {{kLeaf, -1}}, nullptr, 0, /*enveloped_safe=*/true));
+    REQUIRE(enveloped.file.objects.size() == 1);
+    CHECK(enveloped.file.objects[0].key_association == "unknown");
+    CHECK(has_gap(enveloped.file, "partial", "format_unsupported"));
+}
+
+TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the cap is complete", "[certificates_keystore][pkcs12][cap]") {
+    const int cap = static_cast<int>(cd::kMaxCertsPerContainer);
+    // the control: exactly the cap in one safe is complete and every key answer is `none`
+    SafeSpec exact{kLeaf, -1};
+    exact.bags = cap;
+    const Read at_cap = read_p12(build_p12("changeit", 2048, {exact}));
+    CHECK(at_cap.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK_FALSE(has_gap(at_cap.file, "partial", "walk_budget"));
+    CHECK(at_cap.file.objects.at(0).key_association == "none");
+    // one more is left out, the file says so, and no key answer claims `none` for what was never read
+    SafeSpec over{kLeaf, -1};
+    over.bags = cap + 1;
+    SafeSpec key_after{kCa, -1};
+    key_after.key_bag = true; // a key safe the capped walk never reaches
+    const Read capped = read_p12(build_p12("changeit", 2048, {over, key_after}));
+    CHECK(capped.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(has_gap(capped.file, "partial", "walk_budget"));
+    CHECK(capped.file.objects.at(0).key_association == "unknown");
+    // the cap is for the whole file, not each safe: 4095 and 2 certificates in two encrypted safes emit 4096, not 4097
+    SafeSpec big{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
+    big.bags = cap - 1;
+    SafeSpec small{kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
+    small.bags = 2;
+    const Read two_safes = read_p12(build_p12("changeit", 2048, {big, small}));
+    CHECK(two_safes.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(has_gap(two_safes.file, "partial", "walk_budget"));
+    // the control: 4095 and 1 fit exactly and are complete
+    small.bags = 1;
+    const Read fits = read_p12(build_p12("changeit", 2048, {big, small}));
+    CHECK(fits.file.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK_FALSE(has_gap(fits.file, "partial", "walk_budget"));
+}
+
+TEST_CASE("pkcs12 certificates of another type: an sdsi certificate bag is a gap, never a clean empty answer",
+          "[certificates_keystore][pkcs12]") {
+    // the safe is hand-built DER: one certBag whose certificate is of the sdsi type, not X.509
+    const auto tlv = [](unsigned char tag, const std::string& content) {
+        std::string out(1, static_cast<char>(tag));
+        out += static_cast<char>(content.size()); // every content here is under 128 bytes
+        return out + content;
+    };
+    const auto oid = [&](const std::string& content) { return tlv(0x06, content); };
+    const auto seq = [&](const std::string& content) { return tlv(0x30, content); };
+    const std::string cert_bag_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x0C\x0A\x01\x03", 11));
+    const std::string sdsi_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x09\x16\x02", 10)); // sdsiCertificate
+    const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
+    const std::string bag = seq(cert_bag_oid + tlv(0xA0, seq(sdsi_oid + tlv(0xA0, tlv(0x16, "not-x509")))));
+    const std::string contents = seq(bag);
+    const std::string auth_safe = seq(seq(data_oid + tlv(0xA0, tlv(0x04, contents))));
+    const std::string pfx = seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, auth_safe))));
+    const Read r = read_p12(pfx);
+    CHECK(r.file.objects.empty());
+    CHECK(has_gap(r.file, "partial", "format_unsupported"));
 }
 
 TEST_CASE("pkcs12 wipe: the scratch buffer is zero after a normal exit and after a throw", "[certificates_keystore][wipe]") {

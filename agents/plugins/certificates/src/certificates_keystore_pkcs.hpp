@@ -34,9 +34,14 @@
 // too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
 // not expose) is freed, not wiped.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file; past it the file is partial with
-// `walk_budget`. Every length is judged by the DER reader against the bytes that remain, so nothing is allocated
-// from a length a file claims.
+// BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
+// the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
+// (exactly the cap is complete). Every length is judged by the DER reader against the bytes that remain, so nothing
+// is allocated from a length a file claims.
+//
+// THE KEY ANSWER (`key.association`) is `none` only when every safe was read and every key bag could be matched: a
+// key bag with no localKeyID, a safe of another type, a certificate of another type, a nested safe, a refusal and
+// the certificate cap all leave it `unknown`.
 #pragma once
 
 #include "certificates_discover.hpp"
@@ -60,8 +65,10 @@
 #include <climits>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -321,8 +328,8 @@ struct MdCtxDeleter {
     return verdict;
 }
 
-/// Tries the empty password, then the default, against a BKS file's HMAC. `refused` is the budget's verdict when it
-/// stopped the check (the certificates are still read, as not_verified).
+/// Tries the empty password, then the default, against a BKS file's HMAC. A budget refusal (or the action's stop)
+/// ends the check: the file is not_verified, its certificates are still read, and the caller reports the refusal.
 [[nodiscard]] inline OpenedWith verify_bks_integrity(KdfBudget& budget, const BksStore& store) {
     for (const OpenedWith candidate : {OpenedWith::empty_password, OpenedWith::default_password}) {
         bool matched = false;
@@ -394,9 +401,26 @@ struct SafeCert {
 struct SafeWalk {
     std::vector<SafeCert> certs;
     std::vector<std::string> key_ids; ///< hex of the localKeyID of each key bag, bounded
-    bool capped = false;              ///< the certificate cap was reached
-    bool keys_cut = false;            ///< more key bags than the cap: the key answer is unknown
+    bool capped = false;              ///< a certificate was left out: the certificate cap was reached
+    bool keys_cut = false;            ///< a key bag no certificate can be matched to (no localKeyID) or more than the cap: the key answer is unknown
     bool nested = false;              ///< a safeContentsBag: not read
+    bool foreign = false;             ///< a certificate bag of a type other than X.509 (an sdsi certificate): not read
+
+    /// Takes what another walk (one encrypted safe's) found. The certificates and key ids of the whole file stay
+    /// within the caller's cap: a certificate or key id that does not fit is left out and says so.
+    void absorb(SafeWalk&& o) {
+        std::ranges::move(o.certs, std::back_inserter(certs));
+        for (std::string& k : o.key_ids) {
+            if (key_ids.size() < cd::kMaxCertsPerContainer)
+                key_ids.push_back(std::move(k));
+            else
+                keys_cut = true;
+        }
+        capped = capped || o.capped;
+        keys_cut = keys_cut || o.keys_cut;
+        nested = nested || o.nested;
+        foreign = foreign || o.foreign;
+    }
 };
 
 [[nodiscard]] inline std::string oid_text(std::span<const unsigned char> b, const der::Tlv& t) {
@@ -427,10 +451,12 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
     }
 }
 
-/// Walks one SafeContents (a SEQUENCE OF SafeBag). A certificate bag gives its certificate; a key bag is counted;
-/// every other bag is skipped. False when the structure is not a SafeContents (also how a wrong password on a safe
-/// that has no MAC shows itself: the decrypt "succeeds" into noise).
-[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w) {
+/// Walks one SafeContents (a SEQUENCE OF SafeBag), taking at most `max_certs` certificates in all (the allowance the
+/// file has left: one more is left out and `w.capped` says so). A certificate bag gives its certificate; a key bag is
+/// counted, and one with no localKeyID makes the key answer unknown; every other bag is skipped. False when the
+/// structure is not a SafeContents (also how a wrong password on a safe that has no MAC shows itself: the decrypt
+/// "succeeds" into noise).
+[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, std::size_t max_certs) {
     const auto root = der::read(b, 0, b.size());
     if (!root || !root->is_universal(der::kSequence) || root->end() != b.size())
         return false;
@@ -451,8 +477,8 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
         if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never read
             if (key_id && w.key_ids.size() < cd::kMaxCertsPerContainer)
                 w.key_ids.push_back(*key_id);
-            else if (key_id)
-                w.keys_cut = true;
+            else
+                w.keys_cut = true; // no localKeyID: no certificate can be matched to this key, so "none" is not proven
         } else if (oid == kOidSafeContentsBag) {
             w.nested = true;
         } else if (oid == kOidCertBag) {
@@ -465,13 +491,15 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             const auto cert_val = c.next();
             if (!cert_id || !cert_val || !cert_id->is_universal(der::kOid) || !cert_val->is(der::kContext, 0))
                 return false;
-            if (oid_text(b, *cert_id) != kOidX509Cert)
-                continue; // an sdsi certificate: not an X.509 one
+            if (oid_text(b, *cert_id) != kOidX509Cert) {
+                w.foreign = true; // an sdsi certificate: not an X.509 one, and said so
+                continue;
+            }
             der::Reader o = der::Reader::children(b, *cert_val);
             const auto octets = o.next();
             if (!octets || !octets->is_universal(der::kOctetString))
                 return false;
-            if (w.certs.size() >= cd::kMaxCertsPerContainer) {
+            if (w.certs.size() >= max_certs) {
                 w.capped = true;
                 return true;
             }
@@ -717,13 +745,12 @@ struct PbeInfo {
     bool guessed = false; // no MAC: the candidates were tried once, on the first encrypted safe
     detail::SafeWalk walk;
     bool all_read = !refused;
-    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused; ++i) {
+    for (int i = 0; i < sk_PKCS7_num(safes.get()) && !refused && !walk.capped; ++i) {
         PKCS7* safe = sk_PKCS7_value(safes.get(), i);
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
-            const bool ok = detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)},
-                                                       walk);
-            if (!ok) {
+            if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
+                                            cd::kMaxCertsPerContainer)) {
                 gap("partial", "unreadable_file");
                 all_read = false;
             }
@@ -740,8 +767,8 @@ struct PbeInfo {
                 continue;
             }
             bool opened = false;
-            const std::vector<OpenedWith> tries = password ? std::vector<OpenedWith>{*password}
-                                                           : std::vector<OpenedWith>(kCandidates.begin(), kCandidates.end());
+            const std::span<const OpenedWith> tries = password ? std::span<const OpenedWith>(&*password, 1)
+                                                               : std::span<const OpenedWith>(kCandidates);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
                 bool decrypted = false;
                 const auto v = detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
@@ -752,18 +779,15 @@ struct PbeInfo {
                     all_read = false;
                     break;
                 }
+                // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), given
+                // the certificate allowance the file has left
                 detail::SafeWalk probe;
-                if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()}, probe)) {
+                if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
+                                                            probe, cd::kMaxCertsPerContainer - walk.certs.size())) {
                     opened = true;
                     if (!password)
                         password = tries[t];
-                    for (auto& c : probe.certs)
-                        walk.certs.push_back(std::move(c));
-                    for (auto& k : probe.key_ids)
-                        walk.key_ids.push_back(std::move(k));
-                    walk.capped = walk.capped || probe.capped;
-                    walk.keys_cut = walk.keys_cut || probe.keys_cut;
-                    walk.nested = walk.nested || probe.nested;
+                    walk.absorb(std::move(probe));
                 }
                 OPENSSL_cleanse(scratch.data(), scratch.size());
             }
@@ -772,15 +796,16 @@ struct PbeInfo {
                 gap("partial", has_mac ? "unreadable_file" : "keystore_locked");
                 all_read = false;
             }
+        } else { // a safe of any other type (enveloped, signed, ...) is not read: the walk is not whole
+            gap("partial", "format_unsupported");
+            all_read = false;
         }
-        if (walk.certs.size() >= cd::kMaxCertsPerContainer)
-            walk.capped = true;
-        if (walk.capped)
-            break;
     }
-    if (walk.capped)
+    if (walk.capped) { // a certificate was left out, and so was whatever follows: nothing after the cap is known
         gap("partial", "walk_budget");
-    if (walk.nested) {
+        all_read = false;
+    }
+    if (walk.nested || walk.foreign) {
         gap("partial", "format_unsupported");
         all_read = false;
     }
