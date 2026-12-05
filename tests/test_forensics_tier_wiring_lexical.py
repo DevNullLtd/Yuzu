@@ -538,8 +538,9 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"if\(tracker\)tracker->note_unrecorded_dispatch\(\);return;\}", 1,
          "a write after the loop's first failure is skipped AND counted as a degrade"),
         ("prov-latch-short-budget",
-         r"latch\?tracker->record_command_dispatch\(command_id,plugin,execution_id,latch->lease_timeout\(\)\)"
-         r":tracker->record_command_dispatch\(command_id,plugin,execution_id\)", 1,
+         r"latch\?tracker->record_command_dispatch\(command_id,plugin,action,execution_id,"
+         r"latch->lease_timeout\(\)\)"
+         r":tracker->record_command_dispatch\(command_id,plugin,action,execution_id\)", 1,
          "a latched write uses the short fan-out lease budget; an unlatched one the ordinary budget"),
         ("prov-latch-trips-on-failure", r"if\(!recorded\)\{if\(latch\)latch->trip\(\);", 1,
          "the first failed write of a latched loop trips the latch"),
@@ -549,10 +550,11 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          "the dispatch record is written at exactly one place: build_classified_command"),
         ("prov-record-after-finalize",
          r"if\(!finalized\)\{.{0,4500}?\}agent_service_\.record_command_dispatch\(command_id,"
-         r"finalized->wire\(\)\.plugin\(\),execution_id,record_latch\);"
+         r"finalized->wire\(\)\.plugin\(\),finalized->wire\(\)\.action\(\),execution_id,record_latch\);"
          r"return std::move\(\*finalized\);", 1,
          "the record is written after classification, authorization and the kill switch (a denied "
-         "dispatch records nothing), with the wire plugin, just before the command is handed back"),
+         "dispatch records nothing), with the wire plugin and the wire action, just before the command "
+         "is handed back"),
         ("prov-latch-param-defaults-null",
          r"\bDispatchRecordLatch\*record_latch=nullptr\)", 1,
          "the builder's latch parameter defaults to null: every caller that does not name a latch "

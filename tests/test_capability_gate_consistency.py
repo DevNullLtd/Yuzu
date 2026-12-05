@@ -267,8 +267,9 @@ FRAGMENT_FILES = [
 # component_inventory.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (component_inventory.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
 # certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of the 261 above = 262, re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 262
+# file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of 262 (file_search.package_files) = 263, re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 263
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

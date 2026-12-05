@@ -260,6 +260,31 @@ directory sync, the group-mapping save and `POST /api/settings/mcp`) write an `a
 first and refuse with `503` if it cannot be stored, and refuse a cross-site browser request with
 `403`.
 
+### Responses from the servers Yuzu calls
+
+Every outbound request the server makes through its HTTP client (sign-in provider discovery, key
+set and token calls, the NVD feed, directory sync, webhook and offload-target deliveries, analytics
+sinks and the `--healthcheck` probe) asks for `Accept-Encoding: identity`, never decompresses the
+answer, and reads at most a fixed number of response bytes: 256 KiB from a token or sign-in provider
+endpoint, 16 MiB for one directory-sync page, 100 MiB for one NVD page and 1 MiB where only the
+status code is used. This covers the Linux and macOS server builds; the Windows server is not
+supported.
+
+A peer that answers with a compressed `Content-Encoding` is refused wherever the server reads the
+body (sign-in provider, NVD, directory sync); the log names the integration and never the peer's
+header value, and the NVD fetch fails as a parse failure. The sign-in provider must therefore honour
+`Accept-Encoding: identity` on its discovery, key set and token endpoints. When every sign-in fails
+and the log reports `unsupported Content-Encoding`, the provider, or a CDN or proxy in front of it,
+is compressing responses regardless of the request: turn off response compression for those paths,
+or route the server around the compressing layer. A successful discovery document is kept for the
+life of the server process and a failed one is retried after about 30 seconds, so no restart is
+needed once compression is off; the key set is fetched on every sign-in. The same remedy applies to a directory-sync or NVD peer that compresses.
+
+A webhook or offload receiver whose answer body exceeds 1 MiB is recorded with the HTTP status it
+sent: the status is read from the response head and the body is discarded, with a warning in the
+server log. A receiver that closes the connection after the head is recorded the same way. Only an
+exchange that yields no status at all is recorded as `connection_failed`.
+
 ---
 
 ## Configuration Files

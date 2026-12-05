@@ -450,6 +450,68 @@ TEST_CASE("file_search windows shell: a directory with a deny ACL is a permissio
     CHECK(listed.entries.empty());
 }
 
+TEST_CASE("file_search windows shell: a match beneath an offline folder answers dataless_folder, and the way to it is a hops-only answer",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_dataless_"};
+    write_file(fx.root / "cloud" / "top.bin", "x");
+    write_file(fx.root / "cloud" / "sub" / "deep.bin", "x");
+    write_file(fx.root / "open" / "plain.bin", "plain");
+    const Unit u = unit_for(fx.root);
+    const fs::path cloud = fx.root / "cloud";
+    const DWORD before = GetFileAttributesW(cloud.c_str());
+    REQUIRE(before != INVALID_FILE_ATTRIBUTES);
+    // Puts back the attributes the folder had, whatever happens below, so the fixture can be removed. Declared
+    // after the fixture: it runs first.
+    struct RestoreAttributes {
+        std::wstring path;
+        DWORD attributes;
+        ~RestoreAttributes() { SetFileAttributesW(path.c_str(), attributes); }
+    } restore{cloud.wstring(), before};
+    // An untagged folder with the offline bit: open_dir_at admits it, and the leg's own recheck of the opened
+    // handle's attributes refuses it, so no sync provider is needed.
+    if (SetFileAttributesW(cloud.c_str(), before | FILE_ATTRIBUTE_OFFLINE) == 0 ||
+        (GetFileAttributesW(cloud.c_str()) & FILE_ATTRIBUTE_OFFLINE) == 0)
+        SKIP("this volume does not keep the offline attribute on a folder");
+
+    // The entries as the NTFS source builds them: a name, a type, the record's attributes over a zero tag. No
+    // listing comes first.
+    const auto entry = [](std::string name, fsw::DirEntry::Type type, std::uint32_t attributes) {
+        fsw::DirEntry e;
+        e.name = std::move(name);
+        e.type = type;
+        e.leg_hint = std::uint64_t{attributes} << 32;
+        return e;
+    };
+    const auto file_entry = [&](std::string name) {
+        return entry(std::move(name), fsw::DirEntry::Type::file, FILE_ATTRIBUTE_ARCHIVE);
+    };
+    const std::string label = label_of(fx.root);
+    UnitLeg leg = os_make_leg(u);
+
+    // a file beneath the folder, and one beneath a folder inside it: the walk would never list either
+    const std::vector<std::pair<std::string, std::string>> beneath = {{label + "/cloud", "top.bin"},
+                                                                     {label + "/cloud/sub", "deep.bin"}};
+    for (const auto& [dir, name] : beneath) {
+        const FileFacts f = leg.facts(dir, file_entry(name));
+        INFO(dir << "/" << name);
+        CHECK(f.extents.state == ExtentsState::unsupported);
+        CHECK(f.extents.note == wr::kNoteDatalessFolder);
+        CHECK_FALSE(f.facts.opened);
+    }
+
+    // the hops alone (a folder entry with no name, the driver's first_dataless probe) name the same way
+    const fsw::DirEntry hops = entry({}, fsw::DirEntry::Type::dir, 0);
+    CHECK(leg.facts(label + "/cloud", hops).extents.note == wr::kNoteDatalessFolder);
+    CHECK(leg.facts(label + "/cloud/sub", hops).extents.note == wr::kNoteDatalessFolder);
+    CHECK(leg.facts(label + "/open", hops).extents.note.empty());
+
+    // the control: a file in an ordinary folder is opened for its size and carries no such note
+    const FileFacts plain = leg.facts(label + "/open", file_entry("plain.bin"));
+    CHECK(plain.facts.opened);
+    CHECK(plain.facts.size == 5);
+    CHECK(plain.extents.note != wr::kNoteDatalessFolder);
+}
+
 TEST_CASE("file_search windows shell: the name rule is windows_upcase_v1 and folds ASCII and non-ASCII case",
           "[file_search][file_search_win_shell]") {
     const fsr::NameSemantics sem = os_name_semantics();

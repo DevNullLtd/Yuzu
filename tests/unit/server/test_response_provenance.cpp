@@ -257,7 +257,7 @@ struct Harness {
     /// The server dispatched `command_id` as `plugin` (what `build_classified_command` records).
     void dispatched(const std::string& command_id, const std::string& plugin,
                     const std::string& execution_id = {}) {
-        svc.record_command_dispatch(command_id, plugin, execution_id);
+        svc.record_command_dispatch(command_id, plugin, "", execution_id);
     }
 
     /// One frame through the path under test.

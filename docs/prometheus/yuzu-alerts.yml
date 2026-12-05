@@ -9704,3 +9704,82 @@ groups:
             with back-off because the send-time re-authorization cannot read the auth store. They
             are not denied. Check Postgres reachability and the auth store.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+
+  - name: yuzu-live-signals
+    # The per-device "Get live info" read (#2146, #9219, #9221). Both series are pre-seeded at 0 at
+    # boot, one per closed label value, so an increase is measurable from the first event. Neither
+    # counter carries a command, device or session label.
+    rules:
+      - alert: YuzuLiveResultRecordLookupDegraded
+        # The dashboard result poll could not READ the dispatch record (`pool_exhausted`,
+        # `query_failed`, `tracker_unavailable` or `other`), so it failed closed: the card shows no
+        # stored row and times out. A miss, a record naming another plugin or action and a legacy
+        # record are deliberately not counted, so a rise means the record store was unreadable,
+        # never that a command id is unknown. The counter moves once per lookup, and a poll
+        # re-arms every 700 ms for at most 40 attempts while the lookup keeps failing.
+        # SIZING (recorded reasoning, revisit if any input changes): one open "Get live info" page
+        # runs 11 pollers at once, the hidden uptime loader and the 10 eager cards (device_ui.cpp),
+        # and process_tree makes a second lookup per poll, so a failing store adds about 12
+        # lookups per 700 ms round. 240 is about 20 rounds, about 14 seconds of unreadable store
+        # with one full page open; a page that fails its whole 40 attempt budget adds about 480.
+        # A single card opened alone (one lookup per poll, 40 attempts, 80 for process_tree)
+        # cannot reach 240, so a lone card is invisible here by design. The inputs are
+        # kMaxAttempts and the 700 ms delay in device_routes.cpp and the eager card list in
+        # device_ui.cpp; each carries a comment naming this rule.
+        # `increase`, not `rate` over a hold: the poll runs only while somebody has a page open, so
+        # a sustained fault with a page opened every few minutes would keep resetting a `for:` hold
+        # and never fire. The cost is that one fully failed page fires it once and it then stays
+        # true for the 15 minute window. LIMIT: nothing fires while no page is open, which is why
+        # the store-level alerts (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh,
+        # YuzuResponseProvenanceLookupDegraded) stay the primary signals; this one names the
+        # live-card symptom and its `reason`.
+        expr: |
+          sum by (instance) (increase(yuzu_server_live_result_record_lookup_degraded_total[15m])) >= 240
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Live device cards on {{ $labels.instance }} cannot read the dispatch record and are timing out"
+          description: >-
+            yuzu_server_live_result_record_lookup_degraded_total rose by {{ $value | printf "%.0f" }}
+            in 15 minutes on {{ $labels.instance }}: the dashboard "Get live info" result poll
+            could not read the dispatch record, so it failed closed. That is about 14 seconds of
+            unreadable store with one live page open, and it stays true for 15 minutes, so check
+            whether the store is already healthy before escalating. A card shows no stored row and
+            times out; a process_tree card whose connections lookup failed renders the tree without
+            connections. Nothing is stored wrongly and no row is disclosed. Read the series by
+            reason: pool_exhausted or query_failed means check PostgreSQL health and the pool
+            (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh, and YuzuResponseProvenanceLookupDegraded
+            when response traffic flows); tracker_unavailable means the execution tracker is not
+            running, so check the server start-up log; other means read the server log. A card
+            still waiting picks up its answer once the store reads again; a card that has timed
+            out needs a reload.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+      - alert: YuzuLiveCeilingNoVerdict
+        # A service-scoped token's live read was refused because the ceiling reached no verdict:
+        # the ceiling function was never wired (every kind refused), or the kind has no pair in the
+        # table (only that kind refused). Both are build or wiring regressions (the function is
+        # wired unconditionally in a shipped build and the pair table is pinned by tests), so a
+        # healthy server never increments this and any rise is real. The first-decision refusal
+        # happens before any audit row on REST, MCP and the dashboard (a rare re-decision refusal
+        # after the `requested` row writes a failure row), so this counter is the only named trace
+        # of it. increase over 1h with `for: 2m`: one refusal fires two minutes after it happens
+        # and stays visible for an hour, the same shape as YuzuWorkflowFinalizeFailed. Grouped by
+        # surface so the page says which door refused.
+        expr: |
+          sum by (instance, surface) (increase(yuzu_server_live_ceiling_no_verdict_total[1h])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service-token live reads are refused on {{ $labels.instance }} ({{ $labels.surface }}): the ceiling reached no verdict"
+          description: >-
+            yuzu_server_live_ceiling_no_verdict_total{surface="{{ $labels.surface }}"} moved on
+            {{ $labels.instance }}: a live device read by a service-scoped token was refused because
+            the service-token ceiling reached no verdict (its function was not wired, or the kind has
+            no entry in the ceiling table). This is a build or wiring regression, not load: a
+            service-scoped token cannot use that live read (every kind if the function is unwired,
+            only that kind if the table has no entry) until it is fixed, and the first-decision
+            refusal writes no audit row. Check that the running build matches the intended release
+            and the server start-up log. Tokens that are not service-scoped are not affected.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
