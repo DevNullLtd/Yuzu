@@ -158,6 +158,8 @@ using MountKeep = std::function<bool(const shared::MountEntry&)>;
 /// failed hop), the enumeration of one directory (readdir and the stat of an untyped entry) and the
 /// open of a match's leaf. No visitor, matcher, clock or row code runs inside it, so what a caller
 /// holds around a lookup (the Linux plugin raises one thread capability there) covers lookups only.
+/// One exception in kind: a paged listing (list_page) asks its stop hook, which is the walker's clock and
+/// row-cap code, inside the enumeration. The search leg, the only leg with a wrapper, does not page.
 using AroundLookup = std::function<void(const std::function<void()>& lookup)>;
 
 /// Called with the descriptor of a match's leaf and its fstat, while the leaf is open and after
@@ -447,7 +449,8 @@ public:
     ///
     /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of the enumeration, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// abandons the page: ListResult{interrupted = true}, nothing else. A directory of fewer names is asked once.
+    /// abandons the page: ListResult{interrupted = true}, nothing else. A non-empty directory of fewer names is asked
+    /// once; an empty one is never asked.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) const {
         PageSelector page(floor, cap);
