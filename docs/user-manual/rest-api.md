@@ -6449,10 +6449,11 @@ field rather than a header/status code.
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
 `certificates`,
-`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every action of the tier except the read actions of `certificates`), so the
+`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every action of the tier except the read actions `list`, `details` and `discover` of `certificates`; `certificates.scan` carries one), so the
 check is refused and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A `certificates` check has no
-execute gate: it is dispatched, its answer is withheld from the evaluator, and the agent's `status` is `unknown`.
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details` or `discover`) has no
+execute gate: it is dispatched, its answer is withheld from the evaluator, and the agent's `status` is `unknown`. A check on
+`certificates.scan` is gated and is refused like the rest of the tier (`blocked`, reason `gated`).
 Check output of such a policy is never stored, and the evaluator would not read it if it were (a stored Forensics row is
 excluded from the evaluator's read). See "Forensics-tier rows" in the Command/Instruction Responses
 section.
@@ -8812,7 +8813,7 @@ browser sign-in does not), so expect denial rows from automation that polls stor
 The filter is per plugin, because only the `plugin` name is stored with a row, and it is a rule
 about these plugins' rows, not about a kind of data: other plugins can return comparable
 information under their own securables, and their stored rows stay under `Response:Read`. The same filter is applied to the
-server's own consumers of these rows: policy check output (policy evaluation does not dispatch a gated check, so the policy shows `blocked`, and a `certificates` check is dispatched and shows `unknown`; the filter excludes any stored row), result
+server's own consumers of these rows: policy check output (policy evaluation does not dispatch a gated check, so the policy shows `blocked`, and a check on a `certificates` read action is dispatched and shows `unknown`, while one on `certificates.scan` is gated and shows `blocked`; the filter excludes any stored row), result
 set membership (the set producers refuse such a command as a source, `RESULT_SET_SOURCE_NOT_SUPPORTED`) and the live output stream,
 which publishes no row of a Forensics-tier plugin on `GET /events`, `GET /sse/executions/{id}` or
 `GET /api/v1/events`. (Such a frame publishes nothing to the live output stream, not a row and not a notice, and
