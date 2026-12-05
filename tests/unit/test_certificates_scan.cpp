@@ -648,10 +648,11 @@ TEST_CASE("scan candidates: the name alone decides what is opened", "[certificat
     const std::pair<const char*, A> table[] = {
         {"ca.pem", A::read},          {"CA.PEM", A::read},          {"bundle.crt", A::read},     {"x.cer", A::read},
         {"x.der", A::read},           {"x.p7b", A::read},           {"x.p7c", A::read},          {"x.spc", A::read},
-        {"x.sst", A::read},           {"x.p12", A::read},           {"x.pfx", A::read},          {"x.jks", A::read},
+        {"x.p12", A::read},           {"x.pfx", A::read},          {"x.jks", A::read},
         {"x.jceks", A::read},         {"x.keystore", A::read},      {"x.truststore", A::read},   {"x.bks", A::read},
         {"x.ks", A::read},            {"cacerts", A::read},         {"jssecacerts", A::read},    {"cert9.db", A::read},
         {"cert8.db", A::unsupported}, {"x.kdb", A::unsupported},    {"x.bcfks", A::unsupported}, {"x.uber", A::unsupported},
+        {"x.sst", A::unsupported},    {"X.SST", A::unsupported},
         {"nginx.conf", A::sniff},     {"a.cnf", A::sniff},          {"a.cfg", A::sniff},         {"a.config", A::sniff},
         {"a.ini", A::sniff},          {"a.yaml", A::sniff},         {"a.yml", A::sniff},         {"a.json", A::sniff},
         {"a.xml", A::sniff},          {"a.properties", A::sniff},   {"a.ovpn", A::sniff},        {"notes.txt", A::sniff},

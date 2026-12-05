@@ -50,8 +50,8 @@ namespace keystore = ::yuzu::certificates_keystore;
 
 // ---- candidates ----
 
-inline constexpr std::array<std::string_view, 16> kTier1Extensions = {
-    ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc", ".sst",
+inline constexpr std::array<std::string_view, 15> kTier1Extensions = {
+    ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
 };
 inline constexpr std::array<std::string_view, 3> kTier1Names = {"cacerts", "jssecacerts", "cert9.db"};
@@ -59,7 +59,7 @@ inline constexpr std::array<std::string_view, 12> kTier2Extensions = {
     ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
 };
 /// Recognised by name and reported without a read: no reader exists for them (ADR-3010 D10b).
-inline constexpr std::array<std::string_view, 3> kUnsupportedExtensions = {".kdb", ".bcfks", ".uber"};
+inline constexpr std::array<std::string_view, 4> kUnsupportedExtensions = {".kdb", ".bcfks", ".uber", ".sst"};
 inline constexpr std::string_view kUnsupportedName = "cert8.db";
 
 /// The extension of `lower` (its last dot and what follows), empty when it has none; a leading dot alone

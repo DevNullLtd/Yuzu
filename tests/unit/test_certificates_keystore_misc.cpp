@@ -324,7 +324,7 @@ TEST_CASE("cert9: certificates and trust rows past the cap end the read over_cap
 }
 
 TEST_CASE("unsupported formats: recognised by name and reported without a read, on every OS", "[certificates_keystore][unsupported]") {
-    for (const char* name : {"cert8.db", "a.bcfks", "a.uber", "a.kdb", "CERT8.DB"})
+    for (const char* name : {"cert8.db", "a.bcfks", "a.uber", "a.kdb", "CERT8.DB", "store.sst", "A.SST"})
         CHECK(scan::candidate(name) == cd::Admit::unsupported);
     // the control: a name the readers handle is not
     for (const char* name : {"cert9.db", "a.jks", "a.bks", "a.p12"})
