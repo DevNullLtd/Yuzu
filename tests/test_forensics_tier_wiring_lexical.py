@@ -551,11 +551,12 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          "the dispatch record is written at exactly one place: build_classified_command"),
         ("prov-record-after-finalize",
          r"if\(!finalized\)\{.{0,1500}?\}agent_service_\.record_command_dispatch\(command_id,"
-         r"finalized->wire\(\)\.plugin\(\),finalized->wire\(\)\.action\(\),execution_id,record_latch\);"
+         r"finalized->wire\(\)\.plugin\(\),finalized->wire\(\)\.action\(\),execution_id,record_latch,"
+         r"caller\.record_owner\);"
          r"return\*finalized;", 1,
          "the record is written after classification, authorization and the kill switch (a denied "
-         "dispatch records nothing), with the wire plugin and the wire action, just before the command "
-         "is handed back"),
+         "dispatch records nothing), with the wire plugin, the wire action and the caller's record "
+         "owner (#9163), just before the command is handed back"),
         ("prov-latch-param-defaults-null",
          r"\bDispatchRecordLatch\*record_latch=nullptr\)", 1,
          "the builder's latch parameter defaults to null: every caller that does not name a latch "

@@ -6337,6 +6337,13 @@ test('policy dispatch wiring lexical selftest',
 # hands a service-scoped session unrestricted authority. Best-effort lexical tripwire over the server
 # tree + a selftest that mutates the sources in memory and requires every mutation to fail; both also
 # run in .github/workflows/docs-lint.yml.
+test('record owner read site lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_record_owner_read_site_lexical.py')],
+  suite: 'docs',
+  # Reads every server/ and common/ source once, then about a dozen in-memory mutations.
+  timeout: 120,
+)
 test('execution owner key tripwire',
   _python3_test,
   args: [files('test_execution_owner_key_tripwire.py')],

@@ -120,6 +120,56 @@ TEST_CASE("execution_owner_key: an empty username owns nothing, even an empty di
     CHECK(execution_owner_key(scoped).empty());
 }
 
+namespace {
+
+CommandRecord record_owned_by(const std::string& who) {
+    CommandRecord r;
+    r.plugin = "echo";
+    r.action = "sql";
+    r.execution_id = "exec-1";
+    r.owner_key = who;
+    return r;
+}
+
+} // namespace
+
+// #9163: the read side of the record owner. Two empty values never match, and no string leaves the key.
+TEST_CASE("ExecutionOwnerKey::owns(CommandRecord): a table over the key and the recorded owner",
+          "[execution][owner_key][9163]") {
+    const auto mina = execution_owner_key(make_session("mina"));
+    const auto carol = execution_owner_key(make_session("carol"));
+    const ExecutionOwnerKey empty_key{};
+    auto svc = make_session("mina");
+    svc.token_scope_service = "A";
+    const auto svc_key = execution_owner_key(svc);
+
+    CHECK(mina.owns(record_owned_by("mina")));                // matching key
+    CHECK_FALSE(mina.owns(record_owned_by("carol")));         // a different owner
+    CHECK_FALSE(carol.owns(record_owned_by("mina")));         // and the other way round
+    CHECK_FALSE(empty_key.owns(record_owned_by("")));         // empty key vs empty owner: nobody
+    CHECK_FALSE(empty_key.owns(record_owned_by("mina")));     // empty key vs a real owner
+    CHECK_FALSE(mina.owns(record_owned_by("")));              // a real key vs an unowned record
+    CHECK_FALSE(svc_key.owns(record_owned_by("mina")));       // a service-scoped key owns nothing
+    CHECK_FALSE(svc_key.owns(record_owned_by("")));
+    CHECK_FALSE(execution_owner_key(make_session("")).owns(record_owned_by("")));
+    CHECK_FALSE(mina.owns(record_owned_by("Mina")));          // exact match, no case folding
+    CHECK_FALSE(mina.owns(record_owned_by("mina ")));
+}
+
+TEST_CASE("record_owner_of: the stamp is the principal's username, empty for a key that owns nothing",
+          "[execution][owner_key][9163]") {
+    CHECK(record_owner_of(execution_owner_key(make_session("mina"))) == "mina");
+    auto svc = make_session("mina");
+    svc.token_scope_service = "A";
+    CHECK(record_owner_of(execution_owner_key(svc)).empty());
+    CHECK(record_owner_of(execution_owner_key(make_session(""))).empty());
+    CHECK(record_owner_of(ExecutionOwnerKey{}).empty());
+    // The stamp round-trips through the read side: what a dispatch stamps, the same session owns.
+    const auto stamped = record_owner_of(execution_owner_key(make_session("mina")));
+    CHECK(execution_owner_key(make_session("mina")).owns(record_owned_by(stamped)));
+    CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(stamped)));
+}
+
 TEST_CASE("ExecutionOwnerKey: a default-constructed key owns nothing",
           "[execution][owner_key][5557]") {
     const ExecutionOwnerKey key;

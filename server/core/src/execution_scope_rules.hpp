@@ -50,6 +50,14 @@ public:
         return !key_.empty() && e.dispatched_by == key_;
     }
 
+    /// #9163: True when the key's principal dispatched the command `r` records. The read side of
+    /// the record owner: no string leaves the class. An empty key owns nothing, and a record whose
+    /// owner is empty (a system, scheduler or hand-built dispatch, a row written before migration
+    /// 13) is owned by nobody, so two empty values never match.
+    [[nodiscard]] bool owns(const CommandRecord& r) const {
+        return !key_.empty() && r.owner_key == key_;
+    }
+
     /// True when the key owns nothing (service-scoped session or empty username).
     [[nodiscard]] bool empty() const { return key_.empty(); }
 
@@ -58,6 +66,7 @@ private:
     friend ExecutionOwnerKey execution_owner_key(const auth::Session&);
     friend ExecutionScope confined_list_scope(const ExecutionOwnerKey&, const authz::VisibleSet&);
     friend std::string owner_only_filter(const ExecutionOwnerKey&);
+    friend std::string record_owner_of(const ExecutionOwnerKey&);
 
     std::string key_;
 };
@@ -106,6 +115,16 @@ private:
 /// session whose raw username was already checked) and route a service-scoped (empty-key)
 /// session through `confined_list_scope` instead, never through this.
 [[nodiscard]] inline std::string owner_only_filter(const ExecutionOwnerKey& owner) {
+    return owner.key_;
+}
+
+/// #9163: the string `DispatchCaller::record_owner` carries, i.e. what is written to
+/// `command_execution.owner_key` for a dispatch made by the key's principal. A narrow record-stamping
+/// adapter, NOT a general string extractor: its only legitimate caller is the stamping in
+/// `ServerImpl::derive_dispatch_caller`, and the string it returns is compared on the read side only
+/// through `ExecutionOwnerKey::owns(const CommandRecord&)`. Empty for an empty key, so a
+/// service-scoped session and an empty username record `''` (owns nothing).
+[[nodiscard]] inline std::string record_owner_of(const ExecutionOwnerKey& owner) {
     return owner.key_;
 }
 

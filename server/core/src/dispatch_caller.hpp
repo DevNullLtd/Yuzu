@@ -188,6 +188,20 @@ struct DispatchCaller {
     /// stamped or unstamped (#9193) and fails on an unlisted one. Not an approval field: it only
     /// narrows.
     bool service_scoped = false;
+
+    /// #9163: the owner string written to `command_execution.owner_key` for this dispatch, so a
+    /// later result poll can bind a record to the session that dispatched it. STAMPED ONLY by
+    /// `ServerImpl::derive_dispatch_caller`, from `execution_owner_key(session)` through
+    /// `record_owner_of` (`execution_scope_rules.hpp`); READ ONLY at the record call in
+    /// `ServerImpl::build_classified_command` (pinned by
+    /// `tests/test_record_owner_read_site_lexical.py`). NEVER an authorization input: no gate,
+    /// visibility filter or audit row consults it. Empty means "owns nothing": a service-scoped
+    /// session, an empty username, and every hand-built caller (REST `caller_from_session`,
+    /// `DeploymentRoutes`, `caller_for_stored_username`, the scheduler and system callers, and the
+    /// callers `BundleOrchestrator::dispatch` rebuilds) leave it empty and so record `''`. A new
+    /// stamping site is a diff against this comment and against
+    /// `tests/test_dispatch_caller_stamping_sites_lexical.py`.
+    std::string record_owner{};
 };
 
 /// Build the `DispatchCaller` for a STORED username with no live session —

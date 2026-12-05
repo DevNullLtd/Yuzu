@@ -290,6 +290,11 @@ jobs:
       - name: Execution owner key tripwire (#5557)
         run: python3 -I tests/test_execution_owner_key_tripwire.py
 
+      # #9163: DispatchCaller::record_owner is stamped in derive_dispatch_caller and read only at
+      # the dispatch-record call in build_classified_command; the gate runs its own self-test.
+      - name: Record owner read-site gate (#9163)
+        run: python3 -I tests/test_record_owner_read_site_lexical.py
+
       # WP13 (agent privilege and trust): installer file capabilities (none set, any found are
       # stripped, --check status), plugin-allowlist refusal wiring, no brew as root, no task port
       # (process_introspect), /proc refusal status.

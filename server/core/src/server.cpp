@@ -97,6 +97,7 @@
 #include "discovery_store.hpp"
 #include "engine_principal_store.hpp"
 #include "execution_event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: execution_owner_key + record_owner_of (the record owner stamp)
 #include "execution_tracker.hpp"
 #include "gateway.grpc.pb.h"
 #include "grpc_on_behalf_interceptor.hpp"
@@ -14913,6 +14914,11 @@ private:
             // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
             // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
             .service_scoped = !sess.token_scope_service.empty(),
+            // #9163: the ONE stamping site of the record owner. `execution_owner_key` is empty for
+            // a service-scoped session and for an empty username, so those record '' (owns
+            // nothing). Never an authorization input; read only at the record call in
+            // `build_classified_command`.
+            .record_owner = yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess)),
         };
     }
 
@@ -15666,9 +15672,15 @@ private:
         // loop, and once per call otherwise. Honest limit: the record proves the server issued
         // this command id for this plugin and action; an endpoint it was sent to can still replay
         // that id on a frame of its own, and the content of a frame is not validated.
+        //
+        // #9163: the record also carries the OWNER, the caller's `record_owner` (stamped only by
+        // `derive_dispatch_caller`; empty for every other caller, which then owns nothing). This
+        // is the one place it is read, and it is never an authorization input. A write refused
+        // because the id is already recorded for a different owner is logged by the tracker and
+        // counted here as a degrade like any other write that did not happen.
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
                                                finalized->wire().action(), execution_id,
-                                               record_latch);
+                                               record_latch, caller.record_owner);
 
         return *finalized;
     }

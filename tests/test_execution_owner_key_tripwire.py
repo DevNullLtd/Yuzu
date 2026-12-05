@@ -303,10 +303,20 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "hardware_routes.cpp", "/api/v1/hardware/sync/([A-Za-z0-9_-]{1,128})"): 1,
     (_SRC + "workflow_routes.cpp", "/fragments/executions/([A-Za-z0-9_-]{1,128})/detail"): 1,
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
+    # #9163: `derive_dispatch_caller`'s record-owner stamp, `record_owner_of(execution_owner_key(sess))`.
+    # The handler id is `<anonymous>` (the function has no string literal in its header).
+    (_SRC + "server.cpp", "<anonymous>"): 1,
 }
-KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter"})
+KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter",
+                         "record_owner_of"})
 
 _PRED_NAMES = ("execution_visible", "admit_confined_mutation")
+# The calls whose direct argument an `execution_owner_key(` may be and still count as INERT (CHECK 6):
+# the two predicates, plus `record_owner_of` (#9163, the record-owner stamp). An empty key yields the
+# empty owner string, which `ExecutionOwnerKey::owns(CommandRecord)` never matches, so the stamp is
+# inert exactly like `.owns(`. `record_owner_of(` itself is pinned to ONE production use by
+# tests/test_record_owner_read_site_lexical.py.
+_INERT_SINK_NAMES = _PRED_NAMES + ("record_owner_of",)
 
 
 # --- the scanner --------------------------------------------------------------------------------
@@ -1001,7 +1011,7 @@ def _inert_owner_key_use(sc: Scanned, idx: int) -> bool:
         elif ch == "(":
             if depth == 0:
                 m = re.search(r"(\w+)\s*$", sc.masked[max(0, k - 40):k])
-                return bool(m and m.group(1) in _PRED_NAMES)
+                return bool(m and m.group(1) in _INERT_SINK_NAMES)
             depth -= 1
         elif ch in ";{}":
             break

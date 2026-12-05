@@ -321,7 +321,22 @@ def main() -> int:
                      "const bool owns_execution = exec && (execution_owner_key(*session).owns(*exec) ||"
                      " execution_owner_key(*session).owns(*exec));"), "CHECK 6")
 
+    # #9163: the record-owner stamp in server.cpp is a frozen, inert use.
+    stamp = "yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))"
+    must_fail("a second record-owner stamp in the frozen server.cpp handler", t.check_guards,
+              mutate(files, "server.cpp", stamp,
+                     stamp + " + yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))"),
+              "CHECK 6")
+    must_fail("the record-owner stamp bound to a variable instead of passed on", t.check_guards,
+              mutate(files, "server.cpp", stamp,
+                     "std::string(yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess))) +"
+                     " (void(auto k = yuzu::server::execution_owner_key(sess)), \"\")"),
+              "CHECK 6")
+
     # ---- CHECK 7: the key type ---------------------------------------------------------------
+    must_fail("the record_owner_of friend removed", t.check_owner_key_type,
+              mutate(files, "execution_scope_rules.hpp",
+                     "    friend std::string record_owner_of(const ExecutionOwnerKey&);\n", ""), "CHECK 7")
     must_fail("a second execution_owner_key definition", t.check_owner_key_type,
               {**files, S + "dashboard_routes.cpp": files[S + "dashboard_routes.cpp"] +
                "\nnamespace yuzu::server { inline ExecutionOwnerKey execution_owner_key(const auth::Session& s, int) { return {}; } }\n"},
