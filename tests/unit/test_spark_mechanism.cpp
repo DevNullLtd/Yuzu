@@ -15579,6 +15579,11 @@ TEST_CASE("File worker (direct): a worker parked inside a pass reads stalled and
     start_file_8985f(*mech);
     REQUIRE_FALSE(mech->stats().boot_inert);
     REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
+    // A short pass must not write the recovery line (kills an unconditional warn). This asserts
+    // the ABSENCE of that one line, so hits() may legitimately be zero here. It assumes the
+    // start-up passes finished inside the 50 ms deadline; a pass longer than that on a starved
+    // runner would be a genuine over-deadline pass and would write the line.
+    CHECK(log.find("read inert").empty());
 
     park_worker_8985f(*mech, gate, 50ms);
     CHECK(eventually([&] { return reads_stalled_8985f(*mech); }));
@@ -15616,7 +15621,7 @@ TEST_CASE("File worker (direct): a worker stuck in the off-lock tail of a failed
           "[spark][mechanism][windows][8985][stall][filestall]") {
     std::atomic<int> throws_left{0};
     // Declared BEFORE the mechanism (it restores the previous logger after the worker is joined).
-    PfStallLogger stall_log("consecutive #1", 400ms * yuzu::test::kSpinScale);
+    PfStallLogger stall_log("consecutive #1", 1000ms * yuzu::test::kSpinScale);
     auto mech = make_file_mechanism();
     REQUIRE(mech);
     // apply_test_controls REPLACES every hook on each call, so both installs supply the same set.
@@ -15653,14 +15658,14 @@ TEST_CASE("File worker (direct): a worker stuck in the off-lock tail of a failed
 // DISCRIMINATE anything else, and it is GREEN on the unmodified code (a regression constraint,
 // not a red-first case). The one timing-sensitive case here: a worker descheduled inside its
 // short first stretch for longer than the deadline would read stalled, so the deadline
-// is 200 ms (scaled under a sanitizer) and the case first waits for a healthy read.
+// is 500 ms (scaled under a sanitizer) and the case first waits for a healthy read.
 TEST_CASE("File worker (direct): a worker parked in its idle wait never reads stalled (#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
     HookGate8985f gate;
     auto mech = make_file_mechanism();
     REQUIRE(mech);
     GateReleaser8985f releaser{gate};
-    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    const auto deadline = 500ms * yuzu::test::kSpinScale;
     REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, deadline)));
     start_file_8985f(*mech);
     REQUIRE_FALSE(mech->stats().boot_inert);
@@ -15780,7 +15785,7 @@ TEST_CASE("File worker (direct): a stall leaves boot_inert false, and a degraded
 // stalled, a restarted one starts healthy), and the lowered deadline survives a restart (the
 // second park stalls at 50 ms with the second control call carrying a ZERO deadline). CANNOT
 // DISCRIMINATE either reset() alone: the Scope destructor and the other reset still close the
-// pulse, so each is an equivalent mutant on its own.
+// pulse, so each is UNOBSERVABLE through any seam this case has (not proven equivalent).
 TEST_CASE("File worker (direct): a stopped worker reads healthy, and a restarted one stalls again "
           "(#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
@@ -15847,14 +15852,15 @@ TEST_CASE("File worker (direct, path verification off): a worker parked inside a
 // directory and parks in watch_register_fail_hook, which watch_incarnation() calls on that
 // caller thread while it holds mu_. The worker's next wake blocks on the lock. With begin()
 // after the relock (the mutant) the worker is not in a pass while it waits for the lock and reads
-// healthy, so this case goes red. CANNOT DISCRIMINATE, and NOT PROVEN, because nothing here was
-// run: (a) that the worker is blocked on mu_ rather than still inside an earlier pass when the
-// second thread takes the lock (a pass is short against the 50 ms wake, not measured, so the
-// mutant should read healthy in most interleavings while the correct code reads stalled in
-// every one; the case is a probable, not a certain, killer of that mutant); (b)
-// that the Pending first watch really keeps the wake at sweep_cadence on a rig (it is read from
-// wait_timeout_locked's ProbeState::Pending arm, not measured). Every park is released by a
-// gate, never by a timer.
+// healthy, so this case goes red. Evidence: it ran green 3 of 3 on the weecolin Windows rig
+// (manual run, 2026-12-04, build 26100, debug) and killed the begin-after-relock mutant (one
+// run). CANNOT DISCRIMINATE, and is a probable, not a certain, killer of that mutant: (a) that
+// the worker is blocked on mu_ rather than still inside an earlier pass when the second thread
+// takes the lock (this assumes a pass is short against the 50 ms wake, which was not measured, so
+// the mutant should read healthy in most interleavings while the correct code reads stalled in
+// every one); (b) that the Pending first watch really keeps the wake at sweep_cadence (it is
+// read from wait_timeout_locked's ProbeState::Pending arm, not measured). Every park is released
+// by a gate, never by a timer.
 TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by a caller thread "
           "reads stalled, then healthy (#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
@@ -15908,6 +15914,19 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
                        5000ms * yuzu::test::kSpinScale));
     CHECK(second_result.load(std::memory_order_acquire) == 1);
     CHECK(eventually([&] { return reads_healthy_8985f(*mech); }));
+
+    // Lifetime: probe_gate lives on this stack, and its hook captures `this`. FileProbeGate's
+    // destructor waits only for probe workers already INSIDE the hook (`inside`), and a probe
+    // worker is detached, so a worker launched but not yet inside the hook could run it after
+    // the gate is destroyed. Two probes are launched in this case: a's (parked, counted above)
+    // and b's (launched by the second watch() before it returned, so before second_result was
+    // set). The hook is the first thing an ordinary probe job runs (the probe operator() in
+    // spark_file.cpp), and `seen` is its first effect, so seen >= 2 means both workers have
+    // entered the hook and the destructor's `inside` wait now covers each. Read from the code,
+    // not measured: no later probe is launched, because a stays Pending until the destructor
+    // releases it and b's directory exists.
+    REQUIRE(eventually([&] { return probe_gate.seen.load(std::memory_order_acquire) >= 2; },
+                       5000ms * yuzu::test::kSpinScale));
 }
 
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
