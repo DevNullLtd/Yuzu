@@ -1502,3 +1502,92 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
     CHECK(second.trailer.ends_with("|coverage=complete"));
 }
 
+// ---------------------------------------------------------------------------
+// The cursor codec
+// ---------------------------------------------------------------------------
+
+TEST_CASE("protocols cursor: every field survives a seal and an open", "[protocols][action]") {
+    st::Key key{};
+    key.fill(9);
+    ProtoCursor c;
+    for (std::size_t i = 0; i < c.query.size(); ++i) {
+        c.query[i] = static_cast<unsigned char>(0x10 + i);
+        c.digest[i] = static_cast<unsigned char>(0xA0 + i);
+    }
+    c.sequence = 0x0102030405060708ull; // wider than 32 bits, so a narrowed put_be shows
+    c.gaps = 0x11223344u;
+    c.source_index = 0x01020304u;
+    c.row_index = 0x05060708u;
+    c.unresolved = true;
+    const auto back = decode_cursor(encode_cursor(c, key), key);
+    REQUIRE(back.has_value());
+    CHECK(back->query == c.query);
+    CHECK(back->sequence == c.sequence);
+    CHECK(back->gaps == c.gaps);
+    CHECK(back->source_index == c.source_index);
+    CHECK(back->row_index == c.row_index);
+    CHECK(back->unresolved);
+    CHECK(back->digest == c.digest);
+    c.unresolved = false; // and the flag's other value
+    CHECK_FALSE(decode_cursor(encode_cursor(c, key), key)->unresolved);
+}
+
+TEST_CASE("protocols cursor: a body that passes the mac but is malformed is bad_cursor before any boundary call",
+          "[protocols][action]") {
+    World w;
+    w.plan = {scripted("t.a", Family::tls, "a", rows_script(2))};
+    const auto query = parse_protocols_request([](std::string_view) { return std::string{}; }).query_hash;
+    // a well-formed body, then each way to break it under the same key
+    const auto body_with = [&](unsigned char version, std::uint32_t source_index, unsigned char flag, std::size_t digest_len) {
+        std::string body;
+        body += static_cast<char>(version);
+        body.append(reinterpret_cast<const char*>(query.data()), query.size());
+        body.append(8, '\0');                                  // sequence
+        body.append(4, '\0');                                  // gaps
+        for (int i = 3; i >= 0; --i)                           // source_index
+            body += static_cast<char>((source_index >> (8 * i)) & 0xFF);
+        body.append(4, '\0');                                  // row_index
+        body += static_cast<char>(flag);
+        body.append(digest_len, '\0');
+        return body;
+    };
+    std::size_t boundary_builds = 0, busy_reads = 0; ///< of the last answer
+    const auto answer = [&](const std::string& body) {
+        World v;
+        v.plan = w.plan;
+        v.key = w.key;
+        const auto a = v.run(st::seal(kProtocolsCursorPrefix, kProtocolsCursorLabel, body, w.key));
+        boundary_builds = v.boundary_builds;
+        busy_reads = v.busy_reads;
+        return a;
+    };
+    // the control: the well-formed body is believed (source 0 of 1), so the boundaries ARE built for it
+    CHECK(answer(body_with(kProtocolsCursorVersion, 0, 0, 16)).exit_code == 0);
+    CHECK(boundary_builds == 1);
+    struct Case {
+        const char* what;
+        std::string body;
+    };
+    const std::vector<Case> bad{
+        {"another version", body_with(kProtocolsCursorVersion + 1, 0, 0, 16)},
+        {"a flag above 1", body_with(kProtocolsCursorVersion, 0, 2, 16)},
+        {"a source past the selected ones", body_with(kProtocolsCursorVersion, 2, 0, 16)},
+        {"a digest one byte short", body_with(kProtocolsCursorVersion, 0, 0, 15)},
+        {"a digest one byte long", body_with(kProtocolsCursorVersion, 0, 0, 17)},
+        {"no body at all", std::string{}},
+        {"a version and nothing after", std::string(1, static_cast<char>(kProtocolsCursorVersion))},
+        {"a query and nothing after", body_with(kProtocolsCursorVersion, 0, 0, 0).substr(0, 17)},
+        {"a body over the cursor bound", std::string(kMaxProtocolsCursorBytes + 1, 'x')},
+    };
+    for (const auto& c : bad) {
+        INFO(c.what);
+        const auto a = answer(c.body);
+        CHECK(a.exit_code == 1);
+        CHECK(a.trailer.starts_with("protocols|invalid|bad_cursor|"));
+        CHECK(boundary_builds == 0); // refused before any boundary call
+        CHECK(busy_reads == 0);
+    }
+    // the last row of the plan (one past the last source) is the one index decode accepts and the driver never writes
+    CHECK(answer(body_with(kProtocolsCursorVersion, 1, 0, 16)).exit_code == 0);
+}
+

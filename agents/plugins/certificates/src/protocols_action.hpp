@@ -374,14 +374,8 @@ struct ProtoRequest {
 
 namespace detail {
 
-[[nodiscard]] inline std::array<unsigned char, 16> hash16(std::string_view text) {
-    ::yuzu::shared::Sha256 h;
-    h.update(text.data(), text.size());
-    const auto d = h.raw_digest();
-    std::array<unsigned char, 16> out{};
-    std::copy_n(d.begin(), 16, out.begin());
-    return out;
-}
+// discover's own copies: one cursor codec primitive set for both actions, never a second spelling of it
+using ::yuzu::certificates_discover::detail::hash16;
 
 /// True when some OS plan has a source of this implementation (an implementation known on another OS is valid
 /// everywhere: a fleet dispatch must not fail on the OS that lacks it).
@@ -439,18 +433,8 @@ struct ProtoCursor {
 };
 
 namespace detail {
-inline void put_be(std::string& out, std::uint64_t v, int bytes) {
-    for (int i = bytes - 1; i >= 0; --i)
-        out += static_cast<char>((v >> (8 * i)) & 0xFF);
-}
-[[nodiscard]] inline std::optional<std::uint64_t> get_be(std::string_view in, std::size_t& at, int bytes) {
-    if (in.size() - at < static_cast<std::size_t>(bytes))
-        return std::nullopt;
-    std::uint64_t v = 0;
-    for (int i = 0; i < bytes; ++i)
-        v = (v << 8) | static_cast<unsigned char>(in[at++]);
-    return v;
-}
+using ::yuzu::certificates_discover::detail::get_be; // discover's big-endian codec, not a second copy
+using ::yuzu::certificates_discover::detail::put_be;
 } // namespace detail
 
 [[nodiscard]] inline std::string encode_cursor(const ProtoCursor& c, const st::Key& key) {
