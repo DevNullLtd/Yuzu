@@ -4127,10 +4127,11 @@ refers to `gateway_attested_peer_cert_pem`, which is field 8, and is correct.
   `RegisterRequest.status_tags_pb` (field 10), marks `HeartbeatRequest` field 3 (`status_tags`)
   `[deprecated = true]` with its ADR-0073 comment (nothing deleted or reserved, D15), regenerates
   the gateway gpb modules, and makes the minimal compiling removal of every C++ field-3 reader and
-  writer (the gateway's Erlang field-3 reads stay until slice 7, below). Its `estimate_bytes/1` change adds `byte_size(status_tags_pb)` plus that field's tag and
-  length prefix (at most 6 bytes, so the estimate stays an upper bound), with a `status_tags_pb`
-  case in the upper-bound eunit. The gateway's existing coalescing already keeps the newest
-  heartbeat's fields, so `status_tags_pb` passes through it unchanged.
+  writer (the gateway's Erlang field-3 reads stay until slice 7, below). Its `estimate_bytes/1`
+  change adds `byte_size(status_tags_pb)` plus that field's tag and length prefix (at most 6 bytes,
+  so the estimate stays an upper bound), with a `status_tags_pb` case in the upper-bound eunit. The
+  gateway's existing coalescing already keeps the newest heartbeat's fields, so `status_tags_pb`
+  passes through it unchanged.
 - Slice 3 adds no topology or reattach proto (`TopologyDigest`, `HeartbeatRequest.topology`
   (field 5), `ReportTopology`, `ProxyTopology`, `ProxyReattach`) and leaves `HeartbeatRequest`
   field 4 (`fleet_snapshot_json`) alone: not deprecated, and its agent writer and its server and
