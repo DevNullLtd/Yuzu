@@ -216,7 +216,9 @@ history:
     when stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
     wait that dies or wedges is not detected, nor is a hung operating system call on the detached probe,
     verify or re-arm lanes; the wire carries no cause (#8987); on Windows a pass in flight across a long
-    suspend can read stalled on wake; forced native thread termination is not proven covered. The
+    suspend can read stalled on wake; forced native thread termination is not proven covered. Also not
+    covered, and not an owner ruling: a worker whose passes keep completing but starve an obligation (the
+    pulse measures an interval, not progress), so a listed `file` is not proof the worker is serving. The
     Registry sweeper still has no hang detection (a later stage).
 ---
 
@@ -2091,7 +2093,13 @@ consumer of `inert` needs and two further recorded limits.
    code 4), not completed cleanly. `YuzuSparkFileMechanismInert`
    reads the deficit of the `file` series whatever the cause, so it can fire for a stall after its 10
    minute hold with no rule change. The File worker has no death path to report: it leaves its loop only
-   when stopped. Accepted limits (owner rulings): a worker that dies or wedges while parked in its idle wait
+   when stopped. A listed `file` means the mechanism registered, bound its OS facility at start and is not
+   in a failed-pass episode, and its worker has not been seen inside one pass longer than 180 s; it is not
+   proof the worker is serving. Two known cases read as listed although the worker is not making progress:
+   a worker deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but starve
+   an obligation (the pulse measures an interval, not progress, so repeated passes just under the deadline,
+   or a storm of short passes, never read stalled; spark_worker_pulse.hpp states this). Accepted limits
+   (owner rulings): a worker that dies or wedges while parked in its idle wait
    is not detected, nor is a hung operating system call on the detached probe, verify or re-arm lanes; the
    wire carries no cause (#8987); on Windows a pass in flight across a long suspend can read stalled on
    wake, because the steady clock is taken to count sleep there; forced native thread termination is not
@@ -2867,7 +2875,7 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > each mechanism (File and Registry can also raise it at runtime, R5.7 (b), and the Service mechanisms and, for a stalled pass, the File worker for their runtime causes, #8985), and
 > **excludes inert mechanisms from the `yuzu.spark_mechs` capability
 > CSV** — so `yuzu_fleet_spark_mechanisms{os,mechanism}` now counts only mechanisms that
-> are registered **and functional**. Inert mechanisms still report their counters;
+> are registered and not reported inert (listed is not proof the worker is serving, see the 2026-12-04 Stage 2 status above). Inert mechanisms still report their counters;
 > inertness suppresses the capability *claim*, not the telemetry.
 >
 > Deferred to rung 2 under #2084 when this note was written (current status below): the
@@ -2884,7 +2892,8 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > follow-up issue (#8985), and for the Service mechanisms a dead worker thread, a lost system bus
 > (Linux) and a pass past 180 s are now reported through `inert` (R5.7 (g)(5)), and so is a File worker
 > stalled inside a pass past 180 s (#8985 Stage 2, `spark_file.cpp`); a File worker parked in its idle wait,
-> the detached File lanes and the whole Registry sweeper are not covered by that. Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> the detached File lanes, a File worker whose passes keep completing but starve an obligation (the pulse
+> measures an interval, not progress) and the whole Registry sweeper are not covered by that. Owner ruling (Dave, 2026-11-29): this liveness remainder, a
 > dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
 > must be resolved or explicitly accepted before it. The fleet series also cannot tell an
 > unsupported mechanism from one that failed to register, failed at start or is degraded at
