@@ -1291,6 +1291,8 @@ struct RegistryMechanismDebugCounters {
     std::array<std::uint64_t, registry_chain::kChainCauseCount> chain_partial_total{};
     std::uint64_t chain_signals{0};           ///< a chain callback reached the point where debt was recorded
     std::uint64_t chain_callbacks_entered{0}; ///< a chain callback was entered, before it took the lock
+    std::uint64_t chain_unnamed_strikes{0}; ///< an event verification of a watch with no recorded name, taken as a strike
+    std::uint64_t chain_repair_pulls{0}; ///< a transient partial install pulled the periodic verification forward (once per episode)
     std::uint64_t chain_kept_stale{0};        ///< a KEPT chain whose node count no longer matched
     /// Event verifications (the sweeper's answer to owed chain debt, staged by chain_due_locked),
     /// kept apart from `verify_launched` and its siblings: an event verification launches on the

@@ -933,6 +933,67 @@ TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
     check_invariants(w);
 }
 
+// A watch that never launched an event verification (last_launch_at is the clock's epoch) is due at
+// `now` even inside the first floor after the epoch (a steady_clock epoch is boot): without the
+// never-launched guard in floor_due the anchor plus the floor sits in the future, so the first event
+// verification after boot would wait up to a floor. The File mechanism's floored() has the same
+// guard. Positive control: once a launch is recorded, the floor holds again. Mutation: remove the
+// guard (due_at becomes epoch + floor), and the first check goes red.
+TEST_CASE("Registry chain L1: a never-launched watch is due at once inside the first floor after the "
+          "epoch (floor_due)",
+          "[spark][mechanism][7877][r3chain]") {
+    const ChainTime early = ChainTime{} + milliseconds{1'000}; // 1 s after the epoch, inside kFloor
+    Watch w;
+    row1_signal(w, early);
+    CHECK(w.d.due_at == early);                // not epoch + kFloor
+    CHECK(w.d.due_at < ChainTime{} + kFloor);  // so the guard, not the arithmetic, decided it
+    row2_stage(w, early);
+    build(w, early + kSeed);
+    row4_launch(w, early + milliseconds{10});
+    CHECK(w.d.last_launch_at == early + milliseconds{10});
+    row6_decided(w, early + milliseconds{20});
+    CHECK_FALSE(w.d.owed());
+    row1_signal(w, early + milliseconds{30});
+    CHECK(w.d.due_at == early + milliseconds{10} + kFloor); // the floor holds after a real launch
+    check_invariants(w);
+}
+
+// L9: the transient/permanent classification of a partial cause (the pull-forward rule of
+// install_chain_locked uses it). The table lists EVERY cause with its expected class, and the size
+// check ties it to kChainCauseCount, so a new cause fails the build or this case until it is
+// classified. A cause that is not partial is never transient. Mutations: flip any one row.
+TEST_CASE("Registry chain L9: every cause is classified transient or not, and only partial ones can be",
+          "[spark][mechanism][7877][r3chain]") {
+    struct Row {
+        ChainCause cause;
+        bool transient;
+    };
+    constexpr std::array<Row, 14> table{{
+        {ChainCause::off, false},
+        {ChainCause::complete, false},
+        {ChainCause::root, false},
+        {ChainCause::denied, false},
+        {ChainCause::denied_pair, false},
+        {ChainCause::top_unreadable, false},
+        {ChainCause::vanished, false},
+        {ChainCause::notify_failed, false},
+        {ChainCause::budget, true},
+        {ChainCause::exhausted, true},
+        {ChainCause::too_deep, false},
+        {ChainCause::no_wait, true},
+        {ChainCause::install_failed, false},
+        {ChainCause::stale, false},
+    }};
+    static_assert(table.size() == kChainCauseCount, "classify every ChainCause");
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        INFO("cause index " << i);
+        CHECK(static_cast<std::size_t>(table[i].cause) == i); // the table is in enumerator order
+        CHECK(is_transient_partial(table[i].cause) == table[i].transient);
+        if (is_transient_partial(table[i].cause))
+            CHECK(is_partial(table[i].cause)); // a non-partial cause is never transient
+    }
+}
+
 TEST_CASE("Registry chain L1 scenario 2: settled never regresses",
           "[spark][mechanism][7877][r3chain]") {
     // Mutation M7 (`settled = snap` instead of the max).

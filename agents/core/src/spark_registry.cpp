@@ -792,11 +792,11 @@ static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
     case ChainCause::root:
         return "complete";
     case ChainCause::denied:
-        return "an ancestor refused the open";
+        return "an ancestor could not be opened or watched";
     case ChainCause::denied_pair:
-        return "two adjacent ancestors refused the open";
+        return "two adjacent ancestors could not be opened or watched";
     case ChainCause::top_unreadable:
-        return "the top ancestor refused the open";
+        return "the top ancestor could not be opened or watched";
     case ChainCause::vanished:
         return "an ancestor was absent when it was opened";
     case ChainCause::notify_failed:
@@ -937,6 +937,9 @@ struct ProbeJob {
                 return;
             }
             r.chain_keys.reserve(last); // after this a per-node push_back cannot throw
+            if (last == 0)
+                return; // a one-component key has no ancestor: a complete chain of no node needs
+                        // no event and no wait (the install adopts an empty chain)
             if (const auto inj = chain_inject(RegistryChainStage::event, 0)) {
                 degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(*inj));
                 return;
@@ -1304,6 +1307,10 @@ struct RegWatch {
     /// Set when the ChainPartial warn was claimed; cleared by the install of a complete (or root)
     /// chain, so a partial episode warns once.
     bool chain_partial_warned{false};
+    /// Set by install_chain_locked when the pull-forward applies; consumed by
+    /// apply_chain_repair_pull_locked once the caller has made its own last_verify_at stamp (a
+    /// commit stamps it after the install, so the pull must come after that stamp).
+    bool chain_repair_pull_pending{false};
     /// The warn hold-off state (#8848), one slot per StagedWarn::Kind (index warn_index), all under
     /// mu_. `warned_ever` is the explicit never-emitted state (a bit per kind): a default
     /// `time_point{}` stamp means nothing on a recently booted machine (it can sit close to
@@ -2268,6 +2275,8 @@ public:
         d.chain_signals = chain_signals_.load(std::memory_order_relaxed);
         d.chain_callbacks_entered = chain_callbacks_entered_.load(std::memory_order_relaxed);
         d.chain_kept_stale = chain_kept_stale_.load(std::memory_order_relaxed);
+        d.chain_repair_pulls = chain_repair_pulls_.load(std::memory_order_relaxed);
+        d.chain_unnamed_strikes = chain_unnamed_strikes_.load(std::memory_order_relaxed);
         d.chain_verify_launched = chain_verify_launched_.load(std::memory_order_relaxed);
         d.chain_verify_same = chain_verify_same_.load(std::memory_order_relaxed);
         d.chain_verify_lost = chain_verify_lost_.load(std::memory_order_relaxed);
@@ -2903,6 +2912,7 @@ private:
         // (e) Scalars, and the cause by PRECEDENCE (a recorded degrade first, never the count).
         w.chain_armed_mask = res.chain_armed_mask;
         w.chain_nodes = res.chain_nodes;
+        const ChainCause previous_cause = w.chain_cause;
         const ChainCause cause = registry_chain::install_cause(
             res.chain_cause, res.chain_nodes, registry_chain::expected_nodes(res.held_components),
             /*has_wait=*/w.chain_wait != nullptr, /*root_outcome=*/res.held_components == 0);
@@ -2919,7 +2929,45 @@ private:
                               chain_cause_text(cause));
         else
             w.chain_partial_warned = false; // a complete (or root) chain ends the episode
+        if (registry_chain::is_transient_partial(cause) && !registry_chain::is_partial(previous_cause) &&
+            previous_cause != ChainCause::off && path_verify_interval().count() > 0) {
+            // PROMPT REPAIR of a transient degrade (governance UP-3; a scheduling rule beyond the
+            // debt table, which it does not touch, and beyond E4-2, which still settles a decided
+            // harvest over an installed partial chain). A complete or root chain was just REPLACED
+            // by a partial one for a TRANSIENT cause (registry_chain::is_transient_partial: the
+            // arm's time budget, a resource error, no wait): without this the watch stays partial
+            // until its next PERIODIC verification, which can be a whole interval away (the
+            // interval is the operator's, up to 86400 s). The periodic verification already
+            // carries the chain for a partial-chain watch (periodic_wants_chain) and repairs it,
+            // so this only moves its next-due time to about one floor from now: last_verify_at is
+            // set so that `now - last_verify_at >= interval` holds after one chain floor, and
+            // next_wake_locked already reads last_verify_at, so the sweeper's existing wait
+            // computes the new wake (no new wait point). It never makes a verification due sooner
+            // than it already was, it launches through the ordinary staging (the verification
+            // lane's room test and the admission backoff apply unchanged), and it is used AT MOST
+            // ONCE per partial episode: it needs a NON-partial previous chain, and an episode ends
+            // only when a complete or root chain installs, so a repair that also degrades (the
+            // previous chain is then partial) falls back to the normal interval. Permanent
+            // causes (denied, vanished, too deep, ...) are never pulled: the path itself causes
+            // them, so a retry would repeat. Counted in chain_repair_pulls (test counter). The
+            // stamp itself is applied by apply_chain_repair_pull_locked, AFTER the caller's own
+            // last_verify_at stamp (commit_locked stamps at its end, past this install).
+            w.chain_repair_pull_pending = true;
+            chain_repair_pulls_.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
+    }
+
+    /// Under mu_, scalar writes only. Applies the pull-forward install_chain_locked decided: sets
+    /// last_verify_at so that `now - last_verify_at >= interval` holds after one chain floor (never
+    /// later than it already was). Called by the two install callers after their own stamp.
+    void apply_chain_repair_pull_locked(RegWatch& w) noexcept {
+        if (!w.chain_repair_pull_pending)
+            return;
+        w.chain_repair_pull_pending = false;
+        const auto due_last = Clock::now() + chain_floor() - path_verify_interval();
+        if (w.last_verify_at > due_last)
+            w.last_verify_at = due_last;
     }
 
     /// A probe result for a LIVE watch, matched by generation. Under mu_; every
@@ -3018,6 +3066,7 @@ private:
         w.verify_admission_attempts = 0;
         w.grace_counted = false;
         w.last_verify_at = Clock::now(); // the commit just opened the path: counts as verified
+        apply_chain_repair_pull_locked(w); // a transient chain degrade pulls the next check in
         // The one positive coverage site: Target mode has live OS-level
         // notification coverage, Ancestor mode does not (it watches the PARENT
         // for the target's appearance, not the target itself) - unconditional
@@ -3281,6 +3330,26 @@ private:
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::NameMissing, w, 0, /*win32=*/false,
                               "no canonical name is recorded for this watch, so the held key's "
                               "name has nothing to be compared with");
+        // An EVENT verification is exactly one whose snapshot is set (the snapshot rule: nothing
+        // else sets it, and every site that clears `verify_probe` consumes it). Read once, here,
+        // before any step below consumes it.
+        const bool event = w.chain.snap != 0;
+        // UNNAMED WATCH, EVENT VERIFICATION (governance UP-4): with no recorded name the primary
+        // compare (held name against the commit-time name) is disabled, so after a persistent
+        // rename of an ancestor the held key and the fresh key can still agree and the answer reads
+        // `Decided Same`: the debt settles, a chain with a vanished level installs and a resync is
+        // pushed, and the watch is deaf until the next periodic check. An event verification of
+        // such a watch therefore cannot DECIDE: it is taken as one undecided result (a strike,
+        // through the existing row 7 path, with its warn and its third-strike fault, after which
+        // the backend retry re-establishes the watch and records a name). Known cost: a watch that
+        // can never record a name now takes that strike ladder after an ancestor signal, where it
+        // used to read Same; the cost is bounded by a signal occurring, and the PERIODIC
+        // verification of such a watch (snap == 0) is unchanged.
+        if (event && gate == StrikeGate::Decided && !w.subkey.empty() && w.committed_name.empty() &&
+            !held_is_hive_root(w)) {
+            gate = StrikeGate::Strike;
+            chain_unnamed_strikes_.fetch_add(1, std::memory_order_relaxed);
+        }
         if (gate == StrikeGate::Excuse) {
             w.deleted_excused = true;
             verify_deleted_excused_.fetch_add(1, std::memory_order_relaxed);
@@ -3305,10 +3374,6 @@ private:
                 w.shelter_constrained_warned = false;
             }
         }
-        // This harvest is of an EVENT verification exactly when its snapshot is set (the snapshot
-        // rule: nothing else sets it, and every site that clears `verify_probe` consumes it). Read
-        // once, here, before any step below consumes it.
-        const bool event = w.chain.snap != 0;
         if (fault_now) {
             // The third consecutive undecided result. The warn above is staged BEFORE the move
             // of `*r` (it reads the result) and only when this blind episode has not warned
@@ -3350,6 +3415,7 @@ private:
         if (r.has_value() && r->ok &&
             (decided || r->chain_result == registry_chain::ChainResult::Attempted))
             installed = install_chain_locked(w, *r, work);
+        apply_chain_repair_pull_locked(w); // the harvest's own stamp is the staging one, already made
         // (ii) the Idle / grace tail (today's, moved up).
         w.probe = ProbeState::Idle;
         w.grace_counted = false; // as after a commit
@@ -3794,7 +3860,7 @@ private:
                                  "the held-handle rename check is disabled for this watch until a "
                                  "later commit records one, so the watch is NOT protected against "
                                  "a parent rename and re-create until then; not logged again for "
-                                 "this watch until a name is recorded",
+                                 "this watch until a name is recorded, and then at most once an hour",
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
                 case SweepWork::StagedWarn::Kind::Undecided:
@@ -3802,7 +3868,7 @@ private:
                                  "{}); this is not evidence that a rename happened, but the watch "
                                  "is NOT protected against a parent rename and re-create until a "
                                  "check decides; not logged again for this watch until a check "
-                                 "decides",
+                                 "decides, and then at most once an hour",
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
                 case SweepWork::StagedWarn::Kind::DupFailed:
@@ -3810,7 +3876,7 @@ private:
                                  "({}) - the name check cannot run for this verification, so the "
                                  "watch is NOT protected against a parent rename and re-create "
                                  "until a duplicate succeeds; not logged again for this watch "
-                                 "until one does",
+                                 "until one does, and then at most once an hour",
                                  ::yuzu::log_key_token(wn.key), code);
                     break;
                 case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
@@ -3821,7 +3887,7 @@ private:
                                  "accepted; until a commit is confirmed the watch has no "
                                  "notification coverage and no rename-and-recreate check, and is "
                                  "reported as pending past its grace; not logged again for this "
-                                 "watch until one is",
+                                 "watch until one is, and then at most once an hour",
                                  ::yuzu::log_key_token(wn.key), wn.what);
                     break;
                 case SweepWork::StagedWarn::Kind::ShelterConstrained:
@@ -3830,15 +3896,18 @@ private:
                                  "shallower than the path allows, because a key between them "
                                  "refused the open, so a change below the refused key is found "
                                  "only by the periodic path check and never by a notification; "
-                                 "not logged again for this watch until its next commit",
+                                 "not logged again for this watch until its next commit, and then at "
+                                 "most once an hour",
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
                 case SweepWork::StagedWarn::Kind::ChainPartial:
                     spdlog::warn("spark_registry: the ancestor chain for '{}' is partial ({}, {}): a "
-                                 "rename or delete of an ancestor of the watched key that the chain "
-                                 "does not observe is found only by the periodic path check, never "
-                                 "by a notification; not logged again for this watch until a "
-                                 "complete chain is installed",
+                                 "change to an ancestor of the watched key that the chain holds no "
+                                 "notification on is not seen as an event: a rename away and back "
+                                 "through it is not noticed at all, and a persistent rename or "
+                                 "delete is found only by the next periodic path check; logged once "
+                                 "for this partial episode (until a complete chain is installed), "
+                                 "and a later episode at most once an hour after this line",
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
                 }
@@ -5075,6 +5144,8 @@ private:
     std::atomic<std::uint64_t> chain_signals_{0};
     std::atomic<std::uint64_t> chain_callbacks_entered_{0}; ///< read lock-free (the W33 barrier)
     std::atomic<std::uint64_t> chain_kept_stale_{0};
+    std::atomic<std::uint64_t> chain_repair_pulls_{0}; ///< prompt-repair pull-forwards used
+    std::atomic<std::uint64_t> chain_unnamed_strikes_{0}; ///< event verifications of an unnamed watch taken as a strike
     std::atomic<std::uint64_t> chain_verify_launched_{0};
     std::atomic<std::uint64_t> chain_verify_same_{0};
     std::atomic<std::uint64_t> chain_verify_lost_{0};

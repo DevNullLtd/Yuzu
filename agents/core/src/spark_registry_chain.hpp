@@ -147,6 +147,43 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
     return c != ChainCause::off && c != ChainCause::complete && c != ChainCause::root;
 }
 
+/// Whether a PARTIAL cause is TRANSIENT: a failure that a second arm is likely to get past, as
+/// opposed to one the watched path itself causes (so it would repeat). Used by exactly one rule: when
+/// an install replaces a complete (or root) chain with a partial one whose cause is transient, the
+/// watch's next periodic verification, which carries and repairs a partial chain, is pulled forward
+/// to about one floor from now instead of waiting the whole interval (once per partial episode; see
+/// install_chain_locked). It is a switch with no default over every cause, and the model test pins
+/// the whole table, so a new cause forces a decision here.
+///   transient  budget (the arm's time budget ran out), exhausted (a resource error, an allocation
+///              failure or an unexpected throw), no_wait (the thread-pool wait could not be created)
+///   permanent  denied, denied_pair, top_unreadable (an access refusal), vanished (the ancestor was
+///              absent), too_deep (the path is deeper than the chain), notify_failed (a registration
+///              error that is NOT a resource error: resource errors are `exhausted`, so what is left
+///              cannot be told from a persistent refusal), install_failed and stale (not an arm
+///              failure: the install did not run, or the kept chain no longer fits the depth)
+///   not partial  off, complete, root
+[[nodiscard]] constexpr bool is_transient_partial(ChainCause c) noexcept {
+    switch (c) {
+    case ChainCause::budget:
+    case ChainCause::exhausted:
+    case ChainCause::no_wait:
+        return true;
+    case ChainCause::off:
+    case ChainCause::complete:
+    case ChainCause::root:
+    case ChainCause::denied:
+    case ChainCause::denied_pair:
+    case ChainCause::top_unreadable:
+    case ChainCause::vanished:
+    case ChainCause::notify_failed:
+    case ChainCause::too_deep:
+    case ChainCause::install_failed:
+    case ChainCause::stale:
+        return false;
+    }
+    return false; // an out-of-range value is not transient
+}
+
 // -- Install predicates ------------------------------------------------------------------------
 
 /// The node count a COMPLETE chain holds for a result whose held key has `held` components: the
@@ -347,10 +384,15 @@ static_assert(!ChainDebt{}.owed(), "a fresh watch owes nothing");
 namespace detail {
 
 /// `max(now, last_launch_at + floor)`: the earliest launch that keeps the floor between two event
-/// verifications of one watch. The default `last_launch_at` is the clock's epoch, so a watch that
-/// never launched is due at `now`.
+/// verifications of one watch. A `last_launch_at` equal to the clock's epoch means "never launched"
+/// (the default; the same convention as the File mechanism's floored()), so such a watch is due at
+/// `now`: without the guard, in the first `floor` after the epoch (boot, for steady_clock) the
+/// anchor plus the floor would sit in the future and delay the first event verification by up to a
+/// floor. A launch recorded at exactly the epoch tick is not possible in practice.
 [[nodiscard]] constexpr ChainTime floor_due(const ChainDebt& d, ChainTime now,
                                             std::chrono::milliseconds floor) noexcept {
+    if (d.last_launch_at == ChainTime{})
+        return now;
     const ChainTime anchored = d.last_launch_at + floor;
     return anchored > now ? anchored : now;
 }

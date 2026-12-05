@@ -1267,7 +1267,7 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. F holds the 51 Windows chain cases of
+# runs in D, which has almost no headroom. F holds the 58 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
 # under #ifdef _WIN32) and the 36 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'

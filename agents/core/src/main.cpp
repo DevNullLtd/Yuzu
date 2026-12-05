@@ -589,8 +589,16 @@ int main(int argc, char* argv[]) {
                    "establishment, re-arm and retry of a non-root Target watch whose first "
                    "name read succeeds also opens the key a second time to confirm its name "
                    "(derived, not measured: one more event, four with Handle Manipulation "
-                   "on); with it off there is no second open. Leave it at 0 where SACLs "
-                   "audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
+                   "on); with it off there is no second open. A positive value also arms "
+                   "the ancestor event chain: a name-only change notification on each "
+                   "ancestor of the path that can be opened and registered, so a rename "
+                   "away and back is noticed through those ancestors; it adds up to K-1 "
+                   "opens (K path components) at every establishment, re-arm, event "
+                   "verification and fire of the watched key, up to one event "
+                   "verification per watch per 5 seconds whatever the interval, and its "
+                   "Security-log cost on audited keys is not measured; there is no switch "
+                   "for the chain alone (0 turns it off with the check). Leave it at 0 "
+                   "where SACLs audit object access. 1..4 is raised to 5; maximum 86400. Boot-time "
                    "only; rollback is to unset it or set 0 and restart (nothing persists). "
                    "Env: YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL.")
         ->default_val(0)
