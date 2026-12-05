@@ -123,9 +123,10 @@ enum class RulePlacement {
 /// a pass (#8985) never sets boot_inert, so its rule stays armable here. If the mechanism
 /// lock is held across the stalled interval, either by the worker's own pass or by a caller
 /// thread the worker is waiting on, watch() waits for it rather than failing. Guardian's arm
-/// is a non-waiting attach: the backend call runs on a detached runtime worker, a claim
-/// unresolved after backend_op_deadline (5 s default) is abandoned as Wedged on the next
-/// heartbeat maintenance tick, and a worker blocked inside watch() holds the per-type
+/// is a non-waiting attach (dormant while prefer_spark_ is false): the backend call runs on a
+/// detached runtime worker, a claim unresolved after backend_op_deadline (5 s default) is
+/// abandoned as Wedged on the next heartbeat maintenance tick (that tick returns early while
+/// prefer_spark_ is false), and a worker blocked inside watch() holds the per-type
 /// mechanism-operations mutex, so other File arms and disarms queue behind it. The stall
 /// clears when the pass ends; a pass that never ends needs an agent restart. This filter
 /// reads boot_inert only, by design. Callers therefore pass the

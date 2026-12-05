@@ -94,13 +94,12 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// Guardian still treats it as armable. If the mechanism lock is held across the stalled
 /// interval, either by the worker's own pass or by a caller thread the worker is waiting on,
 /// watch() waits for it (neither refused nor completed until it is released). At the Guardian
-/// layer the arm is a non-waiting attach whose backend call runs on a detached runtime
-/// worker: a claim unresolved after backend_op_deadline (5 s default) is abandoned as Wedged
-/// on the next heartbeat maintenance tick, and a worker blocked inside watch() holds the
-/// per-type mechanism-operations mutex, so other File arms and disarms queue behind it. The
-/// stall itself clears when the pass ends; a pass that never ends needs an agent restart.
-/// Listing it would advertise a capability the
-/// agent cannot honour:
+/// layer (dormant while prefer_spark_ is false) the arm is a non-waiting attach whose backend
+/// call runs on a detached runtime worker: a claim unresolved after backend_op_deadline (5 s
+/// default) is abandoned as Wedged on the next heartbeat maintenance tick, and a worker
+/// blocked inside watch() holds the per-type mechanism-operations mutex, so other File arms
+/// and disarms queue behind it. The stall itself clears when the pass ends; a pass that never
+/// ends needs an agent restart. Listing it would advertise a capability the agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
 /// reached independently).
 ///
