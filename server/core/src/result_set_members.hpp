@@ -20,6 +20,7 @@
 #include <map>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -100,6 +101,7 @@ inline constexpr int kResultSetMembersPageRows = 500;
 /// contribute once. Matching row text in different ordinals remains distinct evidence.
 struct ResultSetResponseAttempt {
     std::map<std::uint64_t, std::string> frames;
+    std::set<std::uint64_t> repaired_positions;
     std::string legacy_output;
     std::optional<std::uint64_t> terminal_count;
     bool terminal_full{true};
@@ -120,22 +122,20 @@ struct ResultSetResponseAttempt {
             return true;
         };
         failed |= row.status != 0 && row.status != rs_matcher::kStatusSuccess;
-        // Older rows use text sentinels for loss. A stamped, successfully finalized Full
-        // frame can legitimately contain these strings: both host and store mark actual
-        // truncation Partial, independently of the bytes. Preserve its original rows.
-        const bool attested_full = !row.response_attempt_id.empty() && row.response_frame_count &&
-                                   row.response_completeness == 1 &&
-                                   row.plugin_result_status == rs_matcher::kPluginResultOk &&
-                                   row.status == rs_matcher::kStatusSuccess;
-        if (!attested_full &&
-            (row.output.find(kResponseIngestTruncation) != std::string::npos ||
-             row.output.find(kResponseRowsTruncation) != std::string::npos ||
-             row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
-             row.output == "duplicate command still in flight")) {
+        // Legacy stored rows have no per-frame evidence. Refuse an explicitly changed
+        // legacy frame without interpreting its visible replacement as plugin data.
+        if (row.response_attempt_id.empty() && row.response_frame_repaired) {
             invalid = true;
             return;
         }
         if (row.response_attempt_id.empty()) {
+            if (row.output.find(kResponseIngestTruncation) != std::string::npos ||
+             row.output.find(kResponseRowsTruncation) != std::string::npos ||
+             row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
+             row.output == "duplicate command still in flight") {
+                invalid = true;
+                return;
+            }
             if (row.output.empty())
                 return;
             ++legacy_frames;
@@ -156,6 +156,17 @@ struct ResultSetResponseAttempt {
                              row.plugin_result_status == rs_matcher::kPluginResultOk &&
                              row.status == rs_matcher::kStatusSuccess;
         }
+        if (row.response_frame_repaired) {
+            terminal_full = false;
+            repaired_positions.insert(row.response_frame_position);
+            if (auto it = frames.find(row.response_frame_position); it != frames.end()) {
+                remaining_bytes += it->second.size() + (frames.size() > 1);
+                frames.erase(it);
+            }
+            return;
+        }
+        if (repaired_positions.contains(row.response_frame_position))
+            return;
         if (row.response_frame_position == 0) {
             invalid |= !row.output.empty();
             return;
@@ -220,26 +231,21 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
     auto finish_agent = [&] {
         if (agent.empty())
             return;
-        std::optional<rs_matcher::RowMatch> verdict;
-        bool have_full = false;
+        bool definite_true = false;
+        bool definite_false = false;
+        bool undecidable_full = false;
         for (const auto& [id, attempt] : attempts) {
             const auto [candidate, full] = attempt.evaluate(matcher, source);
-            // A partial retry with no evidence for this predicate cannot invalidate a
-            // decisive witness in another attempt. Never add counts from those attempts.
-            if (!full && (have_full || (candidate != rs_matcher::RowMatch::True &&
-                                        candidate != rs_matcher::RowMatch::False)))
-                continue;
-            if (full && !have_full)
-                verdict.reset();
-            have_full |= full;
-            if (!verdict)
-                verdict = candidate;
-            else if (*verdict != candidate)
-                verdict = rs_matcher::RowMatch::CoverageUnproven;
+            definite_true |= candidate == rs_matcher::RowMatch::True;
+            definite_false |= candidate == rs_matcher::RowMatch::False;
+            undecidable_full |= full && candidate != rs_matcher::RowMatch::True &&
+                                candidate != rs_matcher::RowMatch::False;
         }
-        if (!exceeded && verdict == rs_matcher::RowMatch::True)
+        // A decisive witness needs no complete upper bound and can contradict an
+        // otherwise Full attempt. Retain uncertainty when definite verdicts disagree.
+        if (!exceeded && !undecidable_full && definite_true && !definite_false)
             members.push_back(agent);
-        else if (exceeded || verdict != rs_matcher::RowMatch::False)
+        else if (exceeded || undecidable_full || definite_true || !definite_false)
             ++members.agents_failed;
     };
     for (int read = 0;;) {

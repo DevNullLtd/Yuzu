@@ -85,3 +85,32 @@ TEST_CASE("agent command frames: one oversized output line is cut under the fram
     const auto bcut = clamp_output_line(bad);
     CHECK(bcut == std::string{yuzu::agent::kOutputLineTruncatedMarker});
 }
+
+TEST_CASE("agent output repairs mark one frame and keep completeness partial",
+          "[agent][command_frames]") {
+    yuzu::agent::ResponseFrameSequence sequence{"ad611a56-1e80-4a4f-baa5-64543e156e14"};
+    auto repaired = yuzu::agent::make_output_frame("cmd", "sql", "?");
+    sequence.note_repair();
+    sequence.stamp_output(repaired);
+    CHECK(repaired.response_frame_position() == 1);
+    CHECK(repaired.response_frame_repaired());
+    auto intact = yuzu::agent::make_output_frame("cmd", "sql", "?");
+    sequence.stamp_output(intact);
+    CHECK(intact.response_frame_position() == 2);
+    CHECK_FALSE(intact.response_frame_repaired());
+    auto final = yuzu::agent::make_final_frame("cmd", "sql", 0);
+    final.set_plugin_result_status(Resp::PLUGIN_RESULT_OK);
+    sequence.stamp_terminal(final, Resp::RESPONSE_COMPLETENESS_FULL);
+    CHECK(final.response_frame_position() == 2);
+    CHECK(final.response_completeness() == Resp::RESPONSE_COMPLETENESS_PARTIAL);
+    CHECK(final.plugin_result_status() == Resp::PLUGIN_RESULT_OK);
+
+    yuzu::agent::ResponseFrameSequence unstamped;
+    auto data = yuzu::agent::make_output_frame("cmd", "sql", "display");
+    unstamped.stamp_output(data);
+    CHECK(data.response_attempt_id().empty());
+    CHECK(data.response_frame_position() == 0);
+    auto legacy_final = yuzu::agent::make_final_frame("cmd", "sql", 0);
+    unstamped.stamp_terminal(legacy_final, Resp::RESPONSE_COMPLETENESS_FULL);
+    CHECK(legacy_final.response_completeness() == Resp::RESPONSE_COMPLETENESS_UNKNOWN);
+}

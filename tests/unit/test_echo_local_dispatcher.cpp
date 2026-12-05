@@ -1755,6 +1755,15 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     (void)raw_sql(dir_guard.path / "echo.db",
                   "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 101) "
                   "INSERT INTO echo_config(key,value) SELECT 'test-row-' || n, 'a' FROM nums");
+    // LocalDispatcher invokes the real plugin and host output callback. The repaired
+    // bytes remain readable, but the host must override the plugin's Full declaration.
+    const YuzuParam invalid_utf8[] = {{"sql", "SELECT CAST(X'ff61' AS TEXT) AS name"}};
+    const auto repaired = d.run(desc, "sql", invalid_utf8);
+    REQUIRE(repaired.rc == 0);
+    CHECK(row_with_prefix(rows_of(repaired.captured), "?a").has_value());
+    CHECK(repaired.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(repaired.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+
     for (const int limit : {10000, 10001}) {
         const auto sql = std::format("SELECT a.value FROM echo_config a, echo_config b "
                                      "WHERE a.key LIKE 'test-row-%' AND b.key LIKE 'test-row-%' LIMIT {}", limit);

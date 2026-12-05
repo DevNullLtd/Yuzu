@@ -1921,7 +1921,7 @@ Emitted by the AGENT, not the server; the agent has no `/metrics` endpoint, so t
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `yuzu_agent_plugin_output_dropped_total{plugin}` | counter | Commands where a plugin output write could not be buffered (an allocation failure) and the agent therefore reported the result `constrained`/`partial` (provenance `host:output_dropped`). **Agent-local: it is NOT scraped by the server** (the agent exposes no `/metrics` endpoint); the agent also reports the heartbeat status tag `yuzu.output_dropped` (a count since the agent process started, omitted while 0), which the server stores opaquely with the other status tags; there is no server-side rollup or gauge for it yet (a follow-up). |
+| `yuzu_agent_plugin_output_dropped_total{plugin}` | counter | Commands where allocation failed while buffering output, a line exceeded the frame limit, or an output stream write failed. The agent reports Partial and changes an OK or undeclared status to Constrained. **Agent-local: it is NOT scraped by the server** (the agent exposes no `/metrics` endpoint); the agent also reports the heartbeat status tag `yuzu.output_dropped` (a count since the agent process started, omitted while 0), which the server stores opaquely with the other status tags; there is no server-side rollup or gauge for it yet (a follow-up). |
 
 ## Histogram buckets
 

@@ -319,7 +319,7 @@ struct PluginContextImpl {
 // command to 1-per-command for most plugins.
 static constexpr size_t kOutputFlushThreshold = 64 * 1024; // 64 KB auto-flush
 
-// Commands (since process start) where a plugin output write was lost to an allocation failure.
+// Commands (since process start) where a plugin output write could not be buffered or delivered in full.
 // Process-wide so the heartbeat can carry it as `yuzu.output_dropped` (the agent exposes no
 // /metrics endpoint; yuzu_agent_plugin_output_dropped_total is agent-local).
 inline std::atomic<std::uint64_t> g_output_dropped_commands{0};
@@ -990,8 +990,7 @@ public:
                           "counter");
         metrics_.counter("yuzu_agent_protective_commands_run_closing_total");
         metrics_.describe("yuzu_agent_plugin_output_dropped_total",
-                          "Commands where a plugin output write could not be buffered "
-                          "(allocation failure) and the result was marked constrained",
+                          "Commands where plugin output could not be buffered or streamed in full",
                           "counter");
         metrics_.describe("yuzu_agent_plugins_loaded", "Number of loaded plugins", "gauge");
         metrics_.describe("yuzu_agent_plugin_rejected_total",
@@ -3298,7 +3297,7 @@ public:
                                 tags["yuzu.ota_signature_refused"] =
                                     std::to_string(static_cast<int64_t>(refused));
                             }
-                            // WP07: plugin output writes lost to an allocation failure (the
+                            // WP07: plugin output writes lost during buffering or streaming (the
                             // command is reported constrained). Omitted while zero.
                             if (const auto dropped = g_output_dropped_commands.load(
                                     std::memory_order_relaxed);
@@ -5021,8 +5020,8 @@ private:
             metrics_.counter("yuzu_agent_plugin_output_dropped_total", {{"plugin", cmd.plugin()}})
                 .increment();
             // AFTER unwinding (the allocation failure is long gone): one loud line.
-            spdlog::error("Command {} plugin {}: a plugin output write was lost to an allocation "
-                          "failure; the result is reported constrained/partial",
+            spdlog::error("Command {} plugin {}: plugin output could not be buffered or streamed in full; "
+                          "the result is partial",
                           yuzu::log_id_token(cmd.command_id()), yuzu::log_id_token(cmd.plugin()));
         }
         YuzuResultStatus effective_result_status =

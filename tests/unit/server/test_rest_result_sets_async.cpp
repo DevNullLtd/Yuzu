@@ -533,6 +533,17 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
         deliver("mixed", retry[i]);
     for (int i : {0, 1, 1, 2, 3, 4, 4})
         deliver("repeat", first[i]);
+    auto changed = first;
+    changed[1].set_output("alpha"); // replacement text displayed to the operator
+    changed[1].set_response_frame_repaired(true);
+    changed.back().set_response_completeness(Frame::RESPONSE_COMPLETENESS_PARTIAL);
+    for (const auto& frame : changed)
+        deliver("repaired", frame);
+    // An incomplete retry actually saw alpha. Its witness contradicts the complete
+    // answer from the first attempt and must prevent a NONE membership.
+    put_echo_frame(responses, exec, "partial-conflict", "__schema__|name\nbeta\n__total__|1", 1, 1);
+    put_echo_frame(responses, exec, "partial-conflict", "__schema__|name\nalpha\n__total__|1",
+                   1, 1, 2, kRetryAttempt);
     // A complete retry can resolve an incomplete predecessor. Two fully evidenced
     // attempts with opposite verdicts leave this device unresolved.
     put_echo_frame(responses, exec, "recover", "__schema__|name", 1);
@@ -548,7 +559,7 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     const auto members = result_set_members(
         responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
     REQUIRE(members);
-    CHECK(members->agents_failed == 7);
+    CHECK(members->agents_failed == 9);
     REQUIRE(h.store->materialize(row->id, *members, members->agents_failed).has_value());
     const auto read = h.sink.dispatch("GET", "/api/v1/result-sets/" + row->id + "/members", "");
     REQUIRE(read);
@@ -574,6 +585,13 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     CHECK(std::ranges::find(*found, "gap") != found->end());
     CHECK(std::ranges::find(*found, "mixed") != found->end());
     CHECK(std::ranges::find(*found, "no-terminal") != found->end());
+    CHECK(std::ranges::find(*found, "repaired") != found->end());
+    witnessed.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+    const auto alpha = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                          witnessed, 1, 100);
+    REQUIRE(alpha);
+    CHECK(std::ranges::find(*alpha, "repaired") == alpha->end());
+    CHECK(std::ranges::find(*alpha, "partial-conflict") == alpha->end());
     h.post("/api/v1/result-sets/from-echo-query",
         R"({"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}})", status);
     CHECK(status == 400);
