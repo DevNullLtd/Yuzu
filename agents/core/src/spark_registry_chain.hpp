@@ -35,7 +35,9 @@
  *      when it was an event verification of a Target watch, (iv) dispose the result, (v) push
  *      that resync, (vi) a trailing signal restamps `due_at` (inside `settle_decided`).
  *   7  a harvest that did not decide (a strike or an excused delete, or no result): install only
- *      a chain the job attempted; the snapshot is void, the debt stays owed.
+ *      a chain the job attempted; the snapshot is void, the debt stays owed. A DECIDED result of an
+ *      EVENT verification of an unnamed non-root watch (no recorded key name) is converted into
+ *      this row, counted by `unnamed_strike_count`, until the watch's `unnamed_strike_spent` is set.
  *   8  an ancestor re-commit: the snapshot is void before the commit, the commit installs.
  *   9  a fault row or an appearance: the result is disposed, the snapshot void, the debt owed,
  *      the re-establishing commit installs a chain.
@@ -161,9 +163,10 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
 ///              error that is NOT a resource error: resource errors are `exhausted`, so what is left
 ///              cannot be told from a persistent refusal), install_failed and stale (not an arm
 ///              failure: the install did not run, or the kept chain no longer fits the depth)
-/// Which resource codes reach `exhausted`: arm_chain maps ONLY ERROR_NO_SYSTEM_RESOURCES and
-/// ERROR_NOT_ENOUGH_MEMORY (at an open or a notify) to `exhausted`, plus an allocation failure, a
-/// throw out of the arm and the deterministic ERROR_INVALID_DATA of a prefix that cannot be cut; any
+/// What reaches `exhausted` in arm_chain: an open or notify answering ERROR_NO_SYSTEM_RESOURCES or
+/// ERROR_NOT_ENOUGH_MEMORY; any failure to reserve the node vector or to create the chain event (the
+/// test-hook injections at those stages and a CreateEventW failure); an allocation failure or any
+/// throw out of the arm; and the deterministic ERROR_INVALID_DATA of a prefix that cannot be cut. Any
 /// other resource-like code is `denied` (an open) or `notify_failed` (a registration). The
 /// deterministic ERROR_INVALID_DATA case is harmless here: a permanent cause cannot have a complete
 /// predecessor, and the pull needs one.

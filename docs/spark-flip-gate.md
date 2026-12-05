@@ -1894,9 +1894,10 @@ flip, with a red-first test each:
       0 where the watched keys carry auditing SACLs; the default is 0, off) before enabling it anywhere. With the
       default, flipping leaves the Registry parent-rename deaf watch (#7836 loss 6) open; enabling it is an estate
       decision.
-    - Ancestor event chain (#7877 R3 PR-A). It is dormant until PR-B (the follow-up change that flips the
-      Registry verification default) through TWO independent layers: no Registry spark watch is armed while
-      `prefer_spark_` is false, AND the factory interval is 0, which keeps the chain off. Before the chain is
+    - Ancestor event chain (#7877 R3 PR-A). It is dormant through TWO independent layers: no Registry spark
+      watch is armed while `prefer_spark_` is false, AND the factory interval is 0, which keeps the chain off.
+      PR-B is the interval-default change (it flips the Registry verification default); it removes ONLY the
+      interval layer, and flipping `prefer_spark_` is a separate sign-off decision. Before the chain is
       relied on the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at
       depth; the sibling-churn wake rate under a shared writable ancestor; the Security-log events per chain open on an
       audited subtree; the end-to-end latency and the rename-loop throughput; the sweeper cost at 50, 200 and 500
@@ -1906,11 +1907,16 @@ flip, with a red-first test each:
       `:7058`), which PR-B updates; and a Windows ASan run plus an Application Verifier run. They catch different
       things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
       Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
-      twenty-cycle handle pin in the tests catches only leaks. The sampled check backstops a PERSISTENT change
+      twenty-cycle handle pin in the tests catches only leaks. The nightly Windows ASan leg runs `--suite agent`
+      after merge, but there the scratch-hive cases skip for want of a token privilege, so the owed run is ASan
+      WITH the privileged cases (a rig run). The measurements above have pass or fail thresholds in the delivery
+      plan: no quota failure at 5,000 watches, thread growth below one per 64 waits plus the pool's four, paged pool
+      below 1 KiB per watch at depth 8 (handles and threads), and no event verification queued beyond one floor at
+      500 dependents and 10 changes per second (sibling churn). The sampled check backstops a PERSISTENT change
       only: a rename away and back through a gap in the chain, and a link re-pointed away and back, are noticed by
       neither path.
-    - Known gaps of the chain's tests (R3 PR-A): about 71 older Registry cases run with the chain OFF (the
-      shipped configuration is chain-on); a lane-full repair case, an everything-refused-then-recovery case and a
+    - Known gaps of the chain's tests (R3 PR-A): most older Registry cases run with the chain OFF (counted by grep in the A-6c
+      evidence; the chain is on whenever an interval is set); a lane-full repair case, an everything-refused-then-recovery case and a
       case where the log hook and the failed-result hook both throw were not built (the first two are covered in
       substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
       with the existing seams); a registry path with a doubled separator is not cut specially; the warn-slot
@@ -1957,7 +1963,7 @@ flip, with a red-first test each:
     - #7877 item 31: a Registry parent renamed and the original path recreated within one verification interval left
       the watch Healthy and deaf. R1 detects it at the sampling bound with both compares (the held handle's name
       against the name recorded at commit, through a `DuplicateHandle` of the held `HKEY`, and the fresh open's name
-      against the held one), only while the opt-in check is enabled (the default stays off until R3). The case where
+      against the held one), only while the opt-in check is enabled (the default stays off; the chain that notices the away-and-back case is dormant until PR-B, see the chain row above). The case where
       the parent is renamed away and back inside one interval is not noticed by the sampled check; the ancestor event
       chain (R3 PR-A) notices it only through an ancestor it holds a live notification on (it needs a positive
       interval and can be partial).
@@ -2202,7 +2208,7 @@ flip, with a red-first test each:
       so a persistent rename could otherwise settle as unchanged). The bound is ONE strike ladder per unnamed episode
       (three strikes, a fault, the backend retry); after it a decided verification of the still-unnamed watch settles
       normally, so the original gap, an unobserved persistent rename of an unnamed watch, remains until a commit
-      records a name. The periodic verification of such a watch is unchanged.
+      records a name. The periodic verification of such a watch is unchanged. A watch whose fresh name read always fails is outside this bound: it repeats the ordinary strike, fault and retry ladder every few intervals, as before the rule (item 32).
     - **A transient chain degrade (R3 PR-A, the prompt repair).** When a re-arm replaces a complete chain with a partial
       one for a transient cause, the periodic repair is pulled forward to about one floor, ONCE. A first-commit partial
       chain gets no pull (it waits for its first periodic verification, up to the interval), and a cause that persists
@@ -2642,7 +2648,7 @@ flip, with a red-first test each:
     and runs recorded in this record are the #7836 bytes and stand; they were not re-run for R1. R1 does not close the
     family: a rename away and back inside one interval remains (as R1 left it; R3 PR-A's chain is the later partial answer), and the HKCR merged view and a link re-point were
     later measured and are detected (see the open residuals above and the R1 rig run paragraphs below), and the
-    check stays off by default until R3. Measurements taken for R1 on 2026-11-25 on the
+    check stays off by default (the interval-default change is PR-B). Measurements taken for R1 on 2026-11-25 on the
     weecolin rig (build 26100, elevated, peer-run and spot-checked, author-reported like the rest of this record, not
     a CI run, scripts not in the tree): three runs of 33 checks each, 33 passed, 0 failed, re-measured the three
     `DuplicateHandle` facts above (works on a `KEY_NOTIFY`-only `HKEY`; the duplicate's name tracks a rename of the

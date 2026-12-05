@@ -625,7 +625,7 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
 // slot per cause, on every platform; the lock-free callback accessor refuses a non-Registry
 // mechanism. It asserts the defaults of the chain controls (chain, chain_floor,
 // chain_traversal_budget, chain_hook) and of the later ones (failed_result_hook, warn_holdoff,
-// log_hook), and that the two counters added by the governance rounds (chain_repair_pulls,
+// log_hook), and that the two counters added by the governance reviews (chain_repair_pulls,
 // chain_unnamed_strikes) start at zero. It is tagged [7877] only (no [r3chain]), so it runs in
 // shard D, not in shard F.
 TEST_CASE("Registry chain test surface: controls unset, counters zero, one slot per cause "
@@ -21232,12 +21232,15 @@ namespace {
 /// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set to a non-empty value other than "0": the same
 /// semantics as skip_or_fail() in test_registry_win_internals.cpp and ci.yml's Windows leg, so a
 /// runner meant to run these cases cannot report them green without having run them. Every
-/// [7877] precondition skip that is about a missing privilege goes through here. The TWO
-/// deliberate bare SKIP()s are skip_hkcr_case_under_local_system() below (a LocalSystem token
-/// has no per-user class view, which is a premise mismatch, not a privilege to require) and
-/// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only
-/// means something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a
-/// property of the host, not a privilege a CI leg is required to hold).
+/// [7877] precondition skip that is about a missing privilege goes through here. The deliberate
+/// bare SKIP()s are four: skip_hkcr_case_under_local_system() below (a LocalSystem token has no
+/// per-user class view, which is a premise mismatch, not a privilege to require);
+/// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only means
+/// something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a property of
+/// the host, not a privilege a CI leg is required to hold); skip_hive_case() (a scratch-hive case
+/// whose token cannot enable SeBackupPrivilege or SeRestorePrivilege, which CI may never prove);
+/// and chain_inconclusive_skip() (a chain case that could not reach its assertion, a FAILURE when
+/// YUZU_R3_REQUIRE_QUIET is set). docs/ci-architecture.md names each class.
 void skip_or_fail_registry(const std::string& why) {
     const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
@@ -27531,7 +27534,8 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     REQUIRE(eventually(
         [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
-    CHECK(h.counters().verify_launched >= 2);
+    // The launch counter is bumped just after the worker is counted active: wait for it.
+    CHECK(eventually([&] { return h.counters().verify_launched >= 2; }, kDeafBound));
     CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
     SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {
@@ -29405,6 +29409,18 @@ void chain_inconclusive_skip(const std::string& why) {
     SKIP("inconclusive (" << n << " so far): " << why);
 }
 
+/// Waits one quiet window of `window` and answers whether the chain saw no signal since `since` (the
+/// signal count read BEFORE the case's mutation: a signal that lands between the mutation and the
+/// window earns an event verification that detects it, so it ends the premise just as one inside the
+/// window does, and there is no retry). The window is a proof only on a box where nothing else
+/// writes under HKCU\Software (node 1 of every chain): a SERIAL run; a concurrent whole-suite run
+/// reports the inconclusive tally instead.
+template <typename Harness>
+[[nodiscard]] bool quiet_window(Harness& h, std::chrono::milliseconds window, std::uint64_t since) {
+    std::this_thread::sleep_for(window);
+    return h.counters().chain_signals == since;
+}
+
 /// Counts a run whose EXACT-count checks were skipped because of a shared-node signal while the
 /// other checks of the case still ran (so the case is not skipped, but the gap is on the record); a
 /// failure when YUZU_R3_REQUIRE_QUIET is set.
@@ -29560,14 +29576,18 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
     RegVerifyHarness h({tree.full("WOW6432Node\\B\\T")}, chain_controls(60s, st));
     auto c = h.counters();
     CHECK(c.chain_nodes_live == 4); // Software, <salted>, WOW6432Node, B
-    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
-    CHECK(chain_partial_sum(c) == 1);
-    for (std::size_t level = 1; level <= 4; ++level) {
-        INFO("level " << level);
-        CHECK(st->count(RegistryChainStage::open, level) == 1);
-        CHECK(st->count(RegistryChainStage::notify, level) == 1);
+    if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+        chain_exact_counts_skipped("W8: a shared-node signal arrived at establishment");
+    } else {
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        for (std::size_t level = 1; level <= 4; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == 4);
     }
-    CHECK(st->count(RegistryChainStage::open) == 4);
     check_establishment_stands(h);
     h.engine.stop();
 
@@ -29770,13 +29790,13 @@ void run_w10_stage(const W10Stage& s) {
 // and the coverage drops); M31, arm_chain writing `ok = false` (the same assertions).
 TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10a)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
 TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10b)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
@@ -29786,19 +29806,19 @@ TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the c
 // no_wait.
 TEST_CASE("Registry chain (real mechanism): a refused chain wait leaves every node armed and "
           "names the cause no_wait, never complete (#7877 R3 A-5, W10c)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     run_w10_stage({"chain_w10c", RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::no_wait, ChainRig::kNodes, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a partial chain, "
           "never a failed establishment (#7877 R3 A-5, W10d)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
                    registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
           "and the chain is partial (#7877 R3 A-5, W10e)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
                    registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
 }
@@ -29810,7 +29830,7 @@ TEST_CASE("Registry chain (real mechanism): a node whose registration is refused
 // Mutation pinned: M38, the install stage after the repoint -> the keep half loses its chain.
 TEST_CASE("Registry chain (real mechanism): an install that throws at its entry keeps the watch's "
           "chain and never fails the commit (#7877 R3 A-5, W10f)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     SECTION("establishment: the result's chain is disposed, nothing is installed") {
         run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
                        registry_chain::ChainCause::install_failed, 0, 0, 6});
@@ -29821,8 +29841,15 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         auto st = std::make_shared<ChainHookState>();
         RegVerifyHarness h({rig.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
+        // The exact install counts below hold only while no signal on a SHARED chain node (another
+        // job's write under HKCU\Software) re-arms the chain: a signal makes them inconclusive.
+        const auto sig0 = h.counters().chain_signals;
         CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
-        CHECK(h.counters().chain_installed_total == 1);
+        const bool exact0 = sig0 == 0;
+        if (!exact0)
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived at establishment");
+        else
+            CHECK(h.counters().chain_installed_total == 1);
         st->throw_at(RegistryChainStage::install);
         st->clear_calls();
         REQUIRE(rig.write_target(1)); // the fire consumes the notification; the re-arm commits
@@ -29832,8 +29859,13 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         auto c = h.counters();
         check_establishment_stands(h);
         CHECK(c.chain_nodes_live == ChainRig::kNodes); // the watch's chain is KEPT
-        CHECK(c.chain_installed_total == 1);           // the failed install installed nothing
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        const bool exact1 = exact0 && c.chain_signals == sig0;
+        if (exact0 && !exact1)
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived before the lift");
+        if (exact1) {
+            CHECK(c.chain_installed_total == 1); // the failed install installed nothing
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        }
         CHECK(c.chain_partial_now == 1); // the kept chain is marked install_failed (partial)
         // The throw lifted: the next re-arm replaces the chain and the watch is complete again.
         st->clear_injections();
@@ -29841,9 +29873,13 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
         REQUIRE(quiesced(h));
         c = h.counters();
-        CHECK(c.chain_installed_total == 2);
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+        if (exact1 && c.chain_signals == sig0) {
+            CHECK(c.chain_installed_total == 2);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+        } else if (exact1) {
+            chain_exact_counts_skipped("W10f keep: a shared-node signal arrived before the replacement");
+        }
         check_establishment_stands(h);
         h.engine.stop();
     }
@@ -29890,7 +29926,7 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
     }
 }
 
-// E4-2 (plan round 4): the INSTALLED-partial side versus the NOT-INSTALLED side. A reserve that
+// The installed-partial rule: the INSTALLED-partial side versus the NOT-INSTALLED side. A reserve that
 // throws bad_alloc is an Attempted zero-node chain that IS installed (the install returns true):
 // the watch establishes and is healthy, the chain is installed with zero nodes, and the cause
 // `exhausted` is counted once. An install that throws is not installed at all (it returns false):
@@ -30091,13 +30127,19 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         CHECK(c.verify_launched >= 4);
-        for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
-            INFO("level " << level);
-            CHECK(st->count(RegistryChainStage::open, level) == 1);
+        // A signal on a SHARED chain node earns an event verification that arms again: the exact
+        // counts then do not hold.
+        if (c.chain_signals != 0) {
+            chain_exact_counts_skipped("W35 leg 1: a shared-node signal arrived");
+        } else {
+            for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
+                INFO("level " << level);
+                CHECK(st->count(RegistryChainStage::open, level) == 1);
+            }
+            CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+            CHECK(st->count(RegistryChainStage::reserve) == 1); // one arm in all: the establishment
+            CHECK(c.chain_installed_total == 1);
         }
-        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
-        CHECK(st->count(RegistryChainStage::reserve) == 1); // one arm in all: the establishment
-        CHECK(c.chain_installed_total == 1);
         CHECK(c.chain_kept_stale == 0);
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         check_establishment_stands(h);
@@ -30184,7 +30226,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
     }
 }
 
-// E4-3 (plan round 4, the structural "install every armed node" case): a watch BELOW a registry
+// The "install every armed node" case (structural): a watch BELOW a registry
 // link. `<salted>\L` is a link to `<salted>\T1` and the watch is on `L\Child`, which exists under
 // T1. The held key's canonical name is `T1\Child` (the discontinuity with the configured
 // spelling `L\Child`, established first), the configured ancestors are Software, <salted> and L,
@@ -30216,14 +30258,18 @@ TEST_CASE("Registry chain (real mechanism): every armed node under a registry li
         CHECK(c.chain_nodes_live == 3);
         CHECK(c.chain_partial_now == 0);
         CHECK(c.chain_kept_stale == 0);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
-        CHECK(chain_partial_sum(c) == 1);
-        for (std::size_t level = 1; level <= 3; ++level) {
-            INFO("level " << level);
-            CHECK(st->count(RegistryChainStage::open, level) == 1);
-            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+            chain_exact_counts_skipped("three nodes, the discontinuous one: a shared-node signal arrived");
+        } else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+            CHECK(chain_partial_sum(c) == 1);
+            for (std::size_t level = 1; level <= 3; ++level) {
+                INFO("level " << level);
+                CHECK(st->count(RegistryChainStage::open, level) == 1);
+                CHECK(st->count(RegistryChainStage::notify, level) == 1);
+            }
+            CHECK(st->count(RegistryChainStage::open) == 3);
         }
-        CHECK(st->count(RegistryChainStage::open) == 3);
         check_establishment_stands(h);
         h.engine.stop();
     }
@@ -30944,7 +30990,7 @@ TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-
 // admission counter, with W5).
 TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node resyncs by event and "
           "never consumes the target's notification (#7877 R3 A-6b, W4)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     EvRig rig("chain_w4");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -31717,7 +31763,7 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         auto st = std::make_shared<ChainHookState>();
         {
             // One warm-up establishment and stop, so lazily created process-wide state is not
-            // mistaken for a leak by the tight pin below (safe-3).
+            // mistaken for a leak by the tight pin below.
             RegVerifyHarness warm(keys, ev_controls(50ms, st, 200ms));
             REQUIRE(quiesced(warm));
             warm.engine.stop();
@@ -31893,7 +31939,7 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // that CI never runs: it is a review-time check only, not a regression net.
 TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
           "once per episode (#7877 R3 A-6b, starvation)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     EvRig x("chain_starve_x");
     EvRig y("chain_starve_y");
     REQUIRE(x.ok);
@@ -32013,8 +32059,14 @@ TEST_CASE("Registry chain (real mechanism): a refused node leaves a partial chai
         const auto c = h.counters();
         check_establishment_stands(h);
         CHECK(c.chain_nodes_live == (deny ? 3u : 4u));
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == (deny ? 1u : 0u));
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+        // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the
+        // chain, so the cumulative install counts below hold only without one.
+        if (c.chain_signals != 0)
+            chain_exact_counts_skipped("W9a establishment: a shared-node signal arrived");
+        else {
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == (deny ? 1u : 0u));
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+        }
         CHECK(c.chain_partial_now == (deny ? 1u : 0u));
     }
     gate.close();
@@ -32078,9 +32130,9 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        std::this_thread::sleep_for(700ms); // three floors
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
         const auto c = h.counters();
-        if (c.chain_signals > c0.chain_signals) {
+        if (!window_quiet) {
             h.engine.stop();
             chain_inconclusive_skip("W9b section 2: a shared-node signal arrived in the quiet window");
         } else {
@@ -32119,9 +32171,9 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        std::this_thread::sleep_for(700ms);
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
         const auto c = h.counters();
-        if (c.chain_signals > c0.chain_signals) {
+        if (!window_quiet) {
             h.engine.stop();
             chain_inconclusive_skip("W31 section 2: a shared-node signal arrived in the quiet window");
         } else {
@@ -32159,9 +32211,9 @@ TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught
         REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
                            kDeafBound * 2));
     } else {
-        std::this_thread::sleep_for(700ms);
+        const bool window_quiet = quiet_window(h, 700ms, c0.chain_signals); // three and a half floors
         const auto c = h.counters();
-        if (c.chain_signals > c0.chain_signals) {
+        if (!window_quiet) {
             h.engine.stop();
             chain_inconclusive_skip("W11 section 2: a shared-node signal arrived in the quiet window");
         } else {
@@ -32202,8 +32254,10 @@ public:
         DWORD prev_len = 0;
         if (!::AdjustTokenPrivileges(token_, FALSE, &tp, sizeof(prev_), &prev_, &prev_len))
             return;
-        if (::GetLastError() == ERROR_NOT_ALL_ASSIGNED)
-            return; // not held
+        if (::GetLastError() == ERROR_NOT_ALL_ASSIGNED) {
+            not_held_ = true; // the privilege is not held by this token: an environment premise
+            return;
+        }
         ok_ = true;
         changed_ = prev_len != 0;
     }
@@ -32216,12 +32270,17 @@ public:
     PrivScope(const PrivScope&) = delete;
     PrivScope& operator=(const PrivScope&) = delete;
     [[nodiscard]] bool ok() const { return ok_; }
+    /// True ONLY when the token does not hold the privilege (ERROR_NOT_ALL_ASSIGNED). Any other
+    /// failure (OpenProcessToken, LookupPrivilegeValueW, AdjustTokenPrivileges errors) leaves
+    /// ok() false and not_held() false: a defect, not an environment premise.
+    [[nodiscard]] bool not_held() const { return not_held_; }
 
 private:
     HANDLE token_{nullptr};
     TOKEN_PRIVILEGES prev_{};
     bool ok_{false};
     bool changed_{false};
+    bool not_held_{false};
 };
 
 struct NtUs {
@@ -32343,7 +32402,7 @@ struct ScratchHive {
             if (why.empty()) {
                 const PrivScope backup(L"SeBackupPrivilege");
                 if (!backup.ok()) {
-                    privilege_missing = true;
+                    privilege_missing = backup.not_held();
                     why = "saving a hive needs SeBackupPrivilege: not held with this token";
                 } else {
                     const LONG rc = ::RegSaveKeyExW(root, file.c_str(), nullptr, REG_LATEST_FORMAT);
@@ -32366,7 +32425,9 @@ struct ScratchHive {
         const PrivScope restore(L"SeRestorePrivilege");
         const PrivScope backup(L"SeBackupPrivilege");
         if (!restore.ok() || !backup.ok()) {
-            privilege_missing = true;
+            // A bare skip only when EVERY failure is a privilege the token does not hold; any other
+            // PrivScope failure stays a hard failure through skip_or_fail_registry.
+            privilege_missing = (restore.ok() || restore.not_held()) && (backup.ok() || backup.not_held());
             why = "loading a hive needs SeRestorePrivilege and SeBackupPrivilege: not held";
             return false;
         }
@@ -32512,7 +32573,7 @@ TEST_CASE("Registry chain (real mechanism): an unreadable top node on a scratch 
 //   which path was taken. Both through skip_or_fail_registry.
 TEST_CASE("Registry chain (real mechanism): a hive unloaded under three armed dependents converges "
           "with a root chain and no permanent fault (#7877 R3 A-7, W20a)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     const bool chain_on = GENERATE(true, false);
     INFO((chain_on ? "chain = true" : "positive control: chain = false"));
     ScratchHive hive(chain_on ? "w20a" : "w20a0", {"A\\T1", "A\\T2", "A\\T3"});
@@ -32644,7 +32705,7 @@ TEST_CASE("Registry chain (real mechanism): with no chain control a watch with a
 // Mutation pinned: M10b (the floor read as zero): the verification launches inside the window.
 TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge does not launch owed "
           "chain debt before the floor (#7877 R3 A-6c, E2-12)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     EvRig rig("chain_a6c_e212");
     REQUIRE(rig.ok);
     const auto spec = registry_spec("HKCU", rig.path);
@@ -32698,7 +32759,7 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     REQUIRE(eventually([&] { return recovery_calls.load(std::memory_order_acquire) >= 3; }, kDeafBound));
     // The window: resends every cadence, the watch Idle with debt owed, the floor not yet passed.
     bool launched_early = false;
-    int window_iterations = 0; // a slow box can reach here with the window already spent (qe-7)
+    int window_iterations = 0; // a slow box can reach here with the window already spent
     while (std::chrono::steady_clock::now() - t0 < kFloor - 700ms) {
         ++window_iterations;
         if (counters().chain_verify_launched > launched0)
@@ -32764,7 +32825,7 @@ constexpr auto kNeverElapses = std::chrono::hours{24 * 365 * 10}; // far past an
 // b), M37 (unclaim_warn not restoring the stamp: section c). Production wiring.
 TEST_CASE("Registry chain (real mechanism): a per-watch warning is held off inside the hold-off, "
           "never on a fresh watch, and a failed log gives its claim back (#7877 R3 A-8, W24)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     RegRenameRig rig("chain_a8_w24");
     REQUIRE(rig.ok);
     EvenFailHook names; // before the harness: the hook runs on detached workers
@@ -32890,12 +32951,13 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
 // the target re-arms the chain each time) leave the process handle count where it started, and the
 // hook tally agrees with the install count: every complete install repoints the wait and retires the
 // superseded chain exactly once, so repoint == retire == installs. A leaked retired chain (a key per
-// level) or a chain left unretired fails the handle bound by at least four per cycle.
+// level) or a chain left unretired fails the handle bound by at least four per cycle (five handles per
+// leaked chain; a real leak of every retired chain leaks about 80 over the twenty cycles).
 // Mutations pinned: the retire not recorded (the tally check), and a real leak: the retired chain's
 // keys never closed (the handle bound).
 TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every superseded chain and "
           "leak no handle (#7877 R3 governance, handle cycles)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
     ChainRig rig("chain_safe3");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -32920,10 +32982,13 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
     cycle_run(20);
     const DWORD after = stable_handle_count();
     INFO("process handles before " << before << ", after " << after);
-    CHECK(after <= before + 1);
+    // A leaked retired chain is four key handles and an event (five) per leaked cycle, and the real
+    // leak mutation leaks about 80 over twenty cycles; the bound allows four handles of slack because
+    // a long process (the [7877] run) acquires lazily created handles (a pool thread) during the loop.
+    CHECK(after <= before + 4);
 }
 
-// ═══ #7877 R3 PR-A governance round 2: prompt repair, the unnamed-watch strike, the depth-1 skip ═══
+// ═══ #7877 R3 PR-A review fixes: prompt repair, the unnamed-watch strike, the depth-1 skip ═══
 
 // Prompt repair of a transient degrade (the pull-forward of the periodic repair): a TRANSIENT degrade of a re-arm replaces a complete chain with a partial one; the
 // periodic verification that repairs a partial chain would then be a whole interval away (86400 s
@@ -32979,8 +33044,8 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
             6s));
         const auto elapsed = std::chrono::steady_clock::now() - t0;
         INFO("repair took " << std::chrono::duration<double>(elapsed).count() << " s");
-        // About three floors (20 * the 200 ms floor is the bound) plus a sweep and a probe, and never
-        // the 86400 s interval. A repair that is slower than that on a busy box but still happens is
+        // The bound is 20 floors (20 * 200 ms = 4 s): about three floors of repair plus a sweep and a
+        // probe, and never the 86400 s interval. A repair that is slower than that on a busy box but still happens is
         // inconclusive, not wrong (a pull that never applies fails the `eventually` above).
         if (elapsed >= 20 * 200ms) {
             h.engine.stop();
@@ -32992,13 +33057,20 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
     }
     SECTION("the failure stays on: one pull, then the normal interval") {
         degrade();
+        // Read BEFORE the target write: the pulled verification can run before the pull counter is
+        // observed, and a base read after it would then never see a further launch.
+        const auto verify0 = h.counters().verify_launched;
         REQUIRE(rig.write_target(1));
         REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
-        const auto verify0 = h.counters().verify_launched;
         // The pulled periodic verification runs once and degrades again; nothing pulls a second time.
         REQUIRE(eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s));
+        const auto signals0 = h.counters().chain_signals;
         std::this_thread::sleep_for(1500ms);
         const auto c = h.counters();
+        if (c.chain_signals != signals0) { // a shared-node signal landed in the exact-count window
+            h.engine.stop();
+            chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived in the window");
+        }
         CHECK(c.chain_repair_pulls == 1);
         CHECK(c.verify_launched == verify0 + 1); // no second periodic verification inside 86400 s
         CHECK(c.chain_partial_now == 1);
@@ -33025,8 +33097,9 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
 // with a vanished level installed and the watch stayed deaf. An event verification of an unnamed
 // watch now cannot decide: it strikes (row 7), the debt stays owed, and the watch faults within a few
 // floors. Control: with a recorded name the held name differs from it (Lost) and the watch faults at
-// once, with no unnamed strike. The known cost (a watch that can never record a name takes the
-// strike ladder after an ancestor signal) is bounded by a signal occurring.
+// once, with no unnamed strike. The known cost (a watch that can never record a name takes ONE strike
+// ladder per unnamed episode after an ancestor signal, and then settles normally) is bounded by the
+// counter of unnamed strikes, tested by the unnamed-episode case.
 // Mutations pinned: the unnamed event strike removed (the unnamed variant reads Same, no fault),
 // the strike applied to a periodic verification (the next case).
 TEST_CASE("Registry chain (real mechanism): an event verification of a watch with no recorded name "
@@ -33131,49 +33204,139 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     h.engine.stop();
 }
 
-// The unnamed episode is bounded: ONE strike ladder per episode, then the watch settles. A watch
-// whose commit recorded no name takes the unnamed-watch strike ladder after ONE ancestor signal
-// (three strikes, a fault, the backend retry). The retry's commit is made unnamed again (its fresh
-// name read fails again; the verifications' reads succeed, so the two are told apart by timing), and
-// the debt is still owed. Without the bound the next event verification would strike again and loop
-// (strike x3, fault, retry, strike ...) with no further signal; with it the ladder has run, the
-// event verification of the still-unnamed watch decides normally, and the debt settles. Asserts
-// over a window of many floors with no further signal from the case: exactly one strike fault,
-// exactly three unnamed strikes, the debt settled. Mutation pinned: the spent flag dropped (the
-// ladder repeats: strike faults grow).
+// The unnamed episode is bounded by a COUNTER of the unnamed-watch strikes, which a decided result
+// does not reset. A watch whose commit recorded no name takes the unnamed-watch strike after ONE
+// ancestor signal; at the strike limit (3) it faults, the backend retry follows, the retry's commit
+// is unnamed again (its fresh read fails again), and the debt is still owed. Without the bound the
+// next event verification would strike again and loop with no further signal; with it the ladder has
+// run (`unnamed_strike_spent`), the event verification of the still-unnamed watch decides normally and
+// the debt settles. The known residual gap: for such a watch a persistent ancestor rename is not
+// observed by an event verification until a name is recorded. Three variants, each over a window of
+// fifteen floors with NO further signal from the case:
+//   0  the plain ladder (no periodic verification in the way);
+//   1  a PERIODIC verification inside the floor decides between the event strikes (interval 60 ms,
+//      floor 400 ms) and zeroes the consecutive-strike streak: only the counter reaches the limit;
+//   2  the third verification's fresh read also fails (a genuine undecided strike, not a conversion):
+//      the ladder contained two conversions, so it still ends with the flag set;
+//   3  a ladder of purely GENUINE undecided results (the fresh read fails at every verification, so
+//      no conversion is counted) must NOT set the flag: once the fresh read works again, the next
+//      event verification of the still-unnamed watch converts to a strike. (A watch whose fresh read
+//      always fails repeats the ordinary strike, fault and retry ladder as it did before this rule;
+//      that is not bounded here.)
+// Asserted for 0 to 2: exactly one strike fault, at most three unnamed strikes, the debt settled.
+// Mutations pinned: the counter reset by a decided result (variant 1: the watch never faults), the
+// flag set only when the last strike was a conversion (variant 2: a second ladder), the flag set
+// regardless of the count (variant 3: the unnamed-watch strike is switched off after a genuine ladder).
 TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike ladder per episode and "
           "then settles (#7877 R3 governance, unnamed-episode bound)",
-          "[spark][mechanism][windows][5719][7877][r3chain]") {
+          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+    const int variant = GENERATE(0, 1, 2, 3);
+    INFO("variant " << variant);
     EvRig rig("chain_unnamed_bound");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
     std::atomic<bool> fail_fresh{true};
-    auto ctl = ev_controls(86400s, st, 200ms);
-    ctl.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
-        if (!held && fail_fresh.load(std::memory_order_acquire))
-            return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
-        return std::nullopt;
+    const auto controls = [&](std::chrono::milliseconds interval, std::chrono::milliseconds floor) {
+        auto c = ev_controls(interval, st, floor);
+        c.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
+            if (!held && fail_fresh.load(std::memory_order_acquire))
+                return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
+            return std::nullopt;
+        };
+        return c;
     };
-    RegVerifyHarness h({rig.path}, ctl);
+    const auto floor = variant == 1 ? 400ms : 200ms;
+    RegVerifyHarness h({rig.path}, controls(86400s, floor));
     REQUIRE(quiesced(h));
     REQUIRE(h.counters().commit_name_missing >= 1); // unnamed at establishment
+    // A signal on a SHARED chain node (another job's write under HKCU\Software) adds an event
+    // verification this case does not drive: a wait that then fails is inconclusive, not wrong.
+    // The case's own signal is the one `add_sibling` makes.
+    const auto sig_base = h.counters().chain_signals;
+    const auto require_or_inconclusive = [&](const auto& pred, std::chrono::milliseconds bound,
+                                             const char* what) {
+        if (eventually(pred, bound))
+            return;
+        if (h.counters().chain_signals > sig_base + 1) {
+            h.engine.stop();
+            chain_inconclusive_skip(std::string("unnamed-episode bound: a shared-node signal arrived (") +
+                                    what + ")");
+        }
+        FAIL(what);
+    };
+    if (variant == 3) {
+        // The fresh read keeps failing, so every strike is a genuine undecided result: after the
+        // ladder's fault and the unnamed retry commit the read works again, and the unnamed-watch
+        // strike must still be armed (nothing counted so far).
+        REQUIRE(rig.add_sibling("S1"));
+        require_or_inconclusive([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound, "the ladder never faulted");
+        const auto missing3 = h.counters().commit_name_missing;
+        if (!eventually([&] { return h.counters().commit_name_missing > missing3; }, kDeafBound)) {
+            h.engine.stop();
+            chain_inconclusive_skip("unnamed-episode bound: the retry commit never read a name unnamed");
+        }
+        if (h.counters().chain_signals > sig_base + 1) {
+            h.engine.stop();
+            chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived before the count");
+        }
+        CHECK(h.counters().chain_unnamed_strikes == 0); // a genuine ladder counted no conversion
+        fail_fresh.store(false, std::memory_order_release); // the fresh read works again
+        CHECK(eventually([&] { return h.counters().chain_unnamed_strikes >= 1; }, 20s));
+        h.engine.stop();
+        return;
+    }
     fail_fresh.store(false, std::memory_order_release); // the verifications' reads succeed
+    if (variant == 1)
+        h.apply(controls(60ms, floor)); // several periodic verifications land inside every floor
+    const auto signals0 = h.counters().chain_signals;
     REQUIRE(rig.add_sibling("S1")); // ONE signal: the only one this case makes
-    REQUIRE(eventually([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound));
-    // The fault's retry commit must read no name either (the episode stays unnamed).
+    if (variant == 2) {
+        // The third verification must fail its fresh read too: a genuine undecided strike.
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 2; }, kDeafBound, "fewer than two conversions");
+        fail_fresh.store(true, std::memory_order_release);
+    } else {
+        // The ladder's last conversion is counted just before the fault; the retry commit follows
+        // the backend retry (500 ms) later, so flipping here is ahead of it.
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 1; }, kDeafBound, "no conversion counted");
+        const auto periodic_at_first = h.counters().verify_launched;
+        require_or_inconclusive([&] { return h.counters().chain_unnamed_strikes >= 3; }, kDeafBound, "fewer than three conversions");
+        if (variant == 1) // premise: periodic verifications ran INSIDE the ladder, between the strikes
+            CHECK(h.counters().verify_launched >= periodic_at_first + 3);
+        // The third conversion IS the fault: it is counted in the same pass, before any genuine
+        // strike is possible (the fresh read still works here). A counter that decided results
+        // reset would let the ladder run on, and only the later genuine ladder would fault.
+        CHECK(eventually([&] { return h.counters().verify_strike_faults >= 1; }, 300ms));
+        fail_fresh.store(true, std::memory_order_release);
+    }
+    require_or_inconclusive([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound, "the ladder never faulted");
+    // The fault's retry commit must read no name either (the episode stays unnamed). A retry that
+    // committed a name before the flag was set ends the episode: that run is inconclusive.
     const auto missing0 = h.counters().commit_name_missing;
-    fail_fresh.store(true, std::memory_order_release);
-    REQUIRE(eventually([&] { return h.counters().commit_name_missing > missing0; }, kDeafBound));
+    const auto recorded0 = h.counters().commit_name_recorded;
+    const bool unnamed_again =
+        eventually([&] { return h.counters().commit_name_missing > missing0; }, kDeafBound);
     fail_fresh.store(false, std::memory_order_release);
+    if (!unnamed_again || h.counters().commit_name_recorded != recorded0) {
+        h.engine.stop();
+        chain_inconclusive_skip("unnamed-episode bound: the retry commit recorded a name");
+    }
     // The debt is settled by a normal decision, then a long quiet window: nothing strikes again.
-    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
-    const auto after_settle = h.counters();
-    std::this_thread::sleep_for(3s); // fifteen floors
+    require_or_inconclusive([&] { return h.counters().chain_debt_owed_now == 0; }, 20s, "the debt never settled");
+    const auto window = 15 * floor;
+    std::this_thread::sleep_for(window);
     const auto c = h.counters();
-    CHECK(after_settle.verify_strike_faults == 1);
-    CHECK(c.verify_strike_faults == 1);            // the ladder ran once, then never again
-    CHECK(c.chain_unnamed_strikes == 3);           // exactly the three strikes of that one ladder
-    CHECK(c.chain_verify_same >= 1);               // the settling verification decided Same
+    if (c.chain_signals > signals0 + 1) {
+        // Only the case's own signal is expected; a shared-node signal could add a verification.
+        h.engine.stop();
+        chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived in the window");
+    }
+    CHECK(c.verify_strike_faults == 1);  // the ladder ran once, then never again
+    CHECK(c.chain_unnamed_strikes <= 3); // never more than the strikes of that one ladder
+    if (variant == 0)
+        CHECK(c.chain_unnamed_strikes == 3);
+    if (variant == 2)
+        CHECK(c.chain_unnamed_strikes == 2); // two conversions, then one genuine undecided strike
+    CHECK(c.chain_verify_same >= 1);     // the settling verification decided Same
     CHECK(c.chain_debt_owed_now == 0);
     h.engine.stop();
 }
@@ -33256,7 +33419,6 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
     // every retry fails the same way. Held for several floors so a settle on a failed install shows.
     std::this_thread::sleep_for(800ms);
     CHECK(h.counters().chain_debt_owed_now > 0);
-    CHECK(h.counters().chain_same_resync >= c0.chain_same_resync); // resyncs are pushed, the debt is not settled
     keep_throwing.store(false, std::memory_order_release); // the throw stops: the next verification installs
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
     const auto c = h.counters();
@@ -33273,8 +33435,10 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
 // the park released. stop() returns within a bound, no pass fails, and nothing crashes (the callback,
 // finding the mechanism stopping, records nothing and the drain closes the wait). The barrier needs a
 // quiet shared node: when the callback never arrives the run is inconclusive and skips.
-// Mutation pinned: the stopping_ test removed from on_chain_fire (a callback recording debt on a watch
-// being drained) is review-pinned; here stop() hanging is the failure.
+// Mutation: the `stopping_` test in on_chain_fire (a callback recording debt on a watch being drained)
+// is REVIEW-PINNED: removing it leaves this case green, because a debt recorded on a watch that stop()
+// then drains is unobservable through the existing seams (the counters are read after the stop and the
+// watch is gone). Here stop() hanging or a failed pass is the failure.
 TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked behind a parked "
           "install returns and fails nothing (#7877 R3 governance, stop with a blocked callback)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -33285,10 +33449,14 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
     auto ctl = ev_controls(86400s, st, 200ms);
     ctl.chain_hook = parking_chain_hook(st, park);
     RegVerifyHarness h({rig.path}, ctl);
+    std::thread stopper; // created below; joined by `join_stopper` on every path
+    ThreadJoinGuard join_stopper{nullptr}; // the file's guard (no ParkGate here: the park is below)
+    join_stopper.track(stopper);
     struct Release {
         InstallPark& p;
         ~Release() { p.release(); }
-    } release_on_exit{*park}; // after h: a failed REQUIRE releases the park before h's destructor
+    } release_on_exit{*park}; // declared AFTER the join guard, so it unwinds FIRST: a failed REQUIRE
+                             // releases the park, then the guard joins a stop() that can now finish
     REQUIRE(quiesced(h));
     const auto passes0 = h.counters().sweep_pass_failed; // read BEFORE the park: counters() takes the lock
     park->arm();
@@ -33300,14 +33468,15 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
     const bool reached = eventually(
         [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *entered; }, 1500ms);
     std::atomic<bool> stopped{false};
-    std::thread stopper([&] {
+    stopper = std::thread([&] {
         h.engine.stop();
         stopped.store(true, std::memory_order_release);
     });
     std::this_thread::sleep_for(200ms);
     park->release();
     const bool returned = eventually([&] { return stopped.load(std::memory_order_acquire); }, 20s);
-    stopper.join(); // the park is released: a stop() that never returns is the failure (shard timeout)
+    if (stopper.joinable())
+        stopper.join(); // the park is released: a stop() that never returns is the failure (shard timeout)
     REQUIRE(returned);
     CHECK_FALSE(park->timed_out.load());
     // After the stop: no pass failed, nothing was reported faulted, no watch is left armed-faulted.

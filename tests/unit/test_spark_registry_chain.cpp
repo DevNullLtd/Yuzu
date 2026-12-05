@@ -940,7 +940,7 @@ TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
 // guard (due_at becomes epoch + floor), and the first check goes red.
 TEST_CASE("Registry chain L1: a never-launched watch is due at once inside the first floor after the "
           "epoch (floor_due)",
-          "[spark][mechanism][7877][r3chain]") {
+          "[spark][mechanism][7877][r3chain][r3chain-b]") {
     const ChainTime early = ChainTime{} + milliseconds{1'000}; // 1 s after the epoch, inside kFloor
     Watch w;
     row1_signal(w, early);
@@ -962,7 +962,7 @@ TEST_CASE("Registry chain L1: a never-launched watch is due at once inside the f
 // check ties it to kChainCauseCount, so a new cause fails the build or this case until it is
 // classified. A cause that is not partial is never transient. Mutations: flip any one row.
 TEST_CASE("Registry chain L9: every cause is classified transient or not, and only partial ones can be",
-          "[spark][mechanism][7877][r3chain]") {
+          "[spark][mechanism][7877][r3chain][r3chain-b]") {
     struct Row {
         ChainCause cause;
         bool transient;

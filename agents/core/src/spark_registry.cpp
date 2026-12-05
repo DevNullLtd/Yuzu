@@ -1307,10 +1307,17 @@ struct RegWatch {
     /// Set when the ChainPartial warn was claimed; cleared by the install of a complete (or root)
     /// chain, so a partial episode warns once.
     bool chain_partial_warned{false};
-    /// The unnamed-watch strike ladder of the current unnamed episode has run to its fault (see
-    /// finish_verify_locked): set when the third strike of a streak was an unnamed-watch strike;
-    /// cleared when a commit records a NON-empty name. While set, a decided event verification of
-    /// an unnamed watch settles normally instead of striking again.
+    /// The unnamed-watch strike bound (see finish_verify_locked). `unnamed_strike_count` counts the
+    /// event verifications of this watch that were turned into a strike because it has no recorded
+    /// name; a DECIDED result (periodic or event) does NOT reset it, unlike `unverifiable_streak`.
+    /// At the strike limit the watch faults. `unnamed_strike_spent` is set when a strike ladder
+    /// faults on a watch whose committed name is empty AND the ladder contained at least one of
+    /// those conversions (`unnamed_strike_count > 0`); a ladder of purely genuine undecided results
+    /// (for example a fresh name that cannot be read) sets nothing, so it cannot switch the
+    /// unnamed-watch strike off. While it is set, a decided event verification of the unnamed
+    /// watch settles normally instead of striking again. Both are cleared when a commit records a
+    /// NON-empty name (a new RegWatch starts with both clear).
+    unsigned unnamed_strike_count{0};
     bool unnamed_strike_spent{false};
     /// Set by install_chain_locked when the pull-forward applies; consumed by
     /// apply_chain_repair_pull_locked once the caller has made its own last_verify_at stamp (a
@@ -3043,6 +3050,7 @@ private:
             commit_name_recorded_.fetch_add(1, std::memory_order_relaxed);
             w.name_missing_warned = false;
             w.unnamed_strike_spent = false; // a recorded name ends the unnamed episode
+            w.unnamed_strike_count = 0;
         } else if ((w.mode == WatchMode::Target && !w.subkey.empty()) ||
                    (w.mode == WatchMode::Ancestor && !held_is_hive_root(w))) {
             commit_name_missing_.fetch_add(1, std::memory_order_relaxed);
@@ -3349,20 +3357,29 @@ private:
         // check. An event verification of such a watch therefore cannot DECIDE: it is taken as
         // one undecided result (a strike, through the existing row 7 path, with its warn and its
         // third-strike fault, after which the backend retry re-establishes the watch and tries to
-        // record a name). BOUND: ONE strike ladder per unnamed episode. When a ladder ends in its
-        // fault because of these strikes, `unnamed_strike_spent` is set, and from then on a decided
-        // event verification of the still-unnamed watch settles normally (Same settles the debt)
-        // until a commit records a non-empty name, which clears the flag. Without that flag a
-        // watch that can never record a name would loop: strike three times, fault, retry,
-        // re-commit with the name still empty and the debt still owed, strike again. After the one
-        // ladder the original gap remains for such a watch: a persistent rename of an ancestor is
-        // not observed by an event verification until a name is recorded. The PERIODIC
+        // record a name). BOUND: ONE strike ladder per unnamed episode, counted by
+        // `unnamed_strike_count`, which a decided result (a periodic verification inside the floor
+        // decides Same and zeroes `unverifiable_streak` between two event strikes) does NOT reset:
+        // the watch faults when the count reaches the strike limit, whatever the streak says. When
+        // a ladder faults on a watch whose committed name is empty AND the ladder contained at
+        // least one of these conversions (`unnamed_strike_count > 0`), `unnamed_strike_spent` is
+        // set (also when the last strike was a genuine undecided result), and from then on a
+        // decided event verification of the still-unnamed watch settles normally (Same settles the
+        // debt) until a commit records a non-empty name, which clears the count and the flag. A
+        // ladder made only of genuine undecided results sets nothing. Without them a watch that can never record a name would
+        // loop: strike, fault, retry, re-commit with the name still empty and the debt still owed,
+        // strike again, with no further signal needed. After the one ladder the original gap
+        // remains for such a watch: a persistent rename of an ancestor is not observed by an event
+        // verification until a name is recorded. A watch whose fresh name read always fails keeps
+        // repeating the ordinary strike, fault and retry ladder every few intervals, exactly as
+        // before this rule existed (item 32); this rule does not bound it. The PERIODIC
         // verification of an unnamed watch (snap == 0) is unchanged.
         bool unnamed_converted = false;
         if (event && gate == StrikeGate::Decided && !w.unnamed_strike_spent && !w.subkey.empty() &&
             w.committed_name.empty() && !held_is_hive_root(w)) {
             gate = StrikeGate::Strike;
             unnamed_converted = true;
+            ++w.unnamed_strike_count;
             chain_unnamed_strikes_.fetch_add(1, std::memory_order_relaxed);
         }
         if (gate == StrikeGate::Excuse) {
@@ -3371,7 +3388,8 @@ private:
         }
         const bool striking = gate == StrikeGate::Strike;
         const bool fault_now =
-            striking && ++w.unverifiable_streak >= kRegVerifyUnverifiableFaultStreak;
+            striking && (++w.unverifiable_streak >= kRegVerifyUnverifiableFaultStreak ||
+                         (unnamed_converted && w.unnamed_strike_count >= kRegVerifyUnverifiableFaultStreak));
         if (name_undecided || path_undecided || striking) {
             // A blind verification (the watch is not protected against a rename-and-recreate
             // for this sample). A failed DuplicateHandle already warned with its own error
@@ -3398,7 +3416,8 @@ private:
             // owed as for rows 1-4: a Target watch's debt is the synthetic fire, an Ancestor
             // watch's is the appearance bit (an existing debt is never cleared).
             w.unverifiable_streak = 0;
-            if (unnamed_converted)
+            if (w.unnamed_strike_count > 0 && !w.subkey.empty() && w.committed_name.empty() &&
+                !held_is_hive_root(w))
                 w.unnamed_strike_spent = true; // the ladder ran: settle normally until a name is recorded
             verify_strike_faults_.fetch_add(1, std::memory_order_relaxed);
             if (w.mode == WatchMode::Target) {

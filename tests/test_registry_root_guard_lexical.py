@@ -4,7 +4,7 @@
 lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
 
 Numbering. The numbered paragraphs below (1 to 7) are this docstring's own. The chain's pins carry
-the DESIGN RECORD's numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
+this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
 1 to 5, 8 and 9 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
 notify flags, the native view and the ProbeJob initialiser count), paragraph 5 holds pin 10 (the install's
 order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called) and paragraph 7
@@ -44,7 +44,7 @@ agents/core/src/spark_registry.cpp:
      in-memory mutations of the self-test are the M34 family: the declaration order, the cap
      literal, and the place of the move.
 
-  4. The chain arm (#7877 R3 commit A-4; the design record's pins 1 to 5, 8 and 9). The ancestor
+  4. The chain arm (#7877 R3 PR-A; lexical pins 1 to 5, 8 and 9 of this gate). The ancestor
      event chain tries to hold a NAME-only notification on each configured ancestor of a watched key
      that it can open and register.
      Its arm, `void arm_chain(ProbeResult& r) noexcept`, is a body of its own (DEFINED ONCE and
@@ -68,7 +68,7 @@ agents/core/src/spark_registry.cpp:
      initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
      template argument list with a comma would be miscounted (none occurs at the sites).
 
-  5. The chain install (#7877 R3 commit A-5; the design record's pin 10). The one function that
+  5. The chain install (#7877 R3 PR-A; lexical pin 10 of this gate). The one function that
      touches a watch's installed chain, `bool install_chain_locked(RegWatch& w, ProbeResult& res,
      SweepWork& work)`, is DEFINED ONCE and inline (a forward declaration makes the body lookup
      read the wrong body, so the header must occur exactly once and not be followed by `;`).
@@ -89,7 +89,7 @@ agents/core/src/spark_registry.cpp:
      Runtime proof of the same order is the recorded `repoint`/`disarm`/`retire` stages of the
      chain test hook (W34); this pin is the second net.
 
-  6. The chain consumer (#7877 R3 commit A-6b; the design record's pins 6a and 6b). Owed chain
+  6. The chain consumer (#7877 R3 PR-A; lexical pins 6a and 6b of this gate). Owed chain
      debt is turned into one event verification by the sweeper, and the sweeper is woken for it,
      by TWO named helpers that are DEFINED ONCE and inline (a forward declaration makes the body
      lookup read the wrong body): `bool chain_due_locked(...)` (the due test, the best-effort room
@@ -107,7 +107,7 @@ agents/core/src/spark_registry.cpp:
      (M11). The bodies are read from the first Idle case of `sweep_locked` up to its first `break;`
      and of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
 
-  7. The probe launch (#7877 R3 commit A-6c; the design record's pin 11, the pin-9 shape for the
+  7. The probe launch (#7877 R3 PR-A; lexical pin 11 of this gate, the pin-9 shape for the
      other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
      `work.probe_launches.push_back({...})` in sweep_locked's Deferred case, with its seven
      members positionally: `key`, `gen`, `job`, `status`, `call`, `verify` and `event`. `event` is
@@ -935,7 +935,7 @@ class RegistryRootGuardPin(unittest.TestCase):
 
     def test_chain_mutations_are_caught(self):
         # Chain pins 1 to 5, 8 and 9 (A-4): each violation planted in the stand-in, which is
-        # first shown clean (test_stand_in_is_clean). The M-numbers are the design record's.
+        # first shown clean (test_stand_in_is_clean). The mutation numbers (M..) are this gate's own labels.
         open_chain = "::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);"
         guard = "if (is_predefined_hkey(node.get()))\n                    continue;"
         notify = "::RegNotifyChangeKeyValue(\n                    node.get(), FALSE,"
