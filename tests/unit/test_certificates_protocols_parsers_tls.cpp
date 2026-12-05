@@ -705,6 +705,48 @@ TEST_CASE("protocols tls: a java.security fragment adds no default row, a whole 
     CHECK(as_setting(whole.rows[0]).origin == Origin::default_);
 }
 
+TEST_CASE("protocols tls: java.security splits a property at an unescaped =, : or whitespace, as java.util.Properties does",
+          "[protocols][tls]") {
+    const auto f = ctx("linux.java", "java", "/usr/lib/jvm/x/conf/security/java.security");
+    struct Case {
+        const char* line;
+        const char* value;
+    };
+    const std::vector<Case> cases{
+        {"jdk.tls.disabledAlgorithms=SSLv3, TLSv1\n", "SSLv3, TLSv1"},    // the control: the form the shipped JDK uses
+        {"jdk.tls.disabledAlgorithms = SSLv3, TLSv1\n", "SSLv3, TLSv1"},  // spaces around the =
+        {"jdk.tls.disabledAlgorithms: SSLv3, TLSv1\n", "SSLv3, TLSv1"},   // a colon
+        {"jdk.tls.disabledAlgorithms : SSLv3, TLSv1\n", "SSLv3, TLSv1"},
+        {"jdk.tls.disabledAlgorithms SSLv3, TLSv1\n", "SSLv3, TLSv1"},    // whitespace alone
+        {"jdk.tls.disabledAlgorithms\tSSLv3, TLSv1\n", "SSLv3, TLSv1"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.line);
+        const auto r = run([&](Emitter& out) { REQUIRE(parse_java_security(c.line, f, out)); });
+        REQUIRE(r.rows.size() == 1); // the key is seen, so no false "never set" default row follows
+        CHECK(as_setting(r.rows[0]).key == "jdk.tls.disabledalgorithms");
+        CHECK(as_setting(r.rows[0]).origin == Origin::explicit_);
+        CHECK(as_setting(r.rows[0]).value == c.value);
+        CHECK(r.end.state == CoverageState::complete);
+    }
+    // a backslash escapes a separator inside the key (it does not end it): no allow-listed key is seen
+    const auto escaped = run([&](Emitter& out) { REQUIRE(parse_java_security("jdk.tls.disabled\\ Algorithms=SSLv3\n", f, out)); });
+    REQUIRE(escaped.rows.size() == 1);
+    CHECK(as_setting(escaped.rows[0]).origin == Origin::default_); // the one default row: the real key is not there
+    // a key that merely starts like an allow-listed one is not that key
+    const auto longer = run([&](Emitter& out) { REQUIRE(parse_java_security("jdk.tls.disabledAlgorithmsX: SSLv3\n", f, out)); });
+    REQUIRE(longer.rows.size() == 1);
+    CHECK(as_setting(longer.rows[0]).origin == Origin::default_);
+    // a `!` comment and a key with no value
+    const auto bare = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("! jdk.tls.disabledAlgorithms: SSLv3\njdk.certpath.disabledAlgorithms\n", f, out));
+    });
+    REQUIRE(bare.rows.size() == 2);
+    CHECK(as_setting(bare.rows[0]).key == "jdk.certpath.disabledalgorithms");
+    CHECK(as_setting(bare.rows[0]).value.empty()); // the empty value is a dash in the row text
+    CHECK(as_setting(bare.rows[1]).origin == Origin::default_);
+}
+
 TEST_CASE("protocols tls: every row names its source and role", "[protocols][tls]") {
     OpensslState st;
     const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");

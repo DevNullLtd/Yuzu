@@ -318,6 +318,34 @@ inline std::optional<Kv> split_kv(std::string_view line, char sep = '=') {
     return Kv{lower_ascii(key), unquote(trim(line.substr(eq + 1)))};
 }
 
+/// One java.util.Properties line (java.security): the key ends at the first UNESCAPED `=`, `:` or whitespace, the
+/// separator is that character with the whitespace around it, so `k=v`, `k = v`, `k: v` and `k v` all split.
+/// A backslash escapes the next character of the key (it never ends it). nullopt for a blank line, a `#` or `!`
+/// comment and a line with no key. A key with no value has an empty value. The other formats here are `=` only
+/// and keep split_kv.
+inline std::optional<Kv> split_java_property(std::string_view line) {
+    line = trim(line);
+    if (line.empty() || line[0] == '#' || line[0] == '!')
+        return std::nullopt;
+    std::size_t end = 0;
+    while (end < line.size()) {
+        const char c = line[end];
+        if (c == '\\' && end + 1 < line.size()) {
+            end += 2;
+            continue;
+        }
+        if (c == '=' || c == ':' || c == ' ' || c == '\t' || c == '\f')
+            break;
+        ++end;
+    }
+    if (end == 0)
+        return std::nullopt;
+    auto rest = trim(line.substr(end));
+    if (!rest.empty() && (rest[0] == '=' || rest[0] == ':'))
+        rest = trim(rest.substr(1));
+    return Kv{lower_ascii(line.substr(0, end)), rest};
+}
+
 } // namespace detail
 
 /// A flat file of `key = value` lines (no sections): the allow-listed keys only, in file order.
@@ -538,7 +566,7 @@ inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter
             out.end().partial(reason::include_unsupported); // an `include` line, which no parser follows
             return true;
         }
-        const auto kv = detail::split_kv(raw);
+        const auto kv = detail::split_java_property(raw);
         if (!kv || !allow_listed(kJavaKeys, kv->key))
             return true;
         if (kv->key == "jdk.tls.disabledalgorithms")
