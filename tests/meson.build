@@ -773,7 +773,7 @@ agent_test_exe = executable(
     'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_fs_read.cpp',                     # walker seam: the pure bounded content reader (agents/shared/fs_read.hpp) over a fake chunk function and clock, pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
-    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
+    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan (agents/shared/file_search_volume_plan.hpp, re-exported by the plugin header), units and refused rows, fsv1 cursor and its transition rule, portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
     'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
     'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
