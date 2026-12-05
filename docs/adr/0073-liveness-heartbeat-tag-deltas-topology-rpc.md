@@ -4226,12 +4226,12 @@ not a decision, is to send four deltas and then the full set on the fifth.
   `screen_tags` gives today (the estimate, the one-chunk check, the in-memory size of the tag map,
   and the encoder's UTF-8 safety), because the field is gone rather than counted, and it agrees
   with D4's "no longer decodes, counts, size-checks or UTF-8-repairs individual tags". The drop
-  site is the lexical test's declared gateway exemption (field 3 here; slice 8 adds field 4). Tags sent in field 3 are then always
-  discarded, where today they are kept unless over a bound: from slice 3 no current agent writes
-  field 3, so only a pre-slice-3 or hostile agent is affected, and slice 7's changelog fragment
-  says so. Slice 7 adds eunit cases in which a heartbeat carrying a large field 3, and one whose
-  field 3 alone would push it past one chunk, reach the buffer without field 3. Another mechanism
-  would need a further dated update of this ADR.
+  site is the lexical test's declared gateway exemption (field 3 here; slice 8 adds field 4). Tags
+  sent in field 3 are then always discarded, where today they are kept unless over a bound: from
+  slice 3 no current agent writes field 3, so only a pre-slice-3 or hostile agent is affected, and
+  slice 7's changelog fragment says so. Slice 7 adds eunit cases in which a heartbeat carrying a
+  large field 3, and one whose field 3 alone would push it past one chunk, reach the buffer without
+  field 3. Another mechanism would need a further dated update of this ADR.
   Slice 8 does the same for field 4 (`fleet_snapshot_json`, a `bytes` field) when it removes the
   snapshot handling: it drops field 4 at ingress at the same site, under the same exemption, so
   the snapshot index, `snapshot_oversize` and `snapshot_evicted` go with nothing replacing them,
