@@ -73,7 +73,7 @@ using yuzu::server::html_escape;
 namespace {
 // Side-channel sentinels are emitted without an attempt or an output ordinal.
 bool unnumbered_control_frame(const pb::CommandResponse& resp) {
-    return resp.response_attempt_id().empty() && resp.response_frame_position() == 0 &&
+    return !resp.response_frame_repaired() && resp.response_attempt_id().empty() && resp.response_frame_position() == 0 &&
            resp.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
 }
 
@@ -86,6 +86,7 @@ std::optional<uint64_t> terminal_frame_count(const pb::CommandResponse& resp) {
 void set_stored_provenance(StoredResponse& row, const pb::CommandResponse& resp) {
     // Keep one excess byte to reject an overlong identity without copying the whole field.
     row.response_attempt_id = resp.response_attempt_id().substr(0, 37);
+    row.response_frame_repaired = resp.response_frame_repaired();
     row.response_completeness = static_cast<int>(resp.response_completeness());
     if (resp.status() == pb::CommandResponse::RUNNING)
         row.response_frame_position = resp.response_frame_position();
@@ -1882,7 +1883,7 @@ grpc::Status AgentServiceImpl::Subscribe(
                 // re-creates the duplicate-row bug the fix removed.
                 using FR = ::yuzu::server::ResponseStore::FinalizeResult;
                 FR finalize_result = FR::NoRow;
-                if (resp.output().empty()) {
+                if (resp.output().empty() && !resp.response_frame_repaired()) {
                     finalize_result = response_store_->finalize_terminal_status(
                         resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
                         current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),
@@ -2308,7 +2309,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             // result handling per UP-3 / chaos CH-1.
             using FR = ::yuzu::server::ResponseStore::FinalizeResult;
             FR finalize_result = FR::NoRow;
-            if (resp.output().empty()) {
+            if (resp.output().empty() && !resp.response_frame_repaired()) {
                 finalize_result = response_store_->finalize_terminal_status(
                     resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
                     current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),

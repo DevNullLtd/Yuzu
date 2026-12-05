@@ -4338,7 +4338,47 @@ TEST_CASE("ResponseStore keeps terminal evidence scoped to one response attempt"
         REQUIRE(rows);
         REQUIRE(rows->size() == 1);
         CHECK(rows->front().output != frame.output);
+        CHECK(rows->front().response_frame_repaired);
         CHECK(rows->front().response_completeness == 2);
+    }
+    SECTION("upgrading v6 preserves a conservative repair flag for existing partial frames") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 1, 2) == FR::Updated);
+        exec_sql(db.dsn(), "ALTER TABLE response_store.responses DROP COLUMN response_frame_repaired;"
+                           "UPDATE public.schema_meta SET version=6 WHERE store='response_store'");
+        ResponseStore upgraded{pool};
+        REQUIRE(upgraded.is_open());
+        const auto rows = upgraded.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_frame_repaired);
+        CHECK(rows->front().output == frame.output);
+    }
+    SECTION("an agent repair and a server-side byte cap remain attached to their own frames") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        frame.response_frame_repaired = true;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_repaired = false;
+        frame.response_frame_position = 2;
+        frame.output.assign(2ull * 1024 * 1024 + 1, 'x');
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_position = 3;
+        frame.output = "untouched";
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        for (int i = 0; i < 2; ++i)
+            REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                                   attempt, 3, 1) == FR::Updated);
+        const auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 3);
+        for (const auto& row : *rows) {
+            CHECK(row.response_frame_repaired == (row.response_frame_position != 3));
+            CHECK(row.response_completeness == (row.response_frame_position == 3 ? 1 : 2));
+        }
     }
     SECTION("malformed UUIDs, zero data positions, and unrepresentable wire counters fail closed") {
         frame.response_attempt_id = std::string(256, 'a');

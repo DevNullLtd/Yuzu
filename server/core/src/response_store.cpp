@@ -457,6 +457,12 @@ const std::vector<pg::PgMigration>& migrations() {
                 ON responses (instruction_id, agent_id, execution_id, response_attempt_id)
                 WHERE response_attempt_id IS NOT NULL AND response_frame_position = 0;
         )"},
+        {7, R"(
+            ALTER TABLE responses ADD COLUMN IF NOT EXISTS response_frame_repaired BOOLEAN NOT NULL DEFAULT false;
+            -- Before v7 a stamped repaired frame only carried the Partial declaration.
+            UPDATE responses SET response_frame_repaired = true
+            WHERE response_frame_position > 0 AND response_completeness = 2;
+        )"},
     };
     return kMigrations;
 }
@@ -549,6 +555,7 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
 
     if (!valid_frame_provenance(resp.response_attempt_id, resp.response_frame_position,
                                 resp.response_frame_count, resp.response_completeness) ||
+        (resp.response_frame_repaired && resp.status != 0) ||
         (!resp.response_attempt_id.empty() &&
          ((resp.status == 0) == resp.response_frame_count.has_value() ||
           (resp.response_frame_position == 0 && !resp.output.empty())))) {
@@ -604,7 +611,8 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     const std::string sanitized_output = sanitize_pg_text(bounded_output);
     // The ordinary response remains readable if its wire bytes needed repair. Its
     // projection cannot prove complete evidence when the persisted bytes differ.
-    const int stored_completeness = !resp.response_attempt_id.empty() && sanitized_output != resp.output
+    const bool repaired = resp.response_frame_repaired || sanitized_output != resp.output;
+    const int stored_completeness = !resp.response_attempt_id.empty() && repaired
                                         ? 2 : resp.response_completeness;
     const std::string sanitized_error = sanitize_pg_text(bounded_error);
 
@@ -669,7 +677,7 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
             // that cannot be written rolls back (query_error).
             pg::PgResult mark = pg::exec_params(
                 conn,
-                "UPDATE response_store.responses SET output = output || $3::text, "
+                "UPDATE response_store.responses SET output = output || $3::text, response_frame_repaired = true, "
                 "response_completeness = CASE WHEN response_attempt_id IS NULL "
                 "THEN response_completeness ELSE 2 END "
                 "WHERE id = (SELECT id FROM response_store.responses "
@@ -697,9 +705,9 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
         "INSERT INTO response_store.responses (instruction_id, agent_id, timestamp, status, "
         "output, error_detail, ttl_expires_at, plugin, execution_id, received_at_ms, "
         "plugin_result_status, response_attempt_id, response_frame_position, response_frame_count, "
-        "response_completeness) "
+        "response_completeness, response_frame_repaired) "
         "VALUES ($1,$2,$3::bigint,$4::integer,$5,$6,$7::bigint,$8,$9,$10::bigint,$11::integer, "
-        "NULLIF($12,'')::uuid,$13::bigint,NULLIF($14,'')::bigint,$15::smallint) "
+        "NULLIF($12,'')::uuid,$13::bigint,NULLIF($14,'')::bigint,$15::smallint,$16::boolean) "
         "ON CONFLICT (instruction_id,agent_id,execution_id,response_attempt_id) "
         "WHERE response_attempt_id IS NOT NULL AND response_frame_position = 0 DO UPDATE "
         "SET response_completeness = CASE WHEN responses.response_completeness = 2 "
@@ -716,7 +724,7 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
                                  std::to_string(resp.plugin_result_status), resp.response_attempt_id,
                                  std::to_string(resp.response_frame_position),
                                  resp.response_frame_count ? std::to_string(*resp.response_frame_count) : "",
-                                 std::to_string(stored_completeness)});
+                                 std::to_string(stored_completeness), repaired ? "true" : "false"});
         if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) != 1) {
             spdlog::warn("ResponseStore: insert failed for instruction={} agent={}: {}",
                          ::yuzu::log_id_token(resp.instruction_id),
@@ -1015,13 +1023,14 @@ StoredResponse parse_response_row(PGresult* res, int row) {
     if (!PQgetisnull(res, row, 14))
         r.response_frame_count = static_cast<uint64_t>(to_i64(PQgetvalue(res, row, 14)));
     r.response_completeness = static_cast<int>(to_i64(PQgetvalue(res, row, 15)));
+    r.response_frame_repaired = PQgetvalue(res, row, 16)[0] == 't';
     return r;
 }
 
 constexpr const char* kResponseCols =
     "id, instruction_id, agent_id, timestamp, status, output, error_detail, ttl_expires_at, "
     "plugin, execution_id, received_at_ms, COALESCE(plugin_result_status, 0), "
-    "response_attempt_id, response_frame_position, response_frame_count, response_completeness";
+    "response_attempt_id, response_frame_position, response_frame_count, response_completeness, response_frame_repaired";
 
 // A non-positive `limit` (e.g. a client-supplied -1) bound raw into `LIMIT
 // $N` is not a benign empty query — Postgres rejects a negative LIMIT
@@ -1256,7 +1265,7 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
                 " SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
                 "r.error_detail, r.ttl_expires_at, r.plugin, r.execution_id, r.received_at_ms, "
                 "COALESCE(r.plugin_result_status, 0), r.response_attempt_id, r.response_frame_position, "
-                "r.response_frame_count, r.response_completeness, meta.total, meta.cut_bytes" +
+                "r.response_frame_count, r.response_completeness, r.response_frame_repaired, meta.total, meta.cut_bytes" +
                 facts_cols +
                 " FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta" +
                 facts_join + " ORDER BY " + std::string(out_rank);
@@ -1274,13 +1283,13 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
                 // A zero-row result still carries its column descriptors, so the memory
                 // size is only reported when rows came back (0 otherwise, as documented).
                 out.result_bytes = PQresultMemorySize(res.get());
-                out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 16)) > limit;
-                out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 17)) > 0;
+                out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 17)) > limit;
+                out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 18)) > 0;
                 if (want_facts) {
-                    out.facts->any_failed = PQgetvalue(res.get(), 0, 18)[0] == 't';
-                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 19)[0] == 't';
-                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 20);
-                    out.facts->head_output = PQgetvalue(res.get(), 0, 21);
+                    out.facts->any_failed = PQgetvalue(res.get(), 0, 19)[0] == 't';
+                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 20)[0] == 't';
+                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 21);
+                    out.facts->head_output = PQgetvalue(res.get(), 0, 22);
                 }
             }
             return out;
