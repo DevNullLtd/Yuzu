@@ -101,7 +101,10 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// and disarms queue behind it. The stall itself clears when the pass ends; a pass that never
 /// ends needs an agent restart. Listing it would advertise a capability the agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
-/// reached independently).
+/// reached independently). The converse is not claimed: a mechanism that is listed was seen
+/// bound, not failing and not stuck past the stall deadline, which is not proof its worker is
+/// serving (a worker deaf in its idle wait, or one whose passes keep completing but starve an
+/// obligation, reads listed).
 ///
 /// HOW AN INERT MECHANISM IS OBSERVED, precisely. Inertness suppresses the CAPABILITY CLAIM
 /// (the CSV above), not the telemetry: the per-type counter loop below does NOT skip inert

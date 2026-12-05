@@ -226,14 +226,15 @@ static_assert(10 * kFileBackendRetryBase == kFileBackendRetryCap,
 /// kSweeperInertAfterFailures (an anonymous-namespace constant there, so it
 /// cannot be shared). The intent (#4658; governance sre6-1's rule for
 /// Registry, applied to File): a worker whose passes keep failing must not
-/// read as a healthy idle one. Only a pass that THROWS counts here: a failure a
+/// read as an idle one with nothing wrong. Only a pass that THROWS counts here: a failure a
 /// pass catches itself becomes state and counts as a success. A worker that does
 /// not return from a pass is a different cause with its own signal (#8985): once
 /// it has been inside one pass past the stall deadline (pulse_) stats() reads
 /// `stalled` and `inert`, and it clears when that pass ends. That does not cover
 /// a worker parked in its idle wait (owner ruling 67: an idle-parked or deaf
-/// worker still reads healthy, #2084's armed-but-deaf liveness), nor the three
-/// detached lanes (probe_lane_, verify_lane_, rearm_lane_).
+/// worker reads not stalled and not inert, #2084's armed-but-deaf liveness; that is
+/// not proof it is serving), nor the three detached lanes (probe_lane_, verify_lane_,
+/// rearm_lane_).
 constexpr unsigned kFileWorkerInertAfterFailures = 3;
 
 constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached discovery-probe workers
@@ -1731,6 +1732,11 @@ public:
     /// worker's own pass or by a caller thread the worker is waiting on, watch() waits for it
     /// rather than failing: neither refused nor completed until it is released. `worker_dead`
     /// and `backend_down` stay false: this worker only leaves run() under stop_.
+    /// `inert == false` means only: bound at start, no failed-pass episode, and no pass seen
+    /// past the stall deadline. It is not proof the worker is serving. A worker deaf in its
+    /// idle wait (owner ruling 67) and a worker whose passes keep completing but starve an
+    /// obligation (the pulse measures an interval, not progress: repeated passes just under
+    /// the deadline, or a storm of short passes) both read not inert.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = boot_inert_.load(std::memory_order_acquire);
         const bool degraded = degraded_.load(std::memory_order_acquire);

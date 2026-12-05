@@ -240,6 +240,10 @@ struct SparkMechanismStats {
     /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
     /// (spark_engine.cpp) both read, since any kind of gap means "not currently
     /// serviceable" for their purposes.
+    /// `inert == false` means only that no boot-time refusal, failed-pass episode or
+    /// pass past the stall deadline was seen. It is not proof the worker is serving: a worker
+    /// deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but
+    /// starve an obligation (the pulse measures an interval, not progress) both read not inert.
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
@@ -266,6 +270,8 @@ struct SparkMechanismStats {
     /// The mechanism's worker is inside one pass (the stretch of its loop that is not a
     /// deliberate wait) that has run longer than the stall deadline (#8985). A measured
     /// interval, not proof of a deadlock; see spark_worker_pulse.hpp for exactly what it means.
+    /// `stalled == false` means a pass was not seen past the deadline, not that the worker is
+    /// serving.
     /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. A worker
     /// blocked on the mechanism's own lock while a caller thread holds it counts as inside a pass
     /// (File). Folded into `inert`, never into `boot_inert`. Today the Service mechanisms and the
