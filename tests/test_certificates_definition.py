@@ -775,5 +775,73 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
             self.assertFalse(seeds_result_set_from_certificates(doc), doc)
 
 
+class CertificatesShipOn(unittest.TestCase):
+    """ADR-3010 D1/D11: every certificates action is on by default, with no kill-switch seed.
+
+    A default-off seed is one `seed_kill_switch_default_off("<plugin>", ...)` or `seed_default_off_row("<plugin>",
+    ...)` call in the server sources; a certificates action that gains one ships unreachable until an operator
+    enables it, which nothing else would notice.
+    """
+
+    ACTIONS = ("list", "details", "delete", "discover", "protocols", "scan")
+
+    def test_no_default_off_seed_names_certificates(self):
+        seeds = []
+        for src in sorted((REPO_ROOT / "server" / "core" / "src").glob("*.cpp")):
+            if src.name == "plugin_config_store.cpp":  # defines the two functions
+                continue
+            text = src.read_text(encoding="utf-8")
+            for m in re.finditer(r'seed_(?:kill_switch_default_off|default_off_row)\(\s*"([A-Za-z0-9_]+)"', text):
+                seeds.append((src.name, m.group(1)))
+        self.assertTrue(seeds, "no default-off seed call found: this tripwire's pattern is stale")
+        self.assertEqual([s for s in seeds if s[1] == "certificates"], [])
+
+    def test_the_enablement_units_carry_all_six_certificates_actions(self):
+        text = (REPO_ROOT / "server" / "core" / "src" / "enablement_units.hpp").read_text(encoding="utf-8")
+        found = re.findall(r'\{"certificates",\s*"([a-z_]+)"', text)
+        self.assertEqual(sorted(found), sorted(self.ACTIONS))
+
+
+WIN_READ_HPP = REPO_ROOT / "agents" / "core" / "include" / "yuzu" / "agent" / "win_cert_store_read.hpp"
+WIN_READ_CPP = REPO_ROOT / "agents" / "core" / "src" / "win_cert_store_read.cpp"
+
+
+def _code(path):
+    """The file with // comments removed (a best-effort lexical pin, like the other tripwires here)."""
+    return re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+
+
+class WindowsFindPins(unittest.TestCase):
+    """ADR-3008 D3/D5/D6: the Windows thumbprint find, whose body cannot run off Windows.
+
+    The Windows-only case of test_win_cert_store_read.cpp sees none of these three, so a change that
+    broke one would stay green on the Mac and Linux legs.
+    """
+
+    def test_the_export_has_no_default_argument_and_no_std_function(self):
+        text = _code(WIN_READ_HPP)
+        m = re.search(r"YUZU_EXPORT\s+CertStoreFind\s+read_cert_store_item_by_sha1\s*\(([^;]*)\)\s*;", text)
+        self.assertIsNotNone(m, "the export's declaration was not found")
+        self.assertNotIn("=", m.group(1), "a default argument on the find export")
+        self.assertNotIn("std::function", m.group(1), "a std::function on the find export")
+
+    def test_the_find_opens_the_store_read_only_and_existing_only(self):
+        text = _code(WIN_READ_CPP)
+        m = re.search(r"CertStoreFind\s+find_by_sha1_raw\s*\(.*?\n\}\n", text, re.S)
+        self.assertIsNotNone(m, "find_by_sha1_raw was not found")
+        body = m.group(0)
+        self.assertIn("CertOpenStore(", body)
+        self.assertIn("CERT_STORE_READONLY_FLAG", body)
+        self.assertIn("CERT_STORE_OPEN_EXISTING_FLAG", body)
+
+    def test_the_worker_owns_its_arguments_by_value(self):
+        text = _code(WIN_READ_CPP)
+        m = re.search(r'"cert_store_find"\s*,\s*\[([^\]]*)\]', text)
+        self.assertIsNotNone(m, "the find's worker lambda was not found")
+        captures = m.group(1)
+        self.assertNotIn("&", captures, "the worker captures by reference: the caller's frame may be gone")
+        self.assertNotEqual(captures.strip(), "=", "a default capture hides what the worker holds")
+
+
 if __name__ == "__main__":
     unittest.main()
