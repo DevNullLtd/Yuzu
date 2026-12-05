@@ -1,4 +1,5 @@
 #include "analytics_event_store.hpp"
+#include "outbound_http_client.hpp"
 
 #include <httplib.h>
 #include <spdlog/spdlog.h>
@@ -69,6 +70,7 @@ public:
         auto query = "/?database=" + database_ + "&query=" + encoded;
 
         httplib::Client cli(scheme + "://" + host + ":" + std::to_string(port));
+        harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
         cli.set_connection_timeout(5);
         cli.set_read_timeout(10);
         cli.set_write_timeout(10);
@@ -85,7 +87,11 @@ public:
             return false;
         }
         if (result->status != 200) {
-            spdlog::warn("ClickHouseSink: HTTP {} — {}", result->status, result->body);
+            // The body is the sink's own diagnostic text: shown only when it is identity-encoded
+            // (the client does not decode), and bounded.
+            spdlog::warn("ClickHouseSink: HTTP {} — {}", result->status,
+                         response_is_identity_encoded(*result) ? result->body.substr(0, 500)
+                                                               : std::string{"<encoded body>"});
             return false;
         }
         return true;

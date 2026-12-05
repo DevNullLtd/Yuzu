@@ -84,16 +84,21 @@ fuzz_targets = {
   'fuzz_file_search_volume_cursor': {
     'sources': files('fuzz_file_search_volume_cursor.cpp'),
     'deps': [],
-    # file_search_volumes.hpp includes the shared file_search headers and the walker by bare name.
-    # Mirror these -I paths in .clusterfuzzlite/build.sh.
+    # file_search_volumes.hpp includes the shared file_search headers and the walker (agents/shared) by
+    # bare name. Mirror these -I paths in .clusterfuzzlite/build.sh.
     'inc': [include_directories(
       '../../agents/shared',
       '../../agents/plugins/file_search/src',
-      '../../agents/plugins/component_inventory/src',
     )],
   },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),
+    'deps': [],
+  },
+  # The pure closure of the certificate extractor: cert_der.hpp and cert_object.hpp (agents/shared, found
+  # through server_src_inc). No libcrypto: the container build has no OpenSSL.
+  'fuzz_cert_der': {
+    'sources': files('fuzz_cert_der.cpp'),
     'deps': [],
   },
 }

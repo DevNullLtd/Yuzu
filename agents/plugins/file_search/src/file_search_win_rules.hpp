@@ -47,17 +47,19 @@
 #pragma once
 
 #include "file_search_extents.hpp"
-#include "file_search_legs.hpp" // ci: the walker vocabulary (DirEntry::Type, RootState, ListError)
+#include "file_search_legs.hpp" // fsw: the walker vocabulary (DirEntry::Type, RootState, ListError)
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 
 #include <file_search_position.hpp>
+#include <ntfs_usn_parsers.hpp> // valid_volume_name
 #include <wire_utf8.hpp>
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
+#include <yuzu/agent/win_ntfs_enum.hpp>     // NtfsVolume: the facts the source rule reads (no OS header)
 
 #include <cstddef>
 #include <cstdint>
@@ -318,7 +320,7 @@ enum class TagFamily : std::uint8_t { none, cloud, wof, dedup, app_exec };
 
 /// What a listing record's attributes and tag say about an entry.
 struct Listed {
-    ci::DirEntry::Type type{ci::DirEntry::Type::file};
+    fsw::DirEntry::Type type{fsw::DirEntry::Type::file};
     std::optional<fsr::GapCause> gap; // the leg cannot search it: reported with this cause, never opened
     TagFamily family{TagFamily::none};
 };
@@ -341,7 +343,7 @@ struct Listed {
 /// The WOF tag row stays for a volume that shows the tag, but it is NOT how a CompactOS file is found (that
 /// file lists as a plain file with no tag, measured): see external_backing_of.
 [[nodiscard]] constexpr Listed classify_attributes(std::uint32_t attributes, std::uint32_t reparse_tag) noexcept {
-    using Type = ci::DirEntry::Type;
+    using Type = fsw::DirEntry::Type;
     const bool dir = (attributes & cfs::kAttrDirectory) != 0;
     const bool recall = has_recall(attributes);
     Listed out;
@@ -441,7 +443,7 @@ struct ExtentsDecision {
 [[nodiscard]] constexpr std::optional<ExtentsDecision> handle_decision(std::uint32_t attributes,
                                                                        std::uint32_t reparse_tag) noexcept {
     const Listed now = classify(attributes, reparse_tag);
-    if (now.type != ci::DirEntry::Type::file || now.gap)
+    if (now.type != fsw::DirEntry::Type::file || now.gap)
         return std::nullopt;
     return extents_decision(attributes, now.family);
 }
@@ -451,7 +453,7 @@ struct ExtentsDecision {
 /// is a real time (the epoch) and prints `0`. A template only because this header names no OS type: `Opened`
 /// is the shell's confined_fs::OpenFileResult, or anything with a `size` and a `mtime`.
 template <typename Opened>
-[[nodiscard]] constexpr ci::MatchFacts opened_facts(const Opened& o) {
+[[nodiscard]] constexpr fsw::MatchFacts opened_facts(const Opened& o) {
     return {true, o.size, o.mtime};
 }
 
@@ -632,41 +634,93 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     }
 }
 
+// ---- the source of a unit ----
+
+// STORAGE_BUS_TYPE values refused for the NTFS source: unknown (not answered), and the buses a device is
+// plugged and unplugged on, which can report a fixed drive with no seek penalty (a USB solid-state disk does).
+inline constexpr std::uint32_t kBusUnknown = 0;
+inline constexpr std::uint32_t kBus1394 = 4;
+inline constexpr std::uint32_t kBusUsb = 7;
+inline constexpr std::uint32_t kBusSd = 12;
+inline constexpr std::uint32_t kBusMmc = 13;
+
+/// Whether the volume's NTFS facts are worth asking: a whole-volume search of a fixed drive whose filesystem
+/// answered NTFS (`fs_name` is empty when it did not answer).
+[[nodiscard]] constexpr bool ntfs_source_candidate(std::uint32_t drive_type, std::string_view fs_name,
+                                                   bool root_is_volume_root) noexcept {
+    return root_is_volume_root && drive_type == kDriveFixed && fs_name == "NTFS";
+}
+
+/// The ONE rule that picks a unit's source: kNtfsEnumSource, or empty for the walk. A candidate whose facts
+/// read completed with no error (an agent that may not open the volume device answers 5), says NTFS, and
+/// names a device with no seek penalty on a bus that is reported and is not on the refused list. Media with a
+/// seek penalty, or that do not answer, are walked.
+[[nodiscard]] inline std::string_view enum_source_token(std::uint32_t drive_type, std::string_view fs_name,
+                                                        bool root_is_volume_root,
+                                                        const yuzu::agent::win::NtfsVolume& facts) noexcept {
+    const bool answered =
+        facts.status == yuzu::agent::BoundedStatus::Completed && facts.win_error == 0 && facts.ntfs;
+    const bool refused_bus = facts.bus_type == kBusUnknown || facts.bus_type == kBus1394 || facts.bus_type == kBusUsb ||
+                             facts.bus_type == kBusSd || facts.bus_type == kBusMmc;
+    return ntfs_source_candidate(drive_type, fs_name, root_is_volume_root) && answered &&
+                   facts.seek_penalty == yuzu::agent::win::SeekPenalty::none && !refused_bus
+               ? kNtfsEnumSource
+               : std::string_view{};
+}
+
+/// The Windows leg's answer for a match whose path passes a folder the walk would never list (a recall-marked
+/// or offline cloud folder): a hop to the match's folder was refused as dataless and nothing was opened for the
+/// match. It rides the extents note of the leg's facts and is never printed: the driver drops the match and
+/// reports that folder's gap.
+inline constexpr std::string_view kNoteDatalessFolder = "dataless_folder";
+
+/// The volume name the NTFS reads take (`Volume{guid}`) from a volume GUID path `\\?\Volume{guid}\`; empty
+/// for anything else. The reads open by this name and never by a drive letter, so a letter re-pointed at
+/// another volume cannot move them.
+[[nodiscard]] inline std::string ntfs_volume_name(std::string_view guid_path) {
+    constexpr std::string_view kPrefix = "\\\\?\\";
+    if (!guid_path.starts_with(kPrefix) || !guid_path.ends_with('\\'))
+        return {};
+    const std::string_view name = guid_path.substr(kPrefix.size(), guid_path.size() - kPrefix.size() - 1);
+    return name.starts_with("Volume{") && yuzu::shared::ntfs::valid_volume_name(name) ? std::string(name)
+                                                                                      : std::string{};
+}
+
 // ---- the confinement primitive's refusals, read as the walk's own vocabulary ----
 
 /// What a failed open of the root path (or a hop) means. A cloud-family tag is no link (a sync-root folder on
 /// the root path that is not populated: the walk's own root gap then says `dataless`); any other refused
 /// reparse is a link; not found and not-a-directory come from the OS error; the rest is `other`.
-[[nodiscard]] constexpr ci::RootState root_state_of(cfs::Reason reason, std::uint32_t os_error,
+[[nodiscard]] constexpr fsw::RootState root_state_of(cfs::Reason reason, std::uint32_t os_error,
                                                     std::uint32_t reparse_tag) noexcept {
     switch (reason) {
     case cfs::Reason::None:
-        return ci::RootState::ok;
+        return fsw::RootState::ok;
     case cfs::Reason::ReparseRejected:
-        return cfs::is_cloud_reparse_tag(reparse_tag) ? ci::RootState::other : ci::RootState::is_link;
+        return cfs::is_cloud_reparse_tag(reparse_tag) ? fsw::RootState::other : fsw::RootState::is_link;
     case cfs::Reason::OsError:
         if (os_error == kErrorFileNotFound || os_error == kErrorPathNotFound)
-            return ci::RootState::not_found;
+            return fsw::RootState::not_found;
         if (os_error == kErrorDirectory)
-            return ci::RootState::not_a_directory;
-        return ci::RootState::other;
+            return fsw::RootState::not_a_directory;
+        return fsw::RootState::other;
     default:
-        return ci::RootState::other;
+        return fsw::RootState::other;
     }
 }
 
 /// What a failed listing means: a refused cloud directory, and the platform's own answer for a folder whose
 /// provider is not running (measured: listing a not-populated folder with no provider), are `dataless`;
 /// access denied is `permission_denied`; the rest is `unreadable`.
-[[nodiscard]] constexpr ci::ListError list_error_of(cfs::Reason reason, std::uint32_t os_error,
+[[nodiscard]] constexpr fsw::ListError list_error_of(cfs::Reason reason, std::uint32_t os_error,
                                                     std::uint32_t reparse_tag) noexcept {
     if (reason == cfs::Reason::ReparseRejected && cfs::is_cloud_reparse_tag(reparse_tag))
-        return ci::ListError::dataless;
+        return fsw::ListError::dataless;
     if (os_error == kErrorCloudFileProviderNotRunning)
-        return ci::ListError::dataless;
+        return fsw::ListError::dataless;
     if (os_error == kErrorAccessDenied)
-        return ci::ListError::permission_denied;
-    return ci::ListError::unreadable;
+        return fsw::ListError::permission_denied;
+    return fsw::ListError::unreadable;
 }
 
 } // namespace yuzu::file_search::win_rules

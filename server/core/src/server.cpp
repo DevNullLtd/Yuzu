@@ -2724,6 +2724,16 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // A management-group delete whose COMMIT the database did not acknowledge, by how it was
+        // settled (pg_xact_status): `unknown` is the one that needs an operator. Pre-seeded so the
+        // family and its HELP/TYPE exist before the first event and absent()/increase() work.
+        metrics_.describe("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                          "Management-group deletes whose COMMIT was not acknowledged, by how the "
+                          "outcome was settled (committed/rolled_back/unknown)",
+                          "counter");
+        for (const auto outcome : {"committed", "rolled_back", "unknown"})
+            metrics_.counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                             {{"outcome", outcome}});
         // Fleet file search job store (ADR-0006). Every read or write that could not answer,
         // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
         // the series exist before the first fault.
@@ -3415,8 +3425,10 @@ public:
                           "mechanism (file / registry / service) as registered and not inert. No "
                           "series while the OS has agents in yuzu_fleet_spark_reporting means none "
                           "of them lists it: unsupported on that OS or build (e.g. no file on "
-                          "linux), failed to register, failed at start, or (File worker / Registry "
-                          "sweeper) degraded at runtime", "gauge");
+                          "linux), failed to register, failed at start, degraded at runtime (File "
+                          "worker, Registry sweeper), its Service worker (Linux or Windows) is dead "
+                          "or stalled, or (Linux Service) the system bus is lost or has no "
+                          "systemd1 owner and no reconnect has yet passed", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
@@ -4291,7 +4303,7 @@ public:
         // table/store, so a separate counter family. A pass that deletes
         // exactly the per-pass cap (50,000) is a saturated pass.
         metrics_.describe("yuzu_exec_correlation_reap_total",
-                          "Aged-out dispatch records (command_id -> plugin and execution_id) "
+                          "Aged-out dispatch records (command_id -> plugin, action, execution_id) "
                           "deleted by the clock-guarded retention sweep (HA WS-1(1b))",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_reap_total");
@@ -4392,11 +4404,11 @@ public:
         // log-only, no counter, so a sustained write-side degrade (unlike a
         // reap failure) was invisible to Prometheus.
         metrics_.describe("yuzu_exec_correlation_write_degrade_total",
-                          "Command-dispatch-time command_id -> (plugin, execution_id) record "
-                          "writes that failed (pool exhausted or query error) - these commands' "
-                          "responses are stored as unverified (Forensics-tier) and the executions "
-                          "drawer misses their agent-transition events; dispatch itself is "
-                          "unaffected",
+                          "Command-dispatch-time command_id -> (plugin, action, execution_id) "
+                          "record writes that failed (pool exhausted or query error) - these "
+                          "commands' responses are stored as unverified (Forensics-tier) and "
+                          "the executions drawer misses their agent-transition events; dispatch "
+                          "itself is unaffected",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_write_degrade_total");
         // Distinct from both counters above: this fires on the READ path
@@ -7406,7 +7418,8 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot), shed (admission "
+                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
+                              "push still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted, incl. the route directory), "
@@ -7537,12 +7550,13 @@ public:
                 // not operator instruction dispatch - deliberately NOT
                 // quarantine-gated (see dispatch_confined_arms.hpp).
                 .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                    const std::string& push_bytes) -> GuardianPushOutcome {
+                                    const std::string& push_bytes)
+                    -> yuzu::server::GuardianPushSend {
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
                         command_id, /*parameters=*/{}, push_bytes);
                     if (!classified)
-                        return GuardianPushOutcome::undelivered;
+                        return {.outcome = GuardianPushOutcome::undelivered};
                     return send_guardian_push(agent_id, *classified);
                 },
                 .audit = [this](const AuditEvent& ev) {
@@ -11357,8 +11371,9 @@ public:
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
                 // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval can no longer limit anything, so an entry older
-                // than twice that is erased (retention reasoning and the per-call erase
+                // rate-limit interval with no push in flight can no longer limit
+                // anything, so an entry older than twice that is erased unless its push
+                // is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
@@ -12512,8 +12527,9 @@ public:
         // background threads below (policy evaluation, pre-flight runner,
         // quarantine containment reconciler, schedule tick) — all four
         // synchronously call into AgentRegistry::send_to() ->
-        // stream->Write(), which can block indefinitely on an HTTP/2
-        // flow-control window with no bound of its own (PolicyEvaluator via
+        // stream->Write(), which can block on an HTTP/2 flow-control window
+        // until the registry's write deadline (stream_write_deadline, up to 32
+        // minutes), far past this shutdown's budget (PolicyEvaluator via
         // dispatch_instruction() -> the same shared command_dispatch_fn
         // closure the other three use — governance Gate 3 architect,
         // 2026-08-30: the original #3495 fix moved this call ahead of only
@@ -12532,7 +12548,9 @@ public:
         // `deadline`, so every join below is now bounded by `deadline` plus
         // whatever fast-fail unwind/store-call tail follows cancellation
         // (same shape as the fn-null-wait's bound, further down) instead of
-        // unbounded (governance #3495: chaos-injector
+        // by the registry's write deadlines (up to 32 minutes for each write
+        // still to finish)
+        // (governance #3495: chaos-injector
         // HIGH + codex external tie-break, 2026-08-24; found on the
         // three-thread shape while reviewing #3425's addition of the third
         // one; the fourth found in Gate 3 re-review).
@@ -15098,8 +15116,8 @@ private:
     /// switch, but `__guard__.push_rules` is a protective action (`is_protective_action`), so it
     /// is exempt and nothing is ever withheld here: do not count on a kill switch to stop this
     /// push. Both replicas may push one agent: the claim and budget are per replica.
-    [[nodiscard]] GuardianPushOutcome send_guardian_push(const std::string& agent_id,
-                                                         const detail::ClassifiedCommand& cmd) {
+    [[nodiscard]] GuardianPushSend send_guardian_push(const std::string& agent_id,
+                                                      const detail::ClassifiedCommand& cmd) {
         constexpr auto kPush = yuzu::server::SystemReservedPush::guardian_push_rules;
         auto count = [&](const char* result) {
             metrics_
@@ -15108,30 +15126,41 @@ private:
                           {"result", result}})
                 .increment();
         };
+        // Only the send to the agent is timed, on either path. The route-directory read and the
+        // gateway forward are not part of it.
+        std::chrono::nanoseconds in_send{0};
         const auto route =
             yuzu::server::resolve_guardian_directory_route(registry_, gateway_route_store_.get(),
                                                            agent_id);
         switch (route.kind) {
-        case yuzu::server::GuardianDirectoryRoute::Kind::not_needed:
-            if (send_system_reserved(agent_id, cmd, kPush)) {
+        case yuzu::server::GuardianDirectoryRoute::Kind::not_needed: {
+            const auto send_started = std::chrono::steady_clock::now();
+            const bool sent = send_system_reserved(agent_id, cmd, kPush);
+            in_send = std::chrono::steady_clock::now() - send_started;
+            if (sent) {
                 forward_gateway_pending();
-                return GuardianPushOutcome::sent;
+                return {.outcome = GuardianPushOutcome::sent, .in_send = in_send};
             }
-            return GuardianPushOutcome::undelivered;
+            return {.outcome = GuardianPushOutcome::undelivered, .in_send = in_send};
+        }
         case yuzu::server::GuardianDirectoryRoute::Kind::unreadable:
-            return GuardianPushOutcome::route_unreadable;
-        case yuzu::server::GuardianDirectoryRoute::Kind::routed:
-            if (registry_.send_via_directory(agent_id, cmd, route.cluster_id)) {
+            return {.outcome = GuardianPushOutcome::route_unreadable, .in_send = in_send};
+        case yuzu::server::GuardianDirectoryRoute::Kind::routed: {
+            const auto send_started = std::chrono::steady_clock::now();
+            const bool sent = registry_.send_via_directory(agent_id, cmd, route.cluster_id);
+            in_send = std::chrono::steady_clock::now() - send_started;
+            if (sent) {
                 count("sent");
                 forward_gateway_pending();
-                return GuardianPushOutcome::sent_remote;
+                return {.outcome = GuardianPushOutcome::sent_remote, .in_send = in_send};
             }
             break;
+        }
         case yuzu::server::GuardianDirectoryRoute::Kind::no_route:
             break;
         }
         count("undelivered");
-        return GuardianPushOutcome::undelivered;
+        return {.outcome = GuardianPushOutcome::undelivered, .in_send = in_send};
     }
 
     [[nodiscard]] static std::string mint_sync_now_command_id() {
@@ -15386,8 +15415,8 @@ private:
                                                       software_sync::kMaxCooldownSecs);
             env.on_live_bound_refused = [] {
                 spdlog::warn("software sync: a run was refused because the maximum number of send loops "
-                             "are already alive; sync stays limited until one of their sends unwinds "
-                             "(a stalled agent stream) or the server restarts");
+                             "are already alive; sync stays limited until one of their send loops "
+                             "returns");
             };
             env.on_result = [this](std::string_view result) {
                 metrics_.counter("yuzu_server_software_sync_runs_total", {{"result", std::string(result)}})
@@ -15408,8 +15437,9 @@ private:
     /// `delay_max_s` > 0 spreads the agents' reports over that many seconds (the pacing rule's
     /// answer); `execution_id` ties the replies to the run's tracker row. The send loop is
     /// synchronous in the request thread, as the other uncapped fan-outs are. ponytail: a background
-    /// sender would free the request worker for a fleet-sized loop; the Runner's live-send bound
-    /// (kMaxLiveRuns) caps the workers a stalled stream can strand until then.
+    /// sender would free the request worker for a fleet-sized loop; each write is bounded by the
+    /// registry's write deadline, and the Runner's live-send bound (kMaxLiveRuns) caps the
+    /// workers such loops can hold until then.
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,
@@ -15613,12 +15643,13 @@ private:
         // authorization and the kill switch (a denied dispatch records nothing and sends
         // nothing) and BEFORE any frame is sent (a sub-millisecond loopback agent can reply
         // before any later registration). Both ingest paths label a response with the RECORDED
-        // plugin and stamp the recorded execution id; a response whose command id has no record
-        // (a forged or never-issued id, a failed write, a reaped record) is stored and treated as
-        // unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is the wire
-        // plugin the agent will be sent (the catalogue's canonical spelling), not the caller's raw
-        // string. One upsert, one attempt, never refused or retried on failure (a failure is
-        // counted: yuzu_exec_correlation_write_degrade_total).
+        // plugin and stamp the recorded execution id (the dashboard live result poll is a third
+        // reader of the record: it reads the plugin AND the action); a response whose command id
+        // has no record (a forged or never-issued id, a failed write, a reaped record) is stored
+        // and treated as unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is
+        // the wire plugin the agent will be sent (the catalogue's canonical spelling), not the
+        // caller's raw string. One upsert, one attempt, never refused or retried on failure (a
+        // failure is counted: yuzu_exec_correlation_write_degrade_total).
         //
         // Its latency is bounded, but only for the lease acquire and only per call. A single
         // dispatch keeps the tracker's ordinary lease budget (2 s). `record_latch`
@@ -15633,10 +15664,11 @@ private:
         // statement_timeout (30 s) for every caller (a held lock on the table was measured
         // blocking the upsert for 10.04 s before it failed): that residual is once per latched
         // loop, and once per call otherwise. Honest limit: the record proves the server issued
-        // this command id for this plugin; an endpoint it was sent to can still replay that id
-        // on a frame of its own, and the content of a frame is not validated.
+        // this command id for this plugin and action; an endpoint it was sent to can still replay
+        // that id on a frame of its own, and the content of a frame is not validated.
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
-                                               execution_id, record_latch);
+                                               finalized->wire().action(), execution_id,
+                                               record_latch);
 
         return *finalized;
     }
@@ -15956,8 +15988,8 @@ private:
                                                          .denied = classified.error()};
 
         agent_service_.record_send_time(command_id);
-        // PR 2 / UP2-4: command_id -> (plugin, execution_id) was recorded BEFORE any RPC, inside
-        // build_classified_command above (#4990).
+        // PR 2 / UP2-4: command_id -> (plugin, action, execution_id) was recorded BEFORE any RPC,
+        // inside build_classified_command above (#4990).
 
         if (arm == DispatchArm::None && !broadcast_on_none) {
             // Shared closure: NO TARGET NAMED AT ALL — reach NOBODY, not
@@ -16093,55 +16125,6 @@ private:
     nlohmann::json get_visible_agents_json(const std::string& username) {
         return yuzu::server::visibility::visible_agents_json(
             registry_.to_json_obj(), rbac_store_.get(), mgmt_group_store_.get(), username);
-    }
-
-    /// Auto-create a dynamic management group for a service tag value. Membership is a
-    /// SNAPSHOT taken once, when the group is created: if the group already exists this returns
-    /// early, so a later `service` tag write never adds or removes members.
-    void ensure_service_management_group(const std::string& service_value) {
-        if (!mgmt_group_store_ || service_value.empty())
-            return;
-
-        std::string group_name = "Service: " + service_value;
-        auto existing = mgmt_group_store_->find_group_by_name(group_name);
-        if (existing)
-            return;
-
-        ManagementGroup g;
-        g.name = group_name;
-        g.description = "Auto-created for IT service: " + service_value;
-        g.membership_type = "dynamic";
-        g.scope_expression = "tag:service == \"" + service_value + "\"";
-        g.created_by = "system";
-
-        auto result = mgmt_group_store_->create_group(g);
-        if (result) {
-            // Populate with agents that have this service tag. Degrade
-            // fails CLOSED: dynamic-group membership is confinement input,
-            // so a degraded tag read must never refresh the group to empty.
-            // Prior membership is retained; there is NO automatic
-            // repopulation pass (governance UP-5 — an earlier comment here
-            // claimed one), and this is the ONLY call to
-            // refresh_dynamic_membership: the helper returns early once the
-            // group exists, so a skipped refresh here leaves the group
-            // without those members until an operator adds them with
-            // POST /api/v1/management-groups/{id}/members, or the group is
-            // deleted and re-created. There is no dedicated recovery
-            // runbook for this; a degraded tag store is a
-            // `TagStore::agents_with_tag` failure, diagnosed the same way as
-            // any other store-degrade log line.
-            if (tag_store_) {
-                if (auto agents = tag_store_->agents_with_tag("service", service_value)) {
-                    mgmt_group_store_->refresh_dynamic_membership(*result, *agents);
-                } else {
-                    spdlog::error("Auto-group '{}': tag store degraded resolving service '{}' — "
-                                  "skipping membership refresh (fail-closed)",
-                                  group_name, service_value);
-                }
-            }
-            spdlog::info("Auto-created management group '{}' for service '{}'", group_name,
-                         service_value);
-        }
     }
 
     /// #4672: apply a terminal FAILURE `CommandResponse` (built by
@@ -19565,12 +19548,6 @@ private:
             return auth_routes_->deny_service_scoped_service_tag_mutation(req, res, action,
                                                                            agent_id, key);
         };
-        // #2542 PR-11: wraps ServerImpl::ensure_service_management_group —
-        // POST /api/tags/set's side effect when the `service` tag changes.
-        // Only tag_routes.cpp calls this today.
-        auto ensure_service_management_group_fn = [this](const std::string& service_value) {
-            ensure_service_management_group(service_value);
-        };
         // #2542 PR-11: wraps ServerImpl::push_asset_tags_to_agent — POST
         // /api/tags/set's side effect when a structured category tag
         // changes. Only tag_routes.cpp calls this today.
@@ -19580,7 +19557,7 @@ private:
 
         // #2542 PR-11: the 4-route Tags API (/api/tags[/set|/delete|/query]),
         // extracted onto the same inline_sink seam. Needs
-        // scoped_perm_fn/auth_fn (defined above) plus the three
+        // scoped_perm_fn/auth_fn (defined above) plus the two
         // just-defined closures.
         yuzu::server::tag::register_tag_routes(
             inline_sink, yuzu::server::tag::Deps{
@@ -19590,8 +19567,6 @@ private:
                              .deny_service_scoped_tag_mutation_fn =
                                  deny_service_scoped_tag_mutation_fn,
                              .audit_fn = audit_fn,
-                             .ensure_service_management_group_fn =
-                                 ensure_service_management_group_fn,
                              .push_asset_tags_to_agent_fn = push_asset_tags_to_agent_fn,
                              .store = tag_store_.get(),
                          });
@@ -22340,6 +22315,29 @@ private:
         // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
         // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
         device_routes_->set_service_ceiling_fn(service_ceiling_fn);
+        // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
+        device_routes_->set_metrics(&metrics_);
+        // The result poll reads a stored row only for a command id whose SERVER dispatch record
+        // binds the kind's plugin and action (the record `build_classified_command` writes before
+        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
+        // resets the tracker. It is null only when startup was refused (no Postgres pool was
+        // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
+        // poll reads nothing;
+        // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed.
+        // The route maps the reason onto the closed label set of
+        // `yuzu_server_live_result_record_lookup_degraded_total` (live_outcome.hpp), so a new
+        // reason text lands on `other` until it is added there.
+        device_routes_->set_command_record_fn(
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+                if (!execution_tracker_) {
+                    if (degrade_reason)
+                        *degrade_reason = "tracker_unavailable";
+                    return std::nullopt;
+                }
+                return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+            });
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
@@ -25239,9 +25237,6 @@ private:
             quarantine_store_.get(), response_store_.get(), instruction_store_.get(),
             execution_tracker_.get(), schedule_engine_.get(), approval_manager_.get(),
             tag_store_.get(), audit_store_.get(),
-            [this](const std::string& service_value) {
-                ensure_service_management_group(service_value);
-            },
             [this](const std::string& agent_id, const std::string& key) {
                 // Push asset tags to agent when a structured category changes
                 // Case-insensitive match: API may receive "Role" but kCategoryKeys are lowercase
@@ -27365,12 +27360,13 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s: the claim is kept while it is younger than 25 s even if
-    // the agent converges meanwhile, and erased on convergence once it is older; a
-    // genuinely-once-lagging agent still converges on its first heartbeat), an in-flight cap
-    // and a per-replica leaky-bucket budget debited by the measured wall
-    // time of each admitted push (`guardian_reconcile_budget_`, the three
-    // --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
+    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
+    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
+    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
+    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // charged time of each admitted push (its wall time less the wait on another thread's
+    // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
+    // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
     // resources, so store load is the budget times the replica count.
     // DECLARATION ORDER IS LOAD-BEARING: the gate holds a reference to the budget, so the
     // budget is declared first (destroyed last). The four members below (budget, gate, generation

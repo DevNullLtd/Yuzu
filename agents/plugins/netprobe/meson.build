@@ -9,6 +9,7 @@ netprobe_plugin_lib = shared_library(
   'netprobe',
   files('src/netprobe_plugin.cpp'),
   name_prefix: '',
+  include_directories: include_directories('../../shared'),  # outbound_destination.hpp, outbound_address_policy.hpp
   dependencies: netprobe_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',

@@ -11,7 +11,8 @@
  *   3. drop abandoned workers that have returned; two still blocked in a volume answer `busy`;
  *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable), plan the
  *      volumes and check the cursor against the plan (a changed unit set ends the search with
- *      mount_table_changed);
+ *      mount_table_changed, and the same mounts under the other source with the retryable
+ *      source_changed);
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
@@ -24,10 +25,15 @@
  *      roots once (only for a root that was not refused), then runs walk_ordered with the match visitor, the
  *      pacer reading the load as it goes: a busy device is walked more slowly, and one that stays busy ends
  *      the walk, resume descent included. So no leg code and no profile read runs before the cursor is
- *      authenticated, the slot is taken and the worker is running;
+ *      authenticated, the slot is taken and the worker is running. A unit whose source is the NTFS file
+ *      records runs enumerate_ntfs (file_search_ntfs_source.hpp) instead of the walk, over the reads bound to
+ *      its volume (also on the worker), through the same pattern rule, row code, budgets, pacer and stop hook;
  *   7. on the pool thread: keep the worker's load latches, answer device busy for a refused start, or for a
  *      slice that read the device busy and made no progress (no stall or slice is recorded), else record the
  *      slice, build the next cursor (only after the transition validator accepts it), the rows and the verdict.
+ *      The NTFS source ends a search itself when its volume changed (mount_table_changed) or a read failed
+ *      (ntfs_read_failed), and a read that gave no answer with nothing advanced is a stalled attempt on the
+ *      cursor whose worker did return, so no volume is recorded as blocked.
  *
  * ONE VOLUME PER SLICE. A slice never mixes volumes: every state write and every row is made by the pool
  * thread, and a stalled volume cannot hold up the rest.
@@ -63,9 +69,10 @@
 #include <file_search_governor.hpp>
 #include <row_byte_budget.hpp>
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 #include "file_search_extents.hpp"
 #include "file_search_legs.hpp"
+#include "file_search_ntfs_source.hpp"
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_state.hpp"
@@ -81,6 +88,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -92,8 +100,8 @@ namespace yuzu::file_search {
 
 /// The walk limits of a slice: entries and rows from the governor, depth as deep as a position can name,
 /// the per-directory listing cap left at its default. The ONE place the two are mapped.
-[[nodiscard]] inline ci::WalkLimits walk_limits_for(const fsr::GovernorLimits& g) {
-    ci::WalkLimits w;
+[[nodiscard]] inline fsw::WalkLimits walk_limits_for(const fsr::GovernorLimits& g) {
+    fsw::WalkLimits w;
     w.max_entries = g.max_entries;
     w.max_rows = g.max_rows;
     w.max_wall = std::chrono::duration_cast<std::chrono::seconds>(g.slice);
@@ -120,12 +128,13 @@ namespace yuzu::file_search {
 struct WorkResult {
     bool threw{false};
     std::optional<RequestError> root_error; // the first slice's root check refused the root
-    ci::OrderedResult walk;
+    fsw::OrderedResult walk;
     std::vector<std::string> rows; // match and extents rows, in walk order
     std::vector<fsr::Gap> gaps;    // gaps the visitor found: an unevaluable name, a match cap
     std::size_t gaps_dropped{0};
     bool cancelled{false};         // the stop flag ended the walk
     fsr::LoadReport load;          // the slice's device load check
+    std::optional<SourceEnd> source_end; // the NTFS source's own end; the walk has none
 };
 
 /// Everything the driver needs, as references that live as long as the call.
@@ -134,6 +143,9 @@ struct Boundaries {
     std::atomic<bool>& slot; // the process-wide single-flight slot
     MountReader read_mounts{};
     LegFactory make_leg{};
+    /// The NTFS reads bound to a unit's volume. Called on the slice's worker, only for a unit whose source is
+    /// the NTFS file records; unset reads nothing and such a search fails.
+    std::function<NtfsOps(const Unit&)> make_ntfs_ops{};
     /// The profile directories of a unit's volume that the built-in user-directory rule does not reach, as
     /// labels in the unit's namespace. Called on the slice's worker; unset reads none.
     std::function<std::vector<std::string>(const Unit&)> read_user_roots{};
@@ -180,6 +192,7 @@ namespace driver_detail {
 /// Everything the worker owns. Copies only: no reference to the caller's state.
 struct WorkInput {
     LegFactory make_leg; // called on the worker, inside the bound
+    std::function<NtfsOps(const Unit&)> make_ntfs_ops; // likewise; may be empty
     Unit unit;
     std::function<std::vector<std::string>(const Unit&)> read_user_roots; // likewise; may be empty
     std::function<fsr::LoadReader()> make_load_reader;                   // likewise; may be empty
@@ -191,7 +204,7 @@ struct WorkInput {
     std::string search_root;
     std::string walk_root;
     fsr::Position resume;
-    ci::WalkLimits walk;
+    fsw::WalkLimits walk;
     fsr::GovernorLimits limits;
     std::function<fsr::Clock::time_point()> now;
     std::function<void(std::chrono::milliseconds)> sleep;
@@ -288,7 +301,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
 /// The worker body. Never throws: a throw is reported as `threw`, never mistaken for a timeout.
 [[nodiscard]] inline WorkResult run_unit(WorkInput in) {
-    using Type = ci::DirEntry::Type;
+    using Type = fsw::DirEntry::Type;
     WorkResult out;
     const DoneOnExit done{in.done};
     try {
@@ -301,17 +314,17 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const UnitLeg leg = in.make_leg(in.unit);
         if (in.check_root) {
             switch (leg.root_state(in.search_root)) {
-            case ci::RootState::is_link:
+            case fsw::RootState::is_link:
                 out.root_error = RequestError::root_is_link;
                 return out;
-            case ci::RootState::not_found:
+            case fsw::RootState::not_found:
                 out.root_error = RequestError::root_not_found;
                 return out;
-            case ci::RootState::not_a_directory:
+            case fsw::RootState::not_a_directory:
                 out.root_error = RequestError::root_not_a_directory;
                 return out;
-            case ci::RootState::ok:
-            case ci::RootState::other: // the walk's own root gap says the rest
+            case fsw::RootState::ok:
+            case fsw::RootState::other: // the walk's own root gap says the rest
                 break;
             }
         }
@@ -320,7 +333,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             in.read_user_roots ? in.read_user_roots(in.unit) : std::vector<std::string>{};
 
         fsr::SliceGovernor gov(in.limits, {in.now, in.sleep}, &load);
-        ci::FsOps ops = leg.ops;
+        fsw::FsOps ops = leg.ops;
         ops.now = in.now; // one clock for the governor's deadline and the walk's reads of it
         // A resumed slice re-lists every ancestor of its resume point before it visits an entry, and
         // those listings reach nothing new: they are paced like any work but not judged by the back-off,
@@ -345,34 +358,86 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             add_bounded_gap(out.gaps, out.gaps_dropped, std::move(path), cause);
         };
 
-        const ci::OrderedVisit visit = [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dir_dev) {
-            gov.pace();
-            judge = true;
-            const bool is_dir = e.type == Type::dir;
+        // Kind and pattern, on the name alone: both sources judge a name by this one rule.
+        const NtfsConsider consider = [&in](std::string_view name, bool is_dir) {
             if (is_dir ? in.kinds == fsr::Kinds::files : in.kinds == fsr::Kinds::directories)
-                return false;
-            const std::string full = ci::walk_detail::join(dir, e.name);
-            switch (in.pattern.evaluate(e.name)) {
-            case fsr::Match::no:
-                return false;
-            case fsr::Match::not_evaluated: // too long to compare: not searched, and says so
-                add_gap(full, fsr::GapCause::name_too_long);
-                return false;
-            case fsr::Match::yes:
-                break;
+                return fsr::Match::no;
+            return in.pattern.evaluate(name);
+        };
+        // A path the NTFS source resolved was never walked: the walk's outcome for the folders on its way is
+        // applied here, once per folder per slice. Each such label is the unit's mount point plus the resolved
+        // path, so what lies below the volume is what follows the mount point.
+        const bool from_records = in.unit.source == UnitSource::ntfs_enum;
+        // The gaps counting a name made but not yet counted adds, in order; see `make_name` below.
+        std::vector<std::function<void()>> effects;
+        std::set<std::string> refused_folders;
+        const auto refuse_folder = [&](std::string folder, fsr::GapCause cause) {
+            effects.push_back([&, folder = std::move(folder), cause] {
+                if (refused_folders.insert(folder).second)
+                    add_gap(folder, cause);
+            });
+            return Emitted::none;
+        };
+        // The folder the walk's dataless gap would name: the first one on the way to `dir` that the leg refuses to
+        // reach (a folder entry with no name asks for the hops alone).
+        const auto first_dataless = [&](const std::string& dir) {
+            fsw::DirEntry hops_only;
+            hops_only.type = Type::dir;
+            for (std::size_t at = dir.find('/', in.unit.mount_point.size() + 1); at != std::string::npos;
+                 at = dir.find('/', at + 1)) {
+                const std::string prefix = dir.substr(0, at);
+                if (leg.facts(prefix, hops_only).extents.note == win_rules::kNoteDatalessFolder)
+                    return prefix;
             }
-            DirTally& tally = per_dir[dir];
-            if (tally.matches >= kMaxMatchesPerDirectory) {
-                if (!tally.capped) {
-                    tally.capped = true;
-                    add_gap(dir, fsr::GapCause::match_cap);
-                }
-                return false;
-            }
-            // With a filter the cap counts REPORTED matches only (counted below, when a row is emitted).
-            if (!filtering)
-                ++tally.matches;
+            return dir;
+        };
 
+        // One matched name to its rows, the one code both sources use, in the two steps NtfsEmit names so that a
+        // file's names are counted all or none. `make_name` reads the name's facts and builds its rows and counts
+        // nothing: what counting it does (the folder's tally, a gap) waits in `made_per_dir` and `effects`, and its
+        // rows and bytes in `made_*`, where later names of the same file see them. `commit_names` counts
+        // everything made, in order; `discard_names` drops it.
+        std::vector<std::string> made_rows; // the match and extents rows of the names made
+        std::size_t made_bytes = 0;
+        std::size_t made_lines = 0;
+        std::size_t made_names = 0;                                 // the names that made rows
+        std::unordered_map<std::string, std::size_t> made_per_dir; // matches made per folder, not yet in per_dir
+        const auto discard_names = [&] {
+            effects.clear();
+            made_rows.clear();
+            made_per_dir.clear();
+            made_bytes = made_lines = made_names = 0;
+        };
+        const auto commit_names = [&] {
+            for (const auto& [dir, n] : made_per_dir)
+                per_dir[dir].matches += n;
+            for (const auto& effect : effects)
+                effect();
+            for (std::string& row : made_rows)
+                out.rows.push_back(std::move(row));
+            budget.add(made_bytes, made_lines);
+            const std::size_t rows = made_names;
+            discard_names();
+            return rows;
+        };
+        const auto make_name = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t dir_dev) {
+            const bool is_dir = e.type == Type::dir;
+            // The walk never enters a folder deeper than a Position names, and the leg cannot hop that far.
+            if (from_records && static_cast<std::size_t>(std::count(
+                                    dir.begin() + static_cast<std::ptrdiff_t>(in.unit.mount_point.size()), dir.end(),
+                                    '/')) > fsr::kMaxPositionDepth)
+                return refuse_folder(dir, fsr::GapCause::depth);
+            const std::string full = fsw::walk_detail::join(dir, e.name);
+            if (per_dir[dir].matches + made_per_dir[dir] >= kMaxMatchesPerDirectory) {
+                effects.push_back([&, dir] {
+                    DirTally& tally = per_dir[dir];
+                    if (!tally.capped) {
+                        tally.capped = true;
+                        add_gap(dir, fsr::GapCause::match_cap);
+                    }
+                });
+                return Emitted::none;
+            }
             MatchInfo m;
             m.path = full;
             m.kind = is_dir ? fsr::EntryKind::directory : fsr::EntryKind::file;
@@ -381,52 +446,88 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                                                                                : Scope::system;
             std::string extents_row;
             std::string version_row;
-            if (!is_dir) { // a file is opened for its facts; it is read only when a filter asks (below)
+            // A file is opened for its facts and never read; a directory is never opened. The leg is asked
+            // about a directory only on the NTFS source, where nothing else has applied the cloud rule to the way
+            // to it.
+            if (!is_dir || from_records) {
                 const FileFacts f = leg.facts(dir, e); // the leg owns its extents state, never rewritten here
-                if (f.facts.opened) {
-                    m.size = f.facts.size;
-                    m.mtime = f.facts.mtime;
-                }
-                extents_row = format_extents_row(m.id, f.extents);
-                // ponytail: the extents above are read before the verdict and wasted on a non-match; asking
-                // the version first (and the extents only for a match) is the upgrade if a filtered walk over
-                // a large tree measures the extra opens.
-                if (filtering) {
-                    // Given up on (the bound passed): nobody reads this result, so take no
-                    // read slot. A stop and a yield do not return here: their rows are
-                    // reported (and a yield's cursor passes this entry), so the file is
-                    // still judged.
-                    if (in.given_up->load())
-                        return false;
-                    const VersionFacts v = leg.version(dir, e, m.id);
-                    switch (judge_version(in.version, in.product, v)) {
-                    case VersionVerdict::skip:
-                        return false;
-                    case VersionVerdict::unreadable:
-                        add_gap(full, fsr::GapCause::version_unreadable);
-                        return false;
-                    case VersionVerdict::report:
-                        break;
+                if (f.extents.note == win_rules::kNoteDatalessFolder)
+                    return refuse_folder(first_dataless(dir), fsr::GapCause::dataless);
+                if (!is_dir) {
+                    if (f.facts.opened) {
+                        m.size = f.facts.size;
+                        m.mtime = f.facts.mtime;
                     }
-                    version_row = format_version_row(m.id, v.facts);
+                    extents_row = format_extents_row(m.id, f.extents);
+                    // ponytail: the extents above are read before the verdict and wasted on a non-match; asking
+                    // the version first (and the extents only for a match) is the upgrade if a filtered walk over
+                    // a large tree measures the extra opens.
+                    if (filtering) {
+                        // Given up on (the bound passed): nobody reads this result, so take no
+                        // read slot. A stop and a yield do not return here: their rows are
+                        // reported (and a yield's cursor passes this entry), so the file is
+                        // still judged.
+                        if (in.given_up->load())
+                            return Emitted::none;
+                        const VersionFacts v = leg.version(dir, e, m.id);
+                        switch (judge_version(in.version, in.product, v)) {
+                        case VersionVerdict::skip:
+                            return Emitted::none;
+                        case VersionVerdict::unreadable:
+                            effects.push_back([&, full] { add_gap(full, fsr::GapCause::version_unreadable); });
+                            return Emitted::none;
+                        case VersionVerdict::report:
+                            break;
+                        }
+                        version_row = format_version_row(m.id, v.facts);
+                    }
                 }
             }
+            // With no filter the cap counts every name judged a match, counted once the facts above did not refuse
+            // its folder (a dataless refusal is no match). With a filter it counts REPORTED matches only, below.
+            if (!filtering)
+                ++made_per_dir[dir];
             std::string row = format_match_row(m);
             if (row.size() > kMaxMatchRowBytes || extents_row.size() > kMaxMatchRowBytes) {
-                add_gap(full, fsr::GapCause::name_too_long); // cannot be reported within the row bound
-                return false;
+                // cannot be reported within the row bound
+                effects.push_back([&, full] { add_gap(full, fsr::GapCause::name_too_long); });
+                return Emitted::none;
             }
+            const std::size_t bytes = row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1) +
+                                      (version_row.empty() ? 0 : version_row.size() + 1);
+            const std::size_t lines = 1 + (extents_row.empty() ? 0 : 1) + (version_row.empty() ? 0 : 1);
+            // only the NTFS source gets here: the walk stops on rows_full first
+            if (!budget.fits(made_bytes + bytes, made_lines + lines))
+                return Emitted::no_room;
+            made_bytes += bytes;
+            made_lines += lines;
+            ++made_names;
+            // With a filter the folder's cap counts REPORTED matches only: counted here, when rows are made.
             if (filtering)
-                ++tally.matches;
-            budget.add(row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1) +
-                           (version_row.empty() ? 0 : version_row.size() + 1),
-                       1 + (extents_row.empty() ? 0 : 1) + (version_row.empty() ? 0 : 1));
-            out.rows.push_back(std::move(row));
+                ++made_per_dir[dir];
+            made_rows.push_back(std::move(row));
             if (!extents_row.empty())
-                out.rows.push_back(std::move(extents_row));
+                made_rows.push_back(std::move(extents_row));
             if (!version_row.empty())
-                out.rows.push_back(std::move(version_row));
-            return true;
+                made_rows.push_back(std::move(version_row));
+            return Emitted::row;
+        };
+        const NtfsEmit emit{make_name, commit_names, discard_names};
+
+        const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t dir_dev) {
+            gov.pace();
+            judge = true;
+            switch (consider(e.name, e.type == Type::dir)) {
+            case fsr::Match::no:
+                return false;
+            case fsr::Match::not_evaluated: // too long to compare: not searched, and says so
+                add_gap(fsw::walk_detail::join(dir, e.name), fsr::GapCause::name_too_long);
+                return false;
+            case fsr::Match::yes:
+                break;
+            }
+            emit.make(dir, e, dir_dev); // one name at a time: counted at once
+            return emit.commit() != 0;
         };
         // Full once one more match with its extents (and, with a filter, its version row) might not fit the
         // budget: the walker's second row cap, so the slice ends BEFORE a row would overflow and never drops
@@ -439,8 +540,17 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    in.given_up->load();
         };
 
-        out.walk = ci::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
-                                    ci::kMaxOrderedRetainedBytes, rows_full);
+        if (from_records) {
+            const NtfsOps reads = in.make_ntfs_ops ? in.make_ntfs_ops(in.unit) : NtfsOps{};
+            NtfsEnumResult found =
+                enumerate_ntfs(reads, in.unit.mount_point, in.resume, in.walk, gov.deadline(), consider, emit,
+                               rows_full, [&gov] { gov.pace(); }, in.now, in.sleep);
+            out.walk = std::move(found.walk);
+            out.source_end = found.end;
+        } else {
+            out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
+                                        fsw::kMaxOrderedRetainedBytes, rows_full);
+        }
         out.cancelled = in.stop && in.stop();
         out.load = load.report();
     } catch (...) {
@@ -543,9 +653,13 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     if (!plan.valid)
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
-    if (outer && outer->units_hash != plan.units_hash)
-        return conclude(seed_envelope(inner, plan), {}, Status::failed,
-                        fsr::to_token(fsr::Reason::mount_table_changed), {}, 0);
+    if (outer && outer->units_hash != plan.units_hash) {
+        // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
+        // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
+        const auto why = outer->units_hash == plan.other_source_hash ? fsr::Reason::source_changed
+                                                                       : fsr::Reason::mount_table_changed;
+        return conclude(seed_envelope(inner, plan), {}, Status::failed, fsr::to_token(why), {}, 0);
+    }
     if (outer && outer->index >= plan.units.size())
         return bare(Status::invalid, to_token(RequestError::bad_cursor));
 
@@ -640,6 +754,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const DoneFlag done = make_done_flag();
     const auto given_up = std::make_shared<std::atomic<bool>>(false);
     WorkInput work{.make_leg = b.make_leg,
+                   .make_ntfs_ops = b.make_ntfs_ops,
                    .unit = unit,
                    .read_user_roots = b.read_user_roots,
                    .make_load_reader = b.make_load_reader,
@@ -719,14 +834,16 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return bare(Status::invalid, to_token(*w.root_error));
 
     // 7. the slice's result
-    ci::OrderedResult& res = w.walk;
+    fsw::OrderedResult& res = w.walk;
     for (auto& g : res.gaps)
         driver_detail::add_bounded_gap(env.gaps, env.gaps_dropped, std::move(g.path), g.cause);
     for (auto& g : w.gaps)
         driver_detail::add_bounded_gap(env.gaps, env.gaps_dropped, std::move(g.path), g.cause);
     env.gaps_dropped += res.gaps_dropped + w.gaps_dropped;
     vol.entries = res.stats.entries;
-    const bool complete = res.stop == ci::Stop::complete;
+    if (unit.source == UnitSource::ntfs_enum)
+        vol.source = std::string(kNtfsEnumSource); // the source ran
+    const bool complete = res.stop == fsw::Stop::complete;
     const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
     out.load.yielded = yielded;                       // a walk that completed did not end early
     const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
@@ -739,9 +856,25 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                         res.stats.links_skipped);
     }
 
+    // The NTFS source's final ends, whatever the load read. What was found before them stands.
+    if (w.source_end == SourceEnd::volume_changed) // like a changed mount table: no volume row, no cursor
+        return conclude(env, std::move(w.rows), Status::failed, fsr::to_token(fsr::Reason::mount_table_changed), {}, 0);
+    if (w.source_end == SourceEnd::read_failed) { // never restarted and never skipped: the search ends
+        vol.state = fsr::VolumeState::partial;
+        vol.reason = fsr::Reason::ntfs_read_failed;
+        emit_vol();
+        not_searched_rest(index + 1, vol.reason);
+        return conclude(env, std::move(w.rows), Status::failed, fsr::to_token(fsr::Reason::ntfs_read_failed), {}, 0);
+    }
+
     // No progress while the device read busy is not a stall: our own slow-down cannot be told from a stuck cursor.
     if (w.load.busy != 0 && !complete && !res.advanced && !res.restarted)
         return device_busy();
+
+    // A read that gave no answer with nothing advanced: an attempt with no result on this cursor. Its worker
+    // returned, so no volume is recorded as blocked.
+    if (w.source_end == SourceEnd::read_pending)
+        return no_result(Fault::no_progress);
 
     fsr::GovernorState gov = fsr::record_slice(b.state.carried(lineage), b.limits, res.advanced, res.restarted,
                                                inner.generation);
