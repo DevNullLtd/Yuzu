@@ -50,3 +50,30 @@ To make this evidence recordable as closure evidence: the command line, binary s
 - Generator: /private/tmp/gov-p16-final/tools/build_ledger.py. Known recorder defect: it stamped `recorded_at`
   synthetically (+1 s per row from start), up to ~80 s ahead of wall-clock; rows are in intended order but their
   `recorded_at` is not the true write instant. Disclosed in the UP-1 correction row.
+
+## Pass 6 — fill-pass Gate 8 (947bad1d2d..8641ed3349; runtime c204258208) — PROPOSED APPEND
+
+Supersedes, for this range, the earlier lines "No new fd/HANDLE/SOCKET/FILE*/sqlite3*/OpenSSL/BCrypt/subprocess/thread/temp path."
+and "server.cpp: stop-flag read only; no callback/thread." (those lines stay as history; do not edit them).
+Verified by cpp-safety (/private/tmp/gov-p16-fillpass/roles/cpp-safety/report.md, TSan probe clean) and security-guardian
+(/private/tmp/gov-p16-fillpass/roles/security-guardian/report.md item 6). Closes G8F-LEDGER-1 once appended.
+
+| resource | owner | acquire | release | transfer | failure cleanup |
+|---|---|---|---|---|---|
+| fill worker thread (`std::async(std::launch::async)`) | `std::future<void> ResultSetFillPass::active_` (move-only, never moved), a local of the `result_set_maint_thread_` lambda (server.cpp:21051@c204258208) | `poll()` (result_set_members.hpp:77-92) when no pass is in flight or the previous one is ready, and `fetch()` returned a non-empty list | `active_.get()` on the next idle poll, or `~future` (blocks until the worker finishes) at lambda exit | none | `std::system_error` from `std::async` or a throw from `fetch()`: `active_` stays invalid, logged by the poll-site catch (server.cpp:21115) or the tick's `catch (...)` (21564); a worker exception is stored and rethrown by `get()` into the same handlers, after which `active_` is invalid and the next idle tick relaunches |
+| worker callback context | the worker lambda: `this` borrowed, `now` by value, `std::vector<PendingSet>` moved into the async shared state | launch | worker return | vector moved once | n/a |
+| borrowed members | `ServerImpl` | — | — | — | `stop()` sets `stop_requested_` (12358), joins `result_set_maint_thread_` (12584, which first runs `~future`) before `execution_tracker_` (12826), `result_set_store_` (13071), `response_store_` (13088), `pg_pool_` (13679) are reset; `~ServerImpl` calls `stop()` (10049); `metrics_` and the Forensics plugin set are members outliving `stop()` |
+| shared state touched by worker and maintenance thread | function-local `static RefusalLogThrottle` (internally mutexed; one worker at a time, ordered by `wait_for` ready → `get()` → next launch); `ResultSetStore` (holds `PgPool&` + constructor-set `open_`); `MetricsRegistry` (mutexed); `stop_requested_` (atomic, acquire) | — | — | — | worker-vs-`gc_sweep`/pin/delete/peer-replica races resolve through the `status='pending'` guards on `materialize` (result_set_store.cpp:1069-1095) and `mark_failed` (1159-1161) |
+| PostgreSQL connections | `PgPool`, one lease per query | each `query_by_execution` attempt / store call | lease scope end | none | an attempt that fails returns no partial rows (`std::optional<std::vector<StoredResponse>>`); same `const ResponseQuery` keyset cursor on every attempt |
+
+No new fd/HANDLE/SOCKET/FILE*/sqlite3*/OpenSSL/BCrypt/subprocess/temp path; no manual cleanup.
+Sanitizer coverage owed: TSan over a busy fill plus `stop()` inside the server (G8F-TEST-1).
+
+Combined b3f97c6724 (not in this range): same owner; the worker also borrows the maintenance-lambda locals
+`pending_cursor` and `pending_end` by reference, which is safe only because they are declared before `fill_pass`
+(server.cpp:21255-21256@b3f97c6724) and so are destroyed after the join; that ordering needs a comment (G8F-COMB-1).
+
+External evidence files referenced by fill-pass-validation.md, hashed by this run (G8F-EVID-1 asks for these in the repo):
+    2a1c05ca5daf6bb4977432cc1b642aacd932faad1c0c34f43559b14a19ac952d  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.cpp
+    05e6d28b6d07ff8c245eb9ebdef97ac5b6b379905d3e384f3ac34861b7055b8a  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.log
+    c2bc57b83e9acaabd086a4eee4e2726fa564c3ef5079b90720482b734f381dce  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.xml
