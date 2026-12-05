@@ -33,6 +33,7 @@
 #include "pg/pg_raii.hpp"
 #include "policy_store.hpp"
 #include "tag_store.hpp"
+#include "test_policy_fragment_helper.hpp"
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
@@ -217,7 +218,7 @@ struct Rig {
     // with a status the model has no bucket for (future-agent) -- so total is 7 and the buckets
     // sum to 6.
     void seed() {
-        auto frag = policy.create_fragment(kFragmentYaml);
+        auto frag = yuzu::test::create_fragment_for_test(policy, kFragmentYaml);
         REQUIRE(frag.has_value());
         auto pid = policy.create_policy(make_policy_yaml(frag.value(), "S3 Legacy Policy"));
         REQUIRE(pid.has_value());
