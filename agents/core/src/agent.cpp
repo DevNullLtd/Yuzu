@@ -381,8 +381,15 @@ struct CommandContextImpl {
     void apply_output_drop() noexcept {
         if (response_frames.any_repair)
             result_completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        if (!output_dropped.load(std::memory_order_relaxed))
+        if (!output_dropped.load(std::memory_order_relaxed)) {
+            if (response_frames.any_repair && result_provenance.empty()) {
+                try {
+                    result_provenance = "host:output_repaired";
+                } catch (...) { // NOLINT(bugprone-empty-catch) -- the typed completeness survives OOM
+                }
+            }
             return;
+        }
         if (result_status == YUZU_RESULT_STATUS_UNDECLARED ||
             result_status == YUZU_RESULT_STATUS_OK)
             result_status = YUZU_RESULT_STATUS_CONSTRAINED;

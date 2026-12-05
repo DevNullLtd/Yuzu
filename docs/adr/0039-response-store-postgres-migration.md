@@ -353,3 +353,17 @@ statement_timeout = 0` (the v3 precedent) stops the pool's statement timeout fro
 refusing boot, and `IF NOT EXISTS` keeps a re-run safe.
 The exception ends with the contract, or when #4432 delivers the non-transactional kind; after
 either, a new index on `responses` uses that kind.
+
+## Update, December 2026 — verified command output frames
+
+ResponseStore v6 adds a UUID for the plugin execution attempt, a one-based output position,
+the terminal's expected frame count, and the terminal completeness declaration. Position and
+count must be nonnegative and the declaration must be Unknown, Full or Partial. A terminal
+replay addresses the same instruction, device, execution and attempt. A partial unique index
+on that identity keeps a single zero-position terminal marker when there are no output rows to
+update. The migration runs transactionally under the fresh-database deployment contract.
+
+Version 7 records whether displayed output changed in the agent or during server ingest. A
+quantified read can still use intact observations from the same attempt. Existing explicitly
+Partial v6 data rows lack a separate repair indicator, so migration treats their bytes as
+ineligible for witnessing predicates. Response retention also removes these provenance fields.

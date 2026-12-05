@@ -1763,6 +1763,7 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     CHECK(row_with_prefix(rows_of(repaired.captured), "?a").has_value());
     CHECK(repaired.result_status == YUZU_RESULT_STATUS_OK);
     CHECK(repaired.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(repaired.result_provenance == "host:output_repaired");
 
     for (const int limit : {10000, 10001}) {
         const auto sql = std::format("SELECT a.value FROM echo_config a, echo_config b "

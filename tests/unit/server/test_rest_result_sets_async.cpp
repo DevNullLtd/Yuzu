@@ -5141,6 +5141,30 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members->front() == "agent-json");
         CHECK(members->agents_failed == 0);
     }
+    SECTION("a decisive Partial witness contradicts Full for each quantifier") {
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nalpha\n__total__|1", 1, 1, 2,
+                       kRetryAttempt);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        for (const auto* kind : {"none", "all", "any", "count_where"}) {
+            const std::string_view k = kind;
+            nlohmann::json matcher = {{"kind", kind}, {"where", {{"column", "name"}, {"op", "eq"},
+                                                        {"value", k == "all" ? "beta" : "alpha"}}}};
+            if (k == "count_where") {
+                matcher["op"] = "eq";
+                matcher["n"] = 0;
+            }
+            pending.matcher = matcher.dump();
+            const auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                                  pending, 1, 10);
+            CAPTURE(kind);
+            REQUIRE(found);
+            CHECK(found->empty());
+            CHECK(found->agents_failed == 1);
+        }
+    }
     SECTION("a healthy multi-frame answer keeps all 10000 distinct rows") {
         std::string first = "__schema__|name";
         std::string second;
@@ -5185,7 +5209,8 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
                 SELECT id, instruction_id, agent_id, timestamp, status,
                        read_fixture_output(agent_id, output) AS output, error_detail,
                        ttl_expires_at, plugin, execution_id, received_at_ms, plugin_result_status,
-                       response_attempt_id, response_frame_position, response_frame_count, response_completeness
+                       response_attempt_id, response_frame_position, response_frame_count, response_completeness,
+                       response_frame_repaired
                 FROM response_store.fixture_responses;
         )sql");
         PendingSet pending;
