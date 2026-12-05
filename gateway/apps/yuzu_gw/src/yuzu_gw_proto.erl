@@ -170,13 +170,14 @@ encode_command_response(Resp) ->
                              maps:get(<<"payload">>, Resp, <<>>)),
       plugin_result_status => maps:get(plugin_result_status, Resp,
                                        maps:get(<<"plugin_result_status">>, Resp,
-                                                undefined)),
+                                                'PLUGIN_RESULT_UNDECLARED')),
       response_attempt_id => maps:get(response_attempt_id, Resp,
                                       maps:get(<<"response_attempt_id">>, Resp, <<>>)),
       response_frame_position => maps:get(response_frame_position, Resp,
                                           maps:get(<<"response_frame_position">>, Resp, 0)),
       response_completeness => maps:get(response_completeness, Resp,
-                                        maps:get(<<"response_completeness">>, Resp, undefined))}.
+                                        maps:get(<<"response_completeness">>, Resp,
+                                                 'RESPONSE_COMPLETENESS_UNKNOWN'))}.
 
 %% @doc Build a SendCommandResponse message.
 -spec encode_send_command_response(binary(), map()) -> map().

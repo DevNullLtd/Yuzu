@@ -444,13 +444,13 @@ bool ParsedMatcher::constrained_answer_is_unresolved(int plugin_result_status) c
 }
 
 RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin_result_status,
-                                 AnswerSource source) const {
+                                 AnswerSource source, FrameEvidence evidence) const {
     if (status != kStatusSuccess)
         return RowMatch::False;
     if (quantified_)
         return quantified_->evaluate(output, plugin_result_status == kPluginResultOk ||
                                                (source == AnswerSource::CompleteInput && plugin_result_status == 0),
-                                     source);
+                                     source, evidence);
     if (is_quantified_matcher(*matcher_))
         return RowMatch::MalformedValue;
     return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;

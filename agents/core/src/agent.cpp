@@ -331,8 +331,7 @@ struct CommandContextImpl {
     // the dispatched action, stamped on every plugin-output flush; the final frame stamps
     // cmd.action() itself (command_frames.hpp; proto CommandResponse.action)
     std::string action;
-    std::string response_attempt_id;
-    std::uint64_t response_frame_position{};
+    ResponseFrameSequence response_frames;
     std::chrono::steady_clock::time_point start_time;
     std::atomic<bool> first_output_sent{false};
 
@@ -515,8 +514,7 @@ private:
 
         maybe_inject_alloc_failure(); // TEST SEAM: a failure AFTER the buffer was cleared
         auto resp = yuzu::agent::make_output_frame(command_id, action, std::move(combined));
-        resp.set_response_attempt_id(response_attempt_id);
-        resp.set_response_frame_position(++response_frame_position);
+        response_frames.stamp_output(resp);
 
         std::lock_guard lock(*write_mu);
         if (!stream->Write(resp, grpc::WriteOptions()))
@@ -4933,7 +4931,7 @@ private:
             .write_mu = &stream_write_mu_,
             .command_id = cmd.command_id(),
             .action = cmd.action(),
-            .response_attempt_id = generate_uuid_v4(),
+            .response_frames = {generate_uuid_v4()},
             .start_time = std::chrono::steady_clock::now(),
         };
         auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
@@ -5036,18 +5034,12 @@ private:
             // outcome is already carried by status + exit_code. Consumers that
             // want a coarse status derive it at read time.
             final_resp.set_plugin_result_status(to_proto_result_status(ctx_impl.result_status));
-            final_resp.set_response_attempt_id(ctx_impl.response_attempt_id);
-            final_resp.set_response_frame_position(ctx_impl.response_frame_position);
-            switch (ctx_impl.result_completeness) {
-            case YUZU_RESULT_COMPLETENESS_FULL:
-                final_resp.set_response_completeness(pb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
-                break;
-            case YUZU_RESULT_COMPLETENESS_PARTIAL:
-                final_resp.set_response_completeness(pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL);
-                break;
-            default:
-                break;
-            }
+            auto completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
+            if (ctx_impl.result_completeness == YUZU_RESULT_COMPLETENESS_FULL)
+                completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_FULL;
+            else if (ctx_impl.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
+                completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL;
+            ctx_impl.response_frames.stamp_terminal(final_resp, completeness);
 
             auto now_epoch = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())

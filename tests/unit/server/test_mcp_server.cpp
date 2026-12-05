@@ -47666,7 +47666,17 @@ TEST_CASE("MCP Echo quantified sets select definite members after the fill",
         row.status = yuzu::server::rs_matcher::kStatusSuccess;
         row.output = output;
         row.timestamp = 100;
+        const std::string attempt = "554bfe65-fc86-474c-94c2-a11fa2d05338";
+        if (plugin_status != 0) {
+            row.status = 0;
+            row.response_attempt_id = attempt;
+            row.response_frame_position = 1;
+        }
         REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        if (plugin_status != 0)
+            REQUIRE(responses.finalize_terminal_status(row.instruction_id, agent, 1, "",
+                        row.execution_id, plugin_status, attempt, 1, 1) ==
+                    yuzu::server::ResponseStore::FinalizeResult::Updated);
     };
     answer("device-legacy", "__schema__|name\n__total__|0", 0);
     answer("device-empty", "__schema__|name\n__total__|0");

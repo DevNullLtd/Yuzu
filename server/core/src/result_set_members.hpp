@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -94,6 +95,99 @@ private:
 /// Rows the members read takes per store query. The read pages until a page comes back short.
 inline constexpr int kResultSetMembersPageRows = 500;
 
+/// A genuine retry can re-execute a command after local dedup storage becomes unavailable.
+/// Never assemble output from independent attempts. Identical replays of the same ordinal
+/// contribute once. Matching row text in different ordinals remains distinct evidence.
+struct ResultSetResponseAttempt {
+    std::map<std::uint64_t, std::string> frames;
+    std::string legacy_output;
+    std::optional<std::uint64_t> terminal_count;
+    bool terminal_full{true};
+    bool invalid{};
+    bool failed{};
+    unsigned legacy_frames{};
+
+    void add(const StoredResponse& row, std::size_t& remaining_bytes, bool& exceeded) {
+        // Charge only retained output and the separator used when assembling it. A replay
+        // of an existing ordinal carries no additional bytes in the reconstructed answer.
+        auto charge = [&](bool separator) {
+            if (row.output.size() > remaining_bytes ||
+                (separator && row.output.size() == remaining_bytes)) {
+                exceeded = true;
+                return false;
+            }
+            remaining_bytes -= row.output.size() + separator;
+            return true;
+        };
+        failed |= row.status != 0 && row.status != rs_matcher::kStatusSuccess;
+        if (row.output.find(kResponseIngestTruncation) != std::string::npos ||
+            row.output.find(kResponseRowsTruncation) != std::string::npos ||
+            row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
+            row.output == "duplicate command still in flight") {
+            invalid = true;
+            return;
+        }
+        if (row.response_attempt_id.empty()) {
+            if (row.output.empty())
+                return;
+            ++legacy_frames;
+            if (legacy_output == row.output && nlohmann::json::accept(row.output))
+                return;
+            if (!charge(!legacy_output.empty()))
+                return;
+            if (!legacy_output.empty())
+                legacy_output.push_back('\n');
+            legacy_output.append(row.output);
+            return;
+        }
+        terminal_full &= row.response_completeness != 2;
+        if (row.response_frame_count) {
+            invalid |= terminal_count && terminal_count != row.response_frame_count;
+            terminal_count = row.response_frame_count;
+            terminal_full &= row.response_completeness == 1 &&
+                             row.plugin_result_status == rs_matcher::kPluginResultOk &&
+                             row.status == rs_matcher::kStatusSuccess;
+        }
+        if (row.response_frame_position == 0) {
+            invalid |= !row.output.empty();
+            return;
+        }
+        if (auto it = frames.find(row.response_frame_position); it != frames.end()) {
+            invalid |= it->second != row.output;
+            return;
+        }
+        if (charge(!frames.empty()))
+            frames.emplace(row.response_frame_position, row.output);
+    }
+
+    std::pair<rs_matcher::RowMatch, bool> evaluate(const rs_matcher::ParsedMatcher& matcher,
+                                                   rs_matcher::AnswerSource source) const {
+        using rs_matcher::RowMatch;
+        if (invalid || failed || (terminal_count && !frames.empty() &&
+                                  frames.rbegin()->first > *terminal_count))
+            return {RowMatch::CoverageUnproven, false};
+        if (legacy_frames)
+            return {matcher.evaluate(rs_matcher::kStatusSuccess, legacy_output, 0, source,
+                                     legacy_frames == 1 ? rs_matcher::FrameEvidence::Unspecified
+                                                        : rs_matcher::FrameEvidence::LegacyMultiFrame), false};
+        const bool full = terminal_full && terminal_count && *terminal_count == frames.size() &&
+                          (frames.empty() || frames.rbegin()->first == *terminal_count);
+        std::string output;
+        for (const auto& [position, frame] : frames) {
+            if (!output.empty())
+                output.push_back('\n');
+            output.append(frame);
+        }
+        // Only the first frame establishes the Echo schema. A later frame whose text happens
+        // to look like a schema cannot give unlabelled rows a column identity.
+        if (!frames.empty() && source == rs_matcher::AnswerSource::EchoSql && frames.begin()->first != 1)
+            return {RowMatch::CoverageUnproven, false};
+        return {matcher.evaluate(rs_matcher::kStatusSuccess, output,
+                                 full ? rs_matcher::kPluginResultOk : 0, source,
+                                 rs_matcher::FrameEvidence::Indexed), full};
+    }
+};
+
 /// Quantified membership tests the agent's entire answer. A RUNNING frame can end in the
 /// middle of its table and the terminal status is backfilled on each stored frame. Walk
 /// by (agent_id, insertion id) across page boundaries, assembling one answer alongside each bounded frame page.
@@ -107,11 +201,10 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
     members.quantified = true;
     ResponseQuery page;
     page.frames_after.emplace("", 0);
-    std::string agent, output;
-    int status = rs_matcher::kStatusSuccess;
-    // Terminal status is backfilled on each frame. Every frame must attest completion.
-    int plugin_status = rs_matcher::kPluginResultOk;
-    bool exceeded = false;
+    std::string agent;
+    std::map<std::pair<std::string, std::string>, ResultSetResponseAttempt> attempts;
+    std::size_t remaining_bytes{};
+    bool exceeded{};
     // Source provenance comes from the server-authored pending row. Existing instruction
     // definitions do not attest the completeness of arbitrary JSON or plain pipe outputs.
     const auto source = pending.source_kind == "echo_query" ? rs_matcher::AnswerSource::EchoSql
@@ -119,11 +212,23 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
     auto finish_agent = [&] {
         if (agent.empty())
             return;
-        const auto verdict = exceeded ? rs_matcher::RowMatch::RowBound
-                                      : matcher.evaluate(status, output, plugin_status, source);
-        if (verdict == rs_matcher::RowMatch::True)
+        std::optional<rs_matcher::RowMatch> verdict;
+        bool have_full = false;
+        for (const auto& [id, attempt] : attempts) {
+            const auto [candidate, full] = attempt.evaluate(matcher, source);
+            if (have_full && !full)
+                continue;
+            if (full && !have_full)
+                verdict.reset();
+            have_full |= full;
+            if (!verdict)
+                verdict = candidate;
+            else if (*verdict != candidate)
+                verdict = rs_matcher::RowMatch::CoverageUnproven;
+        }
+        if (!exceeded && verdict == rs_matcher::RowMatch::True)
             members.push_back(agent);
-        else if (verdict != rs_matcher::RowMatch::False || status != rs_matcher::kStatusSuccess)
+        else if (exceeded || verdict != rs_matcher::RowMatch::False)
             ++members.agents_failed;
     };
     for (int read = 0;;) {
@@ -154,36 +259,13 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
             if (agent != frame.agent_id) {
                 finish_agent();
                 agent = frame.agent_id;
-                output.clear();
-                status = rs_matcher::kStatusSuccess;
-                plugin_status = rs_matcher::kPluginResultOk;
+                attempts.clear();
+                remaining_bytes = max_answer_bytes;
                 exceeded = false;
             }
-            if (frame.status != rs_matcher::kStatusSuccess)
-                status = frame.status;
-            if (frame.plugin_result_status != rs_matcher::kPluginResultOk)
-                plugin_status = frame.plugin_result_status;
-            if (frame.output.empty() || exceeded)
+            if (exceeded)
                 continue;
-            // Replayed self-contained JSON answers are a single piece of evidence. Only
-            // coalesce identical, valid documents; partial frames still concatenate normally.
-            if (source == rs_matcher::AnswerSource::UnframedInstruction && output == frame.output) {
-                const auto first = output.find_first_not_of(" \t\r\n");
-                if (first != std::string::npos && (output[first] == '[' || output[first] == '{') &&
-                    nlohmann::json::accept(output))
-                    continue;
-            }
-            if (frame.output.size() + !output.empty() > max_answer_bytes - output.size() ||
-                frame.output.find(kResponseIngestTruncation) != std::string::npos ||
-                frame.output.find(kResponseRowsTruncation) != std::string::npos ||
-                frame.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
-                frame.output == "duplicate command still in flight") {
-                exceeded = true;
-                continue;
-            }
-            if (!output.empty())
-                output.push_back('\n');
-            output.append(frame.output);
+            attempts[{frame.instruction_id, frame.response_attempt_id}].add(frame, remaining_bytes, exceeded);
         }
         if (rows->size() < static_cast<std::size_t>(page.limit))
             break;

@@ -842,7 +842,7 @@ admission check now prevents.
 
 **Quantified result-set producers**
 
-A device absent from a quantified result set can have a false or unknown result. An older Echo SQL agent can provide a witnessed match, but its undeclared terminal status leaves coverage unknown.
+A device absent from a quantified result set can have a false or unknown result. A witnessed match can establish presence. To establish absence or an exact count, the Echo producer requires an explicit Full declaration and every numbered output frame from one command attempt. A missing terminal, a Partial declaration or an older agent or relay without these fields leaves coverage unknown. An identical retransmission counts once. Equal rows in distinct frames retain their multiplicity.
 
 The Echo producer accepts its legacy `echo_rows_ge` matcher with a threshold of one. Use `count_where` for a counted row predicate. The asynchronous Echo and instruction-result producer tools reject malformed matchers with MCP invalid params (−32602) before dispatch. An explicit Echo matcher needs a recognized `kind`. A `where` clause needs a quantified kind. Both legacy kinds accept `kind` and `n`. As before, `any_response` ignores `n`. A device whose answer is undecidable contributes to `agents_failed` and is omitted from membership.
 

@@ -228,7 +228,8 @@ RowMatch QuantifiedMatcher::Predicate::evaluate(const Json& row) const {
 QuantifiedMatcher::QuantifiedMatcher(const Json& matcher)
     : matcher_(matcher), where_(matcher.at("where")) {}
 
-RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, AnswerSource source) const {
+RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, AnswerSource source,
+                                    FrameEvidence evidence) const {
     Counts counts;
     RowMatch open_end = complete && source != AnswerSource::UnframedInstruction ? RowMatch::False : RowMatch::CoverageUnproven;
     if (output.starts_with("error|"))
@@ -319,8 +320,11 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
             return RowMatch::MissingValue;
         if (!echo && !unknown(open_end))
             open_end = RowMatch::CoverageUnproven;
-        if (echo && !total_rows)
-            return RowMatch::CoverageUnproven;
+        if (echo && !total_rows) {
+            if (evidence != FrameEvidence::Indexed)
+                return RowMatch::CoverageUnproven;
+            open_end = RowMatch::CoverageUnproven;
+        }
         if (source == AnswerSource::EchoSql && !echo)
             return RowMatch::CoverageUnproven;
     }
@@ -334,7 +338,7 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
             return limited;
         // A legacy unframed instruction may repeat its response after a reconnect.
         // A witnessed match proves at least one occurrence, even if its frame repeats.
-        const auto lower = source == AnswerSource::UnframedInstruction
+        const auto lower = evidence == FrameEvidence::LegacyMultiFrame || source == AnswerSource::UnframedInstruction
                                ? std::min(counts.yes, std::size_t{1}) : counts.yes;
         const auto wide =
             compare_range(op, n, lower, std::numeric_limits<std::uint64_t>::max(), open_end);
