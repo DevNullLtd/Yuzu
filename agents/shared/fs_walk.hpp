@@ -838,11 +838,14 @@ private:
  * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
  * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
  * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
- * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it reads, before
- * any entry of the slice has completed, returns `resume` itself with advanced false and restarted false, which
- * the caller's stall governor counts: a deadline or row cap that falls inside one pass over that page does
- * this, and so does a run of more than max_dir_entries consecutive entries whose names a Position cannot hold
- * (valid_component false) met with a deadline shorter than one pass; no paging leg produces such names.
+ * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it
+ * reads, before it has entered a directory, completed an entry or restarted, returns `resume`
+ * itself with advanced false and restarted false, which the caller's stall governor counts: a
+ * deadline or row cap that falls inside one pass over that page does this, and so does a run of
+ * more than max_dir_entries consecutive entries whose names a Position cannot hold
+ * (valid_component false) met with a deadline shorter than one pass; no paging leg produces such
+ * names. A cut inside a directory the slice entered, or in the re-listing after a restart,
+ * reports advanced or restarted true.
  *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
