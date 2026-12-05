@@ -832,7 +832,7 @@ TEST_CASE("file_search volumes: volume_advances accepts exactly the two transiti
 
 TEST_CASE("file_search volumes: a walk's stop and a sticky health become the reason a row states",
           "[file_search][file_search_volumes]") {
-    using yuzu::component_inventory::Stop;
+    using yuzu::shared::fs_walk::Stop;
     CHECK(reason_for(Stop::complete, fsr::Health::ok) == fsr::Reason::none);
     CHECK(reason_for(Stop::budget_entries, fsr::Health::ok) == fsr::Reason::budget_entries);
     CHECK(reason_for(Stop::budget_time, fsr::Health::ok) == fsr::Reason::budget_time);
@@ -902,4 +902,36 @@ TEST_CASE("file_search volumes: a changed volume GUID path moves the units hash"
     // a drive letter re-pointed at another volume between slices ends the search (mount_table_changed)
     CHECK(hash_for("/Volume{0f1e2d3c-1111-2222-3333-44445555aaaa}") != hash_for("/Volume{0f1e2d3c-1111-2222-3333-44445555bbbb}"));
     CHECK(hash_for("/Volume{0f1e2d3c-1111-2222-3333-44445555aaaa}") == hash_for("/Volume{0f1e2d3c-1111-2222-3333-44445555aaaa}"));
+}
+
+TEST_CASE("file_search volumes: a unit takes the NTFS source on Windows only, and only that source changes its hash and key",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/C:", "NTFS", "0:5", "guid", std::string(kNtfsEnumSource));
+    const VolumePlan chosen = build_plan(m.table(), "/C:", Os::windows);
+    REQUIRE(chosen.units.size() == 1);
+    CHECK(chosen.units[0].source == UnitSource::ntfs_enum);
+    Mounts walked;
+    walked.add("/C:", "NTFS", "0:5", "guid", "guid");
+    const VolumePlan walk = build_plan(walked.table(), "/C:", Os::windows);
+    REQUIRE(walk.units.size() == 1);
+    CHECK(walk.units[0].source == UnitSource::walk);
+    CHECK(walk.units_hash != chosen.units_hash); // a cursor is bound to the source that issued it
+    CHECK(walk.units[0].key() != chosen.units[0].key());
+    // on POSIX the source column is the mounted device, whatever it is called
+    Mounts posix;
+    posix.add("/", "ext4", "8:1", "/", std::string(kNtfsEnumSource));
+    CHECK(build_plan(posix.table(), "/", Os::linux_os).units.at(0).source == UnitSource::walk);
+    CHECK(build_plan(posix.table(), "/", Os::macos).units.at(0).source == UnitSource::walk);
+
+    // a walked unit hashes and keys exactly as before there was a second source (pinned from that formula)
+    Unit u;
+    u.mount_point = "/C:";
+    u.label = "0:5";
+    u.root_field = "\\\\?\\Volume{0f1e2d3c-1111-2222-3333-444455556666}\\";
+    u.fstype = "NTFS";
+    CHECK(units_hash({u}) == "1d6d1ecb6abf7d0a");
+    CHECK(u.key() == u.label + '\x1f' + u.root_field + '\x1f' + u.fstype);
+    u.source = UnitSource::ntfs_enum;
+    CHECK(units_hash({u}) == "db6f6df351ce15c0"); // the same fields, then the source
 }

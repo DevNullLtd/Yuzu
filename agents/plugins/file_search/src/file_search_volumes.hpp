@@ -13,7 +13,10 @@
  * mount table is the ONE volume that holds the root: mount_point is the label `/C:` or `/Volume{guid}`,
  * root_field the volume GUID path, fstype the filesystem name of a fixed drive or a drive-type token that
  * the allow-list refuses. The volume GUID path is part of the unit's hash, so a drive letter re-pointed
- * between slices ends the search (mount_table_changed).
+ * between slices ends the search (mount_table_changed). Its `source` is kNtfsEnumSource when the volume is to
+ * be searched through its NTFS file records; that choice is part of the hash too, so a choice that changes
+ * between slices answers source_changed (retryable) before anything is searched, and the previous cursor
+ * stands.
  *
  * WHAT THE PLAN READS. The mounts at or under the root, plus the mounts that contain the root; a later
  * entry for a mount point covers an earlier one (the plan does that itself, so it never depends on the
@@ -25,7 +28,7 @@
  * them, else the first by mount-point bytes) and the other is not_searched/duplicate_mount. Mounts that
  * share a label but differ in root are separate units (btrfs subvolume mounts, a ReadWritePaths
  * self-bind, a directory bind), each walked from its own mount point. Containment is deliberately NOT
- * used: a walk cannot cross a btrfs subvolume boundary (other_device in component_walk.hpp), so a mount
+ * used: a walk cannot cross a btrfs subvolume boundary (other_device in fs_walk.hpp), so a mount
  * contained in another is not reachable through it.
  *
  * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
@@ -74,6 +77,8 @@
  * mac, rebuilds the plaintext token and checks the mac before fsr::decode_cursor sees a byte, so a fault in
  * the seal can only refuse a token, never admit one. The seal hides names from a reader without the key;
  * it is not a second authenticator, and it protects nothing once the issuing process's key is known.
+ *
+ * The mac, the compare and the keystream live in agents/shared/sealed_token.hpp; the fsv1 format is unchanged.
  */
 #pragma once
 
@@ -83,6 +88,7 @@
 #include <file_search_governor.hpp>
 #include <hmac_sha256.hpp>
 #include <network_fstype.hpp>
+#include <sealed_token.hpp>
 #include <sha256.hpp>
 
 #include "file_search_rows.hpp"
@@ -100,8 +106,8 @@
 #include <utility>
 #include <vector>
 
-// The breadth-first walk's Stop vocabulary: the one stop the reason mapping below reads.
-#include "component_walk.hpp"
+// The walker's Stop vocabulary: the one stop the reason mapping below reads.
+#include <fs_walk.hpp>
 
 namespace yuzu::file_search {
 
@@ -114,6 +120,14 @@ namespace yuzu::file_search {
 
 // ---- the plan ----
 
+/// The token a Windows mount entry's `source` carries when its volume is to be searched through the NTFS file
+/// records (file_search_win_rules.hpp, enum_source_token); the volume row names it too. Read on Windows only:
+/// on POSIX `source` is the mounted device, whatever it is called.
+inline constexpr std::string_view kNtfsEnumSource = "ntfs_enum";
+
+/// How a unit is searched.
+enum class UnitSource { walk, ntfs_enum };
+
 /// One mount the search walks, from its own mount point (or, for the mount that contains the root, from
 /// the root).
 struct Unit {
@@ -123,13 +137,19 @@ struct Unit {
     std::string root_field; // the mount's root inside its filesystem
     std::string walk_root;
     std::vector<std::string> prune; // mount points strictly below walk_root, in byte order
+    UnitSource source{UnitSource::walk};
 
     /// The key an abandoned worker is recorded under: the volume's identity, never the spelling of its mount
     /// point (a Windows volume is reached as `/C:` or as `/Volume{guid}`, and one hung volume must not take a
     /// stalled slot per spelling). It is the identity build_plan already uses for one subtree mounted twice
-    /// (label and root field), plus the type. units_hash below covers the four fields itself, mount point
-    /// included, and does not go through key().
-    [[nodiscard]] std::string key() const { return label + '\x1f' + root_field + '\x1f' + fstype; }
+    /// (label and root field), plus the type, plus the source when it is not the walk. units_hash below covers
+    /// the fields itself, mount point included, and does not go through key().
+    [[nodiscard]] std::string key() const {
+        std::string out = label + '\x1f' + root_field + '\x1f' + fstype;
+        if (source == UnitSource::ntfs_enum)
+            out.append(1, '\x1f').append(kNtfsEnumSource);
+        return out;
+    }
 };
 
 struct Refused {
@@ -144,6 +164,7 @@ struct VolumePlan {
     std::vector<Refused> refused;
     std::size_t volumes_dropped{0};
     std::string units_hash;   // 16 lowercase hex digits
+    std::string other_source_hash; // units_hash with every unit's source swapped (walk <-> NTFS file records)
     std::string refused_hash; // 16 lowercase hex digits
 };
 
@@ -184,14 +205,30 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 
 } // namespace detail
 
-/// Covers the units only: mount point, label, root field and fstype of each, in order. Nothing about a
-/// refused mount changes it.
+/// Covers the units only: mount point, label, root field and fstype of each, in order, and the source of a
+/// unit that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
+/// it did before there was a second source). Nothing about a refused mount changes it.
 [[nodiscard]] inline std::string units_hash(const std::vector<Unit>& units) {
     std::vector<std::string> parts;
-    for (const auto& u : units)
+    for (const auto& u : units) {
         for (const auto* f : {&u.mount_point, &u.label, &u.root_field, &u.fstype})
             parts.push_back(*f);
+        if (u.source == UnitSource::ntfs_enum)
+            parts.emplace_back(kNtfsEnumSource);
+    }
     return detail::hash16("yuzu.file_search.units.v1", parts);
+}
+
+/// The hash a plan would have had under the OTHER source for every unit: the same mounts, the choice between
+/// the walk and the NTFS file records flipped. A cursor whose hash equals it was issued for these mounts and
+/// is refused only because that choice differs now (`source_changed`, retryable), not because a mount changed.
+/// Exact for a one-unit plan, which is the only Windows plan (a root is one volume); a plan with several units
+/// where only some flip matches neither hash and stays terminal `mount_table_changed`. Two sources only: a third
+/// would need this swap rewritten.
+[[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
+    for (auto& u : units)
+        u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
+    return units_hash(units);
 }
 
 /// Covers the refused rows: mount point and reason of each, in order.
@@ -297,6 +334,8 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
         u.label = detail::label_of(*e);
         u.root_field = e->root;
         u.walk_root = e == containing ? root : e->mount_point;
+        if (os == Os::windows && e->source == kNtfsEnumSource)
+            u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
             if (strictly_under(point.first, u.walk_root))
                 u.prune.push_back(point.first);
@@ -316,6 +355,7 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
     }
     plan.refused = std::move(refused);
     plan.units_hash = units_hash(plan.units);
+    plan.other_source_hash = other_source_hash(plan.units);
     plan.refused_hash = refused_hash(plan.refused);
     return plan;
 }
@@ -343,10 +383,10 @@ struct VolumeCursor {
 inline constexpr std::string_view kVolumeCursorPrefix = "fsv1";
 
 /// The per-process key the cursor mac is made under. All zero means "never set": run_slice refuses it.
-inline constexpr std::size_t kCursorKeyBytes = 32;
-using CursorKey = std::array<unsigned char, kCursorKeyBytes>;
+inline constexpr std::size_t kCursorKeyBytes = yuzu::shared::sealed_token::kKeyBytes;
+using CursorKey = yuzu::shared::sealed_token::Key;
 
-inline constexpr std::size_t kCursorMacHexBytes = 32; // 16 bytes of HMAC-SHA-256, lowercase hex
+inline constexpr std::size_t kCursorMacHexBytes = yuzu::shared::sealed_token::kMacHexBytes;
 
 namespace detail {
 
@@ -359,20 +399,11 @@ namespace detail {
 }
 
 [[nodiscard]] inline std::string cursor_mac(const CursorKey& key, std::string_view message) {
-    // unsigned char to char: the aliasing every byte API permits; `key` outlives the call and the view is
-    // not kept.
-    return yuzu::shared::hmac_sha256_hex(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), message)
-        .substr(0, kCursorMacHexBytes);
+    return yuzu::shared::sealed_token::mac16_hex(key, message);
 }
 
-/// Both strings are kCursorMacHexBytes long when the token split. Every byte is compared: no early exit.
 [[nodiscard]] inline bool mac_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    unsigned diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned>(static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]));
-    return diff == 0;
+    return yuzu::shared::sealed_token::mac_equal(a, b);
 }
 
 /// The label the sealing key is derived under. It never starts with the token prefix, so no token's mac
@@ -390,15 +421,7 @@ inline constexpr std::string_view kCursorSealLabel = "yuzu.file_search.cursor.se
     auto body = yuzu::shared::base64_decode(inner.substr(fsr::kCursorPrefix.size()));
     if (!body)
         return std::nullopt;
-    const auto seal_key = yuzu::shared::hmac_sha256_raw(
-        std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), kCursorSealLabel);
-    const std::string_view k(reinterpret_cast<const char*>(seal_key.data()), seal_key.size());
-    std::size_t block = 0;
-    for (std::size_t at = 0; at < body->size(); at += seal_key.size(), ++block) {
-        const auto pad = yuzu::shared::hmac_sha256_raw(k, std::string(mac) + "." + std::to_string(block));
-        for (std::size_t i = 0; i < pad.size() && at + i < body->size(); ++i)
-            (*body)[at + i] = static_cast<char>(static_cast<unsigned char>((*body)[at + i]) ^ pad[i]);
-    }
+    yuzu::shared::sealed_token::xor_keystream(key, kCursorSealLabel, mac, *body);
     return std::string(fsr::kCursorPrefix) + yuzu::shared::base64_encode(*body);
 }
 
@@ -509,8 +532,8 @@ struct VolumeTokenFields {
 
 /// The coverage reason of a slice that did not finish its unit: a sticky unhealthy state wins, else the
 /// walk's own stop. The ordered walk only ever stops on a budget; any other stop reads `unsupported`.
-[[nodiscard]] inline fsr::Reason reason_for(yuzu::component_inventory::Stop stop, fsr::Health health) noexcept {
-    using yuzu::component_inventory::Stop;
+[[nodiscard]] inline fsr::Reason reason_for(yuzu::shared::fs_walk::Stop stop, fsr::Health health) noexcept {
+    using yuzu::shared::fs_walk::Stop;
     if (health == fsr::Health::stalled)
         return fsr::Reason::stalled;
     if (health == fsr::Health::unstable)

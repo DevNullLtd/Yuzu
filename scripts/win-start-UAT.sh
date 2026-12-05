@@ -410,6 +410,7 @@ start_all() {
     "$BUILDDIR/agents/core/yuzu-agent.exe" \
         --server localhost:50051 \
         --no-tls \
+        --allow-loopback-destinations \
         --data-dir "$UAT_DIR/agent-data" \
         --plugin-dir "$BUILDDIR/agents/plugins" \
         --log-level info \

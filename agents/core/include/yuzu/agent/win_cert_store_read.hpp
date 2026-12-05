@@ -1,0 +1,328 @@
+#pragma once
+
+/**
+ * win_cert_store_read.hpp -- bounded reads of the Windows system certificate stores, for the
+ * certificates plugin's `discover` action (ADR-3010).
+ *
+ * WHY THIS LIVES IN AGENT-CORE
+ * ----------------------------
+ * CertEnumSystemStore and CertOpenStore on a system store have no deadline of their own: opening one
+ * can reach a directory server or a stalled registry hive. Bounding the wait needs a detached worker,
+ * whose code must not live in a plugin the agent can unload (bounded_single_flight.hpp, ADR-3008 D1).
+ * Plugins call the two exported functions and never the driver.
+ *
+ * TWO READS, ONE SLOT EACH
+ * ------------------------
+ * `read_cert_store_names` lists the system store names of one location (slot g_cert_names_slot).
+ * `read_cert_store_page` opens one store read-only and existing-only, and returns one page of its
+ * certificates in identity order (slot g_cert_page_slot). Each waits behind a healthy read inside its
+ * own deadline, answers Abandoned after a deadline hit until the blocked worker returns, and takes no
+ * slot on the shared bounded_call ceiling. The worker owns every handle; the caller gets copies.
+ * Every field of a result but `status` is meaningful only when status == Completed.
+ *
+ * PAGING (the paged read, per ADR-3010 D8). The store is walked TWICE on the one open handle. Pass 1
+ * computes each context's identity (the SHA-256 of its encoded bytes, 64 lowercase hex digits) and
+ * offers it to yuzu::shared::fs_walk::PageSelector (name = identity, floor exclusive), which keeps the
+ * `max_items` smallest identities above the floor in bounded memory. Pass 2 walks the handle again,
+ * RECOMPUTES each context's identity and copies the encoded bytes and the properties of a context only
+ * when its identity is in the selected set; it never copies by ordinal, so no bytes can be delivered
+ * under another certificate's identity. `changed` is set when a selected identity was not met the same
+ * number of times in pass 2, or the two passes counted different numbers of contexts: the store changed
+ * between them, and the caller reads the page once more. The page always carries at least one item when
+ * one exists above the floor, even when that item alone is over `max_bytes` (up to kMaxObjectBytes of
+ * certificate: a larger one is an item with its `id` and `der_len` and no bytes); a run of identical
+ * certificates longer than `max_items` is not split and gives an empty page with `more` set, which the
+ * caller reports as duplicate_run_over_page.
+ *
+ * PROPERTIES. Ids come from CertEnumCertificateContextProperties. `cert_prop_readable` refuses, by id,
+ * every property that yields or transfers a key handle or carries smart-card data; every other id is
+ * sized first and copied raw when at most kMaxCertPropBytes (64 KiB), and a larger one is returned with
+ * its real length and no value. CERT_KEY_PROV_INFO_PROP_ID is never copied raw (it holds pointers): it is
+ * read once and flattened to the provider, container, type and key spec, and its presence is the key
+ * association. No key API is ever called.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <fs_walk.hpp> // PageSelector (agents/shared)
+#include <sha256.hpp>
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+namespace yuzu::agent::win {
+
+/// Where a system store lives. The names are the canonical store id's first part.
+enum class CertStoreLocation {
+    LocalMachine,
+    LocalMachineGroupPolicy,
+    LocalMachineEnterprise,
+    Services,
+    Users,
+    CurrentUser,
+    CurrentUserGroupPolicy,
+    CurrentService,
+};
+
+inline constexpr std::chrono::milliseconds kCertStoreNamesDeadline{5000};
+inline constexpr std::chrono::milliseconds kCertStorePageDeadline{15000};
+inline constexpr std::size_t kMaxCertStoreNames = 1024;
+inline constexpr std::size_t kMaxCertProps = 64;
+inline constexpr std::size_t kMaxCertPropBytes = 64u * 1024;
+inline constexpr std::size_t kMaxCertObjectBytes = 4u * 1024 * 1024;
+
+[[nodiscard]] constexpr const char* cert_store_location_name(CertStoreLocation l) noexcept {
+    switch (l) {
+    case CertStoreLocation::LocalMachine: return "LocalMachine";
+    case CertStoreLocation::LocalMachineGroupPolicy: return "LocalMachineGroupPolicy";
+    case CertStoreLocation::LocalMachineEnterprise: return "LocalMachineEnterprise";
+    case CertStoreLocation::Services: return "Services";
+    case CertStoreLocation::Users: return "Users";
+    case CertStoreLocation::CurrentUser: return "CurrentUser";
+    case CertStoreLocation::CurrentUserGroupPolicy: return "CurrentUserGroupPolicy";
+    case CertStoreLocation::CurrentService: return "CurrentService";
+    }
+    return "LocalMachine";
+}
+
+/// A system store name, split: the Users and Services locations name a store `<SID or service>\<store>`.
+struct CertStoreName {
+    std::string principal; ///< the SID or the service name; empty for the other locations
+    std::string store;     ///< the store name
+};
+
+[[nodiscard]] inline CertStoreName split_cert_store_name(CertStoreLocation l, const std::string& name) {
+    if (l != CertStoreLocation::Users && l != CertStoreLocation::Services)
+        return {{}, name};
+    const std::size_t bs = name.find('\\');
+    if (bs == std::string::npos)
+        return {{}, name};
+    return {name.substr(0, bs), name.substr(bs + 1)};
+}
+
+// ---- property ids (the Windows SDK symbol of each is named; win_cert_store_read.cpp asserts it) ----
+
+namespace prop_id {
+inline constexpr std::uint32_t kKeyProvHandle = 1;                  // CERT_KEY_PROV_HANDLE_PROP_ID
+inline constexpr std::uint32_t kKeyProvInfo = 2;                    // CERT_KEY_PROV_INFO_PROP_ID
+inline constexpr std::uint32_t kKeyContext = 5;                     // CERT_KEY_CONTEXT_PROP_ID
+inline constexpr std::uint32_t kKeySpec = 6;                        // CERT_KEY_SPEC_PROP_ID
+inline constexpr std::uint32_t kSmartCardData = 16;                 // CERT_SMART_CARD_DATA_PROP_ID
+inline constexpr std::uint32_t kFortezzaData = 18;                  // CERT_FORTEZZA_DATA_PROP_ID
+inline constexpr std::uint32_t kSmartCardRootInfo = 76;             // CERT_SMART_CARD_ROOT_INFO_PROP_ID
+inline constexpr std::uint32_t kNcryptKeyHandle = 78;               // CERT_NCRYPT_KEY_HANDLE_PROP_ID
+inline constexpr std::uint32_t kHcryptProvOrNcryptKeyHandle = 79;   // CERT_HCRYPTPROV_OR_NCRYPT_KEY_HANDLE_PROP_ID
+inline constexpr std::uint32_t kScardPinId = 90;                    // CERT_SCARD_PIN_ID_PROP_ID
+inline constexpr std::uint32_t kScardPinInfo = 91;                  // CERT_SCARD_PIN_INFO_PROP_ID
+inline constexpr std::uint32_t kNcryptKeyHandleTransfer = 99;       // CERT_NCRYPT_KEY_HANDLE_TRANSFER_PROP_ID
+inline constexpr std::uint32_t kHcryptProvTransfer = 100;           // CERT_HCRYPTPROV_TRANSFER_PROP_ID
+} // namespace prop_id
+
+/// The refusal table: every id that yields or transfers a key handle, or carries smart-card data.
+inline constexpr std::uint32_t kRefusedCertPropIds[] = {
+    prop_id::kKeyProvHandle,           prop_id::kKeyContext,   prop_id::kKeySpec,
+    prop_id::kSmartCardData,           prop_id::kFortezzaData, prop_id::kSmartCardRootInfo,
+    prop_id::kNcryptKeyHandle,         prop_id::kHcryptProvOrNcryptKeyHandle,
+    prop_id::kScardPinId,              prop_id::kScardPinInfo, prop_id::kNcryptKeyHandleTransfer,
+    prop_id::kHcryptProvTransfer,
+};
+
+/// false for an id on the refusal table. Pure: the worker asks it before it sizes or copies anything.
+[[nodiscard]] constexpr bool cert_prop_readable(std::uint32_t id) noexcept {
+    for (const std::uint32_t refused : kRefusedCertPropIds)
+        if (id == refused)
+            return false;
+    return true;
+}
+
+/// The UTF-16 string that a CRYPT_KEY_PROV_INFO pointer names inside the property buffer `buf`, whose first
+/// byte is at address `base`. Empty unless the pointer lies inside the buffer at an even offset and a NUL ends
+/// the string before the buffer does. The property is read from a store a user can write (an imported blob,
+/// a profile's store), so the pointers are data and nothing in the SDK promises the strings are terminated:
+/// an unbounded read from one would run past the buffer. Pure, so it is tested on every OS.
+[[nodiscard]] inline std::u16string key_prov_string(std::span<const std::uint8_t> buf, std::uintptr_t base,
+                                                    std::uintptr_t ptr) {
+    if (ptr < base || ptr - base >= buf.size() || (ptr - base) % 2 != 0)
+        return {};
+    std::u16string out;
+    for (std::size_t at = static_cast<std::size_t>(ptr - base); at + 1 < buf.size(); at += 2) {
+        const char16_t c = static_cast<char16_t>(buf[at] | (buf[at + 1] << 8)); // little-endian: the only Windows
+        if (c == 0)
+            return out;
+        out.push_back(c);
+    }
+    return {}; // no terminator inside the buffer: the field is left empty, never read past the end
+}
+
+// ---- results ----
+
+struct CertStoreNames {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0; ///< a failed enumeration; 120 off Windows
+    bool truncated = false;      ///< the list stopped at kMaxCertStoreNames
+    std::vector<std::string> names; ///< UTF-8, in the order the system gave them
+};
+
+struct CertStoreProp {
+    std::uint32_t id = 0;
+    std::uint32_t real_len = 0;       ///< the property's real length
+    bool over_bound = false;          ///< real_len is over kMaxCertPropBytes: `bytes` is empty
+    std::vector<std::uint8_t> bytes;
+};
+
+struct CertStoreItem {
+    std::string id; ///< SHA-256 of the encoded bytes, 64 lowercase hex digits
+    std::vector<std::uint8_t> der;     ///< empty when over_object_bound
+    std::uint64_t der_len = 0;
+    bool over_object_bound = false;    ///< der_len is over kMaxCertObjectBytes: not copied
+    std::uint32_t dup_index = 0;       ///< the index of this context among those with the same id, in enumeration order
+    std::vector<CertStoreProp> props;  ///< every readable property but the key provider information
+    bool props_cut = false;            ///< more than kMaxCertProps properties: the rest are not read
+    bool key_prov_info_present = false;
+    std::string key_provider;          ///< flattened CERT_KEY_PROV_INFO_PROP_ID: provider name, container name, type, spec
+    std::string key_container;
+    std::optional<std::uint32_t> key_type;
+    std::optional<std::uint32_t> key_spec;
+};
+
+struct CertStorePage {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0; ///< the store could not be opened, or enumeration failed; 120 off Windows
+    bool more = false;           ///< certificates remain above this page
+    bool changed = false;        ///< the store changed between the two passes
+    std::vector<CertStoreItem> items; ///< in id order, a run of identical ids in dup_index order
+};
+
+/// The names of the system stores of `location`, in ONE bounded call. Off Windows: Completed with
+/// win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
+YUZU_EXPORT CertStoreNames read_cert_store_names(CertStoreLocation location, std::chrono::milliseconds deadline);
+
+/// One page of the store `store_name` of `location`, opened read-only and existing-only, whose ids are
+/// above `floor_id` (empty: from the start), at most `max_items` items and, past the first, about
+/// `max_bytes` of certificate bytes. `max_items` of 0 reads one. In ONE bounded call.
+YUZU_EXPORT CertStorePage read_cert_store_page(CertStoreLocation location, const std::string& store_name,
+                                               const std::string& floor_id, std::size_t max_items,
+                                               std::size_t max_bytes, std::chrono::milliseconds deadline);
+
+/// Test seams: same driver and process-wide slots, injected reader. The reader must own everything it
+/// touches. No default arguments (see keychain_read.hpp).
+YUZU_EXPORT CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline,
+                                                          const std::function<CertStoreNames()>& reader);
+YUZU_EXPORT CertStorePage read_cert_store_page_for_test(std::chrono::milliseconds deadline,
+                                                        const std::function<CertStorePage()>& reader);
+
+// ---- the two-pass paging, over an injected store walk ----
+
+/// What the paging needs of an open store: the same handle walked again and again. The Windows leg wraps
+/// CertEnumCertificatesInStore; a test wraps a vector.
+struct CertStoreOps {
+    std::uint32_t open_error = 0; ///< non-zero: the store could not be opened (the page carries it)
+    /// The next context's encoded bytes, or nothing at the end of a pass. The span is valid until the
+    /// next call.
+    std::function<std::optional<std::span<const std::uint8_t>>()> next;
+    /// Starts another pass over the same handle.
+    std::function<void()> rewind;
+    /// Fills the properties of the context `next` last returned.
+    std::function<void(CertStoreItem&)> read_props;
+};
+
+namespace detail {
+
+/// The two passes. See the banner. Pure apart from the calls on `ops`.
+[[nodiscard]] inline CertStorePage page_cert_store(CertStoreOps& ops, const std::string& floor_id,
+                                                   std::size_t max_items, std::size_t max_bytes) {
+    namespace fw = ::yuzu::shared::fs_walk;
+    CertStorePage page;
+    page.status = BoundedStatus::Completed;
+    if (ops.open_error != 0) {
+        page.win_error = ops.open_error;
+        return page;
+    }
+    if (max_items == 0)
+        max_items = 1;
+
+    // pass 1: every context's identity into the bounded selector
+    fw::PageSelector selector(fw::ListFloor{floor_id, false}, max_items);
+    std::size_t counted = 0;
+    while (const auto der = ops.next()) {
+        fw::DirEntry e;
+        e.name = ::yuzu::shared::sha256_hex(
+            std::string_view(reinterpret_cast<const char*>(der->data()), der->size()));
+        e.type = fw::DirEntry::Type::file;
+        e.file_id = der->size();
+        e.leg_hint = counted;
+        selector.add(std::move(e));
+        ++counted;
+    }
+    fw::ListResult listing = selector.finish();
+    page.more = listing.truncated;
+
+    // the bytes cap: keep whole runs of equal ids, at least the first
+    std::map<std::string, std::uint32_t> expected; // id -> how many contexts carry it
+    std::size_t bytes = 0;
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < listing.entries.size();) {
+        std::size_t j = i, run_bytes = 0;
+        while (j < listing.entries.size() && listing.entries[j].name == listing.entries[i].name) {
+            run_bytes += static_cast<std::size_t>(listing.entries[j].file_id);
+            ++j;
+        }
+        if (keep != 0 && bytes + run_bytes > max_bytes) {
+            page.more = true;
+            break;
+        }
+        bytes += run_bytes;
+        expected[listing.entries[i].name] = static_cast<std::uint32_t>(j - i);
+        keep = j;
+        i = j;
+    }
+
+    // pass 2: the same handle again; copy by recomputed identity only, never by ordinal
+    ops.rewind();
+    std::map<std::string, std::uint32_t> seen;
+    std::size_t counted_again = 0;
+    bool surplus = false;
+    while (const auto der = ops.next()) {
+        ++counted_again;
+        const std::string id = ::yuzu::shared::sha256_hex(
+            std::string_view(reinterpret_cast<const char*>(der->data()), der->size()));
+        const auto want = expected.find(id);
+        if (want == expected.end())
+            continue;
+        if (seen[id] >= want->second) { // more copies than pass 1 counted: never copied, so the page stays bounded
+            surplus = true;
+            continue;
+        }
+        CertStoreItem item;
+        item.id = id;
+        item.dup_index = seen[id]++;
+        item.der_len = der->size();
+        if (der->size() > kMaxCertObjectBytes)
+            item.over_object_bound = true;
+        else
+            item.der.assign(der->begin(), der->end());
+        ops.read_props(item);
+        page.items.push_back(std::move(item));
+    }
+    page.changed = counted_again != counted || surplus;
+    for (const auto& [id, want] : expected)
+        if (seen[id] != want)
+            page.changed = true;
+    std::ranges::sort(page.items, [](const CertStoreItem& a, const CertStoreItem& b) {
+        return a.id != b.id ? a.id < b.id : a.dup_index < b.dup_index;
+    });
+    return page;
+}
+
+} // namespace detail
+
+} // namespace yuzu::agent::win
