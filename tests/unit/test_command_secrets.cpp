@@ -63,7 +63,7 @@ TEST_CASE("command secrets: yuzu_ctx_get_secret answers the exact value to the d
     yuzu::agent::StandalonePluginContext other("status", {});
     const auto bag = bag_with("it_a", "s3cret-value");
 
-    // No scope: NULL, as before delivery existed.
+    // No scope: NULL.
     CHECK(yuzu_ctx_get_secret(example.get(), "it_a") == nullptr);
     {
         ScopedCommandSecrets scope("example", bag);

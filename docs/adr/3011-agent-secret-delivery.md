@@ -232,8 +232,8 @@ agent: read loop -> bag (queue, stagger, delay) -> execute scope for that plugin
   that subscribed before it held its leaf) receives no secret until it reconnects with its
   certificate.
 - ADR-3005's REST and MCP plane stays write-only: no route returns a secret. Delivery to a
-  plugin is authorised at dispatch by `PluginSecret:Read`, which ADR-3005 previously said was
-  never needed; that paragraph is corrected there.
+  plugin is authorised at dispatch by `PluginSecret:Read`; ADR-3005's paragraph on this point is
+  corrected to say so.
 - No new REST route or MCP tool is added by this ADR; no OpenAPI change.
 
 ## Extension points (deliberately not built)
