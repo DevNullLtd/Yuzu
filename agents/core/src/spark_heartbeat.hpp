@@ -90,10 +90,16 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// EXCLUDED, because it is not currently serviceable:
 /// a boot-inert mechanism and a DEAD Service worker refuse every watch(); a failed-pass File or
 /// Registry episode, a bus-lost Service worker and a stalled Service worker still accept it but
-/// cannot serve it until the cause clears. A stalled File worker is not boot-inert either, so
-/// Guardian still treats it as armable; if the stall holds the mechanism lock, watch() waits
-/// for it (neither refused nor completed until the pass ends), and the stall clears when the
-/// pass ends. Listing it would advertise a capability the
+/// cannot serve it until the cause clears. A stalled File worker never sets boot_inert, so
+/// Guardian still treats it as armable. If the mechanism lock is held across the stalled
+/// interval, either by the worker's own pass or by a caller thread the worker is waiting on,
+/// watch() waits for it (neither refused nor completed until it is released). At the Guardian
+/// layer the arm is a non-waiting attach whose backend call runs on a detached runtime
+/// worker: a claim unresolved after backend_op_deadline (5 s default) is abandoned as Wedged
+/// on the next heartbeat maintenance tick, and a worker blocked inside watch() holds the
+/// per-type mechanism-operations mutex, so other File arms and disarms queue behind it. The
+/// stall itself clears when the pass ends; a pass that never ends needs an agent restart.
+/// Listing it would advertise a capability the
 /// agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
 /// reached independently).
@@ -148,9 +154,10 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         // (guardian_engine.cpp's reconcile_rule_locked, #4685): a failed-pass File or
         // Registry episode, and a File worker stalled inside a pass (#8985; boot_inert
         // untouched), stay armable there (a failed-pass episode accepts the watch and serves
-        // it once a pass succeeds; a stall that holds the mechanism lock makes watch() wait
-        // until the pass ends), but have nothing to serve right now, so they correctly drop
-        // out of THIS CSV for that same window. A DEAD Service worker is inert yet its rule also
+        // it once a pass succeeds; a stall across which the mechanism lock is held makes
+        // watch() wait until the lock is released), but have nothing to serve right now, so
+        // they correctly drop out of THIS CSV for that same window. A DEAD Service worker is
+        // inert yet its rule also
         // stays in Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
         // new arm attempt is refused by watch() and logged (design doc R5.7 (g)(5)).
         if (ms.inert)

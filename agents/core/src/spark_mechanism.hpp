@@ -222,10 +222,12 @@ struct SparkMechanismStats {
     ///    the stall deadline (`stalled`, #8985; the worker's one parked stretch is its
     ///    GetQueuedCompletionStatus wait). A File worker stalled in a pass is NOT boot-inert:
     ///    a stall never sets `boot_inert`, so Guardian still treats the mechanism as armable.
-    ///    If the stall holds the mechanism lock, watch() waits for it rather than failing: it
-    ///    is neither refused nor completed until the pass ends. The flag clears by itself when
-    ///    the pass ends. A File worker parked in that wait never reads `stalled` (it reads
-    ///    `inert` only through a failed-pass episode, above).
+    ///    If the mechanism lock is held across the stalled interval, either by the worker's own
+    ///    pass or by a caller thread the worker is waiting on, watch() waits for it rather than
+    ///    failing: it is neither refused nor completed until the lock is released. The flag
+    ///    clears by itself when the pass ends; a pass that never ends needs an agent restart.
+    ///    A File worker parked in that wait never reads `stalled` (it reads `inert` only
+    ///    through a failed-pass episode, above).
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
@@ -242,13 +244,13 @@ struct SparkMechanismStats {
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
     /// episode is NOT boot-inert (a failed-pass episode still accepts watch() and serves it
-    /// once a pass next succeeds; a File stall that holds the mechanism lock makes watch()
-    /// wait until the pass ends), and no RUNTIME cause (`stalled`, `worker_dead`,
-    /// `backend_down`, #8985) ever sets it. Declared AFTER `inert` deliberately: every
-    /// stats() implementation
-    /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
-    /// initializer, and C++20 requires designated-initializer order to match declaration
-    /// order. The sole consumer today is Guardian's capability filter
+    /// once a pass next succeeds; a File stall across which the mechanism lock is held makes
+    /// watch() wait until the lock is released), and no RUNTIME cause (`stalled`,
+    /// `worker_dead`, `backend_down`, #8985) ever sets it. Declared AFTER `inert`
+    /// deliberately: every stats() implementation (spark_file.cpp, spark_registry.cpp,
+    /// spark_service.cpp) uses a designated initializer, and C++20 requires
+    /// designated-initializer order to match declaration order. The sole consumer today is
+    /// Guardian's capability filter
     /// (guardian_engine.cpp's reconcile_rule_locked): arming against `!boot_inert` rather
     /// than `!inert` keeps a rule ARMED through a transient runtime-degraded episode
     /// instead of misclassifying it Unsupported and stranding it there with no

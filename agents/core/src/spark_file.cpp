@@ -1727,9 +1727,10 @@ public:
     /// independently-sampled atomics. A runtime cause (`degraded_`, a stalled pass) NEVER sets
     /// `.boot_inert`: Guardian arms against `!boot_inert`, so a stalled worker is still treated
     /// as armable (a rule is not reclassified Unsupported) and its `inert` clears when the pass
-    /// ends. If the stall holds mu_ (the lock-wedge case), watch() waits for it rather than
-    /// failing: neither refused nor completed until the pass ends. `worker_dead` and
-    /// `backend_down` stay false: this worker only leaves run() under stop_.
+    /// ends. If mu_ is held across the stalled interval (the lock-wedge case), either by the
+    /// worker's own pass or by a caller thread the worker is waiting on, watch() waits for it
+    /// rather than failing: neither refused nor completed until it is released. `worker_dead`
+    /// and `backend_down` stay false: this worker only leaves run() under stop_.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = boot_inert_.load(std::memory_order_acquire);
         const bool degraded = degraded_.load(std::memory_order_acquire);
