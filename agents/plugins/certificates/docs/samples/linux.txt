@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash pending
+captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash a634283e7deb
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
@@ -246,4 +246,27 @@ discover|ok|-|seq=1|q=bdafbed5|as_of=-|coverage=complete
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
+
+== action=protocols
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:2|gnutls.overrides|disabled-version|tls1.0
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.overrides|disabled-version|tls1.1
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0
+coverage|linux.openssl|file|partial|named_file_absent|rows=0
+coverage|linux.crypto_policies|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ssh|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ipsec|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.gnutls|file|complete|-|rows=4
+coverage|linux.nginx|file|complete|absent|rows=0
+coverage|linux.apache|file|complete|absent|rows=0
+coverage|linux.java|file|complete|absent|rows=0
+coverage|linux.sshd|file|complete|absent|rows=0
+coverage|linux.ssh|file|partial|link_not_followed|rows=0
+coverage|linux.strongswan|file|complete|absent|rows=0
+coverage|linux.ipsec_conf|file|complete|absent|rows=0
+coverage|linux.openvpn|file|complete|absent|rows=0
+coverage|linux.networkmanager|file|complete|absent|rows=0
+coverage|linux.wpa_supplicant|file|complete|absent|rows=0
+protocols|ok|-|seq=1|q=1ddaaa17|coverage=partial
+[result_status] UNDECLARED / UNKNOWN / 
 

@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash pending
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash a634283e7deb
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057|2025-01-09|2026-01-09|09CFB6DE3AB5124757FFEFDF3759BBF2|ROOT|Digital Signature
@@ -455,4 +455,49 @@ discover|ok|-|seq=1|q=4b740a8d|as_of=-|coverage=partial
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
+
+== action=protocols
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\SSL 2.0|protocol=SSL 2.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\SSL 3.0|protocol=SSL 3.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0|protocol=TLS 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1|protocol=TLS 1.1|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2|protocol=TLS 1.2|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.3|protocol=TLS 1.3|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\DTLS 1.0|protocol=DTLS 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\DTLS 1.2|protocol=DTLS 1.2|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\PCT 1.0|protocol=PCT 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\Multi-Protocol Unified Hello|protocol=Multi-Protocol Unified Hello|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.ciphers|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers|cipher|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Hashes|hash|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.kex|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\KeyExchangeAlgorithms|kex|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.suite_order|SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002\Functions|policy|cipher_suite_order|os_default
+proto|tls|schannel|both|explicit|win.schannel.suite_order|SYSTEM\CurrentControlSet\Control\Cryptography\Configuration\Local\SSL\00010002\Functions|local|cipher_suite_order|TLS_AES_256_GCM_SHA384 TLS_AES_128_GCM_SHA256 TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA TLS_RSA_WITH_AES_256_GCM_SHA384 TLS_RSA_WITH_AES_128_GCM_SHA256 TLS_RSA_WITH_AES_256_CBC_SHA256 TLS_RSA_WITH_AES_128_CBC_SHA256 TLS_RSA_WITH_AES_256_CBC_SHA TLS_RSA_WITH_AES_128_CBC_SHA TLS_RSA_WITH_NULL_SHA256 TLS_RSA_WITH_NULL_SHA TLS_PSK_WITH_AES_256_GCM_SHA384 TLS_PSK_WITH_AES_128_GCM_SHA256 TLS_PSK_WITH_AES_256_CBC_SHA384 TLS_PSK_WITH_AES_128_CBC_SHA256 TLS_PSK_WITH_NULL_SHA384 TLS_PSK_WITH_NULL_SHA256
+proto|tls|schannel:rdp|server|explicit|win.rdp|SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\SecurityLayer|rdp-tcp|security_layer|tls
+proto|tls|schannel:rdp|server|explicit|win.rdp|SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\MinEncryptionLevel|rdp-tcp|min_encryption_level|2
+proto|tls|schannel:rdp|server|explicit|win.rdp|SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\UserAuthentication|rdp-tcp|user_authentication|yes
+proto|ssh|sshd|server|default|win.sshd|C:\ProgramData\ssh\sshd_config|global|ciphers|implementation_default
+proto|ssh|sshd|server|default|win.sshd|C:\ProgramData\ssh\sshd_config|global|kexalgorithms|implementation_default
+proto|ssh|sshd|server|default|win.sshd|C:\ProgramData\ssh\sshd_config|global|macs|implementation_default
+coverage|win.schannel.protocols|registry|complete|-|rows=10
+coverage|win.schannel.ciphers|registry|complete|-|rows=1
+coverage|win.schannel.hashes|registry|complete|-|rows=1
+coverage|win.schannel.kex|registry|complete|-|rows=1
+coverage|win.schannel.suite_order|registry|complete|-|rows=2
+coverage|win.httpsys|registry|complete|-|rows=0
+coverage|win.iis|file|complete|absent|rows=0
+coverage|win.rdp|registry|complete|-|rows=3
+coverage|win.winrm|unsupported|unsupported|winrm_listener_format|rows=0
+coverage|win.sqlserver|registry|complete|-|rows=0
+coverage|win.wlan|file|complete|absent|rows=0
+coverage|win.dot3|file|complete|absent|rows=0
+coverage|win.sshd|file|complete|-|rows=3
+coverage|win.ssh|file|complete|absent|rows=0
+coverage|win.openvpn|file|complete|absent|rows=0
+coverage|win.java|file|complete|absent|rows=0
+coverage|win.ipsec|unsupported|unsupported|ipsec_policy_format|rows=0
+coverage|win.ldaps|unsupported|unsupported|implicit_certificate_selection|rows=0
+coverage|win.nginx|unsupported|unsupported|no_fixed_location|rows=0
+coverage|win.apache|unsupported|unsupported|no_fixed_location|rows=0
+protocols|ok|-|seq=1|q=1ddaaa17|coverage=complete
+[result_status] UNDECLARED / UNKNOWN / 
 

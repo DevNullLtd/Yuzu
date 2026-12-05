@@ -7,7 +7,7 @@
 | **Version** | 1.0.0 |
 | **Kind** | Action · mutating · gathered (security.certificates.list, security.certificates.details, security.certificates.delete, security.certificates.discover, security.certificates.protocols) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `discover` (definition `security.certificates.discover`) · `list` (definition `security.certificates.list`) |
+| **Actions** | `delete` (definition `security.certificates.delete`) · `details` (definition `security.certificates.details`) · `discover` (definition `security.certificates.discover`) · `list` (definition `security.certificates.list`) · `protocols` (definition `security.certificates.protocols`) |
 | **Security** | `list`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `details`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `discover`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `protocols`: securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `delete`: securable `Security` · operation Delete · risk High · dispatch Destructive · approval gate AdminOrApproval |
 | **Roles** | execute: `list`: endpoint-admin, endpoint-operator, security-admin; `details`: endpoint-admin, endpoint-operator, security-admin; `delete`: endpoint-admin, security-admin; `discover`: endpoint-admin, endpoint-operator, security-admin; `protocols`: endpoint-admin, endpoint-operator, security-admin · author: content-author |
 <!-- END GENERATED -->
@@ -462,6 +462,7 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 | `details` | ✅ supported · rung 1 · CryptoAPI (CertEnumCertificatesInStore) | ✅ supported · rung 2 · SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · libcrypto X509 (in-process PEM parse) |
 | `discover` | 🟡 constrained · rung 1 · CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) | 🟡 constrained · rung 2 · SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk |
 | `list` | ✅ supported · rung 1 · CryptoAPI (CertEnumCertificatesInStore) | ✅ supported · rung 2 · SecItem (System/root, in-process) + security find-certificate argv via subprocess runner (login) | ✅ supported · rung 1 · libcrypto X509 (in-process PEM parse) |
+| `protocols` | 🟡 constrained · rung 1 · bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server in both registry views), the bounded content read over IIS, WLAN and dot3 profiles, sshd and ssh, OpenVPN and Java and over the certificate files a binding names, and one bounded find by thumbprint in the LocalMachine system store per binding; no subprocess | 🟡 constrained · rung 1 · bounded content read + no-link walker over the fixed configuration paths of OpenSSL, nginx, Apache, Java, sshd and ssh, strongSwan and OpenVPN; certificates a binding names are read through the same bounded reader; no subprocess | 🟡 constrained · rung 1 · bounded content read + no-link walker over the fixed configuration paths of OpenSSL, crypto-policies, GnuTLS, nginx, Apache, Java, sshd and ssh, strongSwan, ipsec.conf, OpenVPN, NetworkManager and wpa_supplicant; certificates a binding names are read through the same bounded reader; no subprocess |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
@@ -470,6 +471,9 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 - **`discover` / Windows** — the stores of a profile whose hive is not loaded are not read and are reported not_attempted
 - **`discover` / macOS** — other users' login keychains and the user trust domain need a user session and are reported not_attempted
 - **`list` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
+- **`protocols` / Windows** — win.winrm, win.ipsec, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage rows); a leaf link is named link_not_followed and never read, and a file or directory the reader refuses for another cause (an access denial, a junction on the path) reads unreadable
+- **`protocols` / macOS** — mac.profiles and mac.managed_prefs are unsupported (closed reasons in their coverage rows); a link is named link_not_followed and never read
+- **`protocols` / Linux** — a distribution default that is a link (nginx and Apache sites-enabled, the crypto-policies back-ends, a JDK conf directory, a certbot certificate path) is named link_not_followed and never read
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -517,9 +521,9 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 | `security.certificates.discover` | `key_present` | string | no | - | enum: true, false, present, none, unknown | Keep certificates a store says a private key is associated with (true or present), says none is (false or none), or cannot say (unknown). The answer is the store's metadata; no key is opened to give it, and the key may since have been deleted. |
 | `security.certificates.list` | `store` | string | no | all | - | Filter by store name. On Windows: MY, ROOT, CA, Trust, or "all" for all stores. On macOS: "login" (the current console user's login keychain -- returns not_available\|no console session when nobody is logged in at the console, or not_available\|<reason> when the console user could not be determined, e.g. the directory lookup timed out; the two are deliberately distinct, a degraded lookup is never reported as an empty console), "System" (/Library/Keychains/System.keychain), "root" (SystemRootCertificates.keychain), or "all" (System and root, plus login when a console user is present). Ignored on Linux, which always enumerates every available certificate. Defaults to "all". |
 | `security.certificates.list` | `expiring_within_days` | int32 | no | 0 | minimum 0 | Only return certificates expiring within this many days. Set to 0 to return all certificates regardless of expiry. Useful for compliance audits of soon-to-expire certificates. |
-| `security.certificates.protocols` | `family` | string | no | - | enum: all, tls, ssh, ipsec | Optional: report one family of sources, tls, ssh or ipsec, or all (the same as empty). A family outside the list is refused with bad_family before anything is read. |
+| `security.certificates.protocols` | `family` | string | no | - | enum: all, tls, ssh, ipsec | Optional: report one family of sources, tls, ssh or ipsec, or all; omit the parameter to report every family. A family outside the list is refused with bad_family before anything is read. |
 | `security.certificates.protocols` | `implementation` | string | no | - | maxLength 64 | Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the like; the README lists them). An implementation no OS has is refused with unknown_implementation; one only another OS has answers ok with the reason no_source_here and no coverage row. |
-| `security.certificates.protocols` | `cursor` | string | no | - | maxLength 1024 | The token of the cursor row of the previous slice of this same report; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (family and implementation): a token the agent did not issue, one from before an agent restart and one carried to a changed request are refused with bad_cursor before anything is read. |
+| `security.certificates.protocols` | `cursor` | string | no | - | maxLength 1024 | The token of the cursor row of the previous slice of this same report; leave empty for the first slice. A cursor is valid only in the agent process that issued it, for this request (family and implementation): a token the agent did not issue, one from before an agent restart and one carried to a changed request are refused with bad_cursor before anything is read: start the report again with no cursor. |
 <!-- END GENERATED -->
 
 ### Outputs
@@ -580,18 +584,18 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `row_kind` | string | `proto` `binding` `coverage` `cursor` `protocols` | Windows, Linux, macOS | `proto` | Row shape discriminator (field 0). Values: proto (one setting of one source), binding (one certificate a service names), coverage (one per source selected), cursor (the token to continue) and protocols (the last row of every slice). |
+| `row_kind` | string | `proto` `binding` `coverage` `cursor` `protocols` | Windows, Linux, macOS | `proto` | Row shape discriminator (field 0). Values: proto (one setting of one source), binding (one certificate a service names), coverage (one per source read or continued in this slice), cursor (the token to continue) and protocols (the last row of every slice). |
 | `field_1` | string | - | Windows, Linux, macOS | `tls` | proto and binding: the family (tls, ssh or ipsec). coverage: the source id. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error. |
-| `field_2` | string | - | Windows, Linux, macOS | `nginx` | proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry, command or unsupported). protocols: the reason, or "-". |
+| `field_2` | string | - | Windows, Linux, macOS | `nginx` | proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported). protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, key_unavailable, boundaries_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS). |
 | `field_3` | string | - | Windows, Linux, macOS | `server` | proto and binding: the role of the setting or service (client, server, both or unknown). coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). protocols: seq=<n>, the slice number. |
 | `field_4` | string | - | Windows, Linux, macOS | `explicit` | proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the closed reason, or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, winrm_listener_format, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, slice_continues, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor. |
 | `field_5` | string | - | Windows, Linux, macOS | `linux.nginx` | proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: coverage=complete or partial; complete only when the whole report has been read and no source ended with a gap (a source that is unsupported, or has no system policy file to read, is not a gap). |
 | `field_6` | string | - | Windows, Linux, macOS | `/etc/nginx/nginx.conf:12` | proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in. |
-| `field_7` | string | - | Windows, Linux, macOS | `http` | proto: the scope, the block the setting sits in (global, a server block, a Match or Host section). binding: the endpoint the certificate is for. |
+| `field_7` | string | - | Windows, Linux, macOS | `http` | proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for. |
 | `field_8` | string | - | Windows, Linux, macOS | `ssl_protocols` | proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none). |
 | `field_9` | string | - | Windows, Linux, macOS | `TLSv1.2 TLSv1.3` | proto: the value, or "-" when it is over 16 KiB or names a PIN. binding: the reference as the source wrote it (a path or a 40 hex thumbprint), cut to its scheme when it is a URI form such as pkcs11. |
-| `field_10` | string | - | Windows, Linux, macOS | `-` | binding: the cert_id, the SHA-256 of the exact encoded bytes of the certificate the reference names (lowercase hex; the id of discover's cert row), or "-" when it was not resolved. |
-| `field_11` | string | - | Windows, Linux, macOS | `resolved` | binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not. |
+| `field_10` | string | - | Windows, Linux, macOS | `-` | binding: the cert_id, the SHA-256 of the encoded certificate the reference names (lowercase hex; the id of discover's cert row when discover reports that certificate), or "-" when it was not resolved. A presented binding to a file with several certificates takes the first, in block order; a file with any block that does not decode is not_a_certificate. |
+| `field_11` | string | - | Windows, Linux, macOS | `resolved` | binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not. unsupported_ref is a reference of a kind the report never reads (a URI form, an sshd key or certificate path, a libreswan nickname, or a hash that is not a SHA-1). |
 | `field_12` | string | - | Windows, Linux, macOS | `presented` | binding: the use, presented (the service shows the certificate to its peers) or trust_anchor (the service trusts it to verify the certificates others show). A trust anchor is never the certificate a server presents. |
 <!-- END GENERATED -->
 
@@ -626,7 +630,7 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash pending
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash a634283e7deb
 
 ```
 == action=list
@@ -670,9 +674,25 @@ prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec4733
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
+
+== action=protocols
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\SSL 2.0|protocol=SSL 2.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\SSL 3.0|protocol=SSL 3.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0|protocol=TLS 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1|protocol=TLS 1.1|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2|protocol=TLS 1.2|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.3|protocol=TLS 1.3|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\DTLS 1.0|protocol=DTLS 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\DTLS 1.2|protocol=DTLS 1.2|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\PCT 1.0|protocol=PCT 1.0|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.protocols|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\Multi-Protocol Unified Hello|protocol=Multi-Protocol Unified Hello|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.ciphers|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers|cipher|enabled|os_default
+proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Hashes|hash|enabled|os_default
+… 12 of 42 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash pending
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash a634283e7deb
 
 ```
 == action=list
@@ -716,9 +736,25 @@ field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
+
+== action=protocols
+proto|tls|openssl|both|default|mac.openssl|/private/etc/ssl/openssl.cnf|ssl_conf|minprotocol|implementation_default
+proto|tls|openssl|both|default|mac.openssl|/opt/homebrew/etc/openssl@3/openssl.cnf|ssl_conf|minprotocol|implementation_default
+coverage|mac.openssl|file|complete|-|rows=2
+coverage|mac.nginx|file|complete|absent|rows=0
+coverage|mac.apache|file|complete|-|rows=0
+coverage|mac.java|file|complete|absent|rows=0
+coverage|mac.sshd|file|inaccessible|link_not_followed|rows=0
+coverage|mac.ssh|file|inaccessible|link_not_followed|rows=0
+coverage|mac.strongswan|file|complete|absent|rows=0
+coverage|mac.openvpn|file|complete|absent|rows=0
+coverage|mac.profiles|unsupported|unsupported|profiles_not_readable|rows=0
+coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows=0
+… 12 of 13 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash pending
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash a634283e7deb
 
 ```
 == action=list
@@ -762,6 +798,22 @@ field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.tbs_
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN
 [rc] 1
+
+== action=protocols
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:2|gnutls.overrides|disabled-version|tls1.0
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.overrides|disabled-version|tls1.1
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9
+proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0
+coverage|linux.openssl|file|partial|named_file_absent|rows=0
+coverage|linux.crypto_policies|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ssh|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ipsec|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.gnutls|file|complete|-|rows=4
+coverage|linux.nginx|file|complete|absent|rows=0
+coverage|linux.apache|file|complete|absent|rows=0
+coverage|linux.java|file|complete|absent|rows=0
+… 12 of 20 rows shown
+[result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
 
