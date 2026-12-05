@@ -52,8 +52,8 @@ static_assert(prop_id::kNcryptKeyHandleTransfer == CERT_NCRYPT_KEY_HANDLE_TRANSF
 static_assert(prop_id::kHcryptProvTransfer == CERT_HCRYPTPROV_TRANSFER_PROP_ID);
 
 // The find's error numbers are by the SDK's own symbols too.
-static_assert(kStoreAbsentError == ERROR_FILE_NOT_FOUND);
-static_assert(kStoreNameRefusedError == ERROR_INVALID_NAME);
+static_assert(kStoreAbsentError == static_cast<std::uint32_t>(ERROR_FILE_NOT_FOUND));
+static_assert(kStoreNameRefusedError == static_cast<std::uint32_t>(ERROR_INVALID_NAME));
 static_assert(kCryptENotFound == static_cast<std::uint32_t>(CRYPT_E_NOT_FOUND));
 
 [[nodiscard]] DWORD location_flag(CertStoreLocation l) noexcept {
