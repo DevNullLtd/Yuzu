@@ -81,6 +81,11 @@ std::string trusted_body(const std::string& der) {
 const std::string kLeaf = raw_of(corpus::kRsaLeafHex);
 const std::string kCa = raw_of(corpus::kRsaCaHex);
 const std::string kEd = raw_of(corpus::kEd25519Hex);
+// The SHA-256 of each certificate's whole DER, computed with `openssl dgst -sha256` over the raw bytes (not by
+// any function of this code), so "the id discover reports" is pinned to a value neither action computes.
+constexpr std::string_view kLeafId = "e360f747b21dedac7edda67c66106dfd4d4a049a4e1bc2361f8ca32080ce3214";
+constexpr std::string_view kCaId = "ce4ad009300331e722d7957048032c7aa0e7a1c5ab39ef43571bb85a20c02351";
+constexpr std::string_view kEdId = "fd6978ce605797e308ffa95df670ca8e5d53405f3bcc6219abf4057a24d76618";
 constexpr std::string_view kKeyText = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="; // what a key block holds: never in a row
 
 win::CertStoreFind found(const std::string& id) {
@@ -189,6 +194,7 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     CHECK_FALSE(r.gap);
     CHECK(b.resolve == Resolve::resolved);
     CHECK(b.cert_id == id_of(kLeaf)); // the SHA-256 of the DER: the `id` of discover's cert row for this certificate
+    CHECK(b.cert_id == kLeafId);      // and that value as an independent tool computes it
     CHECK(b.cert_id.size() == 64);
     CHECK(f.calls == std::vector<std::string>{"read /etc/ssl/site.pem"});
 
@@ -200,6 +206,7 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     (void)resolve_binding(c, bd2, memo, scratch);
     CHECK(c.resolve == Resolve::resolved);
     CHECK(c.cert_id == id_of(kCa));
+    CHECK(c.cert_id == kCaId);
 
     // a file with no certificate block is not a certificate, and nothing of it is in the row
     Fake n;
@@ -394,7 +401,7 @@ TEST_CASE("protocols resolver: a block a label frames as a certificate but no re
     // right reason
     CHECK(resolve(pem("CERTIFICATE", kLeaf), Use::presented).cert_id == id_of(kLeaf));
     CHECK(resolve(pem("TRUSTED CERTIFICATE", trusted_body(kCa)), Use::trust_anchor).cert_id == id_of(kCa));
-    CHECK(resolve(pem("X509 CERTIFICATE", kEd), Use::presented).cert_id == id_of(kEd));
+    CHECK(resolve(pem("X509 CERTIFICATE", kEd), Use::presented).cert_id == kEdId);
 }
 
 TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protocols][action]") {
@@ -861,7 +868,8 @@ std::vector<std::string> data_rows(const std::vector<Answer>& slices) {
 TEST_CASE("protocols request: a bad family or an unknown implementation is invalid with no boundary call",
           "[protocols][action]") {
     World w;
-    w.plan = {scripted("t.one", Family::tls, "alpha", rows_script(2))};
+    auto one = rows_script(2);
+    w.plan = {scripted("t.one", Family::tls, "alpha", one)};
     static const std::string too_long(65, 'x');
     for (const auto& [family, impl, token] :
          {std::tuple{"bogus", "", "bad_family"}, std::tuple{"", "nope", "unknown_implementation"},
@@ -877,12 +885,13 @@ TEST_CASE("protocols request: a bad family or an unknown implementation is inval
         CHECK(a.trailer.starts_with(std::string("protocols|invalid|") + token + "|"));
         CHECK(v.boundary_builds == 0);
         CHECK(v.busy_reads == 0);
+        CHECK(one->reads == 0); // the source was never collected
     }
     // control: a valid request builds the boundaries once and reads the source
     const auto ok = w.run();
     CHECK(ok.exit_code == 0);
     CHECK(w.boundary_builds == 1);
-    CHECK(w.plan[0].collect != nullptr);
+    CHECK(one->reads == 1);
 }
 
 TEST_CASE("protocols request: an implementation known on another OS answers ok with no_source_here and no coverage row",
@@ -1018,7 +1027,7 @@ TEST_CASE("protocols paging: a plan that exceeds one slice is delivered once and
     CHECK(slices.back().trailer.starts_with("protocols|ok|-|"));
     CHECK(slices.back().trailer.ends_with("|coverage=complete"));
     // a source that continues says so, and the final slice says it is complete
-    CHECK(slices.front().with("coverage|").front() == "coverage|t.a|file|partial|slice_continues|rows=" +
+    CHECK(slices.front().first("coverage|") == "coverage|t.a|file|partial|slice_continues|rows=" +
                                                          std::to_string(slices.front().with("proto|").size()));
     std::size_t complete_rows = 0;
     for (const auto& a : slices)
@@ -1061,7 +1070,7 @@ TEST_CASE("protocols paging: a digest mismatch at the cursor row ends the source
     REQUIRE_FALSE(a.cursor.empty());
     first->rows[2] = setting_row("replaced"); // a row BEFORE the cursor row changed between the slices
     const auto b = w.run(a.cursor);
-    CHECK(b.with("coverage|").front().find("|t.a|file|partial|source_changed|") != std::string::npos);
+    CHECK(b.first("coverage|").find("|t.a|file|partial|source_changed|") != std::string::npos);
     CHECK_FALSE(b.with("coverage|").empty());
     // the source after it is read (no restart, no loop): its rows are in the answer
     std::size_t b_rows = 0;
@@ -1073,7 +1082,8 @@ TEST_CASE("protocols paging: a digest mismatch at the cursor row ends the source
     }
     for (const auto& s : rest)
         for (const auto& l : s.with("proto|"))
-            b_rows += l.find("|b") != std::string::npos ? 1 : 0;
+            for (const char* key : {"|b0|", "|b1|", "|b2|"}) // source b's keys; every row of this fixture has role both
+                b_rows += l.find(key) != std::string::npos ? 1 : 0;
     CHECK(b_rows == 3);
     CHECK(rest.back().trailer.ends_with("|coverage=partial")); // the changed source is a gap
 }
@@ -1120,7 +1130,7 @@ TEST_CASE("protocols resume: a source that now ends before the cursor row is par
     script->rows.resize(10);
     const auto second = w.run(first.cursor);
     REQUIRE_FALSE(second.with("coverage|").empty());
-    CHECK(second.with("coverage|").front().find("|t.a|file|partial|source_changed|") != std::string::npos);
+    CHECK(second.first("coverage|").find("|t.a|file|partial|source_changed|") != std::string::npos);
     // the cursor is on the next source, the cumulative gap count is up, and the last trailer is partial
     std::string cursor = second.cursor;
     Answer last = second;
@@ -1151,7 +1161,7 @@ TEST_CASE("protocols resume: a source gone on resume, or ending exactly at the c
     script->state = CoverageState::complete;
     script->why = reason::absent;
     const auto gone = w.run(first.cursor);
-    CHECK(gone.with("coverage|").front().find("|partial|source_changed|") != std::string::npos);
+    CHECK(gone.first("coverage|").find("|partial|source_changed|") != std::string::npos);
     CHECK(gone.trailer.ends_with("|coverage=partial"));
 
     // exactly at the cursor row, with the same prefix: validated, complete, no row repeated, no gap
@@ -1165,14 +1175,14 @@ TEST_CASE("protocols resume: a source gone on resume, or ending exactly at the c
     six->rows.resize(written); // the source now ends exactly where the cursor stands
     const auto same = e.run(head.cursor);
     CHECK(same.with("proto|").empty());
-    CHECK(same.with("coverage|").front().find("|t.a|file|complete|") != std::string::npos);
+    CHECK(same.first("coverage|").find("|t.a|file|complete|") != std::string::npos);
     CHECK(same.trailer.ends_with("|coverage=complete"));
 
     // the same length with a different prefix: partial, source_changed
     auto changed = rows_script(written, "z");
     six->rows = changed->rows;
     const auto diff = e.run(head.cursor);
-    CHECK(diff.with("coverage|").front().find("|partial|source_changed|") != std::string::npos);
+    CHECK(diff.first("coverage|").find("|partial|source_changed|") != std::string::npos);
     CHECK(diff.trailer.ends_with("|coverage=partial"));
 }
 
@@ -1188,7 +1198,7 @@ TEST_CASE("protocols resume: a source that fails before the cursor row keeps its
     script->state = CoverageState::inaccessible;
     script->why = reason::permission_denied;
     const auto second = w.run(first.cursor);
-    CHECK(second.with("coverage|").front().find("|t.a|file|inaccessible|permission_denied|") != std::string::npos);
+    CHECK(second.first("coverage|").find("|t.a|file|inaccessible|permission_denied|") != std::string::npos);
     CHECK(second.trailer.ends_with("|coverage=partial")); // a gap
 }
 
@@ -1204,7 +1214,7 @@ TEST_CASE("protocols paging: a clock that expires before the cursor row closes t
     w.out_of_time_after = 3; // the resumed source is cut again before it reaches its cursor row
     const auto second = w.run(first.cursor);
     CHECK(second.with("proto|").empty());
-    CHECK(second.with("coverage|").front().find("|t.a|file|partial|source_work_budget|") != std::string::npos);
+    CHECK(second.first("coverage|").find("|t.a|file|partial|source_work_budget|") != std::string::npos);
     REQUIRE_FALSE(second.cursor.empty()); // it names the next source, so it differs from the one it was given
     CHECK(second.cursor != first.cursor);
     w.out_of_time_after = static_cast<std::size_t>(-1);
@@ -1226,7 +1236,7 @@ TEST_CASE("protocols paging: a source that throws is partial, source_failed, and
     w.plan = {scripted("t.boom", Family::tls, "a", boom), scripted("t.next", Family::tls, "b", rows_script(2, "n"))};
     const auto a = w.run();
     CHECK(a.exit_code == 0);
-    CHECK(a.with("coverage|").front().find("|t.boom|file|partial|source_failed|") != std::string::npos);
+    CHECK(a.first("coverage|").find("|t.boom|file|partial|source_failed|") != std::string::npos);
     CHECK(a.with("proto|").size() == 3); // one row of the failed source (written before it threw) and two of the next
     CHECK(a.trailer.ends_with("|coverage=partial"));
 }
@@ -1241,7 +1251,7 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     const auto a = u.run();
     CHECK(a.trailer.ends_with("|coverage=complete"));
     CHECK(a.with("coverage|").size() == 1);
-    CHECK(a.with("coverage|").front().find("|t.u|unsupported|unsupported|no_fixed_location|") != std::string::npos);
+    CHECK(a.first("coverage|").find("|t.u|unsupported|unsupported|no_fixed_location|") != std::string::npos);
 
     // not_attempted with no_system_policy_file is not a gap; with path_unresolved it is
     for (const auto& [why, trailer_ok] : {std::pair{reason::no_system_policy_file, true}, std::pair{reason::path_unresolved, false}}) {
@@ -1316,16 +1326,20 @@ TEST_CASE("protocols driver: every coverage reason and resolve token written is 
         }
     CHECK(coverage == plan_linux().size()); // every source has its coverage row, absent or not
 
-    // a binding row's resolve token, in every state the resolver can leave it
+    // a binding row's resolve token, for the two states this fixture reaches
     World b;
     auto script = std::make_shared<Script>();
     script->rows = {Row{path_binding("/etc/ssl/none.pem")}, Row{path_binding("/etc/ssl/../x")}};
     b.plan = {scripted("t.b", Family::tls, "a", script)};
-    for (const auto& l : b.run().with("binding|")) {
+    const auto bindings = b.run().with("binding|");
+    REQUIRE(bindings.size() == 2); // an empty list would pass the loop below for nothing
+    for (const auto& l : bindings) {
         const auto f = split(l); // binding|family|impl|role|source|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use
         REQUIRE(f.size() == 13);
         CHECK(std::find(kResolveTokens.begin(), kResolveTokens.end(), f[11]) != kResolveTokens.end());
     }
+    CHECK(split(bindings[0])[11] == "not_found");   // the two states this fixture reaches; the others have their own cases
+    CHECK(split(bindings[1])[11] == "refused_path");
     for (const auto r : {reason::source_changed, reason::source_work_budget, reason::slice_continues,
                          reason::source_failed, reason::no_source_here, reason::binding_unresolved,
                          reason::source_row_cap, reason::permission_denied, reason::changed})

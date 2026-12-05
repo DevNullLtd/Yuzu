@@ -1187,7 +1187,7 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
     CHECK(a.result.exit_code == 0);
 }
 
-TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer returns 1 with no row",
+TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
           "[certificates_discover]") {
     int trailers = 0, statuses = 0;
     const auto count_trailer = [&] { ++trailers; };
@@ -1205,19 +1205,33 @@ TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and
     CHECK(yuzu::certificates::run_contained([]() -> int { throw std::bad_alloc(); }, count_trailer, count_status, "test") == 1);
     CHECK(trailers == 1);
 
-    // a trailer writer that throws too: exit code 1, no row, and the status step still runs
+    // a trailer writer that throws too: exit code 1, no row written, and the status step still runs
     trailers = statuses = 0;
-    int rows = 0;
+    int attempted = 0;
     const int both = yuzu::certificates::run_contained(
         []() -> int { throw std::runtime_error("boom"); },
         [&] {
+            ++attempted; // counted before it throws, so "no row" is observed, not assumed
             throw std::runtime_error("the output callback threw");
-            ++rows;
         },
         count_status, "test");
     CHECK(both == 1);
-    CHECK(rows == 0);
+    CHECK(attempted == 1);
     CHECK(statuses == 1);
+
+    // a status step that throws: the trailer was already written, the exit code is still 1, nothing escapes
+    trailers = 0;
+    int status_attempts = 0;
+    const int status_threw = yuzu::certificates::run_contained(
+        []() -> int { throw std::runtime_error("boom"); }, count_trailer,
+        [&] {
+            ++status_attempts;
+            throw std::runtime_error("the status call threw");
+        },
+        "test");
+    CHECK(status_threw == 1);
+    CHECK(trailers == 1);
+    CHECK(status_attempts == 1);
 
     // a clean run returns its own code untouched, whatever it is, and writes nothing
     trailers = statuses = 0;
