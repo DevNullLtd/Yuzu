@@ -9436,9 +9436,9 @@ void RestApiV1::register_routes(
             // route) supplying a CRLF/control-byte/ANSI-escape payload in
             // principal_id must not be able to forge an adjacent audit
             // field or inject terminal escapes into the audit trail that is
-            // supposed to hold THEM accountable. Matches this file's
-            // established `audit_token`/`log_token` convention
-            // (web_utils.hpp) used 8+ times elsewhere in this file.
+            // supposed to hold THEM accountable. rbac_audit_target neutralises
+            // it exactly as this file's `audit_token`/`log_token` convention
+            // (web_utils.hpp) does and bounds it to 256 bytes plus its length.
             const std::string audit_target_id = rbac_audit_target(principal_id);
 
             // principal_id shape (rbac_assignable_principal.hpp: a strict local username, or an
@@ -9893,7 +9893,7 @@ void RestApiV1::register_routes(
                 // The removal is committed and its audit row is not: leave an actor-attributed
                 // line so the gap can be reconciled from the server log (the audit store logs
                 // only the action name). audit_target_id is already neutralised and bounded.
-                spdlog::warn("rbac.role.unassigned audit row not persisted after commit: "
+                spdlog::warn("rbac.role.unassigned audit row(s) not persisted after commit: "
                              "actor={} role={} target={} removed={}",
                              audit_token(session->username.substr(0, 256)),
                              audit_token(role_name.substr(0, 256)), audit_target_id,

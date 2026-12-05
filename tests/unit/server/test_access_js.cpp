@@ -56,7 +56,8 @@ TEST_CASE("access glue: the user actions call the existing routes with encoded, 
           "encodeURIComponent(s)",
           // A dot segment ("." or "..") is resolved away by the browser even when
           // percent-encoded, so those two are refused instead of encoded; "..." and longer are
-          // ordinary segments (a stored dot-only plain id over 64 bytes must reach the path form).
+          // ordinary segments (the server's own dot-segment rule is the same; the dashboard
+          // offers Remove only for plain ids of 64 bytes or less).
           "/^\\.{1,2}$/.test(s)",
           // The role is checked against the only two values the route accepts.
           "role !== 'admin' && role !== 'user'",

@@ -32796,9 +32796,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // Governance BLOCKING #2 (audit-log-injection, CWE-117):
                 // every audit call below uses `audit_target_id`, never raw
-                // `principal_id`, as its target_id — matches this file's
-                // established `audit_token`/`log_token` convention
-                // (web_utils.hpp).
+                // `principal_id`, as its target_id. rbac_audit_target
+                // neutralises it exactly as `audit_token`/`log_token`
+                // (web_utils.hpp) do and bounds it to 256 bytes plus its length,
+                // so a stored over-length id cannot fail the audit write.
                 const std::string audit_target_id = rbac_audit_target(principal_id);
                 // principal_id shape (rbac_assignable_principal.hpp: a strict
                 // local username, or an exact lower-case oidc:/saml: id) is
@@ -32934,7 +32935,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!audit_ok) {
                     // #3937: fail closed (parity with REST #2466). The grant
                     // committed but its audit row did not persist —
-                    // reconcile via a read, do not retry.
+                    // reconcile via a read, do not retry. The line below makes the gap
+                    // reconcilable from the server log (parity with the REST route).
+                    spdlog::warn("rbac.role.assigned audit row not persisted after commit: "
+                                 "actor={} role={} target={}",
+                                 audit_token(session->username.substr(0, 256)),
+                                 audit_token(role_name.substr(0, 256)), audit_target_id);
                     mcp_audit("error", "audit_persist_failed");
                     res.set_content(
                         a4_error(503,
@@ -33066,7 +33072,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 if (!is_rbac_assignable_principal(principal_id)) {
-                    // audit_token: the refused value is caller text (CWE-117).
+                    // rbac_audit_target: the refused value is caller text (CWE-117) and
+                    // may be long; it is neutralised and bounded.
                     (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
                                    rbac_audit_target(principal_id), "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
@@ -33092,8 +33099,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 }();
                 // Governance BLOCKING #2 (audit-log-injection, CWE-117):
                 // principal_id passed is_rbac_assignable_principal above, which admits no
-                // control byte but is still neutralised with `audit_token` before it
-                // reaches an audit row or a log line.
+                // control byte but is still neutralised and bounded by rbac_audit_target
+                // before it reaches an audit row (a log line uses audit_token/log_token).
                 // role_name is free text within the clean-text rule (no NUL,
                 // no C0 control byte, no DEL: rbac_text_is_clean above; schema:
                 // maxLength:64, no enum/charset, unlike assign_rbac_role's
@@ -33186,6 +33193,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     audit_ok = audit_ok && revoked_ok;
                 }
                 if (!audit_ok) {
+                    // The removal is committed and at least one of its audit rows is not: leave an
+                    // actor-attributed line so the gap can be reconciled from the server log
+                    // (parity with the REST route). audit_target_id is neutralised and bounded.
+                    spdlog::warn("rbac.role.unassigned audit row(s) not persisted after commit: "
+                                 "actor={} role={} target={} removed={}",
+                                 audit_token(session->username.substr(0, 256)),
+                                 audit_token(role_name.substr(0, 256)), audit_target_id,
+                                 result->removed ? "true" : "false");
                     mcp_audit("error", "audit_persist_failed");
                     res.set_content(
                         a4_error(503,

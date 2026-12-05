@@ -82,8 +82,9 @@
     if (kind === 'bad' && bad && bad.scrollIntoView) bad.scrollIntoView({ block: 'nearest' });
   }
 
-  // Clear the page-top note only. say() also blanks the red audit-gap line, which an earlier
-  // action may have set and which must stay until the page is reloaded.
+  // Clear the page-top note only (#acc-msg). say() also blanks the red line (#acc-alert), which
+  // holds refusals and the audit-gap warning of an earlier action; the toggle leaves that line as
+  // it is, and the next say() call replaces it.
   function clearNote() {
     var ok = document.getElementById('acc-msg');
     if (ok) ok.textContent = '';

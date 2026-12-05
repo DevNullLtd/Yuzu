@@ -3722,7 +3722,7 @@ TEST_CASE("REST DELETE: the path form is the removal route for a stored plain id
 TEST_CASE("rbac_audit_target: an id at or under 256 bytes is exactly audit_token, a longer one is "
           "cut and carries its length, and the result is always valid UTF-8",
           "[rbac][a2][validation][audit]") {
-    // At the bound: unchanged, so every id a route accepts today keeps its audit target.
+    // At the bound: unchanged, so every id a route accepts keeps its audit target unchanged.
     for (const size_t len : {size_t{1}, size_t{64}, size_t{255}, size_t{256}}) {
         const std::string id(len, 'a');
         CHECK(rbac_audit_target(id) == audit_token(id));
@@ -3748,6 +3748,10 @@ TEST_CASE("rbac_audit_target: an id at or under 256 bytes is exactly audit_token
     CHECK(cut.find("...len=" + std::to_string(multi.size())) != std::string::npos);
 }
 
+// This test pins the call-site contract (the bounded target reaches every audit row). It cannot see
+// the btree refusal itself: the harness audit sink is in memory and the id is one repeated
+// character, which compresses far below the index limit. The real-index proof is
+// "AuditStore: a long random principal id ..." in test_audit_store.cpp.
 TEST_CASE("REST A2: a stored principal id of 3000 bytes is removable on the path form and every "
           "audit row for it carries a bounded target",
           "[pg][rest][rbac][a2][validation][audit]") {
@@ -3793,6 +3797,46 @@ TEST_CASE("REST A2: a stored principal id of 3000 bytes is removable on the path
     // No audit row of this request embeds the full id.
     for (const auto& a : h.audit_log)
         CHECK(a.target_id.size() < 300);
+}
+
+TEST_CASE("MCP assign_rbac_role/unassign_rbac_role: an over-length principal id is refused before "
+          "the handler, so no audit row of either tool can embed it",
+          "[pg][mcp][rbac][a2][validation][audit]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    // The input-schema gate refuses a plain id over 64 bytes before any approval ticket is minted
+    // and before the handler runs, so the handler's own `rbac_audit_target` rows cannot be reached
+    // with an over-length id over MCP (the helper itself is pinned by its unit test). What is pinned
+    // here is the reachable contract: the refusal is a schema error, nothing is granted, and no
+    // audit row of the call carries the 3000-byte id.
+    const std::string id(3000, 'a');
+    for (const std::string tool : {"assign_rbac_role", "unassign_rbac_role"}) {
+        INFO(tool);
+        h.audit_log.clear();
+        nlohmann::json args = {{"principal_id", id}, {"role", "Operator"}};
+        if (tool == "assign_rbac_role")
+            args["principal_type"] = "user";
+        auto res = h.mcp_call_tool(tool, args);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] != yuzu::server::mcp::kApprovalRequired);
+        CHECK(res->body.find(id) == std::string::npos);
+        CHECK(h.rbac->get_principal_roles("user", id).empty());
+        for (const auto& a : h.audit_log)
+            CHECK(a.target_id.size() < 300);
+    }
+
+    // The invalid_role_name row runs after the id validator, so its id is one the validator
+    // admitted; it is pinned so that row keeps the shared target helper.
+    h.audit_log.clear();
+    auto badrole = h.mcp_call_tool_approved("unassign_rbac_role",
+                                            {{"principal_id", "jane"}, {"role", "Op\x01"}});
+    REQUIRE(badrole);
+    const auto* r_row = audit_find(h, "rbac.role.unassigned", "denied", "jane");
+    REQUIRE(r_row != nullptr);
+    CHECK(r_row->detail == "invalid_role_name");
 }
 
 TEST_CASE("OpenAPI: both REST unassign operations document `removed` as a required boolean, and "
