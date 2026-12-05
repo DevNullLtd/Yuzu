@@ -876,15 +876,25 @@ TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash ngin
         CHECK(r.end.state == CoverageState::complete);
         return S(r.rows[0]).value;
     };
-    // the regex a quoted server_name needs (the braces force the quotes): every backslash stays
-    CHECK(value_of(R"(server_name "~^(?<y>\d{4})\.example\.com$";)") == R"(~^(?<y>\d{4})\.example\.com$)");
-    // the escapes nginx does unescape: a quote, the other quote, a backslash; \t \r \n are control characters
-    CHECK(value_of(R"(server_name "a\"b" 'c\'d' "e\\f";)") == R"(a"b c'd e\f)");
-    CHECK(value_of(R"(server_name "g\th\ri\nj";)") == "g\th\ri\nj");
-    // the control for the unquoted form, which has never dropped a backslash
-    CHECK(value_of(R"(server_name ~^a\d+$;)") == R"(~^a\d+$)");
-    // a backslash last before the closing quote escapes it, as nginx does: the string runs on to the next quote
-    CHECK(value_of(R"(server_name "x\" y";)") == R"(x" y)");
+    // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
+    const struct {
+        std::string directive;
+        std::string want;
+    } cases[] = {
+        // the regex a quoted server_name needs (the braces force the quotes): every backslash stays
+        {R"(server_name "~^(?<y>\d{4})\.example\.com$";)", R"(~^(?<y>\d{4})\.example\.com$)"},
+        // the escapes nginx does unescape: a quote, the other quote, a backslash; \t \r \n are control characters
+        {R"(server_name "a\"b" 'c\'d' "e\\f";)", R"(a"b c'd e\f)"},
+        {R"(server_name "g\th\ri\nj";)", "g\th\ri\nj"},
+        // the control for the unquoted form, which has never dropped a backslash
+        {R"(server_name ~^a\d+$;)", R"(~^a\d+$)"},
+        // a backslash last before the closing quote escapes it, as nginx does: the string runs on to the next quote
+        {R"(server_name "x\" y";)", R"(x" y)"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.directive);
+        CHECK(value_of(c.directive) == c.want);
+    }
 }
 
 TEST_CASE("protocols servers: a quoted Apache argument keeps every backslash but one before a backslash or its quote",
@@ -897,10 +907,20 @@ TEST_CASE("protocols servers: a quoted Apache argument keeps every backslash but
         CHECK(r.end.state == CoverageState::complete);
         return S(r.rows[0]).value;
     };
-    CHECK(value_of(R"(SSLCipherSuite "C:\Apache24\conf\x" )") == R"(C:\Apache24\conf\x)");
-    CHECK(value_of(R"(SSLCipherSuite "a\"b" 'c\'d' "e\\f")") == R"(a"b c'd e\f)");
-    // the other quote is no escape inside a quote: \' stays inside a double-quoted argument
-    CHECK(value_of(R"(SSLCipherSuite "g\'h")") == R"(g\'h)");
+    // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
+    const struct {
+        std::string directive;
+        std::string want;
+    } cases[] = {
+        {R"(SSLCipherSuite "C:\Apache24\conf\x" )", R"(C:\Apache24\conf\x)"},
+        {R"(SSLCipherSuite "a\"b" 'c\'d' "e\\f")", R"(a"b c'd e\f)"},
+        // the other quote is no escape inside a quote: \' stays inside a double-quoted argument
+        {R"(SSLCipherSuite "g\'h")", R"(g\'h)"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.directive);
+        CHECK(value_of(c.directive) == c.want);
+    }
 }
 
 TEST_CASE("protocols servers: an unterminated Apache quote drops the line and ends the source partial",
