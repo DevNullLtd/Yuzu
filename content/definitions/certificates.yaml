@@ -675,8 +675,9 @@ metadata:
     subject alternative name, and the exact encoded bytes), the file it was found in, the format of that
     file and, for a keystore, how it was opened and the alias it gives the certificate. No private key is
     parsed or returned: a key entry of a keystore is skipped unparsed and is reported only as a key
-    answer from the keystore's own metadata, and a file's bytes and a decrypted safe are held in memory
-    only while the file is read and are wiped after it. No secret is fetched: the keystore
+    answer from the keystore's own metadata. The buffer a read returns and each decrypted safe are wiped
+    when the parse ends; the file reader's own copies of the bytes, what it held when a read failed and
+    OpenSSL's copy of a decoded PKCS#12 are freed, not wiped. No secret is fetched: the keystore
     passwords tried are none, the empty password and the Java default, each against the integrity value
     or MAC (a PKCS#12 with no MAC: its first encrypted safe), and the row says which opened the file (ks.opened_with), never the password. Read-only:
     nothing is changed. Where it looks: Linux, /etc to four levels, /etc/pki/ca-trust/extracted/java,

@@ -244,10 +244,14 @@ password, the empty password and Java's default, each against the integrity valu
 opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
 secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
 by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
-reader may call. The bytes of a file and of a decrypted safe are held in memory only while it is read and are
-wiped when the parse ends; a tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a
-line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory until
-they are wiped: the claim is that none is parsed or returned, not that none is read.
+reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
+each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
+chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
+when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
+expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
+tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
+keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
+parsed or returned, not that none is read and not that every copy is wiped.
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
@@ -277,8 +281,9 @@ lands identically twice. `paged_dirs` stays off (#9314): a directory over the en
 
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
 read is a gap, never `absent`; a certificate that does not decode is a `cert` row with decode `failed`; a text that
-names a keystore alias or friendly name is escaped by the row layer; the file buffer and each decrypted safe are
-zero when the parse ends, a throw included. To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
+names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
+safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
+not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
 build the secret-plane parameter.
 
 ## Consequences

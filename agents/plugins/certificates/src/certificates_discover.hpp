@@ -575,18 +575,19 @@ struct ParsedFile {
 /// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
 
-/// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer that
-/// held file bytes, a decrypted safe or a derived key is wiped through one of these, declared where the buffer is, so
-/// no exit (a return, a refusal, a throw from a push_back) skips the wipe.
+/// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
+/// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
+/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe. It cannot reach what
+/// the shared reader held before it returned: see parse_and_wipe.
 struct WipeOnExit {
     std::string& buffer;
     ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
 };
 
-/// Parses `bytes` and wipes them, whatever the file held and however the parser ends: a buffer that held a key
-/// file, or a key block among certificates, never lingers, and neither does one that held only certificates, or
-/// one whose parse threw. The wipe covers the one buffer the reader assembled; the chunk copies made while the
-/// file was read (fs_read.hpp) are freed, not wiped.
+/// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
+/// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
+/// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when
+/// a read failed or a chunk call threw (fs_read.hpp, where a root fix is its own change).
 [[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
     const WipeOnExit wipe{bytes};
     return parse(name, bytes);
@@ -774,9 +775,10 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             found = std::move(g);
             return true;
         };
-        // The sniff and the read of ONE file. Every buffer that held its bytes is wiped by a guard declared with it,
-        // so no exit (a return, a refusal, a throw from the reader or the parser) skips the wipe. True: the walk
-        // stops at this file (it yields objects or a gap).
+        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
+        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
+        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
+        // objects or a gap).
         const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(

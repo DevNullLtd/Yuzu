@@ -392,7 +392,7 @@ class CertificatesScanDefinition(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_scan_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is parsed or returned", "held in memory only while the file is read", "are wiped after it",
+            "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default", "forensics:read",
             "personal data", "user_dir_unmeasured", "format_unsupported", "legacy_cipher_unavailable",
