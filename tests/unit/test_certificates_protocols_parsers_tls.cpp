@@ -132,6 +132,17 @@ TEST_CASE("protocols model: an over-bound reference or meta field is bounded the
     CHECK(got.ref == "-");
     CHECK(got.endpoint == "-");
     CHECK(got.scope == ";ref_bytes=16389;endpoint_bytes=4097");
+    // the cut reference names nothing the resolver could read, so it never answers refused_path or the like
+    CHECK(got.resolve == Resolve::unsupported_ref);
+
+    // control: a reference that fits keeps whatever the parser left, and a cut meta field alone does not touch it
+    Binding fits;
+    fits.ref_kind = RefKind::path;
+    fits.ref = "/etc/ssl/cert.pem";
+    fits.endpoint.assign(kMaxProtoMetaBytes + 1, 'e');
+    Row r2 = fits;
+    CHECK(bound_row(r2));
+    CHECK(std::get<Binding>(r2).resolve == Resolve::not_attempted);
 }
 
 TEST_CASE("protocols model: the largest possible row fits kMaxProtoRowBytes", "[protocols][model]") {
@@ -225,6 +236,32 @@ TEST_CASE("protocols model: the objects guard empties every object's DER on a no
     }
     for (const auto& o : again)
         CHECK(o.der.empty());
+}
+
+TEST_CASE("protocols model: the byte-buffer wipe zeroes the whole capacity, spare bytes included", "[protocols][model]") {
+    std::vector<unsigned char> v(64, 'k');
+    v.resize(5); // the other 59 bytes stay in the allocation, still holding 'k'
+    const unsigned char* const kept = v.data();
+    const auto capacity = v.capacity();
+    REQUIRE(capacity >= 64);
+    detail::wipe(v);
+    CHECK(v.empty());
+    CHECK(v.data() == kept); // the allocation is the same one: the bytes below are the ones that held the key
+    for (std::size_t i = 0; i < capacity; ++i)
+        CHECK(kept[i] == 0);
+}
+
+TEST_CASE("protocols model: the objects guard zeroes the DER bytes themselves, not only its length", "[protocols][model]") {
+    using Obj = yuzu::certificates_discover::FileObject;
+    std::vector<Obj> objects(1);
+    objects[0].der.assign(32, 'k');
+    const unsigned char* const kept = objects[0].der.data();
+    {
+        const detail::WipeObjectsOnExit guard{objects};
+    }
+    REQUIRE(objects[0].der.data() == kept);
+    for (std::size_t i = 0; i < 32; ++i)
+        CHECK(kept[i] == 0);
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {

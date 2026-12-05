@@ -419,7 +419,11 @@ inline bool bound_row(Setting& s) {
 inline bool bound_row(Binding& b) {
     bool cut = false;
     cut |= detail::bound_field(b.scope, kMaxProtoMetaBytes, "scope", b.scope);
-    cut |= detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope);
+    // a reference cut to `-` names nothing the resolver could read: it must not answer refused_path or the like
+    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope)) {
+        b.resolve = Resolve::unsupported_ref;
+        cut = true;
+    }
     cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", b.scope);
     cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", b.scope);
     return cut;
