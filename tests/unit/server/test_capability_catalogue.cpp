@@ -853,6 +853,85 @@ TEST_CASE("capability catalogue: only file_search.search declares a continuation
     CHECK(declaring == 1);
 }
 
+/// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must
+/// carry the approval gate and the PluginSecret escalation on that same parameter. The compile-time
+/// sweep already refuses a malformed one; this pins it at run time across every source (so a
+/// fragment that skipped the sweep is still caught) and pins the reference consumer.
+TEST_CASE("capability catalogue: every row with a secret_param is well formed, and "
+          "example.secret_check is the reference consumer",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    std::size_t declaring = 0;
+    for (const auto& source : all_labeled_sources()) {
+        for (const auto& row : source.rows) {
+            if (row.secret_param.empty())
+                continue;
+            ++declaring;
+            INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
+                           << " secret_param=" << row.secret_param);
+            CHECK(secret_row_well_formed(row));
+            CHECK((row.execute_gate == ExecuteGate::AdminOrApproval ||
+                   row.execute_gate == ExecuteGate::AlwaysApproval));
+            CHECK(row.param_escalation_key == row.secret_param);
+            CHECK(row.param_escalation_securable == "PluginSecret");
+        }
+    }
+    CHECK(declaring >= 1);
+
+    auto registry = build_registry(all_labeled_sources());
+    auto ref = registry.classify("example", "secret_check");
+    REQUIRE(ref.has_value());
+    CHECK(ref->execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(ref->secret_param == "secret_ref");
+    CHECK(ref->dispatch_class == DispatchClass::ReadOnly);
+}
+
+/// ADR-3011 D5 / the secret-row invariant: a row that takes a delivered secret is judged under
+/// `PluginSecret:Read` and nothing else. Synthetic rows, each broken in exactly one way.
+TEST_CASE("capability catalogue: secret_row_well_formed pins PluginSecret:Read, the gate and the key",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    constexpr CommandCapability good{
+        .plugin = "synthetic",
+        .action = "take_secret",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "ref",
+    };
+    STATIC_REQUIRE(secret_row_well_formed(good));
+    const auto verdict = [&](auto mutate) {
+        CommandCapability r = good;
+        mutate(r);
+        return secret_row_well_formed(r);
+    };
+    CHECK(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::AlwaysApproval; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Write; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Execute; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.securable = "PluginSecret"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::None; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_key = "other"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_securable = "Inventory"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.secret_param = {}; }));
+
+    // The dispatch-time copy of a row has its securable REPLACED by the escalation, so the attach
+    // step judges it with secret_cap_well_formed: it accepts that copy and still refuses the
+    // other defects, while the catalogue-row predicate refuses a base securable of PluginSecret.
+    CommandCapability escalated = good;
+    escalated.securable = "PluginSecret";
+    CHECK(secret_cap_well_formed(escalated));
+    CHECK_FALSE(secret_row_well_formed(escalated));
+    escalated.operation = authz::Operation::Write;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
+    escalated.operation = authz::Operation::Read;
+    escalated.execute_gate = ExecuteGate::None;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
+}
+
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "
           "source",
           "[server][dispatch][capability]") {

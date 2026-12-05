@@ -1584,8 +1584,13 @@ static const ToolDef kTools[] = {
      "\"quarantined\", \"plugin_not_found\", \"kill_switched_os\", \"no_targets\", "
      "\"target_resolution_failed\", \"late_denied\", "
      "\"definition_changed\", \"deadline_exceeded\" (the 60 second budget ended the run before "
-     "any step reached an agent) or \"run_failed\" (the engine closed the run without a single "
-     "dispatch attempt). This call always carries an idempotency_key and the key is bound to the "
+     "any step reached an agent), \"run_failed\" (the engine closed the run without a single "
+     "dispatch attempt), or one of four chokepoint refusals that are not a permission verdict, "
+     "each under its own token: \"secret_not_configured\" (a step's action takes a stored secret "
+     "and its reference names none), \"secret_unavailable\" (the stored secret could not be "
+     "read: the step's retry policy tries again before the run reports it), \"unclassified\" and "
+     "\"ambiguous\" (the action left the catalogue between the check and the send). This call "
+     "always carries an idempotency_key and the key is bound to the "
      "run, so EVERY one of them has retryable false, retry_after_ms null and remediation \"use a "
      "new idempotency key (MCP: a new approval)\": repeating the call replays this run (status failed, or "
      "aborted when the stored steps show a deadline stop, a send-time refusal or a definition "
@@ -1604,7 +1609,7 @@ static const ToolDef kTools[] = {
      R"j("idempotent_replay":{"type":"boolean","description":"Present (true) only when the idempotency_key was already bound to a run and this call sent nothing: the other fields then describe that run, thinly (status, started_at, message), and steps and late_denied are absent"},)j"
      R"j("started_at":{"type":"integer","description":"Present only on an idempotent replay: when the run started, epoch seconds"},)j"
      R"j("workflow_id":{"type":"string"},)j"
-     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
+     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, secret_not_configured, secret_unavailable, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
      R"j("late_denied":{"type":"boolean","description":"True when a step was refused at send time because its definition changed after the precheck"},)j"
      R"j("steps":{"type":"array","items":{"type":"object","properties":{"instruction_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"The 1-based send attempt of this step this entry records: a retry has the next number and the next step starts again at 1. A step is judged by its last attempt"},"command_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":0},"reason":{"type":"string","description":"Present when agents_reached is 0"},"retryable":{"type":"boolean"},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["instruction_id","command_id","agents_reached"]}},)j"
      R"j("remediation":{"type":"string","description":"Present on an idempotent replay of every status but completed and running, and when no step reached any agent (use a new idempotency key (MCP: a new approval) for another run). A replay's text says a step recorded pending or skipped may still have been sent"},)j"
@@ -3118,6 +3123,13 @@ static const ToolDef kTools[] = {
      "change. "
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
+     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
+     "authorization check above passed) always carries a reason, one of the eight denial reasons: "
+     "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
+     "reference you named is not a configured secret: a caller mistake) and "
+     "\"secret_unavailable\" (the stored secret could not be read). It is PERMANENT "
+     "(retry_after_ms null) except \"secret_unavailable\", which is transient "
+     "(retry_after_ms 5000); its message holds the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
      "PERMANENT: retrying "
      "the same request will not help (retry_after_ms is null on all four) - \"kill_switched_os\" "
@@ -3186,6 +3198,7 @@ static const ToolDef kTools[] = {
      // mixed failure never has to infer a count from which branch matched.
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"plugin":{"type":"string"},"action":{"type":"string"}},"required":["command_id","execution_id","agents_reached","plugin","action"],"additionalProperties":false},)j"
+     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"invalid_scope"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":null},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"containment_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"route_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
@@ -3249,7 +3262,13 @@ static const ToolDef kTools[] = {
      "ZERO AGENTS: a SUCCESS result with agents_reached 0 carries a status to branch on, not "
      "message text: dispatch_denied (the dispatch chokepoint refused the command for you at send "
      "time), invalid_scope, quarantined, plugin_not_found, kill_switched_os and no_targets are "
-     "PERMANENT (retry_after_ms is null; retrying the same request cannot help); "
+     "PERMANENT (retry_after_ms is null; retrying the same request cannot help), with one "
+     "exception: a dispatch_denied whose reason is secret_unavailable (the stored secret the "
+     "action takes could not be read) is transient (retry_after_ms 5000). A dispatch_denied "
+     "that is not a permission verdict also carries a reason key, and its message holds the "
+     "remediation: secret_not_configured (the secret reference names no configured secret, a "
+     "caller mistake), secret_unavailable, and unclassified or ambiguous (the action left the "
+     "catalogue between the check and the send); only secret_unavailable is retryable. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
      "dispatch to matched (scope and broadcast consider only connected agents). A dispatch-authorization denial is a JSON-RPC error whose "
@@ -3289,7 +3308,7 @@ static const ToolDef kTools[] = {
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"audit_persisted":{"const":false}},"required":["command_id","execution_id","agents_reached","definition_id","plugin","action"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"pending_approval"},"approval_id":{"type":"string"},"approval_mode":{"type":"string"},"definition_id":{"type":"string"},"audit_persisted":{"const":false}},"required":["status","approval_id","approval_mode","definition_id"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
+     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
      R"j(]})j"},
 
     // ── Live-query bundle (ADR-0011) — MCP/REST parity for /api/v1/bundles ─────
@@ -23603,7 +23622,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                 if (os_state == live::LiveOsState::kOffline) {
                                     // Answered as every other kind answers an unreachable device.
                                     const auto reply = command_v1::zero_reach_reply(
-                                        ZeroReachCause::Generic, std::string{});
+                                        ZeroReachCause::Generic, std::string{}, nullptr,
+                                        std::string{}, std::string{});
                                     res.set_content(
                                         a4_error(kInternalError, reply.message, reply.remediation,
                                                  static_cast<long>(reply.retry_after_ms.value_or(
@@ -23695,7 +23715,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         const auto cause = classify_zero_reach(
                             dispatched, yuzu::protective::is_protective_action(lk->plugin, lk->action));
                         const auto reply = command_v1::zero_reach_reply(
-                            cause, dispatched.scope_parse_error.value_or(std::string{}));
+                            cause, dispatched.scope_parse_error.value_or(std::string{}),
+                            dispatched.denied ? &*dispatched.denied : nullptr, lk->plugin,
+                            lk->action);
                         outcome = live::live_outcome_for(cause);
                         const std::string token(zero_reach_token(cause));
                         const bool row_ok = domain_row("failure", "reason=" + token);
@@ -26484,8 +26506,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // six reasons on a request whose RBAC/approval/
                     // kill-switch state is unchanged between the dry run and
                     // the real dispatch a moment later — the residual race
-                    // (state changing in that narrow window) still folds into
-                    // `no_agents_reached` below, same as before #3424/#3511.
+                    // (state changing in that narrow window) is read by the
+                    // `dispatch_denied` arm first below (#7114) and answers
+                    // status `dispatch_denied` with its reason, never
+                    // `no_agents_reached`. The same arm carries the two ADR-3011
+                    // secret refusals, which the dry run cannot see (it
+                    // evaluates no parameters), so eight reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -26503,7 +26529,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     std::string zero_status;
                     std::string zero_message;
                     std::string zero_retry_after_ms_json = "null";
-                    if (dispatch_outcome.scope_parse_error) {
+                    if (dispatch_outcome.denied) {
+                        // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): the
+                        // chokepoint refused at BUILD time, which this cascade used to read as
+                        // the no-agents catch-all. The dry run above evaluates no parameters, so
+                        // a refusal that depends on one (ADR-3011: a secret reference that is not
+                        // configured, or a secret that could not be read) arrives only here. It is
+                        // worded by the shared describe_dispatch_denial, never by hand. A failed
+                        // read is retryable; every other reason is a permanent refusal.
+                        const auto& denial = *dispatch_outcome.denied;
+                        const auto text = describe_dispatch_denial(denial.reason, plugin, action,
+                                                                   denial, DenialSurface::kMcp);
+                        zero_status = "dispatch_denied";
+                        zero_message = text.message + ". " + text.remediation;
+                        zero_retry_after_ms_json =
+                            zero_reach_denial(denial.reason).retryable ? "5000" : "null";
+                    } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by
                         // wire_and_dispatch_confined for a malformed Scope-arm
@@ -26642,23 +26683,26 @@ McpServer::HandlerFn McpServer::build_handler(
                     // branch (not only the branch each count "belongs" to)
                     // so `status` is a hint a caller can act on immediately,
                     // never the only source of truth for a mixed failure.
-                    const std::string zero_payload =
-                        JObj()
-                            .add("status", zero_status)
-                            .add("command_id", command_id)
-                            .add("execution_id", execution_id)
-                            .add("agents_reached", 0)
-                            .add("plugin", plugin)
-                            .add("action", action)
-                            .add("message", zero_message)
-                            .raw("retry_after_ms", zero_retry_after_ms_json)
-                            .add("agents_quarantined",
-                                 static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
-                            .add("agents_unknown_plugin",
-                                 static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
-                            .add("agents_kill_switched_os",
-                                 static_cast<int64_t>(dispatch_outcome.kill_switched_os_count))
-                            .str();
+                    JObj zero_obj;
+                    zero_obj.add("status", zero_status)
+                        .add("command_id", command_id)
+                        .add("execution_id", execution_id)
+                        .add("agents_reached", 0)
+                        .add("plugin", plugin)
+                        .add("action", action)
+                        .add("message", zero_message)
+                        .raw("retry_after_ms", zero_retry_after_ms_json)
+                        .add("agents_quarantined",
+                             static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
+                        .add("agents_unknown_plugin",
+                             static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
+                        .add("agents_kill_switched_os",
+                             static_cast<int64_t>(dispatch_outcome.kill_switched_os_count));
+                    if (dispatch_outcome.denied)
+                        zero_obj.add("reason",
+                                     std::string(yuzu::server::detail::to_string(
+                                         dispatch_outcome.denied->reason)));
+                    const std::string zero_payload = zero_obj.str();
                     mcp_audit("failure",
                               zero_status + " execution_id=" + execution_id + approval_audit_join);
                     res.set_content(

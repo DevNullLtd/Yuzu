@@ -55,6 +55,16 @@ enum class DispatchDenialReason : uint8_t {
                        ///< from `Forbidden`: this is an operator-thrown
                        ///< emergency stop, not an authorization verdict, and an
                        ///< incident review needs to tell the two apart.
+    SecretNotConfigured, ///< ADR-3011: the row takes a delivered secret and the
+                         ///< dispatch named a reference that is not a valid key,
+                         ///< or that no secret is configured under (a value
+                         ///< holding a NUL byte counts: it is not deliverable).
+                         ///< A caller mistake, not an authorization verdict.
+    SecretUnavailable,   ///< ADR-3011: the secret could not be READ (store closed,
+                         ///< lease timeout, statement or decrypt failure, an
+                         ///< empty sealed value, an unwired opener, a malformed
+                         ///< row, or the evidence row could not be stored). A
+                         ///< failed read is never reported as "not configured".
 };
 
 /// A refused dispatch. `securable`/`operation` are populated only once
@@ -94,6 +104,8 @@ struct DispatchDenial {
         case DispatchDenialReason::Forbidden: return "forbidden";
         case DispatchDenialReason::ApprovalRequired: return "approval_required";
         case DispatchDenialReason::KillSwitched: return "kill_switched";
+        case DispatchDenialReason::SecretNotConfigured: return "secret_not_configured";
+        case DispatchDenialReason::SecretUnavailable: return "secret_unavailable";
     }
     return "";
 }
@@ -102,10 +114,11 @@ struct DispatchDenial {
 /// per reason cannot miss a reason added later. The two assertions below fail the build when an
 /// enumerator is added without a row here (its `to_string` is then not empty past the list), or when
 /// the list is reordered or holds a duplicate.
-inline constexpr std::array<DispatchDenialReason, 6> kAllDispatchDenialReasons{
+inline constexpr std::array<DispatchDenialReason, 8> kAllDispatchDenialReasons{
     DispatchDenialReason::Unclassified,       DispatchDenialReason::Ambiguous,
     DispatchDenialReason::AnonymousOperator,  DispatchDenialReason::Forbidden,
     DispatchDenialReason::ApprovalRequired,   DispatchDenialReason::KillSwitched,
+    DispatchDenialReason::SecretNotConfigured, DispatchDenialReason::SecretUnavailable,
 };
 static_assert(
     [] {
@@ -121,3 +134,49 @@ static_assert(
     "kAllDispatchDenialReasons is missing a DispatchDenialReason enumerator");
 
 } // namespace yuzu::server::detail
+
+namespace yuzu::server {
+
+/// The surface-NEUTRAL class of a refusal: a surface maps it to its own codes (MCP: invalid-params,
+/// permission-denied and internal JSON-RPC errors; REST: `denial_http_status`). Defined here, with
+/// the reasons it classifies, so the pure zero-reach classifier (`dispatch_zero_reach.hpp`) and
+/// the wording helper (`dispatch_denial_text.hpp`) read ONE mapping and neither pulls in the
+/// registry.
+enum class DispatchDenialClass { kInvalidParams, kPermissionDenied, kInternal };
+
+/// The ONE class of each `DispatchDenialReason`. A caller mistake is `kInvalidParams`, an
+/// authorization verdict `kPermissionDenied`, a server-side fault `kInternal`. No `default:` arm,
+/// so a reason added without a class is a `-Werror=switch` build failure.
+[[nodiscard]] constexpr DispatchDenialClass
+dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
+    using Reason = detail::DispatchDenialReason;
+    switch (reason) {
+    case Reason::Unclassified:
+    case Reason::Ambiguous:
+    case Reason::SecretNotConfigured:
+        return DispatchDenialClass::kInvalidParams;
+    case Reason::AnonymousOperator:
+    case Reason::Forbidden:
+    case Reason::ApprovalRequired:
+    case Reason::KillSwitched:
+        return DispatchDenialClass::kPermissionDenied;
+    case Reason::SecretUnavailable:
+        return DispatchDenialClass::kInternal;
+    }
+    return DispatchDenialClass::kInternal;
+}
+
+/// The HTTP status a REST surface answers a refusal of this class with (400, 403, 500).
+[[nodiscard]] constexpr int denial_http_status(DispatchDenialClass cls) noexcept {
+    switch (cls) {
+    case DispatchDenialClass::kInvalidParams:
+        return 400;
+    case DispatchDenialClass::kPermissionDenied:
+        return 403;
+    case DispatchDenialClass::kInternal:
+        return 500;
+    }
+    return 500;
+}
+
+} // namespace yuzu::server

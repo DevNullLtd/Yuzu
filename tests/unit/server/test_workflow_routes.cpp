@@ -267,6 +267,8 @@ struct ExecHarness {
     /// PR #3939 review fix round: exercises the new scope_parse_error ->
     /// invalid_scope branch this route gained.
     std::optional<std::string> dispatch_scope_parse_error_override;
+    /// ADR-3011: a build-time chokepoint refusal the stub's outcome carries (`denied`).
+    std::optional<yuzu::server::detail::DispatchDenial> dispatch_denied_override;
     /// PR 4 audit-coverage regression net: captures every audit_fn call
     /// the routes layer makes so tests can assert the SSE handler's
     /// audit-on-success / audit-absence-on-denied policy (qe-S4).
@@ -533,7 +535,8 @@ struct ExecHarness {
                    .unknown_plugin_count = dispatch_unknown_plugin_count_override,
                    .kill_switched_os_count = dispatch_kill_switched_os_count_override,
                    .os_gate_unreadable = dispatch_os_gate_unreadable_override,
-                   .route_unreadable = dispatch_route_unreadable_override};
+                   .route_unreadable = dispatch_route_unreadable_override,
+                   .denied = dispatch_denied_override};
         };
 
         // PR 2.5 (#670): deps-struct refactor. WorkflowRoutes::register_routes
@@ -3441,6 +3444,39 @@ TEST_CASE("instruction execute: a plugin absent from every target's inventory re
     auto body = nlohmann::json::parse(res->body);
     CHECK(body["error"]["reason"] == "plugin_not_found");
     CHECK(body["error"]["retry_after_ms"].is_null());
+}
+
+// ADR-3011: a build-time refusal (a secret reference that is not configured) is answered with its
+// denial's reason and the shared wording, not as the generic no-agents 503.
+TEST_CASE("instruction execute: a build-time secret denial answers its own reason and the shared "
+          "text, not the generic no-agents 503",
+          "[pg][workflow][executions][execute][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-SD", "SD");
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretNotConfigured, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto res = h.sink.Post("/api/instructions/def-SD/execute", R"({"agent_ids":["agent-1"]})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "secret_not_configured");
+    CHECK(body["error"]["retry_after_ms"].is_null());
+    CHECK(body["error"]["message"].get<std::string>().find("no deliverable secret is configured") !=
+          std::string::npos);
+    CHECK(res->body.find("no agents reached") == std::string::npos);
+
+    h.dispatch_denied_override = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretUnavailable, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto res2 = h.sink.Post("/api/instructions/def-SD/execute", R"({"agent_ids":["agent-1"]})");
+    REQUIRE(res2);
+    CHECK(res2->status == 500);
+    auto body2 = nlohmann::json::parse(res2->body);
+    CHECK(body2["error"]["reason"] == "secret_unavailable");
+    CHECK(body2["error"]["retry_after_ms"] == 5000);
 }
 
 TEST_CASE("instruction execute: every target on a switched-off OS reports "

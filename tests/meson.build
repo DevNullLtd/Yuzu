@@ -271,6 +271,11 @@ procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
 netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
 # When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
 netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
+# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it. A build with
+# -Dbuild_examples=false still configures and skips that case; a build that made the plugin must
+# find it, so a lookup miss FAILS there.
+example_test_dep = build_examples ? [example_plugin_lib] : []
+example_test_args = build_examples ? ['-DYUZU_EXAMPLE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -325,6 +330,7 @@ agent_test_exe = executable(
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
+    'unit/test_command_secrets.cpp', # ADR-3011: agent-side per-command secret bag and scope (pure)
     'unit/test_guard_registry.cpp',
     'unit/test_guard_file.cpp',
     'unit/test_guard_service.cpp',
@@ -900,7 +906,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
-            netprobe_test_args +
+            netprobe_test_args + example_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',
@@ -1035,6 +1041,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
+                example_test_dep,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin by path
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
                 privacy_permissions_plugin_lib,  # Wave 8 PR8.5
@@ -2020,6 +2027,7 @@ if build_server
       'unit/server/test_session_account_active.cpp',
       'unit/server/test_clock_drift_monitor.cpp',
       'unit/server/test_dispatch_chokepoint.cpp',
+      'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
       'unit/server/test_arming_param_escalation.cpp', # sg10: schedule/outbox arming judges the parameter-escalated securable
@@ -4248,6 +4256,18 @@ test('network_config routes definition',
   args: [files('test_network_config_routes_definition.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# ADR-3011 (#9310): static lexical gate over the secret-delivery wiring that no unit test can
+# reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
+# audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
+# passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
+# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+test('secret delivery wiring lexical gate (ADR-3011)',
+  _python3_test,
+  args: [files('test_secret_delivery_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate

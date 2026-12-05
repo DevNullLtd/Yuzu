@@ -199,6 +199,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"event_logs", "query", kWin | kLin | kMac},
     {"example", "ping", kWin | kLin | kMac},
     {"example", "echo", kWin | kLin | kMac},
+    {"example", "secret_check", kWin | kLin | kMac},
     {"execution_artifacts", "shimcache", kWin},
     {"execution_artifacts", "amcache", kWin},
     {"execution_artifacts", "prefetch", kWin},

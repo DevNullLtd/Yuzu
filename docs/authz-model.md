@@ -330,6 +330,13 @@ Administrator-only, unlike `PluginConfig`/`UploadGrant` where Operator gets read
 day-to-day triage. No other role (Viewer, ITServiceOwner, ApiTokenManager, Reviewer) is touched by
 this PR.
 
+`PluginSecret:Read` has one meaning, set by ADR-3011: it authorises a DISPATCH that names a stored
+secret. A catalogue row that takes a secret escalates its dispatch to `PluginSecret:Read` (instead
+of the row's own securable, with the row's approval gate still applying), and the chokepoint opens
+the secret for that one command. No route or MCP tool returns a secret, and `Read` does not list
+or reveal whether one is set. Granting it to a role lets that role's holders dispatch any
+secret-taking action they may run, to every identity-bound agent the dispatch reaches.
+
 ## 4. Wave 7 PR7.2: `Forensics` and `Decommission` (37th/38th securables)
 
 Two more securables appended to `rbac_store.cpp`'s `types[]` (36→38) and its `mcp_server.cpp`
