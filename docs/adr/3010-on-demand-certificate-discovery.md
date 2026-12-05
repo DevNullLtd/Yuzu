@@ -223,9 +223,10 @@ that is wiped, and the key block is never decoded), spawns nothing and follows n
   one row with origin `default`, and only for a source read whole.
 - **Names and paths (owner ruling, 2026-12-04).** Connection, site, instance and listener names stay in scope and
   certificate paths stay in `ref`, all at the Forensics read tier; a NetworkManager or OpenVPN profile is named by
-  its directory and ordinal, never its file name. The plugin README states this wording. Two routes put the path
-  of a PRIVATE key in a row as written, and the same tier and wording cover them: an sshd `HostKey` is a binding
-  `ref` that is never read (resolve `unsupported_ref`), and a key path inside an `ssl_conf_command` or
+  its directory and ordinal, never its file name. The plugin README states this wording.
+- **Private-key paths (a default of this change; the 2026-12-04 ruling does not cover them).** Two routes put the
+  path of a PRIVATE key in a row as written, at the same Forensics read tier: an sshd `HostKey` is a binding `ref`
+  that is never read (resolve `unsupported_ref`), and a key path inside an `ssl_conf_command` or
   `SSLOpenSSLConfCmd` value stays in the value unless the value names a PIN. No key is opened, decoded or read;
   whether a key-file path belongs in a row at all is a privacy call, reversed by dropping `hostkey` from the ssh
   reference keys and withholding those values.
