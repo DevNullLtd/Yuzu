@@ -229,7 +229,7 @@ struct CertStoreFind {
 
 /// True for a name this agent will hand to CertOpenStore as the system store to find in: 1 to 64 bytes of ASCII
 /// letters, digits, space, `_`, `-` and `.`. Nothing else is a store name here: a `\\host\store` (a computer
-/// prefix), a path (`\`, `/`, `..` between parts), a drive or stream colon, a control byte or a NUL would aim a
+/// prefix), a path (a `\` or `/`: dots are admitted, so `..` validates, but with no separator it names no path), a drive or stream colon, a control byte or a NUL would aim a
 /// SYSTEM-context open at something no configuration of a local store names. The name of a binding comes from
 /// host data (the HTTP.sys SslCertStoreName value, an IIS store name), so this is the trust-boundary check for
 /// every caller of read_cert_store_item_by_sha1, made in that function before the worker starts. Pure.
