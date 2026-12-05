@@ -29434,14 +29434,15 @@ void chain_exact_counts_skipped(const char* what) {
 
 } // namespace
 
-// W1: establishment arms a COMPLETE chain on every ancestor. The hook counts are the attempt
+// W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every
+// one: nothing refuses). The hook counts are the attempt
 // counts (one open and one notify per level 1..4, nothing at level 0 or 5), the install repoints
 // then retires (a first install), and the CONFIRMING open stays: the fresh name is read twice
 // (the capture, then the confirming by-path read) with the chain on, exactly as with it off.
 // Mutation pinned: M14, the confirming open skipped when a chain is wanted -> the fresh-name
 // count drops to one.
 TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain on every ancestor "
-          "and leaves the confirming open in place (#7877 R3 A-5, W1)",
+          "it can open and register and leaves the confirming open in place (#7877 R3 A-5, W1)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w1");
     REQUIRE(rig.ok);
@@ -32646,8 +32647,8 @@ TEST_CASE("Registry chain (real mechanism): a hive unloaded while event verifica
     // verification") is that a watch that sheltered on the hive root while the hive was gone comes back
     // through the sampled verification, within about an interval. An earlier version of this case set 86400 s
     // (the sampled check off) and still asserted recovery: it then passed only when the load's notification
-    // or an owed event verification happened to reach each watch, and failed about 5 percent of isolated
-    // runs with a watch left at coverage None, no fault and nothing owed (a pre-existing, documented
+    // or an owed event verification happened to reach each watch, and failed in 5 of 60 isolated runs
+    // (and 2 of 40 in an instrumented loop) with a watch left at coverage None, no fault and nothing owed (a pre-existing, documented
     // residual, not something this case may assert away). With the check on, the recovery asserted below is
     // the one the mechanism promises.
     auto ctl = ev_controls(1000ms, st, 200ms);
@@ -33471,6 +33472,7 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
     auto ctl = ev_controls(86400s, st, 200ms);
     ctl.chain_hook = parking_chain_hook(st, park);
     RegVerifyHarness h({rig.path}, ctl);
+    std::atomic<bool> stopped{false}; // written by `stopper`: declared BEFORE the guard that joins it
     std::thread stopper; // created below; joined by `join_stopper` on every path
     ThreadJoinGuard join_stopper{nullptr}; // the file's guard (no ParkGate here: the park is below)
     join_stopper.track(stopper);
@@ -33489,7 +33491,6 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
     REQUIRE(rig.add_sibling("Stale")); // fires the OLD chain's registration
     const bool reached = eventually(
         [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *entered; }, 1500ms);
-    std::atomic<bool> stopped{false};
     stopper = std::thread([&] {
         h.engine.stop();
         stopped.store(true, std::memory_order_release);

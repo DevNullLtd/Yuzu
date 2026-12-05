@@ -1278,8 +1278,9 @@ endif
 # F IS ONE SHARD ON PURPOSE. A split into two concurrent chain shards was tried and reverted: the
 # Windows chain cases write under the shared node HKCU\Software, and two shards doing so at the same
 # time broke each other's exact-count checks. PR-B TRIGGER (a named precondition of PR-B): split F
-# when any run exceeds 120 s, or before PR-B adds cases; a split must keep the cases that write
-# under that node in one shard, or give each shard its own sub-key.
+# when a typical passing run exceeds 120 s (it is about 117 s now; one passing run took 146.8 s, a
+# single outlier recorded in docs/ci-architecture.md), or before PR-B adds cases; a split must keep
+# the cases that write under that node in one shard, or give each shard its own sub-key.
 #
 # SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
 # (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about

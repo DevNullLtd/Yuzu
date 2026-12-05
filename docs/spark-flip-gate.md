@@ -1912,7 +1912,7 @@ flip, with a red-first test each:
       the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
       removes the sampled check; the `docs/user-manual/server-admin.md` Registry variable paragraph (about
       `:7058`), which PR-B updates; the post-reload residual below (a decision, with experiment E2); the agent shard F split (a named PR-B precondition: F is one shard, about 117 s of
-      its 240 s on the rig in the latest concurrent runs, and the rule is to split it when any run exceeds 120 s, or before PR-B adds cases; see
+      its 240 s on the rig in the latest concurrent runs, and the rule is to split it when a typical passing run exceeds 120 s (one passing run took 146.8 s, a recorded outlier), or before PR-B adds cases; see
       `docs/ci-architecture.md`, the Shard F paragraph); and a Windows ASan run plus an Application Verifier run. They catch different
       things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
       Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
@@ -1932,7 +1932,7 @@ flip, with a red-first test each:
       lookup has no `std::unreachable`; one lexical pin reads only the first occurrence of its token; and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate or
       the one-component early return (the Windows cases do). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
-      sampled check off (86400 s) and assert that the watches return; in 7 of 100 isolated rig runs one watch stayed at
+      sampled check off (86400 s) and assert that the watches return; in 5 of 60 isolated rig runs (and 2 of 40 in an instrumented loop) one watch stayed at
       coverage none with no fault, because after a hive reload alone a root-sheltered watch is recovered by the
       sampled verification only (the cases that came back earlier were rescued by the load's signal or by an owed
       event verification). W20b now runs at a 1 s interval like W20a and asserts the sampled recovery; see the

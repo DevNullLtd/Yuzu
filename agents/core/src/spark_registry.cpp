@@ -3140,10 +3140,11 @@ private:
     /// root-sheltered watch never opens, closes, duplicates, name-queries or arms the hive root
     /// (probe_once's root outcome); a result that outcome produced for a verification a fire
     /// converted into the re-arm is retried at once, never committed (resolve_probe_locked). A
-    /// root-sheltered watch is recovered after a hive reload by THIS sampled verification: a
-    /// reload alone returns no root-sheltered watch (the load's notification is consumed and the
-    /// re-arm finds the path not yet openable; case W20a runs a 1 s interval with a `chain` false
-    /// control), and no chain signal substitutes. An EVENT verification (staged for owed chain
+    /// root-sheltered watch is recovered after a hive reload by THIS sampled verification: no
+    /// notification is PROMISED to bring it back (in some runs the load's signal or an owed event
+    /// verification does, in some nothing does; the load's notification can be consumed while the
+    /// re-arm finds the path not yet openable; see the header block near :224-231, and cases W20a and
+    /// W20b, which run a 1 s interval), and no chain signal substitutes. An EVENT verification (staged for owed chain
     /// debt, `w.chain.snap != 0`) is judged by the same rows; finish_verify_locked tells the two
     /// apart.
     /// R-1 limit: the walk runs every sample, and its 50 ms traversal budget
