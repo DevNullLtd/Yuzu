@@ -365,6 +365,20 @@ struct WipeOnExit {
     ~WipeOnExit() { wipe(s); }
 };
 
+/// Wipes the DER of every object of a parsed file when the scope ends, by return or by an exception: a
+/// rejected body may be key bytes.
+template <typename Objects>
+struct WipeObjectsOnExit {
+    Objects& objects;
+    explicit WipeObjectsOnExit(Objects& o) : objects(o) {}
+    WipeObjectsOnExit(const WipeObjectsOnExit&) = delete;
+    WipeObjectsOnExit& operator=(const WipeObjectsOnExit&) = delete;
+    ~WipeObjectsOnExit() {
+        for (auto& o : objects)
+            wipe(o.der);
+    }
+};
+
 // Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
 // replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),
 // so a row a parser retains would still hold the whole token.

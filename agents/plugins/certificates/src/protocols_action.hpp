@@ -72,7 +72,6 @@
 #include <sealed_token.hpp>
 #include <sha256.hpp>
 
-#include <openssl/crypto.h> // OPENSSL_cleanse
 
 #include <algorithm>
 #include <array>
@@ -323,6 +322,9 @@ namespace detail {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
             auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch);
+            // every object's DER is wiped when this block ends, on every way out of it (the decoder and
+            // object_id allocate, so a throw mid-loop must not leave a rejected key body behind)
+            const detail::WipeObjectsOnExit wipe_objects{parsed.objects};
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
                 // discover's own recognition rule, by its own production decoder: an object counts as a
@@ -335,7 +337,6 @@ namespace detail {
                 } else {
                     facts.undecodable_block = true;
                 }
-                OPENSSL_cleanse(object.der.data(), object.der.size()); // a rejected body may be key bytes
             }
         }
     }

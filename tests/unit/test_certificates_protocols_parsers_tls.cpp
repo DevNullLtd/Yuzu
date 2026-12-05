@@ -200,6 +200,29 @@ TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held
     CHECK(t.empty());
 }
 
+TEST_CASE("protocols model: the objects guard empties every object's DER on a normal exit and on a throw",
+          "[protocols][model]") {
+    struct Obj {
+        std::string der;
+    };
+    std::vector<Obj> objects{{std::string(48, 'k')}, {"short"}, {}};
+    {
+        const detail::WipeObjectsOnExit guard{objects};
+        CHECK(objects[0].der.size() == 48); // wiped at the end of the scope, not at its start
+    }
+    for (const auto& o : objects)
+        CHECK(o.der.empty());
+
+    std::vector<Obj> again{{"secret"}, {"more"}};
+    try {
+        const detail::WipeObjectsOnExit guard{again};
+        throw std::runtime_error("a decoder threw mid-loop");
+    } catch (const std::runtime_error&) {
+    }
+    for (const auto& o : again)
+        CHECK(o.der.empty());
+}
+
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {
     static constexpr std::array<std::string_view, 2> kKeys{"minprotocol", "ciphersuites"};
     CHECK(allow_listed(kKeys, "MinProtocol"));
