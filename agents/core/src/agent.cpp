@@ -85,6 +85,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "guardian_legacy_sink_executor.hpp" // #4783: LegacySendOutcome (EventSink's return type)
 #include "guardian_unsupported_heartbeat.hpp" // emit_guardian_unsupported_heartbeat_tags (F7)
 #include "spark_heartbeat.hpp" // emit_spark_heartbeat_tags — spark fleet telemetry
+#include "status_tag_cost.hpp" // ADR-0073 U2: would-be tag cost per policy (measurement only)
 #include "spark_mechanism.hpp" // make_{file,registry,service}_mechanism factories
 #include "thread_pool.hpp" // bounded dispatch pool + per-task exception firewall (#2037)
 #include <yuzu/protective_actions.hpp> // is_protective_action: the reserved-lane predicate (ADR-2005)
@@ -1001,6 +1002,45 @@ public:
         metrics_.describe("yuzu_agent_cert_provision_failed_total",
                           "Per-agent mTLS provisioning failures, labeled by reason "
                           "(persist_failed|no_cert_issued)", "counter");
+        // ADR-0073 unit U2 (slice 2): what the status tags WOULD cost on the wire under each
+        // candidate policy, measured before the wire changes (status_tag_cost.hpp). Nothing
+        // here changes what is sent. Every family and policy label is pre-seeded. The agent has
+        // no /metrics endpoint and nothing serializes this registry today, so these families are
+        // in-process only (named per D13 for when an export exists). The heartbeat loop's
+        // summary log line, every status_tag_cost::kSummaryEveryBeats observed beats, is how `f`
+        // and the per-policy cost actually leave the box (owner decision 122).
+        metrics_.describe("yuzu_agent_heartbeat_bytes",
+                          "Encoded size of each heartbeat the agent sends (ADR-0073 D13)",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_bytes", hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_would_be_delta_bytes",
+                          "Size each heartbeat would have if its tags rode as an ADR-0073 delta "
+                          "(status_tags_pb) instead of the flat map; measurement only",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_would_be_delta_bytes", hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_would_be_tag_bytes",
+                          "Encoded size of the StatusTags message each heartbeat would carry, by "
+                          "policy (full|delta|full_on_change|delta4_full5); measurement only",
+                          "histogram");
+        for (const auto policy : status_tag_cost::kPolicies)
+            metrics_.histogram("yuzu_agent_heartbeat_would_be_tag_bytes",
+                               {{"policy", std::string{status_tag_cost::policy_label(policy)}}},
+                               hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_tag_upserts",
+                          "State tags added or changed since the acknowledged base, per heartbeat",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_tag_upserts",
+                           std::vector<double>{0, 1, 2, 5, 10, 20, 50, 100, 200, 512});
+        metrics_.describe("yuzu_agent_heartbeat_state_changed_total",
+                          "Heartbeats on which any state tag was added, changed or removed since "
+                          "the acknowledged base (the numerator of ADR-0073's f)",
+                          "counter");
+        metrics_.counter("yuzu_agent_heartbeat_state_changed_total");
+    }
+
+    /// ADR-0073 D13's byte buckets for the heartbeat size histograms.
+    static std::vector<double> hb_byte_buckets() {
+        return {256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576};
     }
 
     void run() override {
@@ -3100,6 +3140,11 @@ public:
                         // ratio. Lambda-local so a reconnect re-baselines (a new
                         // session ships no rate until it has ≥2 readings again).
                         netq::RetransWindow hb_net_retrans_window;
+                        // ADR-0073 unit U2: prices this session's tags under each candidate
+                        // wire policy (status_tag_cost.hpp). Lambda-local, so a reconnect starts
+                        // a new base, as a new Register would. Measurement only.
+                        status_tag_cost::TagCostMeter hb_tag_cost;
+                        std::uint64_t hb_tag_cost_failures = 0;
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3808,6 +3853,60 @@ public:
                                 }
                             }
 
+                            // ADR-0073 unit U2: price this beat (measurement only; the request is
+                            // not changed). Contained like the Guardian groups above: a fault here
+                            // must never cost the heartbeat.
+                            try {
+                                const status_tag_cost::TagMap flat(req.status_tags().begin(),
+                                                                   req.status_tags().end());
+                                const auto hb_bytes = req.ByteSizeLong();
+                                metrics_.histogram("yuzu_agent_heartbeat_bytes", hb_byte_buckets())
+                                    .observe(static_cast<double>(hb_bytes));
+                                if (const auto cost = hb_tag_cost.observe(flat)) {
+                                    const auto delta_tags =
+                                        cost->bytes[status_tag_cost::policy_index(
+                                            status_tag_cost::Policy::Delta)];
+                                    const auto would_be =
+                                        hb_bytes - status_tag_cost::map_field_size(3, flat) +
+                                        status_tag_cost::bytes_field_size(6, delta_tags);
+                                    metrics_
+                                        .histogram("yuzu_agent_heartbeat_would_be_delta_bytes",
+                                                   hb_byte_buckets())
+                                        .observe(static_cast<double>(would_be));
+                                    for (const auto policy : status_tag_cost::kPolicies)
+                                        metrics_
+                                            .histogram("yuzu_agent_heartbeat_would_be_tag_bytes",
+                                                       {{"policy",
+                                                         std::string{status_tag_cost::policy_label(
+                                                             policy)}}},
+                                                       hb_byte_buckets())
+                                            .observe(static_cast<double>(
+                                                cost->bytes[status_tag_cost::policy_index(
+                                                    policy)]));
+                                    metrics_
+                                        .histogram("yuzu_agent_heartbeat_tag_upserts",
+                                                   std::vector<double>{0, 1, 2, 5, 10, 20, 50, 100,
+                                                                       200, 512})
+                                        .observe(static_cast<double>(cost->upserts));
+                                    if (cost->changed)
+                                        metrics_.counter("yuzu_agent_heartbeat_state_changed_total")
+                                            .increment();
+                                    const auto& t = hb_tag_cost.totals();
+                                    if (t.beats % status_tag_cost::kSummaryEveryBeats == 0)
+                                        spdlog::info("{}", status_tag_cost::summary_line(t));
+                                }
+                            } catch (...) {
+                                if (++hb_tag_cost_failures == 1 ||
+                                    hb_tag_cost_failures % 100 == 0) {
+                                    try {
+                                        spdlog::warn("ADR-0073 heartbeat tag-cost measurement "
+                                                     "failed (failure count {}; logged on the "
+                                                     "first and every 100th failure)",
+                                                     hb_tag_cost_failures);
+                                    } catch (...) {}
+                                }
+                            }
+
                             pb::HeartbeatResponse resp;
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
                             if (!status.ok()) {
@@ -3866,6 +3965,8 @@ public:
                                 }
                             } else {
                                 spdlog::debug("Heartbeat acknowledged (uptime={}s)", uptime);
+                                hb_tag_cost
+                                    .acknowledged(); // ADR-0073 U2: base advances on ack only
                                 // Healthy beat — session is valid again; clear the
                                 // storm damper so a later isolated rejection starts
                                 // from the base cooldown (#1894).

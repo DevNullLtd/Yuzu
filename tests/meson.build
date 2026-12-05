@@ -406,6 +406,7 @@ agent_test_exe = executable(
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
     'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
+    'unit/test_status_tag_cost.cpp', # ADR-0073 U2: would-be tag cost per wire policy (agents/core/src/status_tag_cost.hpp), proto3 size arithmetic checked against the generated encoder
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',

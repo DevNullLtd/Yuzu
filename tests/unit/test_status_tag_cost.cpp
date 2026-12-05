@@ -1,0 +1,239 @@
+// test_status_tag_cost.cpp -- pure tests of agents/core/src/status_tag_cost.hpp (ADR-0073 unit U2,
+// slice 2 metrics): the agent's local measurement of what its status tags WOULD cost on the wire
+// under each candidate policy (owner decision 122: evaluate "4 deltas, then the full set on the
+// fifth", not only "delta vs full on change"), before the wire changes.
+//
+// The proto3 size arithmetic is checked against the real generated HeartbeatRequest (its
+// `map<string,string> status_tags = 3` is the same map shape StatusTags will carry), so the
+// estimates are encodings, not guesses.
+
+#include "status_tag_cost.hpp"
+
+#include "agent.pb.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
+#include <map>
+#include <string>
+
+namespace tc = yuzu::agent::status_tag_cost;
+namespace agent_pb = ::yuzu::agent::v1;
+
+using Tags = std::map<std::string, std::string>;
+
+namespace {
+
+/// The sizes of a StatusTags message built from parts, from the arithmetic under test.
+std::size_t status_tags_size(const Tags& interval, const Tags& upsert, std::size_t removed_bytes,
+                             bool full, bool with_base) {
+    std::size_t n = tc::map_field_size(1, interval) + tc::map_field_size(2, upsert) +
+                    removed_bytes + tc::bytes_field_size(4, tc::kDigestBytes);
+    if (full)
+        n += 2;
+    if (with_base)
+        n += tc::bytes_field_size(6, tc::kDigestBytes);
+    return n;
+}
+
+Tags typical() {
+    return {{"yuzu.os", "linux"},           {"yuzu.arch", "x86_64"},
+            {"yuzu.agent_version", "0.14"}, {"yuzu.healthy", "1"},
+            {"yuzu.uptime_s", "120"},       {"yuzu.perf_cpu_pct", "3.5"},
+            {"yuzu.net_rtt_p50_ms", "12"},  {"yuzu.plugins_failed", ""}};
+}
+
+} // namespace
+
+TEST_CASE("proto3 size arithmetic matches the generated encoder", "[status_tags][cost]") {
+    CHECK(tc::varint_size(0) == 1);
+    CHECK(tc::varint_size(127) == 1);
+    CHECK(tc::varint_size(128) == 2);
+    CHECK(tc::varint_size(16383) == 2);
+    CHECK(tc::varint_size(16384) == 3);
+
+    for (const Tags& tags :
+         {Tags{}, Tags{{"k", "v"}}, Tags{{"k", ""}}, Tags{{"", ""}}, typical(),
+          Tags{{"yuzu.plugin.p.big", std::string(300, 'x')}, {std::string(200, 'k'), "v"}}}) {
+        agent_pb::HeartbeatRequest req;
+        for (const auto& [k, v] : tags)
+            (*req.mutable_status_tags())[k] = v;
+        CHECK(tc::map_field_size(3, tags) == req.ByteSizeLong());
+    }
+
+    // A bytes field (fleet_snapshot_json = 4) of several sizes, including a two-byte length.
+    for (const std::size_t len :
+         {std::size_t{1}, std::size_t{127}, std::size_t{128}, std::size_t{5000}}) {
+        agent_pb::HeartbeatRequest req;
+        req.set_fleet_snapshot_json(std::string(len, 'x'));
+        CHECK(tc::bytes_field_size(4, len) == req.ByteSizeLong());
+    }
+    // The ADR's new field numbers are all below 16, so every tag is one byte.
+    CHECK(tc::bytes_field_size(6, 0) == 2);
+}
+
+TEST_CASE("diff_state: upserts, changes and removals against the base", "[status_tags][cost]") {
+    const Tags base{{"a", "1"}, {"b", "2"}, {"c", "3"}};
+    const Tags next{{"a", "1"}, {"b", "20"}, {"d", "4"}};
+    const auto d = tc::diff_state(base, next);
+    CHECK(d.upsert == Tags{{"b", "20"}, {"d", "4"}});
+    CHECK(d.removed == std::vector<std::string>{"c"});
+    CHECK(d.changed());
+
+    const auto same = tc::diff_state(base, base);
+    CHECK(same.upsert.empty());
+    CHECK(same.removed.empty());
+    CHECK_FALSE(same.changed());
+}
+
+TEST_CASE("TagCostMeter: the first beat of a session stands in for Register and is not observed",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    CHECK_FALSE(meter.observe(typical()).has_value());
+    meter.acknowledged();
+    const auto beat = meter.observe(typical());
+    REQUIRE(beat.has_value());
+    CHECK_FALSE(beat->changed);
+    CHECK(beat->upserts == 0);
+    CHECK(beat->removed == 0);
+}
+
+TEST_CASE("TagCostMeter: per-policy sizes for a quiet beat and a changed beat",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    (void)meter.observe(typical());
+    meter.acknowledged();
+
+    // The state set the meter works on: caps applied, interval keys split off, the retired
+    // yuzu.uptime_s excluded (ADR-0073 D1 retires it in slice 5, and it changes every beat).
+    const Tags interval{{"yuzu.perf_cpu_pct", "3.5"}, {"yuzu.net_rtt_p50_ms", "12"}};
+    Tags state = typical();
+    state.erase("yuzu.perf_cpu_pct");
+    state.erase("yuzu.net_rtt_p50_ms");
+    state.erase("yuzu.uptime_s");
+
+    // Quiet beat: uptime moved, the interval values moved, no state changed.
+    auto quiet_in = typical();
+    quiet_in["yuzu.uptime_s"] = "150";
+    quiet_in["yuzu.perf_cpu_pct"] = "4.0";
+    const Tags quiet_interval{{"yuzu.perf_cpu_pct", "4.0"}, {"yuzu.net_rtt_p50_ms", "12"}};
+    const auto quiet = meter.observe(quiet_in);
+    REQUIRE(quiet.has_value());
+    CHECK_FALSE(quiet->changed);
+    CHECK(quiet->bytes[tc::policy_index(tc::Policy::Full)] ==
+          status_tags_size(quiet_interval, state, 0, true, false));
+    CHECK(quiet->bytes[tc::policy_index(tc::Policy::Delta)] ==
+          status_tags_size(quiet_interval, {}, 0, false, true));
+    CHECK(quiet->bytes[tc::policy_index(tc::Policy::FullOnChange)] ==
+          status_tags_size(quiet_interval, {}, 0, false, false));
+    meter.acknowledged();
+
+    // Changed beat: one state key changes, one is removed.
+    auto changed_in = quiet_in;
+    changed_in["yuzu.agent_version"] = "0.15";
+    changed_in.erase("yuzu.plugins_failed");
+    Tags changed_state = state;
+    changed_state["yuzu.agent_version"] = "0.15";
+    changed_state.erase("yuzu.plugins_failed");
+    const auto changed = meter.observe(changed_in);
+    REQUIRE(changed.has_value());
+    CHECK(changed->changed);
+    CHECK(changed->upserts == 1);
+    CHECK(changed->removed == 1);
+    CHECK(changed->bytes[tc::policy_index(tc::Policy::Delta)] ==
+          status_tags_size(quiet_interval, {{"yuzu.agent_version", "0.15"}},
+                           tc::bytes_field_size(3, std::string("yuzu.plugins_failed").size()),
+                           false, true));
+    CHECK(changed->bytes[tc::policy_index(tc::Policy::FullOnChange)] ==
+          status_tags_size(quiet_interval, changed_state, 0, true, false));
+}
+
+TEST_CASE("TagCostMeter: delta4_full5 sends the full set on every fifth acknowledged beat",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter; // period 5 (decision 122)
+    (void)meter.observe(typical());
+    meter.acknowledged(); // the Register stand-in counts as a full set
+
+    std::vector<bool> full_beats;
+    for (int i = 0; i < 12; ++i) {
+        const auto b = meter.observe(typical());
+        REQUIRE(b.has_value());
+        full_beats.push_back(b->bytes[tc::policy_index(tc::Policy::Delta4Full5)] ==
+                             b->bytes[tc::policy_index(tc::Policy::Full)]);
+        meter.acknowledged();
+    }
+    // Beats 1-4 are deltas, beat 5 is full, 6-9 deltas, 10 full, ...
+    CHECK(full_beats == std::vector<bool>{false, false, false, false, true, false, false, false,
+                                          false, true, false, false});
+}
+
+TEST_CASE("TagCostMeter: an unacknowledged beat does not advance the base or the cycle",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    (void)meter.observe(typical());
+    meter.acknowledged();
+
+    auto next = typical();
+    next["yuzu.agent_version"] = "0.15";
+    const auto first = meter.observe(next); // not acknowledged: the RPC failed
+    REQUIRE(first.has_value());
+    CHECK(first->changed);
+    const auto retry = meter.observe(next); // the change repeats in the next delta
+    REQUIRE(retry.has_value());
+    CHECK(retry->changed);
+    CHECK(retry->upserts == 1);
+    meter.acknowledged();
+    const auto after = meter.observe(next);
+    REQUIRE(after.has_value());
+    CHECK_FALSE(after->changed);
+    meter.acknowledged();
+
+    // The unacknowledged attempt did not move the fifth-beat cycle: two acked beats so far
+    // (`retry` and `after`), so the loop's beats are 3, 4 (deltas) and 5 (full, index 2).
+    int until_full = 0;
+    for (; until_full < 10; ++until_full) {
+        const auto b = meter.observe(next);
+        REQUIRE(b.has_value());
+        meter.acknowledged();
+        if (b->bytes[tc::policy_index(tc::Policy::Delta4Full5)] ==
+            b->bytes[tc::policy_index(tc::Policy::Full)])
+            break;
+    }
+    CHECK(until_full == 2);
+}
+
+TEST_CASE("TagCostMeter: totals feed the periodic summary", "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    (void)meter.observe(typical());
+    meter.acknowledged();
+    auto changed = typical();
+    changed["yuzu.healthy"] = "0";
+    (void)meter.observe(typical());
+    meter.acknowledged();
+    (void)meter.observe(changed);
+    meter.acknowledged();
+    const auto t = meter.totals();
+    CHECK(t.beats == 2);
+    CHECK(t.changed_beats == 1);
+    CHECK(t.bytes[tc::policy_index(tc::Policy::Full)] >
+          t.bytes[tc::policy_index(tc::Policy::Delta)]);
+}
+
+TEST_CASE("summary_line: counts, f and per-policy means only", "[status_tags][cost]") {
+    tc::Totals t;
+    t.beats = 4;
+    t.changed_beats = 1;
+    t.bytes = {4000, 400, 1000, 1120};
+    CHECK(tc::summary_line(t) ==
+          "ADR-0073 tag cost (this session): beats=4 changed=1 f=0.2500 mean StatusTags bytes "
+          "full=1000 delta=100 full_on_change=250 delta4_full5=280");
+    CHECK(tc::summary_line(tc::Totals{}).find("beats=0") != std::string::npos);
+}
+
+TEST_CASE("policy labels: the closed set", "[status_tags][cost]") {
+    std::vector<std::string_view> labels;
+    for (const auto p : tc::kPolicies)
+        labels.emplace_back(tc::policy_label(p));
+    CHECK(labels ==
+          std::vector<std::string_view>{"full", "delta", "full_on_change", "delta4_full5"});
+}
