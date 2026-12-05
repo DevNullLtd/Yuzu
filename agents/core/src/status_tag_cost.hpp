@@ -99,11 +99,11 @@ inline constexpr std::size_t kTagNamespaceSize = kPerBeatMoverKey.find('.') + 1;
 [[nodiscard]] constexpr bool is_per_beat_mover(std::string_view key) noexcept {
     if (key == kPerBeatMoverKey)
         return true;
-    // is_exact_state_key() first: every listed key is longer than the namespace, so substr()
-    // cannot throw here.
+    // The size guard makes substr() safe; is_exact_state_key() bounds the family to kStateKeys.
     return key.size() > kTagNamespaceSize && yuzu::status_tags::is_exact_state_key(key) &&
            key.substr(kTagNamespaceSize).starts_with(kPerBeatMoverStem);
 }
+static_assert(!is_per_beat_mover("yuzu") && !is_per_beat_mover(""));
 
 /// How a meter treats the per-beat movers: as the STATE keys they are today, or as if they were
 /// reclassified INTERVAL (sent every beat, never counted as a change).
