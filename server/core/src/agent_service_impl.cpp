@@ -2168,17 +2168,27 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
             tracker->note_unrecorded_dispatch();
         return;
     }
+    // #9163: an owner-conflict refusal (the id is already recorded for a different non-empty
+    // owner) is NOT a store outage. It must not trip the fan-out latch (the next target's write
+    // is unrelated and must still be attempted) and is not counted in
+    // `yuzu_exec_correlation_write_degrade_total` (that series means "check PostgreSQL health",
+    // which does not apply). The tracker logs it (throttled, command id only). It is still an
+    // unrecorded dispatch for THIS execution id: the new run's replies cannot be matched, so the
+    // safe direction applies (mark_correlation_lost, and the outbox horizon counts it).
+    bool owner_conflict = false;
     const bool recorded =
         tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
                                                              execution_id, latch->lease_timeout(),
-                                                             owner_key)
+                                                             owner_key, &owner_conflict)
                           : tracker->record_command_dispatch(command_id, plugin, action,
-                                                             execution_id, std::nullopt,
-                                                             owner_key));
+                                                             execution_id, std::nullopt, owner_key,
+                                                             &owner_conflict));
     if (!recorded) {
-        if (latch)
-            latch->trip();
-        metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        if (!owner_conflict) {
+            if (latch)
+                latch->trip();
+            metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        }
         // #3678: see the skipped branch above. A null tracker has no sequence to advance (the
         // outbox's reader is then unreadable and holds), so there is nothing to count.
         if (tracker)

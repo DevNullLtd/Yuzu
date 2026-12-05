@@ -295,8 +295,9 @@ jobs:
       - name: Record owner read-site gate (#9163)
         run: python3 -I tests/test_record_owner_read_site_lexical.py
 
-      # #9163: every Echo result poll is bound to its dispatch record (plugin, action) and owner, each
-      # Echo run arm refuses a service-scoped token before dispatching; the gate runs its own self-test.
+      # #9163: every Echo and hardware result poll is bound to its dispatch record and owner (Echo also
+      # to the action), each Echo run arm refuses a service-scoped token before dispatching; the gate
+      # runs its own self-test.
       - name: Poll owner binding wiring gate (#9163)
         run: python3 -I tests/test_poll_owner_binding_wiring_lexical.py
 

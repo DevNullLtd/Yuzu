@@ -1496,7 +1496,11 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // fixed system command and is deliberately not bound (design ruling 5).
         bool bound = false;
         if (deps_.auth_fn) {
-            if (const auto poll_session = deps_.auth_fn(req, res))
+            // A throwaway response: the gates above already authenticated this request, so a
+            // session that expired in between must not write a 401 onto the real response (the
+            // poll would then render a pending card under a 401 status). It simply binds nothing.
+            httplib::Response unused;
+            if (const auto poll_session = deps_.auth_fn(req, unused))
                 bound = poll_binds_(*poll_session, command_id, plugin);
         }
         const std::vector<DexAgentResponse> rows =

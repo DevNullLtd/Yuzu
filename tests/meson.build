@@ -6333,10 +6333,8 @@ test('policy dispatch wiring lexical selftest',
   timeout: 30,
 )
 
-# #5557: ownership-based execution admission is keyed on ExecutionOwnerKey and neither list gate
-# hands a service-scoped session unrestricted authority. Best-effort lexical tripwire over the server
-# tree + a selftest that mutates the sources in memory and requires every mutation to fail; both also
-# run in .github/workflows/docs-lint.yml.
+# #9163: only the sanctioned sites read a dispatch record's owner; the gate scans the server tree and
+# runs its own in-memory mutation self-test.
 test('record owner read site lexical gate (#9163)',
   _python3_test,
   args: [files('test_record_owner_read_site_lexical.py')],
@@ -6352,6 +6350,10 @@ test('poll owner binding wiring lexical gate (#9163)',
   suite: 'docs',
   timeout: 120,
 )
+# #5557: ownership-based execution admission is keyed on ExecutionOwnerKey and neither list gate
+# hands a service-scoped session unrestricted authority. Best-effort lexical tripwire over the server
+# tree + a selftest that mutates the sources in memory and requires every mutation to fail; both also
+# run in .github/workflows/docs-lint.yml.
 test('execution owner key tripwire',
   _python3_test,
   args: [files('test_execution_owner_key_tripwire.py')],

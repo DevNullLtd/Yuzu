@@ -818,7 +818,8 @@ public:
     /// registration). Both ingest paths resolve it through `lookup_command_record`; a response
     /// whose command id has no record is labelled `kUnverifiedProvenanceLabel`
     /// (response_provenance.hpp), never trusted from the id the agent echoes. The dashboard live
-    /// result poll is a third reader (it reads the plugin AND the action).
+    /// result polls are readers too: the Echo and hardware polls bind the record and its owner,
+    /// the device cards bind the plugin AND the action.
     ///
     /// ONE upsert, never a DELETE. Semantics on a repeated `command_id` (an outbox re-drive reuses
     /// the id of the same occurrence; a fan-out shares one id): the PLUGIN, THE ACTION AND THE

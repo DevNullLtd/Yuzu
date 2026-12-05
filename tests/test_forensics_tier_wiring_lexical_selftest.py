@@ -316,6 +316,18 @@ def main() -> int:
         else:
             s2[fname] = s2[fname] + "\n" + extra + "\n"
         expect(rid in ids(g.provenance_problems(a2, s2)), f"{rid}: a violating spelling was NOT detected")
+    # #9163: the owner-conflict guard is a REQUIRED text, not an absent one: removing the WHERE (or
+    # the RETURNING that reports a refusal) must be seen.
+    et = psources["execution_tracker.cpp"]
+    guard = ('"WHERE execution_tracker.command_execution.owner_key = \'\' OR EXCLUDED.owner_key = \'\' "\n'
+             '        "OR execution_tracker.command_execution.owner_key = EXCLUDED.owner_key "\n')
+    expect(guard in et, "selftest anchor moved: the record_command_dispatch owner-conflict WHERE")
+    for label, mutated in (("the WHERE guard removed", et.replace(guard, "", 1)),
+                           ("the RETURNING removed", et.replace('"RETURNING 1",\n        std::vector<std::string>{command_id, plugin',
+                                                                '"",\n        std::vector<std::string>{command_id, plugin', 1))):
+        expect(mutated != et, f"selftest anchor moved for: {label}")
+        expect("prov-owner-conflict-guard" in ids(g.provenance_problems(asrc, {**psources, "execution_tracker.cpp": mutated})),
+               f"prov-owner-conflict-guard: {label} was NOT detected")
     # The tree-wide absence pins: the real tree is clean, and a use in ANY production file is seen.
     expect(g.provenance_tree_problems(tree) == [], "the real tree must satisfy the tree-wide provenance pins")
     expect("agent_service_impl.hpp" in tree, "selftest anchor moved: the seam's declaring header")
@@ -419,6 +431,9 @@ def main() -> int:
         ("prov-latch-trips-on-failure", "agent_service_impl.cpp",
          r"if \(latch\)\s+latch->trip\(\);", "",
          "a failed write never trips the latch"),
+        ("prov-latch-trips-on-failure", "agent_service_impl.cpp",
+         r"if \(!owner_conflict\) \{", "if (true) {",
+         "an owner-conflict refusal trips the latch and counts as a store degrade"),
     ]
     for rid, fname, rx, repl, models in latch_mutations:
         raw = asrc if fname == "agent_service_impl.cpp" else psources[fname]

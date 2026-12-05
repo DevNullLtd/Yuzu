@@ -30,7 +30,6 @@
 ///
 /// Header-only and dependency-free so it is unit-testable over a fake lookup.
 
-#include <cctype>
 #include <functional>
 #include <optional>
 #include <string>
@@ -94,8 +93,10 @@ using SessionRecordOwnerAdmitsFn = std::function<bool(const auth::Session&, cons
 /// degraded store, so every surface that reads a record for a caller-supplied id refuses a
 /// malformed id with this BEFORE the lookup. Empty is accepted here (callers test emptiness).
 [[nodiscard]] inline bool command_id_chars_ok(const std::string& id) noexcept {
+    // Explicit ASCII ranges, not std::isalnum: that one is locale-dependent.
     for (const unsigned char c : id)
-        if (!(std::isalnum(c) || c == '_' || c == '-'))
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-'))
             return false;
     return true;
 }

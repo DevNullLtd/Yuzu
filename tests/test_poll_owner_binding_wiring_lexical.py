@@ -34,6 +34,15 @@ ECHO TREE (server/core/src/echo_tree_routes.{hpp,cpp} + server.cpp):
      `cache_render_detail(` and keeps the username comparison. (The capture-sources PUSH arm
      dispatches a write whose result is never polled; it is not a run arm of this kind.)
   5. echo_tree_routes.cpp names neither `execution_owner_key` nor the headers that define it.
+  6. The only direct call of the response reader in echo_tree_routes.cpp is the ONE `responses_fn(`
+     inside `poll_command` (behind the bound check); no route calls `responses_fn_(` itself (every
+     poll hands `responses_fn_` to `poll_command` as an argument). A second direct call would read
+     stored rows with no record bind.
+  7. server.cpp derives the operator-facing dispatch caller with `derive_dispatch_caller(` (the
+     session-bound one that stamps the owner), never `derive_dispatch_caller_for_username(` (the
+     headless analogue, which stamps no owner): in the `/api/command` seam
+     (`.derive_dispatch_caller_fn`, exactly the one-line `derive_dispatch_caller(sess)` lambda) and in
+     the whole `EchoTreeRoutes::register_routes(` argument list (its `caller_fn`).
 
 HARDWARE ACTIONS (server/core/src/hardware_routes.{hpp,cpp} + server.cpp), the
 `/fragments/hardware/ci/result` poll:
@@ -49,8 +58,11 @@ HARDWARE ACTIONS (server/core/src/hardware_routes.{hpp,cpp} + server.cpp), the
       the body names no `execution_owner_key`.
   H3. The ci/result route reads stored rows (`responses_fn(command_id, tier, id)`) only behind
       `bound ?`, where `bound` is set from `poll_binds_(*poll_session, command_id, plugin)` BEFORE the
-      read, and nowhere else calls `responses_fn(`. The `__sync__-` poll (route `/fragments/hardware/ci`)
-      has no `poll_binds_(`: a fixed system command, out of scope by design ruling 5.
+      read, and the route calls `responses_fn(` exactly once (counted INSIDE the ci/result route body;
+      the one other call in the file is the deliberate, unbound `__sync__-` poll in the sibling route
+      `/fragments/hardware/ci`, which has no `poll_binds_(`: a fixed system command, out of scope by
+      design ruling 5). The poll's second authentication runs on a throwaway response, never the
+      real one (a session that expires between the gates and the poll must not write a 401 onto it).
   H4. HardwareRoutes has no dispatch arm for the Actions lens (it would need a service-scoped run
       refusal): the only dispatch callback in hardware_routes.cpp is `sync_dispatch_fn`, the fixed
       `__sync__` command. A new `dispatch_fn`-style seam must be reviewed against Decision A.
@@ -257,7 +269,46 @@ def problems(files: dict[str, str]) -> list[str]:
                 errs.append(f"{rel}: must not include {inc} (the owner closure is injected)")
     if "SessionRecordOwnerAdmitsFn record_owner_admits_fn_;" not in hpp:
         errs.append(f"{ECHO_HPP}: the injected owner closure member record_owner_admits_fn_ is missing")
+
+    # 6. the one direct reader call in the Echo routes.
+    if len(re.findall(r"\bresponses_fn\(", cpp)) != 1:
+        errs.append(f"{ECHO_CPP}: `responses_fn(` must be called exactly once (inside poll_command)")
+    if len(re.findall(r"\bresponses_fn_\(", cpp)) != 0:
+        errs.append(f"{ECHO_CPP}: no route may call `responses_fn_(` directly; hand it to poll_command")
+    if pcb is not None and len(re.findall(r"\bresponses_fn\(", pcb)) != 1:
+        errs.append(f"{ECHO_CPP}: the one `responses_fn(` call must sit inside poll_command")
+
+    # 7. the operator-facing dispatch callers stamp the owner.
+    errs.extend(caller_problems(srv))
     errs.extend(hardware_problems(files, srv))
+    return errs
+
+
+def caller_problems(srv: str) -> list[str]:
+    errs: list[str] = []
+    cmds = re.findall(r"\.derive_dispatch_caller_fn = (\[this\]\(const auth::Session& sess\) -> "
+                      r"yuzu::server::DispatchCaller \{ return derive_dispatch_caller\(sess\); \}),", srv)
+    if len(re.findall(r"\.derive_dispatch_caller_fn =", srv)) != 1 or len(cmds) != 1:
+        errs.append(f"{SERVER}: `.derive_dispatch_caller_fn` must be set exactly once, to the one-line "
+                    f"`[this](const auth::Session& sess) -> DispatchCaller {{ return "
+                    f"derive_dispatch_caller(sess); }}` (never derive_dispatch_caller_for_username: it "
+                    f"stamps no owner)")
+    i = srv.find("echo_tree_routes_->register_routes(")
+    block = None
+    if i >= 0:
+        o = srv.find("(", i)
+        e = balanced(srv, o, "(", ")")
+        block = srv[o:e + 1] if e > 0 else None
+    if block is None:
+        errs.append(f"{SERVER}: the echo_tree_routes_->register_routes( call was not found")
+    else:
+        if "derive_dispatch_caller_for_username(" in block:
+            errs.append(f"{SERVER}: EchoTreeRoutes' caller_fn must use derive_dispatch_caller(*s), never "
+                        f"derive_dispatch_caller_for_username( (it stamps no owner)")
+        if not re.search(r"if \(auto s = require_auth\(req, throwaway\)\) return derive_dispatch_caller\(\*s\);",
+                         block):
+            errs.append(f"{SERVER}: EchoTreeRoutes' caller_fn must be `if (auto s = require_auth(req, "
+                        f"throwaway)) return derive_dispatch_caller(*s);`")
     return errs
 
 
@@ -325,6 +376,10 @@ def hardware_problems(files: dict[str, str], srv: str) -> list[str]:
                         f"command_id, plugin) BEFORE its only stored read, which must sit behind `bound ?`")
         if "bool bound = false;" not in rb:
             errs.append(f"{HW_CPP}: the ci/result route's verdict must start false (fail closed)")
+        if "deps_.auth_fn(req, res)" in rb or "httplib::Response unused; if (const auto poll_session = " \
+                "deps_.auth_fn(req, unused))" not in rb:
+            errs.append(f"{HW_CPP}: the ci/result poll's own authentication must run on a throwaway "
+                        f"`httplib::Response unused`, never the real response")
     sb = route_body(hcpp, "/fragments/hardware/ci")
     if sb is None:
         errs.append(f"{HW_CPP}: route /fragments/hardware/ci (the __sync__ poll) not found")
@@ -417,6 +472,18 @@ def self_test(files: dict[str, str]) -> list[str]:
                 "static auto leak = execution_owner_key;\nbool EchoTreeRoutes::poll_binds_(")
     expect_fail("the route includes the tracker", ECHO_CPP, '#include "http_route_sink.hpp"',
                 '#include "http_route_sink.hpp"\n#include "execution_tracker.hpp"')
+    # the one direct reader call, and the owner-stamping callers
+    expect_fail("a second direct responses_fn( call in poll_command", ECHO_CPP,
+                "const auto rows = responses_fn(command_id, device);",
+                "const auto rows = responses_fn(command_id, device); (void)responses_fn(command_id, device);")
+    expect_fail("a route calls responses_fn_( directly", ECHO_CPP, "if (!responses_fn_) {",
+                'if (!responses_fn_ || responses_fn_("x", "y").empty()) {')
+    expect_fail("the /api/command caller derived without the owner", SERVER,
+                "return derive_dispatch_caller(sess);\n                    },\n                    .build_classified_command_fn",
+                "return derive_dispatch_caller_for_username(sess.username);\n                    },\n                    .build_classified_command_fn")
+    expect_fail("the Echo caller_fn derived without the owner", SERVER,
+                "if (auto s = require_auth(req, throwaway))\n                    return derive_dispatch_caller(*s);\n                return yuzu::server::DispatchCaller{\n                    .exec_visible = yuzu::server::authz::deny_all()};\n            });\n        // #4027 fix round (CDX-P1-01/K4)",
+                "if (auto s = require_auth(req, throwaway))\n                    return derive_dispatch_caller_for_username(s->username);\n                return yuzu::server::DispatchCaller{\n                    .exec_visible = yuzu::server::authz::deny_all()};\n            });\n        // #4027 fix round (CDX-P1-01/K4)")
     # hardware: server.cpp wiring
     expect_fail("hardware not handed the record lookup", SERVER,
                 ".command_record_fn = poll_command_record_fn,", "")
@@ -448,6 +515,8 @@ def self_test(files: dict[str, str]) -> list[str]:
     expect_fail("hardware poll reads without the verdict", HW_CPP,
                 "bound ? deps_.responses_fn(command_id, tier, id) : std::vector<DexAgentResponse>{}",
                 "deps_.responses_fn(command_id, tier, id)")
+    expect_fail("hardware poll authenticates onto the real response", HW_CPP,
+                "deps_.auth_fn(req, unused)", "deps_.auth_fn(req, res)")
     expect_fail("hardware verdict starts true", HW_CPP, "bool bound = false;", "bool bound = true;")
     expect_fail("hardware verdict from the wrong id", HW_CPP,
                 "bound = poll_binds_(*poll_session, command_id, plugin);",
