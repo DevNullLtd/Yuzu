@@ -47,7 +47,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`) carries
+Every row of the plugin (`list`, `details`, `delete`, `discover`, `scan`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
@@ -153,7 +153,7 @@ operating system.
   the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
   profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
-  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS). A shared
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
   bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
@@ -240,7 +240,7 @@ reported `unsupported` with `format_unsupported`, never parsed.** The Windows se
 reported the same way until a Windows-written file exists to read against.
 
 **Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A keystore is tried with no
-password, the empty password and Java's default, each against the integrity value or MAC only; the row says which
+password, the empty password and Java's default, each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
 opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
 secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
 by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each

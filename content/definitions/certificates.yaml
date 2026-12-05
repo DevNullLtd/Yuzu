@@ -678,7 +678,7 @@ metadata:
     answer from the keystore's own metadata, and a file's bytes and a decrypted safe are held in memory
     only while the file is read and are wiped after it. No secret is fetched: the keystore
     passwords tried are none, the empty password and the Java default, each against the integrity value
-    or MAC only, and the row says which opened the file (ks.opened_with), never the password. Read-only:
+    or MAC (a PKCS#12 with no MAC: its first encrypted safe), and the row says which opened the file (ks.opened_with), never the password. Read-only:
     nothing is changed. Where it looks: Linux, /etc to four levels, /etc/pki/ca-trust/extracted/java,
     /opt, /srv, /usr/local/etc to three levels, /usr/lib/jvm, /usr/java and, for each local user (uid 0
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile

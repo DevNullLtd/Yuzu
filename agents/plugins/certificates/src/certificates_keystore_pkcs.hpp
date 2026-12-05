@@ -10,8 +10,8 @@
 // touched. No EVP_PKEY is ever built. A PKCS#7 of any type but SignedData is not a certificate carrier.
 //
 // THE PASSWORDS. There is no password parameter and no secret is fetched: the candidates are none, the empty
-// string and Java's default (kDefaultPassword), tried against the integrity value or the MAC only, and the one that
-// verifies decrypts the safes. The text of a password never reaches a row, a cursor or a log line: a keystore says
+// string and Java's default (kDefaultPassword), tried against the integrity value or the MAC (a PKCS#12 with no MAC: its first
+// encrypted safe), and the one that verifies decrypts the safes. The text of a password never reaches a row, a cursor or a log line: a keystore says
 // how it was opened with `ks.opened_with` (OpenedWith), never with what.
 //
 // KEY-DERIVATION WORK IS BOUNDED IN TOTAL. Every derivation (a PKCS#12 MAC check, each safe decrypt, the BKS
