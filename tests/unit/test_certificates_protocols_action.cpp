@@ -324,6 +324,53 @@ TEST_CASE("protocols resolver: a file with one good and one undecodable certific
     CHECK(f.calls.size() == 1);
 }
 
+TEST_CASE("protocols resolver: a block a label frames as a certificate but no reader reads as one is not a certificate",
+          "[protocols][action]") {
+    // PKCS#8-shaped DER (SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING }): valid base64 and valid DER, so
+    // it frames under any certificate label, yet neither reader reads it as a certificate (discover drops it)
+    const std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+    const std::string key_id = id_of(key_der);
+    const std::string key_b64 = yuzu::shared::base64_encode(key_der);
+    const auto resolve = [&](const std::string& file, Use use) {
+        Fake f;
+        f.files["/etc/ssl/x.pem"] = file;
+        auto bd = f.boundaries();
+        ResolveMemo memo(false, false);
+        std::string scratch;
+        auto b = path_binding("/etc/ssl/x.pem", use);
+        (void)resolve_binding(b, bd, memo, scratch);
+        return b;
+    };
+    struct Case {
+        const char* what;
+        std::string file;
+    };
+    const std::vector<Case> cases{
+        {"CERTIFICATE over a key body", pem("CERTIFICATE", key_der)},
+        {"TRUSTED CERTIFICATE over a key body", pem("TRUSTED CERTIFICATE", key_der)},
+        {"X509 CERTIFICATE over a key body", pem("X509 CERTIFICATE", key_der)},
+        {"a foreign block before the real leaf", pem("CERTIFICATE", key_der) + pem("CERTIFICATE", kLeaf)},
+        {"a foreign TRUSTED block before the real leaf", pem("TRUSTED CERTIFICATE", key_der) + pem("CERTIFICATE", kLeaf)},
+        {"the real leaf before a foreign block", pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", key_der)},
+    };
+    for (const auto& c : cases) {
+        for (const auto use : {Use::presented, Use::trust_anchor}) {
+            INFO(c.what << (use == Use::presented ? " (presented)" : " (trust_anchor)"));
+            const auto b = resolve(c.file, use);
+            CHECK(b.resolve == Resolve::not_a_certificate); // never a wrong identity from skipping the foreign block
+            CHECK(b.cert_id == "-");
+            const std::string row = format_row(b);
+            CHECK(row.find(key_id) == std::string::npos);  // the digest of the body is in no row
+            CHECK(row.find(key_b64) == std::string::npos);
+        }
+    }
+    // the controls: a real certificate under the same labels still resolves, so the cases above fail for the
+    // right reason
+    CHECK(resolve(pem("CERTIFICATE", kLeaf), Use::presented).cert_id == id_of(kLeaf));
+    CHECK(resolve(pem("TRUSTED CERTIFICATE", trusted_body(kCa)), Use::trust_anchor).cert_id == id_of(kCa));
+    CHECK(resolve(pem("X509 CERTIFICATE", kEd), Use::presented).cert_id == id_of(kEd));
+}
+
 TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protocols][action]") {
     struct Case {
         const char* path;

@@ -9,7 +9,9 @@
 // (Windows) or by a path in a configuration file. The resolver answers `cert_id`, the same 64-hex SHA-256 that
 // discover reports as the `id` of that certificate's cert row, so the two actions join on it. It computes it
 // with discover's own parse_cert_file (the same block labels, the same cut of the trust record from a
-// TRUSTED CERTIFICATE block, the same whole-DER shape check, objects in block order), never by a second scan.
+// TRUSTED CERTIFICATE block, objects in block order) and then discover's own decoder, whose walked_as_certificate
+// is the one recognition rule: an object counts only when it walked as a certificate, so a body a label framed
+// but no reader reads as one (a PKCS#8 key under CERTIFICATE) is never counted, hashed or delivered.
 //
 //   - A path goes through path_refused (a `..`, a secret-store spelling, a data stream) and the macOS alias
 //     before ONE bounded read of at most kMaxObjectBytes into a buffer the caller owns. The bytes can hold a
@@ -68,6 +70,8 @@
 #include <row_byte_budget.hpp>
 #include <sealed_token.hpp>
 #include <sha256.hpp>
+
+#include <openssl/crypto.h> // OPENSSL_cleanse
 
 #include <algorithm>
 #include <array>
@@ -317,11 +321,20 @@ namespace detail {
         if (status != ReadStatus::ok) {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
-            const auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch);
-            facts.certificates = parsed.objects.size();
+            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch);
             facts.undecodable_block = !parsed.gaps.empty();
-            if (!parsed.objects.empty())
-                facts.first_id = yuzu::shared::cert::object_id(parsed.objects.front().der);
+            for (auto& object : parsed.objects) {
+                // discover's own recognition rule, by its own production decoder: an object counts as a
+                // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
+                // CERTIFICATE) is never counted or hashed, and discover never lists what is not counted here
+                if (yuzu::certificates_x509::decode_x509(object.der, std::nullopt).walked_as_certificate) {
+                    if (facts.certificates++ == 0)
+                        facts.first_id = yuzu::shared::cert::object_id(object.der);
+                } else {
+                    facts.undecodable_block = true;
+                }
+                OPENSSL_cleanse(object.der.data(), object.der.size()); // a rejected body may be key bytes
+            }
         }
     }
     apply(facts);
