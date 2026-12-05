@@ -217,7 +217,7 @@ certificate each service is configured to present (a `binding` row), read from t
 SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
 carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
 approval and ships on; it decodes no private key (a certificate file that also holds one is read into a buffer
-that is wiped, and the key block is never decoded), spawns nothing and follows no link.
+that is wiped, and no block labelled as a key is decoded), spawns nothing and follows no link.
 
 - **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
   one row with origin `default`, and only for a source read whole.
@@ -245,8 +245,8 @@ that is wiped, and the key block is never decoded), spawns nothing and follows n
   (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the identity, in a store whose name passed
   `valid_cert_store_name`. A `presented` binding that names a file with several certificates takes the first, in
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
-  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and a key block
-  is never decoded.
+  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
+  labelled as a key is decoded.
 - **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
   source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
   gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
@@ -255,8 +255,14 @@ that is wiped, and the key block is never decoded), spawns nothing and follows n
   while reading a SOURCE (a link entry in a listing, a link as a configuration file or on its path) ends that source
   with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
   nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
-  JDK and a stock Mac (`/etc/ssh/crypto.conf`) answer `coverage=partial` on every call until a safe link-target read
-  exists (#9495). One line (`is_gap`) reverses the binding rule.
+  JDK and a stock Mac (`/etc/ssh/crypto.conf`; measured on one macOS 27 host) answer `coverage=partial` on every call
+  until a safe link-target read exists (#9495). One line (`is_gap`) reverses the binding rule. Stock Ubuntu's own
+  `openssl.cnf` is a further host that stays partial, for a reason that is not a link: it names two include
+  directories a stock host lacks (`/var/lib/crypto-config/profiles/current/openssl.conf.d` and
+  `/etc/ssl/openssl.conf.d`), and an include of an absent path ends `linux.openssl` `partial` with `named_file_absent`
+  (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
+  files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
+  directory as a listing and treats an absent target as not installed.
 - **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
   validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
   without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).

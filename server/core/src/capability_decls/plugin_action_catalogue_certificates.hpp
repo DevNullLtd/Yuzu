@@ -74,7 +74,8 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .action = "protocols",
         // Reads the protocol configuration of the device that runs it (OpenSSL, crypto-policies, SCHANNEL, sshd,
         // nginx, IPsec, VPN and the like) and the certificate each service names, and reports what it is
-        // configured to speak and present. It writes nothing, opens no key and never follows a link. Like
+        // configured to speak and present. It writes nothing, decodes no block labelled as a key (a key body
+        // under a CERTIFICATE label reaches the certificate decoder and is rejected) and never follows a link. Like
         // `discover` it declares NO continuation_param: its sealed `cursor` is agent-issued and checked by the
         // agent, the server never retains the `cursor` request parameter, and the action is an ordinary read at
         // `Security:Read`.
