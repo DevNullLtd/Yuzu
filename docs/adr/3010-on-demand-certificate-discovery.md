@@ -216,7 +216,8 @@ and its source is `partial` with reason `unreadable_file`. The test is one predi
 certificate each service is configured to present (a `binding` row), read from the fixed configuration of TLS,
 SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
 carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
-approval and ships on, and opens no key, spawns nothing and follows no link.
+approval and ships on; it decodes no private key (a certificate file that also holds one is read into a buffer
+that is wiped, and the key block is never decoded), spawns nothing and follows no link.
 
 - **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
   one row with origin `default`, and only for a source read whole.
