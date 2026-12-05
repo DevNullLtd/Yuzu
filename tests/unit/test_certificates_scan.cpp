@@ -11,7 +11,8 @@
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
  *    fails [admit].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
- *    still emits fails [integrity]; a sniff that reaches the parser, or a hit that is not re-read from offset 0,
+ *    still emits fails [integrity]; a first read cut by the clock that goes on to a second read (a content
+ *    change reported instead of the deadline) fails [integrity]; a sniff that reaches the parser, or a hit that is not re-read from offset 0,
  *    fails [sniff].
  *  - candidates: a name that is opened without passing `candidate` fails [candidates]; a budget that admits past a
  *    limit, or forgets a refusal, fails [kdf_budget].
