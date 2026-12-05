@@ -32,7 +32,7 @@ int run_contained(Run&& run, Trailer&& trailer, Status&& status, std::string_vie
         };
         quietly([&] { trailer(); });
         quietly([&] { status(); });
-        quietly([&] { // the cause of the failure, with no path and no file name in it
+        quietly([&] { // the cause of the failure: the text of a standard exception, or none for any other throw
             spdlog::warn("certificates: {} ended with an escaping exception (internal_error){}{}", log_label,
                          what != nullptr ? ": " : "", what != nullptr ? what : "");
         });
