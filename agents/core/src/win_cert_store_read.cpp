@@ -51,6 +51,11 @@ static_assert(prop_id::kScardPinInfo == CERT_SCARD_PIN_INFO_PROP_ID);
 static_assert(prop_id::kNcryptKeyHandleTransfer == CERT_NCRYPT_KEY_HANDLE_TRANSFER_PROP_ID);
 static_assert(prop_id::kHcryptProvTransfer == CERT_HCRYPTPROV_TRANSFER_PROP_ID);
 
+// The find's error numbers are by the SDK's own symbols too.
+static_assert(kStoreAbsentError == ERROR_FILE_NOT_FOUND);
+static_assert(kStoreNameRefusedError == ERROR_INVALID_NAME);
+static_assert(kCryptENotFound == static_cast<std::uint32_t>(CRYPT_E_NOT_FOUND));
+
 [[nodiscard]] DWORD location_flag(CertStoreLocation l) noexcept {
     switch (l) {
     case CertStoreLocation::LocalMachine: return CERT_SYSTEM_STORE_LOCAL_MACHINE;
@@ -216,7 +221,7 @@ CertStoreFind find_by_sha1_raw(CertStoreLocation location, const std::string& st
                                  location_flag(location) | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
                                  yuzu::win::to_wide(store_name).c_str());
     if (store.handle == nullptr) {
-        out.win_error = static_cast<std::uint32_t>(GetLastError());
+        out.open_error = static_cast<std::uint32_t>(GetLastError()); // 0 here is no "no such store": it stays an unreadable read
         return out;
     }
     std::array<std::uint8_t, 20> hash = sha1; // the blob wants a writable pointer; the worker's own copy, no cast
@@ -225,9 +230,9 @@ CertStoreFind find_by_sha1_raw(CertStoreLocation location, const std::string& st
     store.current = CertFindCertificateInStore(store.handle, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
                                                CERT_FIND_SHA1_HASH, &blob, nullptr);
     if (store.current == nullptr) {
-        const DWORD err = GetLastError();
-        if (err != CRYPT_E_NOT_FOUND)
-            out.win_error = static_cast<std::uint32_t>(err); // a real fault, not "no such certificate"
+        // The find's own error, kept apart from the open's: CRYPT_E_NOT_FOUND is "not in the store"; anything
+        // else, none at all included, is a find that could not say (the caller reads it as unreadable).
+        out.find_error = static_cast<std::uint32_t>(GetLastError());
         return out;
     }
     out.found = true;
@@ -244,7 +249,7 @@ CertStoreFind find_by_sha1_raw(CertStoreLocation location, const std::string& st
 CertStoreFind find_by_sha1_raw(CertStoreLocation, const std::string&, const std::array<std::uint8_t, 20>&) {
     CertStoreFind out;
     out.status = BoundedStatus::Completed;
-    out.win_error = 120;
+    out.open_error = 120; // ERROR_CALL_NOT_IMPLEMENTED: no certificate stores on this OS
     return out;
 }
 

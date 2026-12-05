@@ -55,6 +55,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fs_walk.hpp> // PageSelector (agents/shared)
@@ -207,14 +208,42 @@ struct CertStorePage {
     std::vector<CertStoreItem> items; ///< in id order, a run of identical ids in dup_index order
 };
 
-/// The answer of a find by thumbprint. `win_error` and `found` are meaningful only when status == Completed.
+/// The error numbers a find answers with, named so the worker, the resolver and the tests spell one value.
+inline constexpr std::uint32_t kStoreAbsentError = 2;        ///< ERROR_FILE_NOT_FOUND from CertOpenStore: no such store
+inline constexpr std::uint32_t kStoreNameRefusedError = 123; ///< ERROR_INVALID_NAME: a name refused before any open
+inline constexpr std::uint32_t kCryptENotFound = 0x80092004; ///< CRYPT_E_NOT_FOUND from the find: not in the store
+
+/// The answer of a find by thumbprint. Every field but `status` is meaningful only when status == Completed.
+/// The OPEN and the FIND each carry their own last error, so a failed find is never read as an absent store or an
+/// absent certificate: the thumbprint is not in the store only when the open succeeded and the find answered
+/// kCryptENotFound (or the open answered kStoreAbsentError, no such store); any other error, a find that
+/// answered nothing and no error at all included, is a read that could not find out.
 struct CertStoreFind {
     BoundedStatus status = BoundedStatus::Rejected;
-    std::uint32_t win_error = 0; ///< the store could not be opened (2: it does not exist), or the find failed; 120 off Windows
+    std::uint32_t open_error = 0;  ///< CertOpenStore failed: its last error (kStoreAbsentError, kStoreNameRefusedError, 120 off Windows)
+    std::uint32_t find_error = 0;  ///< the open succeeded and the find returned no context: its last error (kCryptENotFound: not in the store)
     bool found = false;
     std::string id;                  ///< SHA-256 of the encoded bytes, 64 lowercase hex digits; empty unless found and not over the bound
     bool over_object_bound = false;  ///< found, but the encoding is over kMaxCertObjectBytes: no id
 };
+
+/// True for a name this agent will hand to CertOpenStore as the system store to find in: 1 to 64 bytes of ASCII
+/// letters, digits, space, `_`, `-` and `.`. Nothing else is a store name here: a `\\host\store` (a computer
+/// prefix), a path (`\`, `/`, `..` between parts), a drive or stream colon, a control byte or a NUL would aim a
+/// SYSTEM-context open at something no configuration of a local store names. The name of a binding comes from
+/// host data (the HTTP.sys SslCertStoreName value, an IIS store name), so this is the trust-boundary check for
+/// every caller of read_cert_store_item_by_sha1, made in that function before the worker starts. Pure.
+[[nodiscard]] constexpr bool valid_cert_store_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64)
+        return false;
+    for (const char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
+                        c == '_' || c == '-' || c == '.';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
 
 /// The names of the system stores of `location`, in ONE bounded call. Off Windows: Completed with
 /// win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
@@ -228,7 +257,9 @@ YUZU_EXPORT CertStorePage read_cert_store_page(CertStoreLocation location, const
                                                std::size_t max_bytes, std::chrono::milliseconds deadline);
 
 /// The certificate of `store_name` in `location` (opened read-only and existing-only) whose SHA-1 thumbprint
-/// is `sha1`, in ONE bounded call. Off Windows: Completed with win_error 120.
+/// is `sha1`, in ONE bounded call. A `store_name` that is not valid_cert_store_name answers Completed with
+/// open_error kStoreNameRefusedError at once, on every OS, before any worker starts. Off Windows: Completed with
+/// open_error 120.
 YUZU_EXPORT CertStoreFind read_cert_store_item_by_sha1(CertStoreLocation location, const std::string& store_name,
                                                        const std::array<std::uint8_t, 20>& sha1,
                                                        std::chrono::milliseconds deadline);

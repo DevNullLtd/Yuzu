@@ -125,10 +125,12 @@ struct Mapped {
     return {Resolve::unreadable, true}; // an unlisted status fails closed
 }
 
-/// The find by thumbprint. `resolved` carries an id; a store that does not exist (ERROR_FILE_NOT_FOUND 2) or a
-/// thumbprint it does not hold is not_found; anything else, and a call that did not complete, could not find out.
+/// The find by thumbprint. `resolved` carries an id. NOT FOUND is two answers and no others: the open said there
+/// is no such store (ERROR_FILE_NOT_FOUND), or the open succeeded and the find answered CRYPT_E_NOT_FOUND. Every
+/// other answer could not find out and is a gap: a call that did not complete, any other open error, and a find
+/// that returned nothing with any other error, or with none at all.
 [[nodiscard]] inline Mapped map_store_find(const yuzu::agent::win::CertStoreFind& f) {
-    constexpr std::uint32_t kStoreAbsent = 2;
+    namespace win = yuzu::agent::win;
     switch (f.status) {
     case yuzu::agent::BoundedStatus::Completed:
         break;
@@ -138,10 +140,10 @@ struct Mapped {
     case yuzu::agent::BoundedStatus::Rejected:
         return {Resolve::unreadable, true};
     }
-    if (f.win_error != 0 && f.win_error != kStoreAbsent)
-        return {Resolve::unreadable, true};
-    if (f.win_error == kStoreAbsent || !f.found)
-        return {Resolve::not_found, false};
+    if (f.open_error != 0)
+        return f.open_error == win::kStoreAbsentError ? Mapped{Resolve::not_found, false} : Mapped{Resolve::unreadable, true};
+    if (!f.found)
+        return f.find_error == win::kCryptENotFound ? Mapped{Resolve::not_found, false} : Mapped{Resolve::unreadable, true};
     if (f.over_object_bound)
         return {Resolve::over_object_bound, false};
     if (f.id.size() != 64) // found with no identity: the find did not say what it found

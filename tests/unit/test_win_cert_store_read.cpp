@@ -488,13 +488,15 @@ win::CertStoreFind find_in(const std::map<std::string, std::map<std::string, Der
     out.status = BoundedStatus::Completed;
     const auto s = stores.find(store);
     if (s == stores.end()) {
-        out.win_error = 2; // the store does not exist
+        out.open_error = win::kStoreAbsentError; // the store does not exist
         return out;
     }
     const std::string key(sha1.begin(), sha1.end());
     const auto it = s->second.find(key);
-    if (it == s->second.end())
+    if (it == s->second.end()) {
+        out.find_error = win::kCryptENotFound; // the open worked, the store does not hold the thumbprint
         return out;
+    }
     out.found = true;
     if (it->second.size() > win::kMaxCertObjectBytes)
         out.over_object_bound = true;
@@ -526,12 +528,13 @@ TEST_CASE("a find by thumbprint answers the identity only, and tells absent from
     const auto missing = run("Root"); // an existing store without the thumbprint
     CHECK(missing.status == BoundedStatus::Completed);
     CHECK_FALSE(missing.found);
-    CHECK(missing.win_error == 0);
+    CHECK(missing.open_error == 0);
+    CHECK(missing.find_error == win::kCryptENotFound);
 
     const auto absent = run("Remote Desktop"); // the control: the same thumbprint in an existing store IS found
     CHECK(absent.status == BoundedStatus::Completed);
     CHECK_FALSE(absent.found);
-    CHECK(absent.win_error == 2);
+    CHECK(absent.open_error == win::kStoreAbsentError);
 }
 
 TEST_CASE("a find over an encoding past the object bound is found, over the bound and carries no id",
@@ -634,7 +637,7 @@ TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][a
         win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "MY", std::array<std::uint8_t, 20>{},
                                           win::kCertStoreFindDeadline);
     REQUIRE(find.status == BoundedStatus::Completed);
-    CHECK(find.win_error == 120);
+    CHECK(find.open_error == 120);
     CHECK_FALSE(find.found);
 #endif
 }

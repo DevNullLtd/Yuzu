@@ -83,6 +83,32 @@ const std::string kCa = raw_of(corpus::kRsaCaHex);
 const std::string kEd = raw_of(corpus::kEd25519Hex);
 constexpr std::string_view kKeyText = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="; // what a key block holds: never in a row
 
+win::CertStoreFind found(const std::string& id) {
+    win::CertStoreFind f;
+    f.status = Bounded::Completed;
+    f.found = true;
+    f.id = id;
+    return f;
+}
+
+/// The open succeeded and the find answered CRYPT_E_NOT_FOUND: the thumbprint is not in the store.
+win::CertStoreFind not_in_store() {
+    win::CertStoreFind f;
+    f.status = Bounded::Completed;
+    f.find_error = win::kCryptENotFound;
+    return f;
+}
+
+/// A Completed answer that could not find out: the open failed with `open_error`, or the open succeeded and the
+/// find returned nothing with `find_error` (0: no error at all).
+win::CertStoreFind failed_find(std::uint32_t open_error, std::uint32_t find_error) {
+    win::CertStoreFind f;
+    f.status = Bounded::Completed;
+    f.open_error = open_error;
+    f.find_error = find_error;
+    return f;
+}
+
 /// Fake boundaries for the resolver: what each call is given, what it answers, how many times it was made.
 struct Fake {
     std::map<std::string, std::string> files;    ///< path -> bytes
@@ -129,9 +155,7 @@ struct Fake {
             const auto it = stores.find(store + "/" + hex);
             if (it != stores.end())
                 return it->second;
-            win::CertStoreFind none;
-            none.status = Bounded::Completed;
-            return none;
+            return not_in_store(); // a thumbprint nothing scripted is simply not in the store
         };
         b.out_of_time = [this] { return out_of_time; };
         return b;
@@ -149,14 +173,6 @@ Binding sha1_binding_of(const std::string& hex, std::string store = {}) {
     return b;
 }
 const std::string kThumb = "0102030000000000000000000000000000000000";
-
-win::CertStoreFind found(const std::string& id) {
-    win::CertStoreFind f;
-    f.status = Bounded::Completed;
-    f.found = true;
-    f.id = id;
-    return f;
-}
 
 } // namespace
 
@@ -441,15 +457,13 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     CHECK(other.cert_id == std::string(64, 'b'));
     CHECK(f.calls == std::vector<std::string>{"find MY " + kThumb, "find WebHosting " + kThumb});
 
-    // not found in an existing store, and a store that is not there (win_error 2): both not_found, no gap
+    // not in an existing store (the find said CRYPT_E_NOT_FOUND), and a store that is not there (the open said
+    // ERROR_FILE_NOT_FOUND): both not_found, no gap
     Fake n;
-    win::CertStoreFind absent;
-    absent.status = Bounded::Completed;
-    absent.win_error = 2;
-    n.stores["Gone/" + kThumb] = absent;
+    n.stores["Gone/" + kThumb] = failed_find(win::kStoreAbsentError, 0);
     auto bd2 = n.boundaries();
     ResolveMemo memo2(false, true);
-    auto missing = sha1_binding_of(kThumb);
+    auto missing = sha1_binding_of(kThumb); // nothing scripted: the fake's find answers not_in_store()
     auto no_store = sha1_binding_of(kThumb, "Gone");
     CHECK_FALSE(resolve_binding(missing, bd2, memo2, scratch).gap);
     CHECK_FALSE(resolve_binding(no_store, bd2, memo2, scratch).gap);
@@ -467,24 +481,41 @@ TEST_CASE("protocols resolver: a sha1 reference is one find in the named store, 
     CHECK_FALSE(resolve_binding(o, bd3, memo3, scratch).gap);
     CHECK(o.resolve == Resolve::over_object_bound);
 
-    // an access error and a call that did not answer could not find out: unreadable and a gap
-    win::CertStoreFind denied;
-    denied.status = Bounded::Completed;
-    denied.win_error = 5;
-    win::CertStoreFind busy, timed_out, abandoned;
+    // CH-1: a failed OPEN or a failed FIND could not find out: unreadable and a gap. The open and the find each
+    // keep their own error, so a find that failed with 0 (no error at all) or with 2 is no "no such store" and no
+    // "not in the store"; the control is the one answer that IS not_found (the find said CRYPT_E_NOT_FOUND).
+    win::CertStoreFind busy, timed_out, abandoned, rejected, no_id = found("abc");
     busy.status = Bounded::Busy;
     timed_out.status = Bounded::TimedOut;
     abandoned.status = Bounded::Abandoned;
-    for (const auto& answer : {denied, busy, timed_out, abandoned}) {
+    rejected.status = Bounded::Rejected;
+    const std::vector<win::CertStoreFind> could_not_find_out{
+        failed_find(5, 0),                // the open was denied
+        failed_find(win::kStoreNameRefusedError, 0),
+        failed_find(120, 0),              // off Windows
+        failed_find(0, 0),                // the open succeeded, the find returned nothing and no error
+        failed_find(0, win::kStoreAbsentError), // a find that answered 2 is not "no such store"
+        failed_find(0, 5),                // the find was denied
+        busy, timed_out, abandoned, rejected,
+        no_id, // found with an identity that is not 64 characters
+    };
+    for (const auto& answer : could_not_find_out) {
         Fake e;
         e.stores["MY/" + kThumb] = answer;
         auto bd4 = e.boundaries();
         ResolveMemo memo4(false, true);
         auto b = sha1_binding_of(kThumb);
-        INFO(static_cast<int>(answer.status) << "/" << answer.win_error);
+        INFO(static_cast<int>(answer.status) << "/" << answer.open_error << "/" << answer.find_error);
         CHECK(resolve_binding(b, bd4, memo4, scratch).gap);
         CHECK(b.resolve == Resolve::unreadable);
     }
+    Fake control;
+    control.stores["MY/" + kThumb] = not_in_store();
+    auto bd6 = control.boundaries();
+    ResolveMemo memo6(false, true);
+    auto absent_one = sha1_binding_of(kThumb);
+    CHECK_FALSE(resolve_binding(absent_one, bd6, memo6, scratch).gap);
+    CHECK(absent_one.resolve == Resolve::not_found);
 
     // an unbound find (off Windows) is not_attempted, with no gap
     Fake u;
