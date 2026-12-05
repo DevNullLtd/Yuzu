@@ -36,12 +36,18 @@ renders to a poll that binds an owner. `record_owner` is read at one place, the 
 `build_classified_command`, and is never an authorization input.
 
 Owner conflict. When the id is already recorded with a non-empty owner and the incoming owner is
-non-empty and different, the upsert changes nothing (not `created_at`, not `execution_id`), the tracker
-logs it (the owner string is not logged) and `AgentServiceImpl::record_command_dispatch` counts it in
-`yuzu_exec_correlation_write_degrade_total`, like any record write that did not happen; the dispatch
-itself is not stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no
-age predicate, so the 24 hour reap window is retention of the row, not an expiry of the ownership it
-names.
+non-empty and different, the upsert changes nothing (not `created_at`, not `execution_id`) and the
+call returns false with `owner_conflict` set. That is not a store degrade:
+`AgentServiceImpl::record_command_dispatch` does not trip the per-loop `DispatchRecordLatch`, does not
+count it in `yuzu_exec_correlation_write_degrade_total`, and "check PostgreSQL health first" does not
+apply to it. It still marks the NEW execution id's correlation lost and counts the unrecorded dispatch
+(the safe direction: its responses are stored `~unverified`), and the tracker logs it at ERROR,
+throttled, naming the command id and never the owner. There is no new metric. The conflict is
+unreachable today (ids are server-minted 128-bit random values, and the only latched fan-out, the
+Guardian rule push, records an empty owner); the guard is defence in depth. The dispatch itself is not
+stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no age
+predicate, so the 24 hour reap window is the intended minimum retention of the row, not an expiry of
+the ownership it names (the reap is also capped per pass, so a row can outlive 24 hours).
 
 Which polls bind the record. The Echo tree result polls (`/result`, `/device-net`,
 `/capture-sources/load`) bind plugin `echo`, the action their own card dispatched and the owner; the
@@ -53,6 +59,21 @@ no rows yet and are never counted; a lookup degrade is counted in
 plugin and the action only, and the DEX perf and process-perf polls bind nothing; the owner check on
 those follows in a later change. The Hardware Actions `__sync__-` poll is a fixed system command and
 stays unbound.
+
+What the binding is not. It is a display bind on those polls and cards, applied whether RBAC is on or
+off (the key is the plain session username, stamped independent of RBAC; a service-scoped session has
+an empty key and sees nothing). It is not an authorization control and not row confidentiality: the
+same stored rows remain readable by command id through the generic response readers
+(`GET /api/v1/responses/{id}[/aggregate|/export]`, the legacy `/api/responses/*` routes,
+`/fragments/results` and the MCP `query_responses` tool), which are gated by `Response:Read`, agent
+visibility and audit and not by the owner. A poll now depends on the record write: a command whose
+record was not written, or was dispatched by an older build with an empty owner, never renders for
+anyone and its card ends in the timeout note. Diagnose in this order:
+`yuzu_exec_correlation_write_degrade_total`, then
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`, then PostgreSQL pool health. On
+Hardware Actions an unbound poll reaches the timeout and the existing `hardware.action.result`
+`phase=4` row is written, indistinguishable from a slow action; on Echo a refused or unbound poll
+writes no audit row.
 
 `ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;
@@ -134,10 +155,12 @@ A failed write has its own counter, `yuzu_exec_correlation_write_degrade_total`,
 reap counters above, and the alert `YuzuDispatchRecordWriteFailing` fires on a sustained rate. A write
 skipped by a tripped per-loop latch (next paragraph) counts there too, so one real write attempt in an
 outage push yields one degrade per target.
+A refusal because the id is already recorded for a different operator is not counted there (see the owner
+conflict paragraph above).
 
 The dispatch-time write also advances `execution_tracker.dispatch_seq` (#3678), the sequence the WS-3
 command outbox measures its redelivery horizon on (`common/include/yuzu/command_replay_horizon.hpp`).
-A dispatch whose record is NOT written (a failed write, a latch skip) is still sent and still takes an
+A dispatch whose record is NOT written (a failed write, a latch skip, an owner-conflict refusal) is still sent and still takes an
 agent dedup-ring slot, so `AgentServiceImpl::record_command_dispatch` counts it into the process-local
 `ExecutionTracker::note_unrecorded_dispatch`. `current_dispatch_position()` returns that count beside the
 shared value, never summed into it (they are on different scales). Only the process that fails to write

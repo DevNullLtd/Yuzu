@@ -636,7 +636,30 @@ The third frame on the `/echo` page shows a **per-host process tree for one hour
 
 **Permissions:** viewing the frame requires `Infrastructure:Read`. Reconstructing a tree dispatches a read-only `echo.sql` to the device, so it additionally requires `Execution:Execute` and the device must be inside your management scope. The access is audited as `echo.process_tree.read` — once when the query is dispatched (recorded even if the device is offline) and again on a successful reconstruction (recording the time window, node/anomaly counts, the OS data-class, and whether connection data was shown). The device is the audit event's target.
 
-**Who sees the result.** The results the page reads back from a device (the process tree, the DNS and ARP panels, and the capture-sources status and compatibility table) are shown only to the operator who ran the tool. The server records the dispatching operator with each command and reads a result only for a command it recorded for the operator asking. Another operator who opens the same result URL, and a command the server has no record for, stay on the waiting note and then the "No response from the device (timed out)" note, the same as for a command with no reply yet. A service-scoped API token cannot run these tools: it gets the note "Service-scoped API tokens cannot run this tool, because its results can only be read by the operator who ran it and a service-scoped token has no such identity." and nothing is dispatched to the device. The process-tree detail panel is likewise refused to a service-scoped token. A failed read of the server's own dispatch record is counted in `yuzu_server_poll_record_lookup_degraded_total` with `surface` `echo_tree` (see the metrics reference); a missing record or another operator's id is not counted.
+**Who sees the result.** The result polls and cards on this page (the process tree, the DNS and ARP panels, and the capture-sources status and compatibility table) show a result only to the operator who ran the tool. The server records the dispatching operator's account name with each command and reads a result for a poll only when the command was recorded for the operator asking. Another operator who opens the same result URL, and a command the server has no record for, stay on the waiting note and then the "No response from the device (timed out)" note, the same as for a command with no reply yet; no audit row is written for a refused or unbound poll, and it is never counted. A service-scoped API token cannot run these tools: it gets the note "Service-scoped API tokens cannot run this tool, because its results can only be read by the operator who ran it and a service-scoped token has no such identity." and nothing is dispatched to the device. The process-tree detail panel is likewise refused to a service-scoped token. A failed read of the server's own dispatch record is counted in `yuzu_server_poll_record_lookup_degraded_total` with `surface` `echo_tree` (see the metrics reference); a missing record or another operator's id is not counted.
+
+**What this is not.** The binding applies whether RBAC enforcement is on or off, because it keys on the signed-in account name and not on a role. It is not an authorization control and not row confidentiality. It decides what these polls and cards render; it does not restrict the stored rows. The same rows stay readable by command id through the generic response readers (`GET /api/v1/responses/{id}` and its `/aggregate` and `/export` forms, the legacy `/api/responses/*` routes, `/fragments/results`, and the MCP `query_responses` tool). Those are gated by `Response:Read`, agent visibility and audit, not by the dispatching operator, and with RBAC off (the default) every operator is effectively an administrator.
+
+**Known limitations of the result binding.**
+
+- The generic response readers above are not bound to the dispatching operator.
+- The DEX perf and process-perf polls bind nothing; the device "Get live info" cards bind the plugin and the action only, not the operator; the Hardware Actions `__sync__-` poll reads a fixed system command and is unbound.
+- The capture-sources configure push (`/capture-sources/push`) only dispatches and reads no result. It is not refused for a service-scoped token; whether it should be is an open owner question.
+- Two people who share one login are the same operator to the binding, which then does nothing between them.
+- The same operator can still poll their own other command ids.
+- The reap target for a dispatch record is 24 hours, but a lookup has no age predicate and the reap is capped per pass. Read 24 hours as the intended minimum retention of the row, not as a bound on who may read a result or for how long.
+
+### Troubleshooting a result that never appears
+
+A poll now depends on the dispatch record having been written. If a card stays on the waiting note and ends in the timeout note (on the Hardware Actions card: "No result is shown for this command. The action may have run: check Executions before running it again."), the usual causes are:
+
+- The command id belongs to another operator, or you are using a service-scoped token (which has no owner).
+- The record write degraded when the command was dispatched, so no record exists for it.
+- The command was dispatched by an older build, so its record has no owner.
+- The read of the record is degrading now.
+
+Diagnose in this order: `yuzu_exec_correlation_write_degrade_total` (the record write; the alert `YuzuDispatchRecordWriteFailing` does not fire below about one dispatch every 5 minutes, so read the counter itself), then `yuzu_server_poll_record_lookup_degraded_total{surface,reason}` (the read), then PostgreSQL pool health. The remedy is to run the tool again as yourself. For a mutating Hardware Action, check Executions before running it again, because the first run may have taken effect. If results stop appearing after an upgrade, confirm that every server replica runs the same build.
+
 
 ## Forcing an immediate snapshot
 

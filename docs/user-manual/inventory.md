@@ -1415,12 +1415,33 @@ place, **Hardware** and **Software**, each its own page:
     underlying action itself succeeded) — see [Audit log](audit-log.md). The reply of
     a Forensics-tier plugin is shown only to a caller who also holds a global `Forensics:Read`
     (there is no per-device or management-group scoped read tier); any other caller sees a note naming that
-    permission instead of the reply. A result is shown only to the operator who dispatched
-    the command: another operator who opens the same result URL, and a command with no
-    dispatch record the server can match, stay on the waiting note and then the timeout note,
-    as for a command with no reply yet. A service-scoped API token never sees a result here
-    for the same reason (its dispatch records no owner). The `__sync__-` result poll of the
-    same page is not bound this way.
+    permission instead of the reply. The result poll renders a result only to the operator
+    who dispatched the command: another operator who opens the same result URL, and a command
+    with no dispatch record the server can match, stay on the waiting note and then the
+    timeout note, as for a command with no reply yet. That note now reads "No result is shown
+    for this command. The action may have run: check Executions before running it again."
+    A service-scoped API token never sees a result here for the same reason (its dispatch
+    records no owner), and on this page it is not refused up front: the action is dispatched
+    and the card then times out, so check Executions. The `__sync__-` result poll of the same
+    page is not bound this way. This limits the poll only, not the stored rows: the generic
+    response readers (`GET /api/v1/responses/{id}`, `/fragments/results`, the MCP
+    `query_responses` tool) still return them by command id to a holder of `Response:Read`,
+    and the binding applies whether RBAC is on or off, so it is not an authorization control.
+    The other known limits are listed in [echo.md](echo.md) under "Known limitations of the
+    result binding".
+
+    **Troubleshooting a result that never appears.** The poll depends on the dispatch record
+    having been written. If the card ends in the timeout note, the cause is usually another
+    operator's command id, a service-scoped token, a record write that degraded at dispatch,
+    a command dispatched by an older build (its record has no owner), or a record read that
+    is degrading now. Check, in order, `yuzu_exec_correlation_write_degrade_total` (the
+    alert `YuzuDispatchRecordWriteFailing` does not fire below about one dispatch every 5
+    minutes), then `yuzu_server_poll_record_lookup_degraded_total{surface="hardware_ci"}`,
+    then PostgreSQL pool health. The remedy is to run the action again as yourself, but for
+    a mutating action check Executions first, because the first run may have taken effect.
+    The `hardware.action.result` audit row for a timed-out poll (`phase=4`) looks the same
+    for a slow action and for an unbound poll. After an upgrade, if results never appear,
+    confirm that every server replica runs this build.
 
 - **`/software`** — installed software by application, version and device, rebuilt on the
   catalogue model that the REST and MCP twins (`GET /api/v1/inventory/software/catalogue`,

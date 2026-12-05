@@ -15937,6 +15937,8 @@ Self-re-issuing poll that dispatches `echo.status` + `echo.compatibility` to one
 
 **Query params:** `device` (agent ID); `scmd`/`ccmd`/`n` (poll continuation, server-supplied).
 
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
+
 #### `POST /fragments/echo/capture-sources/push`
 
 Apply staged capture-source enable/disable changes. The dashboard stages toggles client-side; Push dispatches one `echo.configure <source>_enabled=<bool>` per changed source (the accidental-enable guardrail — nothing dispatches until Push).
@@ -15956,6 +15958,8 @@ Self-re-issuing poll that dispatches read-only `echo.sql` over `$DNS_Hourly` + `
 **Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only).
 
 **Query params:** `device`; `hour` (the hour bucket start, epoch seconds; omitted = the last 24 hours, newest hour with rows); `dcmd`/`acmd`/`n` (poll continuation, server-supplied).
+
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
 
 ---
 
