@@ -6,14 +6,12 @@
 
 #if defined(__linux__)
 
-#include <fs_walk_posix.hpp>
+#include "certificates_file_leg.hpp"
+
 #include <network_fstype.hpp>
 #include <posix_secure_read.hpp>
 
-#include <yuzu/agent/file_content_read.hpp>
-
 #include <array>
-#include <memory>
 
 namespace yuzu::certificates_discover {
 
@@ -50,7 +48,6 @@ constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
 } // namespace
 
 std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
-    namespace fsw = ::yuzu::shared::fs_walk;
     std::vector<Source> plan;
 
     // The mount table is read once; one that cannot be had in full refuses every root rather than read as "no
@@ -61,22 +58,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     if (table_ok)
         mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
 
-    const auto posix = std::make_shared<const fsw::PosixFs>(mounts);
-    FileLeg leg;
-    leg.fs.list = [posix](const std::string& dir, std::size_t cap) { return posix->list(dir, cap); };
-    leg.fs.list_page = [posix](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
-                               const std::function<bool()>& stop) {
-        return posix->list_page(dir, floor, cap, stop);
-    };
-    leg.fs.open_file = [posix](const std::string& path) { return posix->open_file(path); };
-    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
-    leg.root_state = [posix](const std::string& path) { return posix->root_state(path); };
-    leg.read_chunk = [mounts](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
-        return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, mounts, offset, max_bytes,
-                                                                          yuzu::agent::kFileContentDeadline));
-    };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.stop = ctx.stop;
+    const FileLeg leg = make_posix_file_leg(mounts, ctx.stop);
 
     const auto add = [&](std::string_view root, bool p11kit_only) {
         Source s;
