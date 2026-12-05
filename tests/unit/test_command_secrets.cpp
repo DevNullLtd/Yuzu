@@ -22,6 +22,7 @@
 
 using yuzu::agent::CommandSecrets;
 using yuzu::agent::ScopedCommandSecrets;
+using yuzu::agent::WipeCommandSecretsOnExit;
 using yuzu::agent::current_command_secret;
 using yuzu::agent::take_command_secrets;
 using Req = ::yuzu::agent::v1::CommandRequest;
@@ -143,6 +144,31 @@ TEST_CASE("command secrets: wiping the bag inside the scope empties it and the l
     CHECK(bag.empty());
     CHECK(bag.find("k") == nullptr);
     CHECK(current_command_secret("example", "k") == nullptr);
+}
+
+TEST_CASE("command secrets: the wipe guard empties the bag on a normal exit, a throw and a null bag",
+          "[command_secrets]") {
+    {
+        auto bag = bag_with("k", "s3cret-value");
+        CHECK(bag.find("k") != nullptr);
+        {
+            const WipeCommandSecretsOnExit guard{&bag};
+            CHECK(bag.find("k") != nullptr); // the guard wipes at its end, not at its start
+        }
+        CHECK(bag.find("k") == nullptr);
+        CHECK(bag.empty());
+    }
+    {
+        auto bag = bag_with("k", "s3cret-value");
+        try {
+            const WipeCommandSecretsOnExit guard{&bag};
+            throw std::runtime_error("plugin failed");
+        } catch (const std::runtime_error&) {
+        }
+        CHECK(bag.empty()); // a throw out of the guarded block still wipes
+    }
+    // a command with no secrets installs the guard on a null bag: nothing to wipe, nothing to crash
+    CHECK_NOTHROW([] { const WipeCommandSecretsOnExit guard{nullptr}; }());
 }
 
 TEST_CASE("command secrets: a moved-from bag is empty and the move wipes the target's old values",
