@@ -2341,9 +2341,8 @@ int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) 
 /// cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an empty
 /// sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
 int run_slice_contained(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) noexcept {
-    try {
-        return run_slice_action(ctx, params, scan);
-    } catch (...) {
+    // `what` is e.what() of a std::exception caught by the caller (valid for the call), or null for any other throw
+    const auto recover = [&](const char* what) noexcept {
         const auto quietly = [](auto&& step) noexcept {
             try {
                 step();
@@ -2358,10 +2357,18 @@ int run_slice_contained(yuzu::CommandContext& ctx, yuzu::Params params, bool sca
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
                                   scan ? "certificates:scan:internal_error" : "certificates:discover:internal_error");
         });
-        quietly([scan] {
-            spdlog::warn("certificates: {} ended with an escaping exception (internal_error)", scan ? "scan" : "discover");
+        quietly([&] { // the cause of the failure, with no path and no file name in it
+            spdlog::warn("certificates: {} ended with an escaping exception (internal_error){}{}", scan ? "scan" : "discover",
+                         what != nullptr ? ": " : "", what != nullptr ? what : "");
         });
         return 1;
+    };
+    try {
+        return run_slice_action(ctx, params, scan);
+    } catch (const std::exception& e) {
+        return recover(e.what());
+    } catch (...) {
+        return recover(nullptr);
     }
 }
 
