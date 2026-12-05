@@ -25,8 +25,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (g) no spelling of `read_file_content_chunk` (agents/core/include/yuzu/agent/file_content_read.hpp)
       in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
-      .claude/routed-concerns-software-estate.md). The certificates plugin has two: the Linux shell of
-      `discover` and protocols_reader.cpp, the one reader TU of the protocols report on every OS.
+      .claude/routed-concerns-software-estate.md). The certificates plugin has three: the Linux shell of
+      `discover` (certificates_file_leg.hpp), the Windows shell of `scan` (certificates_scan_win.cpp) and
+      protocols_reader.cpp, the one reader TU of the protocols report on every OS.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only

@@ -37,8 +37,9 @@
 // (partial|include_path_refused). On macOS a path goes through the one alias table macos_private_alias()
 // because the reader follows no link. A listing names every matching entry it does not enter (a link, a
 // mount point, a special file) as a coverage reason (link_not_followed, refused_mount, not_regular).
-// A private-key file is never opened and a private-key directive (ssl_certificate_key,
-// SSLCertificateKeyFile) is never followed: the parsers drop it. Two things still put a key's PATH in a
+// A file named only as a private key is never opened and a private-key directive (ssl_certificate_key,
+// SSLCertificateKeyFile) is never followed: the parsers drop it. A combined certificate-and-key file named by
+// ssl_certificate is read, and its key block is never decoded (protocols_action.hpp). Two things still put a key's PATH in a
 // row, as written: ssh `HostKey` appears as a path reference (a binding whose resolve is unsupported_ref,
 // never read), and a key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as the
 // value says (a value that names a PIN is `-`).

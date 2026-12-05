@@ -886,7 +886,7 @@ TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash ngin
         // the escapes nginx does unescape: a quote, the other quote, a backslash; \t \r \n are control characters
         {R"(server_name "a\"b" 'c\'d' "e\\f";)", R"(a"b c'd e\f)"},
         {R"(server_name "g\th\ri\nj";)", "g\th\ri\nj"},
-        // the control for the unquoted form, which has never dropped a backslash
+        // the control for the unquoted form: an unquoted word keeps every backslash
         {R"(server_name ~^a\d+$;)", R"(~^a\d+$)"},
         // a backslash last before the closing quote escapes it, as nginx does: the string runs on to the next quote
         {R"(server_name "x\" y";)", R"(x" y)"},

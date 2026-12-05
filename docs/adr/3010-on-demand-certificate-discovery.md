@@ -319,7 +319,7 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   directory and certbot's `live` paths; the cost is stated in the README. Stock macOS is a further member the ruling
   did not name: `/etc/ssh/crypto.conf` is a link that both default ssh configurations include, so `mac.sshd` and
   `mac.ssh` end `inaccessible` with `link_not_followed` and no rows (measured on one macOS 27 host). A safe
-  link-target read in the agent-core reader is an ADR-3008 clause 6 change and its own pull request (#9495 stays
+  link-target read in the agent-core reader is an ADR-3008 D6 change and its own pull request (#9495 stays
   open for it).
 - **Binding identity.** The resolver frames a referenced file with discover's own `parse_cert_file`, counts an
   object only when discover's own decoder reads it as a certificate (D9: a body a label frames that no reader reads

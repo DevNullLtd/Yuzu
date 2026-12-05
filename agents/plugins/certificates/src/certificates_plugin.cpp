@@ -11,6 +11,8 @@
  *               pipe-delimited rows (certificates_discover.hpp; ADR-3010).
  *   "scan"    — The certificate files and keystores at the places a certificate is likely to be left (certificates_scan.hpp;
  *               ADR-3010): the same rows, filters, cursor and coverage as `discover`, over a different plan.
+ *   "protocols" — Which certificate each configured service on the device binds to (protocols_action.hpp; ADR-3010
+ *               D11): one row per binding, with the source it was read from.
  *
  * Output is pipe-delimited via write_output().
  *
@@ -2576,8 +2578,8 @@ public:
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
-        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` and `protocols` retry
-        // the draw on each call and answer internal_error/key_unavailable while there is none.
+        // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
+        // retry the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
     }
