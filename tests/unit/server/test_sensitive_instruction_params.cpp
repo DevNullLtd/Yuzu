@@ -288,6 +288,44 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a definition
     CHECK(marked->dump().find("cursor") == std::string::npos);
 }
 
+// `certificates.scan` is gated AdminOrApproval, so approvals ARE minted for it: its sealed cursor must reach none of
+// them, in each of the three shapes (the approvals read returns `scope_expression` to every reader).
+TEST_CASE("certificates.scan approvals hold no cursor: a direct call, a bundle step and a definition run",
+          "[server][sensitive_params]") {
+    const auto holds_token = [](const nlohmann::json& j) { return j.dump().find("sealed-token") != std::string::npos; };
+    // a direct execute_instruction call: the token is in the request (the control), never in the approval subject
+    const nlohmann::json direct = {{"plugin", "certificates"},
+                                   {"action", "scan"},
+                                   {"params", {{"where", "container.format eq jks"}, {"cursor", "cd1.sealed-token-a"}}}};
+    REQUIRE(holds_token(direct));
+    nlohmann::json next_slice = direct;
+    next_slice["params"]["cursor"] = "cd1.sealed-token-b";
+    const auto a = redact_tool_args_for_ticket(direct);
+    REQUIRE(a.has_value());
+    CHECK_FALSE(holds_token(*a));
+    CHECK(a->at("params").at("where") == "container.format eq jks"); // the rest of the request is kept
+    CHECK(a->dump() == redact_tool_args_for_ticket(next_slice)->dump()); // every slice binds one subject
+    // a bundle step
+    const nlohmann::json bundle = {{"steps", nlohmann::json::array({{{"plugin", "certificates"},
+                                                                    {"action", "scan"},
+                                                                    {"params", {{"cursor", "cd1.sealed-token-step"},
+                                                                                {"ca", "true"}}}}})}};
+    REQUIRE(holds_token(bundle));
+    const auto b = redact_tool_args_for_ticket(bundle);
+    REQUIRE(b.has_value());
+    CHECK_FALSE(holds_token(*b));
+    CHECK(b->at("steps").at(0).at("params").at("ca") == "true");
+    // a definition run
+    const nlohmann::json run = {{"definition_id", "security.certificates.scan"},
+                                {"params", {{"cursor", "cd1.sealed-token-run"}, {"source_kinds", "file"}}},
+                                {"approval_id", "unused"}};
+    REQUIRE(holds_token(run));
+    const auto c = redact_tool_args_for_ticket(run);
+    REQUIRE(c.has_value());
+    CHECK_FALSE(holds_token(*c));
+    CHECK(c->at("params").at("source_kinds") == "file");
+}
+
 TEST_CASE("cursor is an unretained key and NOT a secret key", "[server][sensitive_params]") {
     CHECK(is_unretained_instruction_param_key("cursor"));
     CHECK_FALSE(is_unretained_instruction_param_key("Cursor")); // exact keys only

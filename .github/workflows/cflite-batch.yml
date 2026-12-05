@@ -76,6 +76,7 @@ on:
       - 'agents/shared/sealed_token*'
       - 'agents/shared/cert_der*'
       - 'agents/shared/cert_object*'
+      - 'agents/plugins/certificates/src/certificates_keystore_*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/device_load_reading*'
       - 'agents/shared/battery_parsers*'
