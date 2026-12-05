@@ -524,7 +524,10 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # now `twinned`), and the v1-keyed exception row and its pin are removed.
 # 196 -> 195 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run
 # is twinned (POST /api/v1/dex/devices/{param}/live and get_device_live).
-BASELINE_UNTWINNED = 195
+# 195 -> 196 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
+# `exception:#4334 revisit:2027-03-31` row recorded by the ADR-1005 2026-12-02 entry (pinned below): its v1 and MCP
+# twins follow the policy-family twin work in #4334. Fragment create has no v1 or MCP twin either.
+BASELINE_UNTWINNED = 196
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -641,6 +644,8 @@ STRICT_EXCEPTION_PINS = {
     "post.api-settings-users": (6325, "2027-03-31"),
     # #7955: the streamed software export is a chunked file download, not a tool call; ADR-1005 exception entry (SAM-36).
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
+    # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
+    "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

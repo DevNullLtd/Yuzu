@@ -6340,6 +6340,16 @@ test('policy dispatch wiring lexical selftest',
   timeout: 30,
 )
 
+# WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty
+# snapshot literal, policy_fragments has only the known writers, and server.cpp still hands the one
+# authoriser closure to the fragment route and to pack install. Lexical gate; runs without a build.
+test('policy snapshot wiring lexical',
+  _python3_test,
+  args: [files('test_policy_snapshot_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #5557: ownership-based execution admission is keyed on ExecutionOwnerKey and neither list gate
 # hands a service-scoped session unrestricted authority. Best-effort lexical tripwire over the server
 # tree + a selftest that mutates the sources in memory and requires every mutation to fail; both also
