@@ -331,8 +331,8 @@ YUZU_EXPORT const char* yuzu_ctx_get_config(YuzuPluginContext* ctx, const char* 
  * execute thread only. Use it inside `execute`; never keep it, log it, store it or return it.
  *
  * Returns NULL when: no secret was delivered under `key` for this command, outside an `execute`
- * call, on any other thread, for a context named for another plugin, when `ctx` or `key` is NULL,
- * and on an agent that predates delivery. Secrets are strings: a value holding a NUL byte is never
+ * call, on any other thread, for a context named for another plugin, or when `ctx` or `key` is NULL.
+ * Secrets are strings: a value holding a NUL byte is never
  * delivered.
  */
 YUZU_EXPORT const char* yuzu_ctx_get_secret(YuzuPluginContext* ctx, const char* key);

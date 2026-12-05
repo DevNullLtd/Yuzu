@@ -249,7 +249,7 @@ message CommandRequest {
   // Secrets for THIS command only (ADR-3011). The server writes a non-empty
   // `secrets` only to a direct stream whose TLS peer presented the agent's own
   // verified client certificate; the agent keeps them for the plugin call alone
-  // and wipes them afterwards. An agent that predates the field ignores it.
+  // and wipes them afterwards.
   // GATEWAY: this field is deliberately NOT mirrored into the gateway's vendored
   // agent.proto (either copy) or agent_pb.erl. gpb 4.21.7 drops fields absent from
   // its copy, so a gateway cannot forward a secret even by accident (ADR-3011 D4).

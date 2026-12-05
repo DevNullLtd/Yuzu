@@ -182,8 +182,8 @@ Agent side:
    restores the previous value on exit, and wipes the owner the moment the call returns, before
    the output is flushed or any response is written.
 3. `yuzu_ctx_get_secret(ctx, key)` returns a NUL-terminated pointer valid until `execute`
-   returns, on the execute thread only. It returns `NULL` for an unknown key, outside a command,
-   from another thread, from another plugin's context, and on an agent too old to know the field.
+   returns, on the execute thread only. It returns `NULL` for a key with nothing delivered under it, outside a command,
+   from another thread, and from another plugin's context.
 4. A secret holding a NUL byte is not deliverable: the store allows opaque bytes, the C call
    returns a C string. Secrets are strings.
 
@@ -191,7 +191,7 @@ Agent side:
 
 `message DeliveredSecret { string key = 1; bytes value = 2; }` and `repeated DeliveredSecret
 secrets = 10;` on `CommandRequest`. A message, so a type or version field can be added later at
-no cost. An old agent ignores the field. The field is repeated, and the agent accepts up to 16,
+no cost. The field is repeated, and the agent accepts up to 16,
 so a second secret-taking action needs no wire change; the server attaches exactly one per
 command today.
 
@@ -228,7 +228,7 @@ agent: read loop -> bag (queue, stagger, delay) -> execute scope for that plugin
 - A send-time refusal of every target reads as the generic no-agents answer on the surfaces
   that classify zero reach (the existing `gateway_capability_missing` behaviour); the counter,
   the warning and the upgrade note are the signal until a named cause is added.
-- An enrolled agent still on a certificate-less session (a legacy agent, or a first enrolment
+- An enrolled agent on a certificate-less session (a first enrolment
   that subscribed before it held its leaf) receives no secret until it reconnects with its
   certificate.
 - ADR-3005's REST and MCP plane stays write-only: no route returns a secret. Delivery to a
