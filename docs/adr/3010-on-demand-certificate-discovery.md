@@ -234,13 +234,15 @@ file counts and times per root on the lab hosts go in the pull request and any c
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
 block at the start of a line, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; a file with the extension `.key` and every unlisted name is
-never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS
-cert9. **NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
+never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, NSS
+cert9; BKS has no magic and is read only under a keystore name (`.bks`, `.keystore`, `.truststore`, `.ks`, `cacerts`,
+`jssecacerts`). **NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
-**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A keystore is tried with no
-password, the empty password and Java's default, each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
+**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A PKCS#12 is tried with no
+password, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default (a null password
+skips a Java store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
 opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
 secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
 by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
@@ -273,14 +275,16 @@ answer on all three. Widening it is one decision once it is measured on all thre
 **Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
 one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
 time and the two reads compared byte for byte; a mismatch is `partial` with `store_changed_during_read` and
-nothing from that file is reported (a second read that fails, or is cut by the deadline, is reported as that, never as a
-change). The rule is keyed on how the bytes were assembled, never on file size, and a
+nothing from that file is reported (a first read cut by the deadline, and a second read that fails or is cut by it, is reported as that, never as a
+change; the one exception is a second read that finds the file gone or no longer a regular file, which is
+`store_changed_during_read`). The rule is keyed on how the bytes were assembled, never on file size, and a
 tier 2 file that hits the sniff is read from offset 0 again through the same path. It cannot see a rewrite that
 lands identically twice. `paged_dirs` stays off (#9314): a directory over the entry cap is `partial` with
 `walk_budget`.
 
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
-read is a gap, never `absent`; a certificate that does not decode is a `cert` row with decode `failed`; a text that
+read is a gap, never `absent` (a file that is gone, or has become a link or a non-regular file, between its listing and its
+first read is not reported, as a link at listing is not); a certificate that does not decode is a `cert` row with decode `failed`; a text that
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
 safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
