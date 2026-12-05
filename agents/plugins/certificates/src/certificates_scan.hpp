@@ -346,6 +346,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 struct ScanRoot {
     std::string path;
     std::size_t depth = 0;
+    std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
 };
 
 struct RootSpec {
@@ -353,11 +354,13 @@ struct RootSpec {
     std::size_t depth;
 };
 
-/// A root is absolute, has no NUL, and no `.`, `..` or empty component: a table never holds one and a root spelled
-/// that way is never opened (scan_source).
+/// A root is absolute, has no NUL, and no `.`, `..` or empty component (a trailing slash included): a table never
+/// holds one and a root spelled that way is never opened (scan_source).
 [[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
     const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
     if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
+        return false;
+    if (p.size() > 1 && p.back() == '/') // a trailing slash is an empty component: `/a/b/` is not a root
         return false;
     std::string_view rest = drive ? p.substr(3) : p.substr(1);
     if (rest.empty())
@@ -435,25 +438,33 @@ inline constexpr std::size_t kMaxScanUsers = 64;
     return out;
 }
 
-/// The Linux roots: the fixed table, then each given home's browser and NSS profile directories.
-[[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<std::string>& homes) {
+/// A local account that has a home to read, as /etc/passwd names it.
+struct LocalUser {
+    std::string name;
+    std::string home;
+};
+
+/// The Linux roots: the fixed table, then each given user's browser and NSS profile directories, which carry the
+/// user's name so a row says whose profile it came from.
+[[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<LocalUser>& users) {
     std::vector<ScanRoot> out;
     for (const RootSpec& r : kLinuxRoots)
         out.push_back({std::string(r.path), r.depth});
-    for (const std::string& home : homes)
+    for (const LocalUser& u : users)
         for (const RootSpec& r : kLinuxUserRoots)
-            out.push_back({home + "/" + std::string(r.path), r.depth});
+            out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
     return out;
 }
 
-/// The homes of the local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once, and only a
-/// home that is a valid root (an absolute path with no `.` or `..` component) that is not `/` and not the
-/// `/nonexistent` of an account with no home. At most `max_users` homes; past it `truncated` is set and the rest are
-/// not read. Pure: the shell reads the file (a bounded no-follow read: this host has no enumeration call that
-/// avoids a name-service lookup).
+/// The local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once. A home is stripped of ONE
+/// trailing `/`; `/`, `/nonexistent` and an empty home are accounts with no home and stay silent; any other home that
+/// is not a valid root (relative, a `.` or `..` component, `//`) is counted in `dropped`, so the shell can say a user
+/// was left out. At most `max_users` users; past it `truncated` is set and the rest are not read. Pure: the shell
+/// reads the file (a bounded no-follow read: this host has no enumeration call that avoids a name-service lookup).
 struct LocalUsers {
-    std::vector<std::string> homes;
+    std::vector<LocalUser> users;
     bool truncated = false;
+    std::size_t dropped = 0; ///< eligible accounts whose home path could not be used
 };
 
 [[nodiscard]] inline LocalUsers local_user_homes(std::string_view passwd, std::size_t max_users = kMaxScanUsers) {
@@ -474,15 +485,24 @@ struct LocalUsers {
         if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
             continue;
         const unsigned long long uid = std::stoull(std::string(f[2]));
-        const std::string_view home = f[5];
-        if ((uid != 0 && uid < 1000) || home == "/" || home == "/nonexistent" || !valid_root(home) ||
-            std::ranges::find(out.homes, home) != out.homes.end())
+        if (uid != 0 && uid < 1000)
             continue;
-        if (out.homes.size() >= max_users) {
+        std::string_view home = f[5];
+        if (home.size() > 1 && home.back() == '/')
+            home.remove_suffix(1);
+        if (home.empty() || home == "/" || home == "/nonexistent")
+            continue; // an account with no home
+        if (!valid_root(home)) {
+            ++out.dropped;
+            continue;
+        }
+        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == home; }))
+            continue;
+        if (out.users.size() >= max_users) {
             out.truncated = true;
             break;
         }
-        out.homes.emplace_back(home);
+        out.users.push_back({std::string(f[0]), std::string(home)});
     }
     return out;
 }
@@ -519,6 +539,7 @@ struct LocalUsers {
     fr.store_id = root.path;
     fr.parse = scan_parser(leg.stop);
     fr.depth = root.depth;
+    fr.user = root.user;
     fr.admit = candidate;
     fr.sniff_hit = sniff_hit;
     fr.verify_multi_chunk = true;

@@ -32,18 +32,19 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
     const cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);
 
     // The local users: a bounded no-follow read of /etc/passwd (uid 0 and from 1000, at most kMaxScanUsers). A file
-    // that cannot be read is one failed source; past the limit the rest is a gap on a source of its own.
+    // that cannot be read is one failed source; past the limit, or for a home whose path cannot be used, the rest is a
+    // gap on a source of its own.
     LocalUsers users;
     std::optional<cd::Source> users_gap;
     if (const auto passwd = yuzu::shared::read_file_no_follow("/etc/passwd", kPasswdCap); passwd.ok()) {
         users = local_user_homes(passwd.data);
-        if (users.truncated)
+        if (users.truncated || users.dropped != 0)
             users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
     } else {
         users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
     }
 
-    for (const ScanRoot& root : linux_roots(users.homes))
+    for (const ScanRoot& root : linux_roots(users.users))
         plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     if (users_gap)
         plan.push_back(std::move(*users_gap));

@@ -1048,13 +1048,13 @@ TEST_CASE("scan roots: every root of every OS table is a valid root, and the inv
         CHECK(scan::valid_root(r.path));
     for (const auto& r : scan::kMacosRoots)
         CHECK(scan::valid_root(r.path));
-    for (const auto& r : scan::linux_roots({"/root", "/home/alice"}))
+    for (const auto& r : scan::linux_roots({{"root", "/root"}, {"alice", "/home/alice"}}))
         CHECK(scan::valid_root(r.path));
     const auto windows = scan::windows_roots("C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:");
     CHECK(windows.size() == 1 + 8 * 2 + 3);
     for (const auto& r : windows)
         CHECK(scan::valid_root(r.path));
-    for (const char* bad : {"", "relative/path", "/a/../refused", "/a/./b", "/a//b", "C:/", "C:/a/../b", "C:relative"})
+    for (const char* bad : {"", "relative/path", "/a/../refused", "/a/./b", "/a//b", "/a/b/", "C:/", "C:/a/", "C:/a/../b", "C:relative"})
         CHECK_FALSE(scan::valid_root(std::string_view(bad, std::char_traits<char>::length(bad))));
     CHECK_FALSE(scan::valid_root(std::string_view("/a\0b", 4)));
     // the controls: ordinary roots, with a space and a dot inside a component, are valid
@@ -1093,46 +1093,91 @@ TEST_CASE("scan roots: the Windows plan holds no per-user path, and a lookup tha
     const auto partial = scan::windows_roots("C:/ProgramData", std::nullopt, std::nullopt, "C:");
     CHECK(partial.size() == 1 + 3);
     // the control: the detector sees a users path when there is one
-    CHECK(contains_users({{"C:/Users/a/AppData", 2}}));
+    CHECK(contains_users({{"C:/Users/a/AppData", 2}})); // personal-data-ok: synthetic test path
     for (const auto& r : scan::kMacosRoots)
         CHECK(std::string(r.path).find("/Users") == std::string::npos);
 }
 
 
-TEST_CASE("scan roots: the local users of a passwd text, capped and filtered", "[certificates_scan][roots]") {
+TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and counted when dropped", "[certificates_scan][roots]") {
     const std::string passwd =
         "root:x:0:0:root:/root:/bin/bash\n"
         "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
         "svc:x:999:999::/var/lib/svc:/bin/false\n"
         "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
-        "alias:x:1001:1001::/home/alice:/bin/bash\n"       // the same home twice: once
+        "alias:x:1001:1001::/home/alice:/bin/bash\n"       // the same home twice: once, under the first name
         "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
-        "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // an invalid home
-        "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
         "short:x:1004\n"                                      // not a passwd line
-        "nouid:x:abc:1000::/home/nouid:/bin/sh\n"
+        "nouid:x:abc:1000::/home/nouid:/bin/sh\n"            // personal-data-ok: synthetic test path
         "rootfs:x:1005:1005::/:/bin/sh\n"                     // the root directory is no home
         "bob:x:1006:1006::/home/bob:/bin/sh";                 // no final newline
     const auto users = scan::local_user_homes(passwd);
-    CHECK(users.homes == std::vector<std::string>{"/root", "/home/alice", "/home/bob"});
+    REQUIRE(users.users.size() == 3);
+    CHECK(users.users[0].name == "root");
+    CHECK(users.users[0].home == "/root");
+    CHECK(users.users[1].name == "alice");
+    CHECK(users.users[1].home == "/home/alice");
+    CHECK(users.users[2].name == "bob");
+    CHECK(users.users[2].home == "/home/bob");
     CHECK_FALSE(users.truncated);
+    CHECK(users.dropped == 0); // `/`, `/nonexistent` and an ineligible uid are accounts with no usable home, said by nothing
+    // an eligible account whose home cannot be used is counted, so the shell can say a user was left out
+    const auto dropped = scan::local_user_homes(
+        "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // a `..` component
+        "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
+        "dbl:x:1007:1007::/home//dbl:/bin/sh\n"              // an empty component
+        "ok:x:1008:1008::/home/ok:/bin/sh\n");
+    CHECK(dropped.dropped == 3);
+    REQUIRE(dropped.users.size() == 1);
+    CHECK(dropped.users[0].name == "ok");
+    // one trailing slash is a home, not a refusal: it is stripped
+    const auto slashed = scan::local_user_homes("sl:x:1009:1009::/home/sl/:/bin/sh\nnx:x:1010:1010::/nonexistent/:/bin/sh\n");
+    REQUIRE(slashed.users.size() == 1);
+    CHECK(slashed.users[0].home == "/home/sl");
+    CHECK(slashed.dropped == 0);
+    CHECK(scan::local_user_homes("two:x:1011:1011::/home/two//:/bin/sh\n").dropped == 1); // a second slash is not
     // more than the cap: exactly the cap is kept and the rest is a gap
     std::string many;
     for (int i = 0; i < 70; ++i)
         many += "u" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/home/u" + std::to_string(i) + ":/bin/sh\n";
     const auto capped = scan::local_user_homes(many);
-    CHECK(capped.homes.size() == scan::kMaxScanUsers);
+    CHECK(capped.users.size() == scan::kMaxScanUsers);
     CHECK(capped.truncated);
     // the control: exactly the cap is not truncated
     std::string exact;
     for (std::size_t i = 0; i < scan::kMaxScanUsers; ++i)
         exact += "u" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/home/u" + std::to_string(i) + ":/bin/sh\n";
     CHECK_FALSE(scan::local_user_homes(exact).truncated);
-    // each home gets the four browser and NSS directories, and only Linux has them
-    const auto roots = scan::linux_roots({"/home/alice"});
+    // each user gets the four browser and NSS directories, carrying the user's name; the machine roots carry none
+    const auto roots = scan::linux_roots({{"alice", "/home/alice"}});
     CHECK(roots.size() == scan::kLinuxRoots.size() + 4);
     CHECK(roots.back().path == "/home/alice/.thunderbird");
     CHECK(roots.back().depth == 2);
+    CHECK(roots.back().user == "alice");
+    CHECK(roots.front().user.empty());
+}
+
+TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine root's carry none",
+          "[certificates_scan][roots][rows]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    FakeTree tree;
+    tree.files["/home/alice/.mozilla/firefox/profile/cert.pem"] = leaf;
+    tree.files["/etc/ssl/machine.pem"] = leaf;
+    // the rows of each root through the real scan source, the way the shell builds them
+    const auto rows_of = [&](const scan::ScanRoot& root) { return walk_all(scan::scan_source(root, tree.leg()).read).items; };
+    const auto user_rows = rows_of({"/home/alice/.mozilla/firefox", 2, "alice"});
+    REQUIRE(user_rows.size() == 1);
+    CHECK(user_rows[0].occ.user == "alice");
+    const auto machine_rows = rows_of({"/etc/ssl", 1});
+    REQUIRE(machine_rows.size() == 1);
+    CHECK(machine_rows[0].occ.user.empty());
+    // the filter an operator writes: `occ.user eq alice` matches the user's row, not another name's and not a machine row
+    const sc::ObjectRecord record;
+    const auto alice = sc::parse_where("occ.user eq alice");
+    REQUIRE(alice.error.empty());
+    CHECK(sc::matches_all(alice.predicates, record, {}, user_rows[0].occ));
+    CHECK_FALSE(sc::matches_all(sc::parse_where("occ.user eq bob").predicates, record, {}, user_rows[0].occ));
+    CHECK_FALSE(sc::matches_all(alice.predicates, record, {}, machine_rows[0].occ));
 }
 
 TEST_CASE("scan roots: a status source answers its status and nothing else", "[certificates_scan][roots]") {

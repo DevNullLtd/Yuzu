@@ -614,6 +614,7 @@ struct FileRoot {
     std::string root; ///< absolute, no `..`
     std::string store_id;
     FileParser parse;
+    std::string user{};                                  ///< the local account a per-user root belongs to; empty: none
     std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
     std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
     /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
@@ -896,6 +897,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             item.occ.source_id = root.id;
             item.occ.store_id = root.store_id;
             item.occ.store_or_path = found->path;
+            item.occ.user = root.user;
             item.occ.ordinal = k;
             item.occ.offset = o.offset;
             item.occ.discriminator = occurrence_discriminator(o);
