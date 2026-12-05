@@ -224,7 +224,10 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
         bool have_full = false;
         for (const auto& [id, attempt] : attempts) {
             const auto [candidate, full] = attempt.evaluate(matcher, source);
-            if (have_full && !full)
+            // A partial retry with no evidence for this predicate cannot invalidate a
+            // decisive witness in another attempt. Never add counts from those attempts.
+            if (!full && (have_full || (candidate != rs_matcher::RowMatch::True &&
+                                        candidate != rs_matcher::RowMatch::False)))
                 continue;
             if (full && !have_full)
                 verdict.reset();

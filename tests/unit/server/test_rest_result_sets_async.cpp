@@ -565,6 +565,7 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
                                           witnessed, 1, 100);
     REQUIRE(found);
     CHECK(std::ranges::find(*found, "gap") != found->end());
+    CHECK(std::ranges::find(*found, "mixed") != found->end());
     CHECK(std::ranges::find(*found, "no-terminal") != found->end());
     h.post("/api/v1/result-sets/from-echo-query",
         R"({"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}})", status);
