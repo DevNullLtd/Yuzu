@@ -556,9 +556,28 @@ not yet reachable* — that principal is still denied earlier by the base
 until the admit-then-filter list gate lands (#1714/#1715); do not cite
 management-group-scoped dispatch on THESE surfaces as an affirmative
 CAIQ/CC6.1 answer until that lands. The BACKGROUND dispatch paths (scheduler,
-Guardian push, the policy evaluator) dispatch as system, not on behalf of an
-operator, and are explicitly out of scope for this control — tracked with the
-core-owned dispatch chokepoint (#1714/#1715).
+Guardian push) dispatch as system, not on behalf of an operator, and are
+explicitly out of scope for this control — tracked with the core-owned dispatch
+chokepoint (#1714/#1715).
+
+The policy evaluator also dispatches as system, and is covered here only in
+part. What holds: a policy fragment stores, per instruction, the `plugin` and
+`action` its author was authorised for when it was created or re-approved
+(`POST /api/policy-fragments`, `/reapprove`, or a product pack), and the
+evaluator refuses to dispatch an instruction whose current pair differs from
+that record (`instruction_pair_mismatch`) or that has no record
+(`snapshot_missing`), with an audit row and a `blocked` status. An operator's
+manual remediation is authorised for that operator's own authority over the
+fix and reaches only the devices they may execute on. What does not hold, and
+must not be cited as covered: (1) the record binds the action, not the reach —
+which devices a policy reaches is its scope, which is not checked against the
+author's own device visibility; (2) an author who is demoted or removed after
+approving keeps their fragments running until a current holder re-approves
+them, and a re-approve that records the same pairs leaves the earlier approver
+named (`approved_by`); (3) fragment create and re-approve are exempt from MFA
+step-up (owner ruling, 2026-12-02); (4) scheduled evaluation runs with no
+operator present, so the record, not a live authorisation, is the control.
+Operator reference: `docs/user-manual/policy-engine.md`.
 
 **REST `/api/v1/quarantine` (POST/DELETE/GET) is a SEPARATE control, already
 fully reachable — do not fold it into the residual above.** It gates on the
