@@ -670,13 +670,14 @@ struct Covered {
                 return false;
             }
             Row out = row;
+            bool gap = false;
             if (auto* binding = std::get_if<Binding>(&out)) {
                 const auto r = resolve_binding(*binding, bd, memo, scratch);
                 if (r.out_of_time) {
                     stop = Stop::clock;
                     return false;
                 }
-                unresolved = unresolved || r.gap;
+                gap = r.gap;
             }
             const std::string line = format_row(out);
             if (!budget.charge(line.size() + 1)) {
@@ -684,6 +685,7 @@ struct Covered {
                 return false;
             }
             write(line);
+            unresolved = unresolved || gap; // only a row that was written carries its gap: a refused one is resolved again
             digest_row();
             ++written;
             return true;

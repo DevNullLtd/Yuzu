@@ -13,8 +13,9 @@
  *  - descriptor and actions: the action list without `protocols`, a leg declared PLANNED or at another rung
  *    fails the descriptor case.
  *  - answer: no trailer, no coverage row for a source the request selected, a row kind outside the five, a
- *    coverage state, reason or resolve token outside its closed table, or a cursor that does not lead to the
- *    end fails the live-host case.
+ *    coverage state, reason or resolve token outside its closed table, or a cursor chain that has not ended
+ *    inside four slices fails the live-host case. (family=ssh is one slice on a CI host, so no cursor is
+ *    normally issued here: the paging contract itself is proved over fakes in the action test.)
  *  - refusals: an invalid family that reads anything, an exit code other than 1, or a forged cursor that is
  *    believed fail the refusal case; discover, list and details keep their own contract.
  */
@@ -192,6 +193,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         REQUIRE(trailer.size() == 6);
         CHECK(trailer[0] == "protocols");
         if (trailer[1] == "busy") { // a loaded host answers busy: valid, and nothing more is asserted
+            WARN("the host answered busy to the load reading: the rows of this answer were not asserted");
             plugin->descriptor->shutdown(ctx.get());
             return;
         }
@@ -220,6 +222,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         }
         finished = cursor.empty();
     }
+    CHECK(finished); // the cursor chain ended in an answer with no cursor, not by running out of slices
     CHECK(coverage >= 1); // every source the request selected is named, whether or not the host holds it
     plugin->descriptor->shutdown(ctx.get());
 }

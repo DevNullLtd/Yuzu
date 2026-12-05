@@ -755,6 +755,12 @@ struct Answer {
                 out.push_back(l);
         return out;
     }
+    /// The first line with `prefix`; a missing one fails the case cleanly instead of reading past an empty list.
+    [[nodiscard]] std::string first(std::string_view prefix) const {
+        const auto found = with(prefix);
+        REQUIRE_FALSE(found.empty());
+        return found.front();
+    }
 };
 
 /// A world: a plan, a key, a fake clock that expires after a number of asks, a device that may be busy, and
@@ -1317,3 +1323,182 @@ TEST_CASE("protocols driver: every coverage reason and resolve token written is 
                          reason::source_row_cap, reason::permission_denied, reason::changed})
         CHECK(known_reason(r));
 }
+
+// ---------------------------------------------------------------------------
+// Bindings that cannot be read, through the slice driver
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A source of `n` path bindings /etc/ssl/<prefix><i>.pem, each readable in `w` as one PEM certificate.
+std::shared_ptr<Script> bindings_script(World& w, std::size_t n, const std::string& prefix = "c") {
+    auto s = std::make_shared<Script>();
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string path = "/etc/ssl/" + prefix + std::to_string(i) + ".pem";
+        s->rows.push_back(Row{path_binding(path)});
+        w.cert.files[path] = pem("CERTIFICATE", kLeaf);
+    }
+    return s;
+}
+
+/// A slice that holds `rows` resolved binding rows and the source's coverage row, and not one more.
+void slice_of_bindings(World& w, std::size_t rows) {
+    World probe;
+    probe.plan = w.plan;
+    probe.cert = w.cert;
+    const auto lines = probe.run().with("binding|"); // every binding row of the plan, resolved, one slice
+    REQUIRE_FALSE(lines.empty());
+    w.tail_reserve = 0;
+    w.slice_bytes = sc::kCoverageRowBytes + rows * (lines.front().size() + 1);
+}
+
+std::string last_coverage(const std::vector<Answer>& slices) {
+    REQUIRE_FALSE(slices.empty());
+    const auto rows = slices.back().with("coverage|");
+    REQUIRE_FALSE(rows.empty());
+    return rows.back();
+}
+
+} // namespace
+
+TEST_CASE("protocols driver: a binding whose read could not find out ends its source partial, binding_unresolved, one gap",
+          "[protocols][action]") {
+    // the control first: every certificate readable ends the source complete and the answer complete
+    World ok;
+    ok.plan = {scripted("t.b", Family::tls, "a", bindings_script(ok, 3))};
+    const auto clean = ok.run();
+    CHECK(clean.first("coverage|").find("|t.b|file|complete|") != std::string::npos);
+    CHECK(clean.trailer.ends_with("|coverage=complete"));
+
+    // a permission_denied read (the file is there and the agent may not read it)
+    World w;
+    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 3))};
+    w.cert.status["/etc/ssl/c1.pem"] = ReadStatus::permission_denied;
+    const auto a = w.run();
+    CHECK(a.first("coverage|").find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
+    CHECK(a.trailer.ends_with("|coverage=partial"));
+    const auto rows = a.with("binding|");
+    REQUIRE(rows.size() == 3); // the unreadable binding is still a row, with its token
+    CHECK(rows[1].find("|unreadable|") != std::string::npos);
+    CHECK(rows[0].find("|resolved|") != std::string::npos);
+
+    // a store find that answers Busy or TimedOut (the same: a find that could not say)
+    for (const auto status : {Bounded::Busy, Bounded::TimedOut, Bounded::Abandoned}) {
+        World s;
+        auto script = std::make_shared<Script>();
+        script->rows.push_back(Row{sha1_binding_of(kThumb)});
+        s.plan = {scripted("t.s", Family::tls, "a", script)};
+        win::CertStoreFind answer;
+        answer.status = status;
+        s.cert.stores["MY/" + kThumb] = answer;
+        INFO(static_cast<int>(status));
+        const auto r = s.run();
+        CHECK(r.first("coverage|").find("|t.s|file|partial|binding_unresolved|") != std::string::npos);
+        CHECK(r.trailer.ends_with("|coverage=partial"));
+    }
+    // the control for the find: the thumbprint found ends the source complete
+    World f;
+    auto fs = std::make_shared<Script>();
+    fs->rows.push_back(Row{sha1_binding_of(kThumb)});
+    f.plan = {scripted("t.s", Family::tls, "a", fs)};
+    f.cert.stores["MY/" + kThumb] = found(std::string(64, 'a'));
+    CHECK(f.run().first("coverage|").find("|t.s|file|complete|") != std::string::npos);
+
+    // a host fact or a fixed rule is a token on the row and no gap: not_found and a refused path stay complete
+    World n;
+    auto ns = std::make_shared<Script>();
+    ns->rows = {Row{path_binding("/etc/ssl/gone.pem")}, Row{path_binding("/etc/ssl/../x")}};
+    n.plan = {scripted("t.n", Family::tls, "a", ns)};
+    CHECK(n.run().first("coverage|").find("|t.n|file|complete|") != std::string::npos);
+}
+
+TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byte above 1 is bad_cursor",
+          "[protocols][action]") {
+    // the binding that cannot be read is written in slice 1; the source ends in a later slice
+    World w;
+    auto script = bindings_script(w, 6);
+    w.plan = {scripted("t.b", Family::tls, "a", script)};
+    w.cert.status["/etc/ssl/c1.pem"] = ReadStatus::permission_denied;
+    slice_of_bindings(w, 3);
+    const auto slices = w.run_all();
+    REQUIRE(slices.size() >= 2);
+    CHECK(slices.front().first("coverage|").find("|slice_continues|") != std::string::npos); // slice 1 only continues
+    CHECK(last_coverage(slices).find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
+    CHECK(slices.back().trailer.ends_with("|coverage=partial"));
+    CHECK(data_rows(slices).size() == 6); // every binding exactly once
+
+    // the control: the same plan with every certificate readable ends complete
+    World c;
+    c.plan = {scripted("t.b", Family::tls, "a", bindings_script(c, 6))};
+    slice_of_bindings(c, 3);
+    const auto clean = c.run_all();
+    REQUIRE(clean.size() >= 2);
+    CHECK(last_coverage(clean).find("|t.b|file|complete|") != std::string::npos);
+    CHECK(clean.back().trailer.ends_with("|coverage=complete"));
+
+    // a cursor sealed with an unresolved byte of 2 is refused before any boundary call; 1 and 0 are believed
+    const auto query = parse_protocols_request([](std::string_view) { return std::string{}; }).query_hash;
+    const auto cursor_with = [&](unsigned char flag) {
+        std::string body;
+        body += static_cast<char>(kProtocolsCursorVersion);
+        body.append(reinterpret_cast<const char*>(query.data()), query.size());
+        body.append(8 + 4 + 4 + 4, '\0');
+        body += static_cast<char>(flag);
+        body.append(16, '\0');
+        return st::seal(kProtocolsCursorPrefix, kProtocolsCursorLabel, body, w.key);
+    };
+    World v;
+    v.plan = {scripted("t.b", Family::tls, "a", bindings_script(v, 2))};
+    const auto bad = v.run(cursor_with(2));
+    CHECK(bad.trailer.starts_with("protocols|invalid|bad_cursor|"));
+    CHECK(bad.exit_code == 1);
+    CHECK(v.boundary_builds == 0);
+    for (const unsigned char flag : {0, 1}) {
+        World g;
+        g.plan = {scripted("t.b", Family::tls, "a", bindings_script(g, 2))};
+        INFO(static_cast<int>(flag));
+        CHECK(g.run(cursor_with(flag)).exit_code == 0);
+    }
+}
+
+TEST_CASE("protocols driver: a binding refused by the byte budget does not carry its gap, a row written does",
+          "[protocols][action]") {
+    World w;
+    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 6))};
+    w.cert.status["/etc/ssl/c3.pem"] = ReadStatus::permission_denied; // the row the first slice cannot hold
+    slice_of_bindings(w, 3);
+    const auto first = w.run();
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(first.with("binding|").size() == 3); // c3 was resolved, refused by the budget and not written
+    w.cert.status.clear();                     // the permission is fixed before the next slice
+    std::string cursor = first.cursor;
+    Answer last = first;
+    while (!cursor.empty()) {
+        last = w.run(cursor);
+        cursor = last.cursor;
+    }
+    // the refused row's gap died with it: it was resolved again and read, so the source ends complete
+    CHECK(last.first("coverage|").find("|t.b|file|complete|") != std::string::npos);
+    CHECK(last.trailer.ends_with("|coverage=complete"));
+}
+
+TEST_CASE("protocols driver: a read cut by the clock writes no row and the cursor names it", "[protocols][action]") {
+    World w;
+    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 5)), scripted("t.after", Family::tls, "b", rows_script(1, "z"))};
+    w.cert.status["/etc/ssl/c2.pem"] = ReadStatus::out_of_time; // the read ran out of the slice's time
+    const auto first = w.run();
+    CHECK(first.with("binding|").size() == 2); // c0 and c1; the cut row is not written
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(first.first("coverage|").find("|t.b|file|partial|slice_continues|") != std::string::npos);
+    CHECK(first.trailer.ends_with("|coverage=partial"));
+    w.cert.status.clear(); // the next slice has time
+    const auto second = w.run(first.cursor);
+    const auto rows = second.with("binding|");
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].find("/etc/ssl/c2.pem") != std::string::npos); // the cursor named the cut row
+    CHECK(rows[0].find("|resolved|") != std::string::npos);
+    CHECK(second.first("coverage|").find("|t.b|file|complete|") != std::string::npos); // nothing was lost, nothing unresolved
+    CHECK(second.cursor.empty());
+    CHECK(second.trailer.ends_with("|coverage=complete"));
+}
+
