@@ -901,6 +901,17 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     const auto row32 = *std::find_if(b.rows.begin(), b.rows.end(), [](const std::string& r) { return r.find("instance=") != std::string::npos; });
     CHECK(row32.find("WOW6432Node") != std::string::npos);
 
+    // an invalid name beside a valid one in the 32-bit listing is refused like one in the 64-bit listing: never
+    // read, the valid 32-bit instance still is, and the source says so
+    Fake bad32;
+    bad32.regs32[root] = reg_children({child("MSSQL12.#X"), child("MSSQL12.THIRTYTWO")});
+    bad32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
+    const auto g32 = collect(find(plan_windows(), "win.sqlserver"), bad32);
+    CHECK(g32.end.state == CoverageState::partial);
+    CHECK(g32.end.reason == reason::malformed_config);
+    CHECK(instance_rows(g32, "MSSQL12.THIRTYTWO") == 1);
+    CHECK(bad32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
+
     // a name in both views (the names differ only in case) is read once, from the 64-bit view
     Fake both;
     both.regs[root] = reg_children({child("MSSQL16.SHARED")});
