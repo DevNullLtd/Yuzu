@@ -302,8 +302,9 @@ certificate each service is configured to present (a `binding` row), read from t
 SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
 carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
 approval and ships on. It is not gated as `scan` is (D10): `scan` searches places nobody named, while `protocols`
-reads only the fixed configuration paths of the supported software and the certificate files those files name, and
-no content of such a file reaches a row, only the identity of the certificate it holds; it decodes no private key (a certificate file that also holds one is read into a buffer
+reads only the fixed configuration paths of the supported software, the configuration files those include (to a
+depth of four), the directories it lists and the certificate files they name, and no content of such a file reaches a
+row, only the identity of the certificate it holds; it decodes no private key (a certificate file that also holds one is read into a buffer
 that is wiped, and no block labelled as a key is decoded), spawns nothing and follows no link.
 
 - **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
