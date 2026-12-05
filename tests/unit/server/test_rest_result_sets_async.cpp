@@ -5045,6 +5045,45 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members->front() == "agent");
         CHECK_FALSE(members->read_failed);
     }
+    SECTION("a transient page failure recovers with complete membership") {
+        const std::string output = "__schema__|name\n__total__|0";
+        put_exec_row(responses, exec, "alpha", 1, output, 100, 1);
+        put_exec_row(responses, exec, "beta", 1, output, 100, 1);
+        // Sequences survive the deliberate statement error, unlike table writes.
+        exec_sql(db.dsn(), R"sql(
+            CREATE SEQUENCE reads_beta;
+            CREATE FUNCTION read_fixture_output(device text, answer text) RETURNS text
+            LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                IF device = 'beta' AND nextval('reads_beta') = 1 THEN
+                    RAISE EXCEPTION 'fixture: second page briefly unavailable';
+                END IF;
+                RETURN answer;
+            END $$;
+            ALTER TABLE response_store.responses RENAME TO fixture_responses;
+            CREATE VIEW response_store.responses AS
+                SELECT id, instruction_id, agent_id, timestamp, status,
+                       read_fixture_output(agent_id, output) AS output, error_detail,
+                       ttl_expires_at, plugin, execution_id, received_at_ms, plugin_result_status
+                FROM response_store.fixture_responses;
+        )sql");
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"exists"}})";
+        std::atomic<bool> stopping{false};
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                                pending, 1, 10, &stopping);
+        REQUIRE(members);
+        CHECK_FALSE(members->read_failed);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) ==
+              std::vector<std::string>{"alpha", "beta"});
+        PgConn connection{PQconnectdb(db.dsn().c_str())};
+        PgResult retried{PQexec(connection.get(), "SELECT last_value > 1 FROM reads_beta")};
+        REQUIRE(retried.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(retried.get()) == 1);
+        CHECK(std::string_view{PQgetvalue(retried.get(), 0, 0)} == "t");
+    }
     SECTION("cancelled and unavailable quantified pages never return partial members") {
         PendingSet pending;
         pending.source_execution_id = exec;
