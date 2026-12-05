@@ -1858,7 +1858,7 @@ jobs:
 
       # ── cosign keyless image signing (Sigstore / Fulcio / Rekor) ────
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign image (keyless)
         env:
@@ -2235,7 +2235,7 @@ jobs:
 
       # ── cosign keyless image signing (Sigstore / Fulcio / Rekor) ────
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign image (keyless)
         env:
@@ -2677,7 +2677,7 @@ jobs:
 
       # ── cosign keyless image signing (Sigstore / Fulcio / Rekor) ────
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign image (keyless)
         env:
@@ -2888,7 +2888,7 @@ jobs:
           password: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Reuse the maintainer script (download release artifacts -> verify
       # SHA256SUMS' cosign signature, then each file against its own line -> lay out -> build host-arch (amd64) image -> smoke-test). GH_TOKEN
@@ -3170,7 +3170,7 @@ jobs:
           path: bundle-gate
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign and attach
         # Per attempt, in attempt order, the attempt's reports and journal and
@@ -3518,7 +3518,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign SHA256SUMS (keyless)
         env:
