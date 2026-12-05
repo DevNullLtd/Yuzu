@@ -2446,7 +2446,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "bounded content read + ordered walker over fixed locations and the local users' profiles, libcrypto, "
          "the in-tree DER walk and an in-memory SQLite image",
          "reads files named like a certificate or keystore (16 MiB each; a name with no such extension is read "
-         "only when its first 64 KiB hold a certificate or keystore marker); keystore passwords tried: none, "
+         "only when its first 64 KiB hold a certificate or PKCS#7 PEM block at the start of a line, a DER sequence "
+         "or a keystore magic); keystore passwords tried: none, "
          "empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
          "unsupported, never parsed"},
         /* .macos_leg   = */
