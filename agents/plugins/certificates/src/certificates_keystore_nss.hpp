@@ -27,7 +27,10 @@
 // budget of the image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a
 // table whose values are computed (a generated column, a function) cannot make the agent hold more, and the read
 // ends `over_cap` when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
-// the whole read `unreadable`.
+// the whole read `unreadable`. The class and the four trust columns are read through the uncharged `blob_of`: column
+// 0 is exactly four bytes (the WHERE clause is an equality on it), and a trust column is copied and dropped before the
+// next one is read, so the most this adds is ONE copy of at most kNssValueLimit (SQLite's own length limit) at a time,
+// never retained, under the trust-row cap and the read's time budget.
 #pragma once
 
 #include <sqlite3.h>
