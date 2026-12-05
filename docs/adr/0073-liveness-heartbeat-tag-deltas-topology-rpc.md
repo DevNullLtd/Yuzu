@@ -4055,9 +4055,10 @@ the cost on 2026-12-03.
   `path=gateway_reattach` and fires `YuzuAgentReregistrationUnattestedGateway`, and an S1 variant
   with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an
   operator sees a gateway that sends neither field before turning on `enforce`; an owner-restart
-  test shows the two fields survive in the owner row, and a replay-path test shows the replay worker sends them; a TSan run
-  covers a concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a
-  reattach in flight; and `tests/test_reregistration_gate_wiring_lexical.py` is extended so that
+  test shows the two fields survive in the owner row, and a replay-path test shows the replay
+  worker sends them; a TSan run covers a concurrent ProxyReattach and ProxyRegister for one agent
+  id and a shutdown drain with a reattach in flight; and
+  `tests/test_reregistration_gate_wiring_lexical.py` is extended so that
   `ProxyReattach` must call the shared gate.
 - Docs: `docs/pki-architecture.md` "Re-registration proof (WP01)" and the PKI routed-concern row
   name `ProxyReattach` as the third caller of the ONE decision, in the change that ships it, not
