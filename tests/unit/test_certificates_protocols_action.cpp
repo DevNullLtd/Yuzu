@@ -6,9 +6,9 @@
  * Fixture provenance: the certificates are the committed discover corpus (cert_corpus_fixtures.hpp); a PEM, a
  * TRUSTED CERTIFICATE and a key block are built from them in the test. Nothing is a capture.
  *
- * NOT COVERED HERE (filed): the certificate-file reader the shells bind (make_cert_file_reader in
- * protocols_reader.cpp, which no test links, so its bound and buffer hand-off are not observed), the wipe of a
- * configuration text in with_file, and the plugin seam's action_failed trailer and status.
+ * NOT COVERED HERE (filed): the OS binding of the certificate-file reader (make_cert_file_reader in
+ * protocols_reader.cpp, which no test links; its bound is chosen in read_cert_object, which a case here reaches), the
+ * wipe of a configuration text in with_file, and the plugin seam's action_failed trailer and status.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - driver: a digest compared without the prefix, a resumed source read as complete when it ended before its
@@ -501,9 +501,8 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
     CHECK_FALSE(resolve_binding(lb, bd2, memo, scratch).out_of_time);
     CHECK(lb.resolve == Resolve::resolved);
 
-    // a file one byte past the object bound, read by read_config_file with the bound passed in, is over the bound;
-    // the bound itself is allowed. (The shells pass it in make_cert_file_reader, protocols_reader.cpp, which no
-    // test links: that choice of kMaxObjectBytes is not proved here.)
+    // a file one byte past the object bound, read by read_cert_object (the call make_cert_file_reader makes), is over
+    // the bound; the bound itself is allowed.
     const auto read_with = [](std::size_t bytes) {
         const std::string content(bytes, 'x');
         const ReaderFn reader = [&content](const std::string&, const std::vector<std::string>&, std::uint64_t offset,
@@ -516,11 +515,15 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
             c.chunk.eof = c.chunk.bytes.size() < max;
             return c;
         };
-        return read_config_file("/etc/ssl/big.pem", std::vector<std::string>{}, std::chrono::steady_clock::time_point::max(),
-                                reader, [] { return std::chrono::steady_clock::time_point{}; }, kMaxObjectBytes);
+        std::string out;
+        const auto status = read_cert_object("/etc/ssl/big.pem", std::vector<std::string>{},
+                                             std::chrono::steady_clock::time_point::max(), reader,
+                                             [] { return std::chrono::steady_clock::time_point{}; }, out);
+        return status;
     };
-    CHECK(read_with(kMaxObjectBytes).status == ReadStatus::ok);
-    CHECK(read_with(kMaxObjectBytes + 1).status == ReadStatus::over_bound);
+    CHECK(read_with(kMaxObjectBytes) == ReadStatus::ok);
+    CHECK(read_with(kMaxObjectBytes + 1) == ReadStatus::over_bound);
+    static_assert(kMaxObjectBytes == 4 * 1024 * 1024, "ADR-3010 D11: at most 4 MiB of a certificate a binding names");
     CHECK(map_read_status(ReadStatus::over_bound).token == Resolve::over_object_bound);
 }
 

@@ -429,6 +429,17 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return out;
 }
 
+/// ONE certificate file a binding names, read through `reader` into the caller-owned `out` (the caller wipes it):
+/// at most kMaxObjectBytes, so a file one byte past it answers over_bound. The shells bind the OS reader and the
+/// clock in make_cert_file_reader (protocols_reader.cpp); the bound is chosen here, where a test reaches it.
+[[nodiscard]] inline ReadStatus read_cert_object(const std::string& path, const RefusedMounts& refused_mounts,
+                                                 std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
+                                                 const Clock& now, std::string& out) {
+    auto r = read_config_file(path, refused_mounts, deadline, reader, now, kMaxObjectBytes);
+    out = std::move(r.text);
+    return r.status;
+}
+
 /// One directory level. The directory is typed first by ONE bounded reader call on its path (one byte
 /// asked), so the reader's own judgement of the spelling and of the mount decides before anything is opened
 /// (this code compares no path with a mount itself):

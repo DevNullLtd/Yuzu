@@ -49,9 +49,7 @@ ReaderCall read_chunk_call(const std::string& path, const std::vector<std::strin
 
 ReadCertFileFn make_cert_file_reader(const RefusedMounts& refused_mounts, std::chrono::steady_clock::time_point deadline) {
     return [refused_mounts, deadline](const std::string& path, std::string& out) {
-        auto r = read_config_file(path, refused_mounts, deadline, read_chunk_call, steady_now, kMaxObjectBytes);
-        out = std::move(r.text); // the caller's buffer: the caller wipes it
-        return r.status;
+        return read_cert_object(path, refused_mounts, deadline, read_chunk_call, steady_now, out); // the caller wipes `out`
     };
 }
 
