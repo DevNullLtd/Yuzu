@@ -366,7 +366,7 @@ What this means in use:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of seven of
-  the eight Forensics-tier plugins, and `certificates.scan`; the read actions `list`, `details` and `discover` of `certificates` carry
+  the eight Forensics-tier plugins, and `certificates.scan`; the read actions `list`, `details`, `discover` and `protocols` of `certificates` carry
   no gate, so a check on one is dispatched and reads `unknown`) is refused. A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
