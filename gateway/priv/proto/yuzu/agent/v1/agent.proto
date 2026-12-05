@@ -261,7 +261,8 @@ message CommandResponse {
   }
   PluginResultStatus plugin_result_status = 10;
 
-  // A fresh UUID for each actual plugin execution. A replay keeps the original UUID.
+  // A fresh UUID per actual plugin execution. Replaying an intact terminal keeps the UUID.
+  // A size-limited diagnostic replay that replaces the original payload carries no attempt.
   string response_attempt_id = 11;
   // Output frames are numbered from one. The terminal repeats the number of output
   // frames produced (zero for empty output). Side-channel frames are excluded.
