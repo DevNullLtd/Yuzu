@@ -5125,25 +5125,43 @@ below for a failed concurrent rebuild and verify every affected index is valid.
 A version refresh records the version only. Sorting can change while the reported version
 stays the same, in which case this check can pass before the indexes have been repaired.
 
-If maintenance was missed, have the database administrator start a consistent backup using
-[Backing up PostgreSQL state](#backing-up-postgresql-state). In parallel, have the schedule
-owners disable dependent schedules and pause ad hoc use, including `NOT from_result_set` exclusions. Do this for references by name
-as well as ID. An alias resolves to the newest set with that name. Take these actions
-without waiting for owners to pin or export sets. The default expiry for an unpinned
-set is one hour after last use. Keep both `result_set_store.result_sets` and
-`result_set_store.result_set_members` in the same snapshot; verify the backup before
-using it. Restore only to an isolated scratch database from the same deployment. Restrict
-the dump and scratch database to authorized backup administrators. The dump includes
-other owners’ records and source payloads. Provide the set owner only the device IDs
-they are authorized to see. Apply production retention controls and remove the scratch
-database after verification. A set absent from the snapshot is unverifiable from it.
-Bound the interval using
-the PostgreSQL server hosts' libc or ICU package/image histories, including every host
+If maintenance was missed, have schedule owners disable dependent schedules and pause ad
+hoc use of suspect sets, including `NOT from_result_set` exclusions, by name and by ID.
+In parallel, have the database administrator preserve the retained membership. The snapshot
+must start before expiry or deletion. Unpinned sets normally expire one hour after their
+last dispatch use. A missing historical set remains unverifiable. If a dependent schedule
+cannot be identified or its owner cannot disable it, keep automated dispatch suspended
+under your incident procedure until the responsible operator has accounted for it.
+
+Use an authenticated PostgreSQL session for this deployment and an encrypted local incident
+directory accessible only to the database administrator. The following command creates a
+new private subdirectory under the current directory. It exports two CSVs from one read-only
+snapshot. They contain owner and device identifiers. Source payloads, instruction parameters
+and unrelated tables are excluded.
+
+```sh
+set -eu
+umask 077
+incident_dir=$(mktemp -d ./result-set-recovery.XXXXXXXX)
+cd "$incident_dir"
+psql -X --set=ON_ERROR_STOP=1 <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+\copy (SELECT id, owner_principal, created_at, source_kind, parent_id, status, device_count FROM result_set_store.result_sets) TO 'sets.csv' WITH (FORMAT csv, HEADER true)
+\copy (SELECT result_set_id, device_id FROM result_set_store.result_set_members) TO 'members.csv' WITH (FORMAT csv, HEADER true)
+COMMIT;
+SQL
+```
+
+Use the files only if the command succeeds. Discard incomplete exports under the incident
+retention policy. Restrict the directory and any copies to authorized incident custodians.
+For a materialized set, verify that its distinct exported device IDs match its recorded
+device count. A pending or failed set has no completed membership to verify.
+
+Bound the interval using the PostgreSQL server hosts' libc or ICU package/image histories, including every host
 that served the database after failover. For a managed service use its database
 maintenance and failover records. Start at the first possible locale change and end at
 the last affected index rebuild. If that history is incomplete, include all earlier
-retained sets. In
-`result_set_store.result_sets`, `created_at` is Unix epoch seconds and
+retained sets. In the exported set metadata, `created_at` is Unix epoch seconds and
 `source_kind = 'inventory_query'` identifies inventory queries. Include query sets created
 in that interval and follow `parent_id` through all subsequent children, including children
 created after repair. A deleted or expired parent clears its children's `parent_id`.
@@ -5152,16 +5170,21 @@ incomplete, treat every later set whose independence cannot be established as su
 Use `result_set.create` audit events to identify the operators involved. For retained
 sets whose audit events have expired, consult `owner_principal` in the snapshot.
 
-After repair, recreate queries from verified inputs in dependency order. Compare the old
-set's complete stored IDs from the restored snapshot with the replacement's complete
-membership under the same authorization. Only the owner can page its live membership via
-`GET /api/v1/result-sets/{id}/members`; visibility is checked on every page. A live set
-deleted during a read can return a successful empty page. Use the snapshot for historical
-membership. Missing data, incomplete visibility or a failed page prevents historical
-verification. Inventory can also have changed. Replace unverified IDs and every alias
-reference in ad hoc scopes and exclusions. Recreate dependent schedules with explicit
-verified replacement IDs before enabling them. Retire old aliases and dispose of suspect
-sets only after preserving the evidence and checking every dependent scope.
+After repair, recreate queries from verified parents using new, distinct names. A reused
+name immediately redirects references to the newest set with that name. Compare the old
+IDs in the export to the replacement's membership under the same authorization. Only
+the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. A successful
+empty page can also mean that the live replacement disappeared during the read. Validate
+the replacement is still materialized and the full distinct count matches when the owner
+can see the entire set. Incomplete visibility, differing lists, missing sets or failed
+pages leave the historical result unverified. Live inventory may have changed. Provide
+owners only identifiers they are authorized to see.
+
+Replace suspect IDs and every alias reference in scopes and exclusions with verified
+replacement IDs. Recreate schedules using explicit replacement IDs before enabling them.
+A replacement's expiry must never cause a name to resolve back to a suspect set.
+Retire old references before removing suspect sets. Dispose of the CSVs and every copy
+when the authorized incident retention period ends.
 
 **What a mismatch pauses and refuses (the collation gate).** Each replica keeps one lock-free value, the collation gate, that every check sets from the last CONCLUSIVE verdict (a match, "not applicable" or a mismatch), never from the latest verdict alone, so a check that cannot run does not change it. It has three states:
 
