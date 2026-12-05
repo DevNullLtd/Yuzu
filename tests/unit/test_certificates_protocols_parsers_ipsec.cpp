@@ -876,15 +876,24 @@ TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity 
           "[protocols][ipsec]") {
     const std::string entity = "<!DOCTYPE WLANProfile [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>";
     const std::string internal = "<!DOCTYPE WLANProfile [<!ENTITY y \"EXPANDED-IN-A-ROW\">]>";
+    const std::string unused = "<!DOCTYPE WLANProfile [<!ENTITY z \"UNUSED\">]>";
+    // Each fixture references only the entity it declares, so libxml2 parses the document and the DOCTYPE clause is
+    // what refuses it (a reference to an undeclared entity fails the parse first and never reaches the clause); the
+    // third has a DOCTYPE and no reference at all, the shape of the IIS case.
+    struct Fixture {
+        std::string doctype;
+        std::string ref;
+    };
+    const Fixture fixtures[] = {{entity, "&x;"}, {internal, "&y;"}, {unused, ""}};
     struct Profile {
         const char* id;
         const char* impl;
         const char* tag;
     };
     for (const Profile& p : {Profile{"win.wlan", "wlansvc", "WLANProfile"}, Profile{"win.dot3", "dot3svc", "LANProfile"}}) {
-        for (const auto& doctype : {entity, internal}) {
+        for (const auto& [doctype, ref] : fixtures) {
             const std::string xml = std::string("<?xml version=\"1.0\"?>") + doctype + "<" + p.tag +
-                                    "><EapMethod><Type>13</Type></EapMethod>&x;&y;</" + p.tag + ">";
+                                    "><EapMethod><Type>13</Type></EapMethod>" + ref + "</" + p.tag + ">";
             INFO(p.id << " " << doctype);
             const auto r = run([&](Emitter& out) {
                 REQUIRE(parse_eap_profile_xml(xml, ctx(p.id, p.impl, Family::tls, "C:\\ProgramData\\p.xml"), out));
