@@ -4127,46 +4127,79 @@ refers to `gateway_attested_peer_cert_pem`, which is field 8, and is correct.
   `RegisterRequest.status_tags_pb` (field 10), marks `HeartbeatRequest` field 3 (`status_tags`)
   `[deprecated = true]` with its ADR-0073 comment (nothing deleted or reserved, D15), regenerates
   the gateway gpb modules, and makes the minimal compiling removal of every field-3 reader and
-  writer. Its `estimate_bytes/1` change adds `byte_size(status_tags_pb)` only.
+  writer. Its `estimate_bytes/1` change adds `byte_size(status_tags_pb)` plus that field's tag and
+  length prefix (at most 6 bytes, so the estimate stays an upper bound), with a `status_tags_pb`
+  case in the upper-bound eunit. The gateway's existing coalescing already keeps the newest
+  heartbeat's fields, so `status_tags_pb` passes through it unchanged.
 - Slice 3 adds no topology or reattach proto (`TopologyDigest`, `HeartbeatRequest.topology`
   (field 5), `ReportTopology`, `ProxyTopology`, `ProxyReattach`) and leaves `HeartbeatRequest`
-  field 4 (`fleet_snapshot_json`) alone: not deprecated, and its agent writer and server and
+  field 4 (`fleet_snapshot_json`) alone: not deprecated, and its agent writer and its server and
   gateway readers unchanged. `/viz` therefore keeps its current topology vehicle while the tag
   slices land.
-- **The topology half moves to slice 8**, the first topology slice, which already depends on the
-  protos it needs: `TopologyDigest` and heartbeat field 5, `ReportTopology` and `ProxyTopology`,
-  field 4 marked `[deprecated = true]`, the gpb regeneration for them, the minimal compiling
-  removal of every field-4 reader and writer (the agent's topology attach block, the server's
-  field-4 branch of `HeartbeatIngestion::ingest`), and the encoded-size bound for the topology
-  digest in `estimate_bytes/1`. Slice 9 then adds the gateway proxy and the agent sender, as
-  written.
+- Slice 3 still waits for open point 22, as the text above says ("Slice 3 (proto) waits on that
+  decision"; "before slice 3 fixes the proto shape"): the full-set option would leave
+  `base_digest` and `removed` in `StatusTags` for good under D15, so the shape is chosen once.
+- **The topology half moves to slice 8**, the first topology slice, so that field 4 goes in one
+  slice, on every component:
+  - protos: `TopologyDigest` and heartbeat field 5, `ReportTopology` and `ProxyTopology`, field 4
+    marked `[deprecated = true]`, and the gpb regeneration for them;
+  - the `GatewayPeerGuardedService` override for `ProxyTopology`, its `proxy_topology` `rpc` label
+    and its test row (D7), because the peer-guard test walks the service's method set and fails on
+    an unguarded addition;
+  - the minimal compiling removal of every field-4 reader and writer: the agent's topology attach
+    block, the server's field-4 branch of `HeartbeatIngestion::ingest`, and the gateway's field-4
+    handling listed in D10 and D13 (newest-snapshot coalescing, snapshot-first eviction,
+    send-without-snapshot, the `snapshot_oversize` and `snapshot_evicted` drop reasons, and the
+    screen's `fleet_snapshot_json` exclusions), with their eunit;
+  - D4's keep-newest whole-heartbeat coalescing, which replaces the snapshot coalescing in the same
+    change (doing it earlier, while field 4 is live, would drop snapshots);
+  - the encoded-size bound for the topology digest in `estimate_bytes/1`.
+
+  Slice 9 then adds the gateway's `report_topology/2` and the agent sender, as written; the
+  peer-guard override it lists has moved to slice 8.
 - **`ProxyReattach` and its messages move to slice 7b**, the only slice that uses them, in the
-  shape the 2026-12-03 update gives them (`ReattachRequest` fields 4 and 5, `UNPROVEN`).
+  shape the 2026-12-03 update gives them (`ReattachRequest` fields 4 and 5, `UNPROVEN`). Slice 7b
+  therefore also carries their proto addition to `proto/yuzu/gateway/v1/gateway.proto` and both
+  `gateway/priv/proto` gateway copies, and the `gateway_pb.erl` regeneration that
+  `check-proto-codegen.sh` gates. This makes the 2026-12-03 rule that `ProxyReattach` and both
+  fields ship in one gateway release true by construction.
 - **`/viz` topology is broken from slice 8 until slice 10 lands** (the owner asked for this to be
   stated plainly). Whenever the topology half lands, the legacy field-4 vehicle stops at that
-  slice, slice 9 starts sending `ReportTopology`, and the surfaces and the measured outcome follow
-  in slice 10, so no build between slice 8 and slice 10 has working `/viz` topology.
+  slice. Topology data can flow again once slice 9 adds the sender and the gateway proxy, but
+  `/viz` topology is treated as broken, and no build in that range is relied on for it, until slice
+  10 adds the surfaces and records the measured outcome.
 - This update does not change the release-window rule: slices 3-10 still merge inside one release
   window, and no release tag, release candidate or pilot is cut while they are partly merged.
   Whether the tags-only cut allows a shorter window is not decided here.
 
-**Open point 22 is not decided.** The owner deferred it on 2026-12-05 (decision 122) until slice
-2's measured `f` is in. His stated direction, pending that measurement and not a decision, is to
-send four deltas and then the full set on the fifth.
+**Open point 22 is not decided.** The owner deferred it on 2026-12-05 (decision 122) until `f` is
+measured by slice 2's would-be-delta metric. His stated direction, pending that measurement and
+not a decision, is to send four deltas and then the full set on the fifth.
 
 **What this supersedes in the text above.**
 - D2, the `RegisterRequest` sketch: "fields 1-7 unchanged" and `status_tags_pb = 8` become
   "fields 1-9 unchanged" and `status_tags_pb = 10`.
-- D4, "its `status_tags_pb` (field 8) never enters gateway state": field 10.
-- Slice 3: "`TopologyDigest`, `ReportTopology`, `ProxyTopology` and `ProxyReattach`", "Mark
-  heartbeat fields 3 and 4 `[deprecated = true]` ... and add Register field 8", "every field-3/4
-  reader and writer", the field-4 C++ readers and writers, and the topology-digest bound in
-  `estimate_bytes/1` are cut to the tag subset above; the topology parts go to slice 8 and
-  `ProxyReattach` to slice 7b.
+- D3 and *Tests*, the lexical test that no source reads or writes heartbeat fields 3 or 4: it is
+  split, field 3 in slice 3 and field 4 in slice 8.
+- D4, "its `status_tags_pb` (field 8) never enters gateway state": field 10. D4's
+  `estimate_bytes/1` counting the new fields in slice 3: the tag field in slice 3, the topology
+  digest in slice 8. D4's keep-newest whole-heartbeat coalescing: slice 8.
+- D10, *Proto*: field 3 is deprecated in slice 3 and field 4 in slice 8, not both at once; D10's
+  gateway snapshot items and D13's retirement of the two snapshot drop reasons land in slice 8.
+- D13, the peer-guard RPC set: it grows from five to six in slice 7b (`proxy_reattach`) and to
+  seven in slice 8 (`proxy_topology`), and its `static_assert` changes in each, not once.
+- D15's list of fields 3 and 4 deprecated together: as for D10.
+- *Consequences*, the changelog: slice 3's fragment names the tag protos and the field-3
+  deprecation, with no new RPCs; slice 8's names the topology protos, the field-4 deprecation and
+  the `/viz` outage from slice 8 until slice 10; slice 7b's names `ProxyReattach`.
+- Slice 3, the topology and reattach protos, heartbeat field 4's deprecation, "add Register field
+  8", the field-3/4 reader and writer removal, the agent's field-4 attach and the server's field-4
+  reads, and the topology-digest bound in `estimate_bytes/1`: cut to the tag subset above; the
+  topology parts go to slice 8 and `ProxyReattach` to slice 7b.
 - Slice 3, "topology until slice 9 ... `/viz` has no topology from slice 3 to slice 9", and
   *Sequencing*, "From slice 3, status tags and topology are inert on `dev` (tags until slices 4-6,
   topology until slice 9)": from slice 3 only the tags are inert (until slice 6); topology is
-  unaffected until slice 8 and broken from slice 8 until slice 10.
-- Slice 7: the gateway's field-4 snapshot coalescing stays until slice 8 deprecates field 4;
-  slice 7 removes the per-tag checks only.
-- D10, *Proto*: field 3 is deprecated in slice 3 and field 4 in slice 8, not both at once.
+  unaffected until slice 8 and treated as broken from slice 8 until slice 10.
+- Slice 7, "Keep-newest whole-heartbeat coalescing": moves to slice 8; slice 7 removes the per-tag
+  checks and the tag-strip path only.
+- Slice 9, "the peer-guard override": moves to slice 8.
