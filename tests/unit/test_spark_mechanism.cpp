@@ -15924,20 +15924,24 @@ TEST_CASE("File worker (direct, path verification off): a worker parked inside a
 // Case 8. DISCRIMINATES pulse_.begin() BEFORE the relock: a worker that wakes from its wait and
 // then blocks on mu_ (held by a caller thread) is inside a pass. How it is built: the first
 // watch()'s discovery probe is parked on the detached probe lane, so that watch stays Pending and
-// wait_timeout_locked() wakes the worker every sweep_cadence (50 ms) by GQCS timeout, with no
-// file I/O and no other thread involved. A SECOND thread then calls watch() for another
-// directory and parks in watch_register_fail_hook, which watch_incarnation() calls on that
-// caller thread while it holds mu_. The worker's next wake blocks on the lock. With begin()
-// after the relock (the mutant) the worker is not in a pass while it waits for the lock and reads
-// healthy, so this case goes red. Evidence: it ran green 3 of 3 on the weecolin Windows rig
-// (manual run, 2026-12-04, build 26100, debug; see the PR record for the run) and killed the
-// begin-after-relock mutant (one run). CANNOT DISCRIMINATE, and is a probable, not a certain,
-// killer of that mutant: (a) that the worker is blocked on mu_ rather than still inside an
-// earlier pass when the second thread takes the lock (this assumes a pass is short against the
-// 50 ms wake, which was not measured, so the mutant should read healthy in most interleavings
-// while the correct code reads stalled in every one); (b) that the Pending first watch really
-// keeps the wake at sweep_cadence (it is read from wait_timeout_locked's ProbeState::Pending
-// arm, not measured). Every park is released by a gate, never by a timer.
+// wait_timeout_locked() wakes the worker every sweep_cadence (400 ms here) by GQCS timeout, with
+// no file I/O and no other thread involved. The pass counter proves those timer wakes arrive
+// (three more passes are awaited) and, a moment after the latest one, the worker is idle in its
+// wait. A SECOND thread then calls watch() for another directory and parks in
+// watch_register_fail_hook, which watch_incarnation() calls on that caller thread while it holds
+// mu_. The worker's next wake blocks on the lock. With begin() after the relock (the mutant) the
+// worker is not in a pass while it waits for the lock and reads healthy, so this case goes red.
+// The probe hook's park state is shared-owned by the hook (ProbeParkState8985f), because the hook
+// runs on a detached probe worker that can outlive this frame on a failed-REQUIRE unwind.
+// Evidence (weecolin Windows rig, manual run, 2026-12-05, build 26100, debug; see the PR record):
+// the begin-after-relock mutant (M5) was killed by assertion in 20 of 20 runs of this case, the
+// same 20 of 20 as the earlier version without the phase pin, and the case passed 20 of 20 on the
+// shipped code with the pin-lost warning never printed. CANNOT DISCRIMINATE: that the caller
+// took mu_ while the worker was idle rather than in one of the short unlocked windows inside a
+// pass, which is what the mutant could survive: the pin makes that unlikely (a settle sleep of
+// 40 ms assumes a pass is far shorter, not measured) and a lost pin is only WARNed, because
+// failing on it would make a correct build flaky. Every park is released by a gate, never by a
+// timer.
 TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by a caller thread "
           "reads stalled, then healthy (#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
