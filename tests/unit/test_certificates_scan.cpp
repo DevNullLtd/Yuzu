@@ -1122,10 +1122,9 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
     REQUIRE(dropped.users.size() == 1);
     CHECK(dropped.users[0].name == "ok");
     // one trailing slash is a home, not a refusal: it is stripped
-    // personal-data-ok: synthetic test path
-    const auto slashed = scan::local_user_homes("sl:x:1009:1009::/home/sl/:/bin/sh\nnx:x:1010:1010::/nonexistent/:/bin/sh\n");
+    const auto slashed = scan::local_user_homes("sl:x:1009:1009::/home/u/:/bin/sh\nnx:x:1010:1010::/nonexistent/:/bin/sh\n");
     REQUIRE(slashed.users.size() == 1);
-    CHECK(slashed.users[0].home == "/home/sl"); // personal-data-ok: synthetic test path
+    CHECK(slashed.users[0].home == "/home/u");
     CHECK(slashed.dropped == 0);
     CHECK(scan::local_user_homes("two:x:1011:1011::/home/two//:/bin/sh\n").dropped == 1); // a second slash is not; personal-data-ok: synthetic test path
     // more than the cap: exactly the cap is kept and the rest is a gap
