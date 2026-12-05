@@ -588,7 +588,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise or trust). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -683,8 +683,8 @@ metadata:
     /opt, /srv, /usr/local/etc to three levels, /usr/lib/jvm, /usr/java and, for each local user (uid 0
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile
     directories; macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
-    /Library/Application Support; Windows, ProgramData, the Java, OpenVPN and PostgreSQL directories
-    under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
+    /Library/Application Support; Windows, ProgramData, the Java, Eclipse Adoptium, Amazon Corretto, Zulu, OpenJDK,
+    Apache Software Foundation, OpenVPN and PostgreSQL directories under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
     directories of the system drive. The per-user profile directories of Windows and macOS are not read
     and are named in one coverage row, not_attempted with the reason user_dir_unmeasured. Which files
     are read: a file named like a certificate or keystore (the extensions pem, crt, cer, der, p7b, p7c,
@@ -900,7 +900,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise or trust). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3

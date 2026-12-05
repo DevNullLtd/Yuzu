@@ -286,7 +286,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"p11kit.distrust_after.email", FieldType::time, KeyWhere::prop, "p11-kit: e-mail distrust-after"},
     {"p11kit.label", FieldType::text, KeyWhere::prop, "p11-kit label"},
     // ---- columns of the occurrence and of the object, filterable like any key ----
-    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise or trust"},
+    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise, trust or file"},
     {"occ.source_id", FieldType::text, KeyWhere::occ_column, "the source's id"},
     {"occ.store_id", FieldType::text, KeyWhere::occ_column, "canonical store id"},
     {"occ.store_or_path", FieldType::text, KeyWhere::occ_column, "store name or file path"},

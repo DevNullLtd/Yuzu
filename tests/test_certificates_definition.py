@@ -357,6 +357,29 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(kind, text)  # named as refused
         self.assertIn("bad_cursor", _words(_scan_definition()["spec"]["parameters"]["properties"]["cursor"]["description"]))
 
+    def test_every_source_kind_the_agent_emits_is_named_where_the_kinds_are_listed(self):
+        # `file` is the source kind of every scan row: it has to be in each list of kinds, not only in the request
+        # vocabulary, or a reader of a coverage row or an `occ` row is told a kind that never comes
+        kinds = _source_kinds() + _constant_list(DISCOVER, "kScanSourceKinds")
+        self.assertIn("file", kinds)
+        meaning = next(m for k, _, _, m in _key_table() if k == "occ.source_kind")
+        for definition in (_definition(), _scan_definition()):
+            columns = {c["name"]: c for c in definition["spec"]["result"]["columns"]}
+            coverage = re.search(r"coverage: the source kind \(([^)]*)\)", columns["field_2"]["description"])
+            self.assertTrue(coverage, definition["metadata"]["id"])
+            for kind in kinds:
+                with self.subTest(definition=definition["metadata"]["id"], kind=kind):
+                    self.assertRegex(coverage.group(1), rf"(?<!\w){kind}(?!\w)")
+        for kind in kinds:
+            with self.subTest(key_table=kind):
+                self.assertRegex(meaning, rf"(?<!\w){kind}(?!\w)")
+
+    def test_every_windows_root_name_is_in_the_description(self):
+        text = _words(_scan_definition()["metadata"]["description"])
+        for path, _ in _root_specs("kWindowsProgramFilesRoots"):
+            with self.subTest(root=path):
+                self.assertIn(path.split("/")[0].lower(), text)
+
     def test_approval_mode_matches_the_catalogue_gate(self):
         row = re.search(r'\.action = "scan",(.*?)\n    \},', _text(FRAGMENT), re.S)
         self.assertTrue(row, "no scan row in the certificates fragment")
@@ -397,10 +420,16 @@ class CertificatesScanDefinition(unittest.TestCase):
         self.assertIn(f"{_product(PLUGIN_SRC / 'certificates_discover.hpp', 'kSniffBytes') // 1024} kib", text)
         self.assertIn(f"{_int_constant(PLUGIN_SRC / 'certificates_discover.hpp', 'kMaxCertsPerContainer')} certificates", text)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')})", text)
+        # each tier 1 spelling inside the sentence that lists them, never anywhere in the text: a bare token such as
+        # `ks` or `der` matches elsewhere in the description and would pass whatever the list said
+        listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
+        self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
+        listed_extensions = re.findall(r"[a-z0-9]+", listing.group(1))
+        listed_names = re.findall(r"[a-z0-9.]+", listing.group(2))
         for ext in _constant_list(SCAN, "kTier1Extensions"):
-            self.assertIn(ext.lstrip("."), text, ext)
+            self.assertIn(ext.lstrip("."), listed_extensions, ext)
         for name in _constant_list(SCAN, "kTier1Names"):
-            self.assertIn(name, text, name)
+            self.assertIn(name, listed_names, name)
         for ext in _constant_list(SCAN, "kUnsupportedExtensions"):
             self.assertIn(ext.lstrip(".") if ext != ".kdb" else "kdb", text.replace("ibm kdb", "ibm kdb kdb"), ext)
         self.assertIn("cert8", text)
