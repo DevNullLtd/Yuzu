@@ -805,6 +805,10 @@ struct PbeInfo {
             const std::span<const OpenedWith> tries = password ? std::span<const OpenedWith>(&*password, 1)
                                                                : std::span<const OpenedWith>(kCandidates);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
+                // wipes what this attempt decrypted at the end of the attempt, on a break and on a throw: a shorter
+                // plaintext next time would leave the tail of this one in the buffer, and the guard above wipes only
+                // the size the buffer has at the end of the call
+                const cd::WipeOnExit wipe_attempt{scratch};
                 bool decrypted = false;
                 const auto v = detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
                                                         t == 0 ? KdfBudget::Use::safe : KdfBudget::Use::check, tries[t],
@@ -824,7 +828,6 @@ struct PbeInfo {
                         password = tries[t];
                     walk.absorb(std::move(probe));
                 }
-                OPENSSL_cleanse(scratch.data(), scratch.size());
             }
             guessed = guessed || !has_mac;
             if (!opened && !refused) {
