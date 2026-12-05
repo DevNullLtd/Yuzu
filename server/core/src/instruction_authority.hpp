@@ -78,7 +78,11 @@ struct AuthorityRefusalAudit {
         case detail::DispatchDenialReason::Unclassified:
         case detail::DispatchDenialReason::Ambiguous:
         case detail::DispatchDenialReason::AnonymousOperator:
-        case detail::DispatchDenialReason::ApprovalRequired: return false;
+        case detail::DispatchDenialReason::ApprovalRequired:
+        // The two secret refusals (ADR-3011) come from the secret opener, not from this dry run; a
+        // caller that meets one gets a definite answer, worded by `describe_dispatch_denial`.
+        case detail::DispatchDenialReason::SecretNotConfigured:
+        case detail::DispatchDenialReason::SecretUnavailable: return false;
     }
     return false;
 }
