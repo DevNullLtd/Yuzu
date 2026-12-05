@@ -83,6 +83,23 @@ private:
     std::vector<std::pair<std::string, std::string>> items_;
 };
 
+/// Wipes `secrets` (when not null) when it goes out of scope, however the scope is left: a
+/// return, a throw, an early exit. The owner of a command's bag installs one so no path can skip
+/// the wipe. Not copyable, not movable.
+class WipeCommandSecretsOnExit {
+public:
+    explicit WipeCommandSecretsOnExit(CommandSecrets* secrets) noexcept : secrets_(secrets) {}
+    WipeCommandSecretsOnExit(const WipeCommandSecretsOnExit&) = delete;
+    WipeCommandSecretsOnExit& operator=(const WipeCommandSecretsOnExit&) = delete;
+    ~WipeCommandSecretsOnExit() {
+        if (secrets_ != nullptr)
+            secrets_->wipe();
+    }
+
+private:
+    CommandSecrets* secrets_;
+};
+
 /// Judges one delivered secret: a non-empty key of at most 128 bytes, no NUL in key or value
 /// (the plugin reads both as C strings), a value of at most 64 KiB.
 [[nodiscard]] inline bool command_secret_well_formed(std::string_view key,

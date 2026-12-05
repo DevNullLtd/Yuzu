@@ -5015,8 +5015,12 @@ private:
         // ADR-3011: the command's secrets are readable by THIS plugin, on this thread, for the
         // plugin call only. The scope ends (and the previous one is restored) and the owner is
         // wiped the moment the call returns, before the output is flushed or any response is
-        // written. The bag has been in memory since the command arrived, through any queue wait
-        // and stagger or delay (up to 600 s above): the window ends here, it does not begin here.
+        // written: the wipe guard is declared first, so it runs last in this block, after the
+        // scope, and on every way out of it. The bag has been in memory since the command
+        // arrived, through any queue wait and stagger or delay (up to 600 s above): the window
+        // ends here, it does not begin here.
+        {
+        const WipeCommandSecretsOnExit wipe_secrets{secrets};
         std::optional<ScopedCommandSecrets> secret_scope;
         if (secrets != nullptr)
             secret_scope.emplace(target->name, *secrets);
@@ -5035,9 +5039,7 @@ private:
             ctx_impl.append_output("plugin threw non-std exception");
             rc = 1;
         }
-        secret_scope.reset();
-        if (secrets != nullptr)
-            secrets->wipe();
+        }
 
         // Flush any buffered output before sending timing/status
         ctx_impl.flush_output();

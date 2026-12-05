@@ -26531,7 +26531,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     std::string zero_retry_after_ms_json = "null";
                     if (dispatch_outcome.denied) {
                         // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): the
-                        // chokepoint refused at BUILD time, which this cascade used to read as
+                        // chokepoint refused at BUILD time, which would otherwise read as
                         // the no-agents catch-all. The dry run above evaluates no parameters, so
                         // a refusal that depends on one (ADR-3011: a secret reference that is not
                         // configured, or a secret that could not be read) arrives only here. It is
