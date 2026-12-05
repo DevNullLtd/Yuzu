@@ -76,6 +76,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1055,6 +1056,8 @@ inline constexpr std::array<std::string_view, 10> kSchannelProtocols = {
     "Multi-Protocol Unified Hello"};
 inline constexpr std::string_view kSslConfig = "\\Cryptography\\Configuration\\SSL\\00010002";
 inline constexpr std::string_view kSqlRoot = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+/// Where the 32-bit view's kSqlRoot really lives (named in a row's locator; the request itself asks the view).
+inline constexpr std::string_view kSqlRoot32 = "SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft SQL Server";
 
 inline SourceSpec registry_source(std::string_view id, std::string_view impl,
                                   std::function<void(Src&)> body) {
@@ -1070,10 +1073,11 @@ inline SourceSpec registry_source(std::string_view id, std::string_view impl,
 /// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing), sorted by
 /// name bytes: the OS promises no enumeration order, so the leg gives one.
 /// `cut` (when given) is true when the listing stopped at the child cap: what it does not name is not proven absent.
+/// `wow64` asks the 32-bit registry view.
 inline std::optional<std::vector<yuzu::agent::win::RegKeyValues>> children_of(Src& s, std::string subkey,
                                                                               std::vector<std::string> names,
-                                                                              bool* cut = nullptr) {
-    auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, false});
+                                                                              bool* cut = nullptr, bool wow64 = false) {
+    auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, wow64});
     if (!r)
         return std::nullopt;
     if (cut)
@@ -1182,25 +1186,41 @@ inline SourceSpec rdp() {
 
 inline SourceSpec sqlserver() {
     return registry_source("win.sqlserver", "schannel:sqlserver", [](Src& s) {
-        // The one host-derived subkey: instance names are the child names of the SQL Server key, taken
-        // only through valid_sql_instance_key (ADR-3008 D5).
-        const auto instances = children_of(s, std::string(kSqlRoot), {});
-        if (!instances)
-            return;
-        for (const auto& inst : *instances) {
-            if (!inst.child.starts_with("MSSQL"))
+        // The one host-derived subkey: instance names are the child names of the SQL Server key, taken only
+        // through valid_sql_instance_key (ADR-3008 D5, whose one exception this is). A 32-bit SQL Server registers
+        // under WOW6432Node, which only the 32-bit view shows as this key, so the instances are listed in BOTH
+        // views, the names merged case-insensitively with the 64-bit view first, and each instance is read from
+        // the view that listed it. A view that cannot be listed is noted by Src::reg (inaccessible) and the other
+        // is still read; an absent 32-bit root is simply no instances.
+        struct Instance {
+            std::string name;
+            bool wow64;
+        };
+        std::vector<Instance> instances;
+        std::set<std::string> seen;
+        for (const bool wow64 : {false, true}) {
+            const auto listed = children_of(s, std::string(kSqlRoot), {}, nullptr, wow64);
+            if (!listed)
                 continue;
-            if (!valid_sql_instance_key(inst.child)) { // an instance key the report will not put into a path
+            for (const auto& child : *listed)
+                if (seen.insert(lower_ascii(child.child)).second)
+                    instances.push_back({child.child, wow64});
+        }
+        for (const auto& inst : instances) {
+            if (!inst.name.starts_with("MSSQL"))
+                continue;
+            if (!valid_sql_instance_key(inst.name)) { // an instance key the report will not put into a path
                 s.end().partial(reason::malformed_config);
                 continue;
             }
-            const std::string key = std::string(kSqlRoot) + "\\" + inst.child + "\\MSSQLServer\\SuperSocketNetLib";
-            auto r = s.reg(RegRequest{key, sv_list({"Certificate", "ForceEncryption"}), false, false});
+            const std::string tail = "\\" + inst.name + "\\MSSQLServer\\SuperSocketNetLib";
+            auto r = s.reg(RegRequest{std::string(kSqlRoot) + tail, sv_list({"Certificate", "ForceEncryption"}), false, inst.wow64});
             if (!r) // already noted by Src::reg; one instance failing does not hide the next (once the registry is
                 continue; // dead or the slice has ended, every later call answers with no OS call)
             if (r->keys.empty())
                 continue;
-            if (!parse_sql_server(s.ctx(key), inst.child, r->keys[0], s.out()))
+            // the locator names the key where it really is: the 32-bit view's is under WOW6432Node
+            if (!parse_sql_server(s.ctx(std::string(inst.wow64 ? kSqlRoot32 : kSqlRoot) + tail), inst.name, r->keys[0], s.out()))
                 return;
         }
     });

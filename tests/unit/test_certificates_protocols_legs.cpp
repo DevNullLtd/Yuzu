@@ -37,7 +37,8 @@ struct Fake {
     std::map<std::string, yuzu::agent::BoundedStatus> dir_answer; ///< how an `unanswered` listing's call ended
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
-    std::map<std::string, win::RegRead> regs;
+    std::map<std::string, win::RegRead> regs;   ///< by subkey, the 64-bit view
+    std::map<std::string, win::RegRead> regs32; ///< by subkey, the 32-bit view (an absent key answers ERROR_FILE_NOT_FOUND)
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
     std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>"
     std::vector<std::vector<std::string>> reg_value_names; ///< the value names each registry call asked for
@@ -97,13 +98,14 @@ struct Fake {
             return r;
         };
         b.read_reg = [this](const win::RegRequest& q) {
-            calls.push_back("reg " + q.hklm_subkey);
+            calls.push_back((q.wow64_32 ? "reg32 " : "reg ") + q.hklm_subkey);
             reg_value_names.push_back(q.value_names);
             win::RegRead r;
             r.status = reg_status;
             if (reg_status != Bounded::Completed)
                 return r;
-            if (const auto it = regs.find(q.hklm_subkey); it != regs.end())
+            const auto& view = q.wow64_32 ? regs32 : regs;
+            if (const auto it = view.find(q.hklm_subkey); it != view.end())
                 return it->second;
             r.win_error = 2;
             return r;
@@ -820,8 +822,9 @@ TEST_CASE("protocols legs: the SQL Server instance key is host data taken only t
     const std::string key = "SOFTWARE\\Microsoft\\Microsoft SQL Server\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib";
     f.regs[key] = reg_children({child("", {dword("ForceEncryption", 1)})});
     const auto g = collect(find(plan_windows(), "win.sqlserver"), f);
-    REQUIRE(f.calls.size() == 2);
-    CHECK(f.calls[1] == "reg " + key);
+    // the root is listed in both views (the 32-bit one is absent here), then the one valid instance is read
+    CHECK(f.calls == std::vector<std::string>{"reg SOFTWARE\\Microsoft\\Microsoft SQL Server",
+                                              "reg32 SOFTWARE\\Microsoft\\Microsoft SQL Server", "reg " + key});
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("instance=MSSQL16.MSSQLSERVER|force_encryption|yes") != std::string::npos);
     // Two names the report will not put into a path were refused, and the source says so.
@@ -856,15 +859,73 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
     CHECK(h.rows[0].find("instance=MSSQL16.B|force_encryption|no") != std::string::npos);
     CHECK(h.end.state == CoverageState::inaccessible);
     CHECK(h.end.reason == reason::permission_denied);
-    CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg " + netlib("MSSQL15.A"), "reg " + netlib("MSSQL16.B")});
+    CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL15.A"),
+                                              "reg " + netlib("MSSQL16.B")});
 
     // Once the slice has ended no further instance call is made.
     Fake c;
     c.regs[root] = reg_children({child("MSSQL15.A"), child("MSSQL16.B")});
-    c.out_of_time_after = 2; // the root listing and the first instance
+    c.out_of_time_after = 3; // the two root listings and the first instance
     const auto k = collect(find(plan_windows(), "win.sqlserver"), c);
     CHECK(k.end.interrupted);
-    CHECK(c.calls.size() == 2);
+    CHECK(c.calls.size() == 3);
+}
+
+TEST_CASE("protocols legs: SQL Server instances are read from both registry views, each from the view that listed it",
+          "[protocols][legs]") {
+    const std::string root = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+    const auto netlib = [&](const std::string& inst) { return root + "\\" + inst + "\\MSSQLServer\\SuperSocketNetLib"; };
+    const auto with_one_value = [](std::uint64_t force) { return reg_children({child("", {dword("ForceEncryption", force)})}); };
+    const auto instance_rows = [](const Got& g, const std::string& name) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& row) { return row.find("instance=" + name + "|") != std::string::npos; });
+    };
+
+    // the control: a 64-bit-only instance, the 32-bit root absent: complete, read once, from the 64-bit view
+    Fake only64;
+    only64.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});
+    only64.regs[netlib("MSSQL16.SIXTYFOUR")] = with_one_value(1);
+    const auto a = collect(find(plan_windows(), "win.sqlserver"), only64);
+    CHECK(a.end.state == CoverageState::complete);
+    CHECK(instance_rows(a, "MSSQL16.SIXTYFOUR") == 1);
+    CHECK(only64.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SIXTYFOUR")});
+
+    // a 32-bit-only instance (WOW6432Node) is read, from the 32-bit view, and its locator names where it lives
+    Fake only32;
+    only32.regs32[root] = reg_children({child("MSSQL12.THIRTYTWO")});
+    only32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
+    const auto b = collect(find(plan_windows(), "win.sqlserver"), only32);
+    CHECK(b.end.state == CoverageState::complete);
+    REQUIRE(instance_rows(b, "MSSQL12.THIRTYTWO") == 1);
+    CHECK(only32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
+    const auto row32 = *std::find_if(b.rows.begin(), b.rows.end(), [](const std::string& r) { return r.find("instance=") != std::string::npos; });
+    CHECK(row32.find("WOW6432Node") != std::string::npos);
+
+    // a name in both views (the names differ only in case) is read once, from the 64-bit view
+    Fake both;
+    both.regs[root] = reg_children({child("MSSQL16.SHARED")});
+    both.regs32[root] = reg_children({child("mssql16.shared"), child("MSSQL12.ONLY32")});
+    both.regs[netlib("MSSQL16.SHARED")] = with_one_value(1);
+    both.regs32[netlib("MSSQL12.ONLY32")] = with_one_value(0);
+    const auto c = collect(find(plan_windows(), "win.sqlserver"), both);
+    CHECK(c.end.state == CoverageState::complete);
+    CHECK(instance_rows(c, "MSSQL16.SHARED") == 1);
+    CHECK(instance_rows(c, "MSSQL12.ONLY32") == 1);
+    CHECK(both.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SHARED"),
+                                                 "reg32 " + netlib("MSSQL12.ONLY32")});
+
+    // a 32-bit view the registry refuses ends the source inaccessible, never complete, and the 64-bit rows stay
+    Fake denied;
+    denied.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});
+    denied.regs[netlib("MSSQL16.SIXTYFOUR")] = with_one_value(1);
+    win::RegRead refused;
+    refused.status = Bounded::Completed;
+    refused.win_error = 5;
+    denied.regs32[root] = refused;
+    const auto d = collect(find(plan_windows(), "win.sqlserver"), denied);
+    CHECK(d.end.state == CoverageState::inaccessible);
+    CHECK(d.end.reason == reason::permission_denied);
+    CHECK(instance_rows(d, "MSSQL16.SIXTYFOUR") == 1);
 }
 
 TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and the file is read at its resolved path",
