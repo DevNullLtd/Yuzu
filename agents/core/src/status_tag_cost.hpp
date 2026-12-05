@@ -23,7 +23,31 @@
 // The state set is what ADR-0073 would send: the D1 caps are applied first
 // (status_tag_classes.hpp), interval keys are split off, and the retired `yuzu.uptime_s` is
 // excluded (D1 retires it in slice 5 because it changes on every beat; counting it would make
-// every beat a change). Its replacement `yuzu.started_at` is static and not modelled.
+// every beat a change). It is removed BEFORE the caps, as an agent with it retired would never
+// count it against them. Its replacement `yuzu.started_at` is static and not modelled.
+//
+// Per-beat movers. A few STATE keys are counters or gauges that move on nearly every beat
+// (`yuzu.dex_observed`, the Guardian journal family `yuzu.guardian_journal_*`): one of them makes
+// `f` about 1 by construction, whatever the facts do. So the agent runs a SECOND meter that prices
+// those keys as interval keys (sent every beat, never a change) and logs it beside the first, as
+// `ex_movers_*`: the owner can then see both "the state as emitted today" and "the state if the
+// movers were reclassified" (open point 22).
+//
+// What the figures are NOT (read them as steady-state lower bounds for delta and delta4_full5):
+//   - No recovery cost. A lost or coalesced delta forces a full resync under `delta`
+//     (ADR-0073 D3/D4); `delta4_full5` repairs itself within five beats. The meter sees only the
+//     agent's acknowledgement, so a gateway that acknowledges and then coalesces or drops a beat,
+//     or an RPC that fails after the server applied it, is invisible here. Pair the agent figures
+//     with the gateway's coalesced and dropped counters.
+//   - `changed` (and so `f`) is judged against the ACKNOWLEDGED base: after a failed beat that
+//     carried a change, every retry until the acknowledgement counts as changed, because each
+//     would carry it. Option 20's agent compares against the previous digest instead; on a
+//     healthy link the two agree.
+//
+// Each summary line is cumulative for its session (a reconnect starts a new meter). Aggregate
+// one line per session: the line with `final=1`, logged when the session ends, or failing that
+// the session's last line. Fleet `f` is sum(changed) / sum(beats); a fleet byte mean is the
+// beats-weighted mean of the per-session means.
 //
 // Pure: no I/O, no clock, no metrics registry. The heartbeat loop in agent.cpp owns one meter
 // per session (a reconnect starts a new one) and records the results.
@@ -55,6 +79,29 @@ inline constexpr std::uint64_t kSummaryEveryBeats = 120;
 
 /// The retired key D1 removes in slice 5.
 inline constexpr std::string_view kRetiredUptimeKey = "yuzu.uptime_s";
+
+/// STATE keys that move on nearly every beat by construction: the raw DEX sequence counter and
+/// the Guardian journal's counters and gauges (every exactly listed STATE key whose name, after
+/// the `yuzu.` namespace, starts with `guardian_journal_`). Fixed names from the class table,
+/// never a value. The journal family is matched by its stem after the namespace, so the class
+/// table gate (tests/test_status_tag_classes_complete.py), which reads every `yuzu.`-prefixed
+/// literal under agents/core as an emitted key or key prefix, does not mistake this read-only
+/// matcher for an emitter; the family itself is bounded by kStateKeys.
+inline constexpr std::string_view kPerBeatMoverKey = "yuzu.dex_observed";
+inline constexpr std::string_view kPerBeatMoverStem = "guardian_journal_";
+/// Length of the `yuzu.` namespace every listed key starts with.
+inline constexpr std::size_t kTagNamespaceSize = kPerBeatMoverKey.find('.') + 1;
+
+[[nodiscard]] constexpr bool is_per_beat_mover(std::string_view key) noexcept {
+    if (key == kPerBeatMoverKey)
+        return true;
+    return yuzu::status_tags::is_exact_state_key(key) &&
+           key.substr(kTagNamespaceSize).starts_with(kPerBeatMoverStem);
+}
+
+/// How a meter treats the per-beat movers: as the STATE keys they are today, or as if they were
+/// reclassified INTERVAL (sent every beat, never counted as a change).
+enum class Movers : std::uint8_t { AsState, AsInterval };
 
 enum class Policy : std::uint8_t { Full, Delta, FullOnChange, Delta4Full5 };
 
@@ -106,6 +153,19 @@ inline constexpr std::array<Policy, 4> kPolicies = {Policy::Full, Policy::Delta,
     return n;
 }
 
+/// What the whole HeartbeatRequest would weigh if its flat `status_tags` map (field 3) were
+/// replaced by a `status_tags_pb` StatusTags message of `tags_bytes` (field 6). `heartbeat_bytes`
+/// is the request's ByteSizeLong() and `flat` its own status_tags map, so the subtraction is the
+/// map's exact share and cannot underflow. Every other field (fleet_snapshot_json included) is
+/// kept as sent today.
+[[nodiscard]] inline std::size_t would_be_delta_heartbeat_bytes(std::size_t heartbeat_bytes,
+                                                                const TagMap& flat,
+                                                                std::size_t tags_bytes) noexcept {
+    const std::size_t map_bytes = map_field_size(3, flat);
+    const std::size_t rest = heartbeat_bytes >= map_bytes ? heartbeat_bytes - map_bytes : 0;
+    return rest + bytes_field_size(6, tags_bytes);
+}
+
 // ── state diff ──────────────────────────────────────────────────────────────
 
 struct StateDiff {
@@ -142,22 +202,35 @@ struct BeatCost {
 struct Totals {
     std::uint64_t beats = 0;
     std::uint64_t changed_beats = 0;
+    std::uint64_t dropped_beats = 0; // beats on which the D1 caps dropped at least one tag
     std::array<std::uint64_t, kPolicies.size()> bytes{};
 };
 
 class TagCostMeter {
 public:
+    explicit TagCostMeter(Movers movers = Movers::AsState) noexcept : movers_(movers) {}
+
     /// Price the beat the agent is about to send. `emitted` is the full flat tag map as it goes
     /// on the wire today. The first beat of a session returns nullopt: under ADR-0073 the full
     /// set rides the Register, so that beat only establishes the base (once acknowledged).
-    std::optional<BeatCost> observe(const TagMap& emitted) {
+    /// A throw leaves no pending beat, so a later acknowledged() is a no-op.
+    std::optional<BeatCost> observe(TagMap emitted) {
+        pending_valid_ = false;
+        emitted.erase(std::string{kRetiredUptimeKey});
         auto capped = yuzu::status_tags::apply_tag_caps(emitted);
-        capped.state.erase(std::string{kRetiredUptimeKey});
+        if (movers_ == Movers::AsInterval) {
+            for (auto it = capped.state.begin(); it != capped.state.end();) {
+                if (is_per_beat_mover(it->first))
+                    capped.interval.insert(capped.state.extract(it++));
+                else
+                    ++it;
+            }
+        }
         pending_state_ = std::move(capped.state);
         pending_full_ = false;
-        pending_valid_ = true;
         if (!base_) {
             pending_full_ = true; // the Register stand-in
+            pending_valid_ = true;
             return std::nullopt;
         }
 
@@ -188,8 +261,11 @@ public:
         ++totals_.beats;
         if (c.changed)
             ++totals_.changed_beats;
+        if (!capped.dropped.empty())
+            ++totals_.dropped_beats;
         for (std::size_t i = 0; i < c.bytes.size(); ++i)
             totals_.bytes[i] += c.bytes[i];
+        pending_valid_ = true;
         return c;
     }
 
@@ -204,9 +280,14 @@ public:
         pending_valid_ = false;
     }
 
+    /// The beat last observed will not be acknowledged (its measurement failed part-way):
+    /// forget it, so a later acknowledged() cannot adopt a stale state as the base.
+    void discard_pending() noexcept { pending_valid_ = false; }
+
     [[nodiscard]] const Totals& totals() const noexcept { return totals_; }
 
 private:
+    Movers movers_;
     std::optional<TagMap> base_;
     TagMap pending_state_;
     bool pending_valid_ = false;
@@ -215,22 +296,34 @@ private:
     Totals totals_;
 };
 
-/// The periodic summary line (the agent has no /metrics endpoint, so the log is how the
-/// measurement leaves the box). Fixed vocabulary: counts and byte means only, never a tag key or
-/// value. `f` is changed_beats / beats.
-[[nodiscard]] inline std::string summary_line(const Totals& t) {
-    const auto beats = t.beats == 0 ? 1 : t.beats;
-    char buf[256];
-    std::snprintf(
-        buf, sizeof buf,
-        "ADR-0073 tag cost (this session): beats=%llu changed=%llu f=%.4f mean StatusTags "
-        "bytes full=%llu delta=%llu full_on_change=%llu delta4_full5=%llu",
-        static_cast<unsigned long long>(t.beats), static_cast<unsigned long long>(t.changed_beats),
-        static_cast<double>(t.changed_beats) / static_cast<double>(beats),
-        static_cast<unsigned long long>(t.bytes[policy_index(Policy::Full)] / beats),
-        static_cast<unsigned long long>(t.bytes[policy_index(Policy::Delta)] / beats),
-        static_cast<unsigned long long>(t.bytes[policy_index(Policy::FullOnChange)] / beats),
-        static_cast<unsigned long long>(t.bytes[policy_index(Policy::Delta4Full5)] / beats));
+/// The summary log line (the agent has no /metrics endpoint, so the log is how the measurement
+/// leaves the box): strict `key=value` after a constant first token, so a log pipeline can parse
+/// it. Fixed vocabulary: counts and per-beat byte means only, never a tag key or value. `all` is
+/// the meter with the movers as state (today's emitters), `ex` the meter with them as interval.
+/// `final` is 1 on the line logged when the session ends. `f` is changed / beats.
+[[nodiscard]] inline std::string summary_line(const Totals& all, const Totals& ex, bool final) {
+    const auto mean = [](const Totals& t, Policy p) {
+        return static_cast<unsigned long long>(t.beats == 0 ? 0
+                                                            : t.bytes[policy_index(p)] / t.beats);
+    };
+    const auto f = [](const Totals& t) {
+        return t.beats == 0 ? 0.0
+                            : static_cast<double>(t.changed_beats) / static_cast<double>(t.beats);
+    };
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "adr0073_tag_cost final=%d beats=%llu changed=%llu f=%.4f dropped_beats=%llu "
+                  "mean_bytes_full=%llu mean_bytes_delta=%llu mean_bytes_full_on_change=%llu "
+                  "mean_bytes_delta4_full5=%llu ex_movers_changed=%llu ex_movers_f=%.4f "
+                  "ex_movers_mean_bytes_full=%llu ex_movers_mean_bytes_delta=%llu "
+                  "ex_movers_mean_bytes_full_on_change=%llu ex_movers_mean_bytes_delta4_full5=%llu",
+                  final ? 1 : 0, static_cast<unsigned long long>(all.beats),
+                  static_cast<unsigned long long>(all.changed_beats), f(all),
+                  static_cast<unsigned long long>(all.dropped_beats), mean(all, Policy::Full),
+                  mean(all, Policy::Delta), mean(all, Policy::FullOnChange),
+                  mean(all, Policy::Delta4Full5), static_cast<unsigned long long>(ex.changed_beats),
+                  f(ex), mean(ex, Policy::Full), mean(ex, Policy::Delta),
+                  mean(ex, Policy::FullOnChange), mean(ex, Policy::Delta4Full5));
     return buf;
 }
 

@@ -1084,6 +1084,41 @@ The agent has no `/metrics` endpoint and no heartbeat tag carries these counters
 | `yuzu_agent_commands_rejected_closing_total` | counter | Ordinary commands that had not started when the command pool closed for a reconnect or the agent was stopping, answered `REJECTED` without running and with their dedup claim released. A protective action (the closed `firewall` containment set) is never counted here: it still runs at a pool close. `__guard__.push_rules` never reaches the pool (it is answered inline in the command loop), so it is in neither pool counter. Agent log: `Command <id> not started: agent reconnecting` or `agent stopping`. |
 | `yuzu_agent_protective_commands_run_closing_total` | counter | Protective actions (the closed `firewall` containment set) that ran while the command pool was closing for a reconnect or the agent was stopping. The close waits for them, unbounded: during a systemd stop that wait is inside the 60 s `TimeoutStopSec` budget of the packaged unit, so a long drain ends in SIGKILL (`status=9/KILL`); on a reconnect teardown there is no budget. Agent log (WARN, the first five runs and then every hundredth): `Protective command <id> (<plugin>.<action>) runs while the command pool is closing`. |
 
+## ADR-0073 tag-cost measurement (the agent process, not scrapable)
+
+ADR-0073 (Proposed) plans to send heartbeat status tags as deltas against an acknowledged base. Before the wire changes, every agent measures what its own tags would cost under four candidate policies, without changing what it sends:
+
+| Policy | What the heartbeat would carry |
+|---|---|
+| `full` | the full state set on every beat |
+| `delta` | the state tags added, changed or removed since the last acknowledged beat |
+| `full_on_change` | the state digest alone on a quiet beat; the full set when anything changed |
+| `delta4_full5` | four deltas, then the full set on the fifth acknowledged beat |
+
+Every policy also carries the interval tags and the state digest. The D1 caps (512 keys, 64 KiB per key or value, 256 KiB in total) apply first, and `yuzu.uptime_s` is left out.
+
+The agent has no `/metrics` endpoint, so the figures leave the device in one INFO log line per agent per hour (every 120 observed beats at the default 30 s interval) and once more when the heartbeat session ends:
+
+```
+adr0073_tag_cost final=0 beats=120 changed=3 f=0.0250 dropped_beats=0 mean_bytes_full=2625 mean_bytes_delta=125 mean_bytes_full_on_change=151 mean_bytes_delta4_full5=625 ex_movers_changed=3 ex_movers_f=0.0250 ex_movers_mean_bytes_full=2690 ... agent_version=0.15.0 os=linux
+```
+
+- `f` is the share of beats on which any state tag would carry a change against the acknowledged base. A beat retried after a failed heartbeat counts again, because it would carry the change again.
+- `ex_movers_*` repeats the figures with the tags that move on nearly every beat (`yuzu.dex_observed` and the `yuzu.guardian_journal_*` family) priced as interval tags, so a reader can tell real state churn from those counters.
+- `dropped_beats` counts beats on which the caps would have dropped a tag.
+- Each line is cumulative for its session. Aggregate one line per session, the `final=1` line or the session's last line: fleet `f` is the sum of `changed` over the sum of `beats`, and a fleet byte mean is the beats-weighted mean of the per-session means.
+- The byte figures are steady-state lower bounds for `delta` and `delta4_full5`: they leave out the full resync a lost or gateway-coalesced delta would force, which the agent cannot see. Read them beside the gateway's coalesced and dropped heartbeat counters.
+
+The line holds counts and byte means only, never a tag key or value. A measurement failure is contained (a WARN on the first and every 100th failure) and never affects the heartbeat.
+
+| Metric | Type | Description |
+|---|---|---|
+| `yuzu_agent_heartbeat_bytes` | histogram | Encoded size of each heartbeat the agent sends. |
+| `yuzu_agent_heartbeat_would_be_delta_bytes` | histogram | Size each heartbeat would have if its tags rode as an ADR-0073 delta instead of the flat map; every other field, the fleet snapshot included, is counted as sent today. |
+| `yuzu_agent_heartbeat_would_be_tag_bytes{policy}` | histogram | Encoded size of the tag message each heartbeat would carry, by `policy` (the four above). |
+| `yuzu_agent_heartbeat_tag_upserts` | histogram | State tags added or changed since the acknowledged base, per heartbeat. |
+| `yuzu_agent_heartbeat_state_changed_total` | counter | Heartbeats on which any state tag would carry a change (the numerator of `f`). |
+
 ## Webhook / offload delivery metrics (#3261, extended ADR-0057)
 
 `WebhookStore` and `OffloadTargetStore` (see [REST API §Webhooks / §Offload Targets](rest-api.md)) dispatch deliveries through a bounded worker pool; these counters and gauges cover delivery outcomes and pool backpressure. Every no-label counter below, and every series of the labelled drop counters and the two pool gauges, is pre-seeded to `0` at boot, so `absent()`-based alerting stays meaningful on a fresh server before the first delivery ever fires. Neither store has a backfill metric today: `OffloadTargetStore` never had one (fresh-starts unconditionally per ADR-0009's amendment, no `migrate_from_sqlite()` to report an outcome for); `yuzu_server_webhook_backfill_total` was retired along with `WebhookStore::migrate_from_sqlite()` itself (chore/retire-migrate-from-sqlite-batch-a, #3623) — see ADR-0057's Update.

@@ -219,15 +219,135 @@ TEST_CASE("TagCostMeter: totals feed the periodic summary", "[status_tags][cost]
           t.bytes[tc::policy_index(tc::Policy::Delta)]);
 }
 
-TEST_CASE("summary_line: counts, f and per-policy means only", "[status_tags][cost]") {
-    tc::Totals t;
-    t.beats = 4;
-    t.changed_beats = 1;
-    t.bytes = {4000, 400, 1000, 1120};
-    CHECK(tc::summary_line(t) ==
-          "ADR-0073 tag cost (this session): beats=4 changed=1 f=0.2500 mean StatusTags bytes "
-          "full=1000 delta=100 full_on_change=250 delta4_full5=280");
-    CHECK(tc::summary_line(tc::Totals{}).find("beats=0") != std::string::npos);
+TEST_CASE("summary_line: strict key=value, counts and per-beat means only", "[status_tags][cost]") {
+    tc::Totals all;
+    all.beats = 4;
+    all.changed_beats = 1;
+    all.dropped_beats = 2;
+    all.bytes = {4000, 400, 1000, 1120};
+    tc::Totals ex;
+    ex.beats = 4;
+    ex.changed_beats = 0;
+    ex.bytes = {3600, 360, 360, 960};
+    CHECK(tc::summary_line(all, ex, false) ==
+          "adr0073_tag_cost final=0 beats=4 changed=1 f=0.2500 dropped_beats=2 "
+          "mean_bytes_full=1000 mean_bytes_delta=100 mean_bytes_full_on_change=250 "
+          "mean_bytes_delta4_full5=280 ex_movers_changed=0 ex_movers_f=0.0000 "
+          "ex_movers_mean_bytes_full=900 ex_movers_mean_bytes_delta=90 "
+          "ex_movers_mean_bytes_full_on_change=90 ex_movers_mean_bytes_delta4_full5=240");
+    CHECK(tc::summary_line(tc::Totals{}, tc::Totals{}, true)
+              .starts_with("adr0073_tag_cost final=1 beats=0 changed=0 f=0.0000"));
+    // Maximal counters still fit the buffer: the line ends with its last key.
+    tc::Totals big;
+    big.beats = big.changed_beats = big.dropped_beats = ~std::uint64_t{0};
+    big.bytes = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}};
+    const auto line = tc::summary_line(big, big, true);
+    CHECK(line.find("ex_movers_mean_bytes_delta4_full5=1") != std::string::npos);
+}
+
+TEST_CASE("TagCostMeter: a failed acknowledgement on the full (fifth) beat resends the full set",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    (void)meter.observe(typical());
+    meter.acknowledged();
+    const auto is_full = [](const tc::BeatCost& b) {
+        return b.bytes[tc::policy_index(tc::Policy::Delta4Full5)] ==
+               b.bytes[tc::policy_index(tc::Policy::Full)];
+    };
+    for (int i = 0; i < 4; ++i) { // beats 1-4: deltas, acknowledged
+        const auto b = meter.observe(typical());
+        REQUIRE(b.has_value());
+        CHECK_FALSE(is_full(*b));
+        meter.acknowledged();
+    }
+    const auto fifth = meter.observe(typical()); // full, but the RPC fails
+    REQUIRE(fifth.has_value());
+    CHECK(is_full(*fifth));
+    const auto retry = meter.observe(typical()); // the full set is sent again
+    REQUIRE(retry.has_value());
+    CHECK(is_full(*retry));
+    meter.acknowledged();
+    const auto after = meter.observe(typical()); // the cycle restarts
+    REQUIRE(after.has_value());
+    CHECK_FALSE(is_full(*after));
+}
+
+TEST_CASE("TagCostMeter: a beat measured part-way is never acknowledged into the base",
+          "[status_tags][cost]") {
+    tc::TagCostMeter meter;
+    (void)meter.observe(typical());
+    meter.acknowledged();
+    auto a = typical();
+    a["yuzu.agent_version"] = "0.15";
+    (void)meter.observe(a);  // the RPC fails: A stays pending
+    meter.discard_pending(); // the next beat's measurement failed before observe() finished
+    meter.acknowledged();    // that beat's RPC succeeds: must not adopt A
+    const auto b = meter.observe(a);
+    REQUIRE(b.has_value());
+    CHECK(b->changed); // still a change against the acknowledged base (typical())
+    CHECK(b->upserts == 1);
+}
+
+TEST_CASE("TagCostMeter: per-beat movers count as interval in the ex-movers meter",
+          "[status_tags][cost]") {
+    CHECK(tc::is_per_beat_mover("yuzu.dex_observed"));
+    CHECK(tc::is_per_beat_mover("yuzu.guardian_journal_bytes"));
+    CHECK_FALSE(tc::is_per_beat_mover("yuzu.guardian_journal"));
+    CHECK_FALSE(tc::is_per_beat_mover("yuzu.healthy"));
+
+    tc::TagCostMeter all;
+    tc::TagCostMeter ex{tc::Movers::AsInterval};
+    auto tags = typical();
+    for (int beat = 0; beat < 41; ++beat) {
+        tags["yuzu.dex_observed"] = std::to_string(beat);
+        tags["yuzu.guardian_journal_bytes"] = std::to_string(beat * 100);
+        if (beat == 20)
+            tags["yuzu.healthy"] = "0"; // one real change
+        (void)all.observe(tags);
+        (void)ex.observe(tags);
+        all.acknowledged();
+        ex.acknowledged();
+    }
+    CHECK(all.totals().beats == 40);
+    CHECK(all.totals().changed_beats == 40);
+    CHECK(ex.totals().changed_beats == 1);
+    // A quiet beat in the ex-movers meter carries the movers as interval, so full_on_change is
+    // far below full there.
+    CHECK(ex.totals().bytes[tc::policy_index(tc::Policy::FullOnChange)] <
+          ex.totals().bytes[tc::policy_index(tc::Policy::Full)]);
+    CHECK(all.totals().bytes[tc::policy_index(tc::Policy::FullOnChange)] ==
+          all.totals().bytes[tc::policy_index(tc::Policy::Full)]);
+}
+
+TEST_CASE("TagCostMeter: the retired uptime key never takes a cap slot", "[status_tags][cost]") {
+    Tags tags;
+    for (std::size_t i = 0; i < yuzu::status_tags::kMaxTags; ++i)
+        tags.emplace("yuzu.plugin.p.k" + std::to_string(1000 + i), "v");
+    tags.emplace(std::string{tc::kRetiredUptimeKey}, "1");
+    tc::TagCostMeter meter;
+    (void)meter.observe(tags);
+    meter.acknowledged();
+    const auto b = meter.observe(tags);
+    REQUIRE(b.has_value());
+    CHECK(meter.totals().dropped_beats == 0); // exactly kMaxTags after uptime is removed
+    tags.emplace("yuzu.plugin.p.k9999", "v");
+    const auto over = meter.observe(tags);
+    REQUIRE(over.has_value());
+    CHECK(meter.totals().dropped_beats == 1);
+}
+
+TEST_CASE("would_be_delta_heartbeat_bytes swaps only the flat map", "[status_tags][cost]") {
+    agent_pb::HeartbeatRequest with_map;
+    with_map.set_session_id("s-1");
+    with_map.set_fleet_snapshot_json(std::string(300, 's'));
+    for (const auto& [k, v] : typical())
+        (*with_map.mutable_status_tags())[k] = v;
+    agent_pb::HeartbeatRequest without_map = with_map;
+    without_map.clear_status_tags();
+    const Tags flat(with_map.status_tags().begin(), with_map.status_tags().end());
+    for (const std::size_t tags_bytes : {std::size_t{0}, std::size_t{90}, std::size_t{200}})
+        CHECK(tc::would_be_delta_heartbeat_bytes(with_map.ByteSizeLong(), flat, tags_bytes) ==
+              without_map.ByteSizeLong() + tc::bytes_field_size(6, tags_bytes));
 }
 
 TEST_CASE("policy labels: the closed set", "[status_tags][cost]") {
