@@ -126,10 +126,8 @@ struct FsOps {
     /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
     /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
     /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
-    /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; when it answers true the leg
-    /// returns ListResult{interrupted = true} with no entries, and the walker ends the slice at the last completed
-    /// entry. How often a leg asks is the leg's own bound (fs_walk_posix.hpp: every kStopPollNames names;
-    /// fs_walk_win.hpp: once per directory batch).
+    /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; true abandons it as an
+    /// `interrupted` page (see PAGED DIRECTORIES on walk_ordered, and each leg for how often it asks).
     std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap,
                              const std::function<bool()>& stop)>
         list_page;

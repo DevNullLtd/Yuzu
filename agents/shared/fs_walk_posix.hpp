@@ -459,11 +459,8 @@ public:
         enumerate(dir, (std::numeric_limits<std::size_t>::max)(), out,
                   [&page](std::string_view name) { return page.wants(name); },
                   [&page](DirEntry&& de) { page.add(std::move(de)); }, &stop, &interrupted);
-        if (interrupted) {
-            ListResult cut;
-            cut.interrupted = true;
-            return cut;
-        }
+        if (interrupted)
+            return ListResult{.interrupted = true};
         if (out.error)
             return out;
         ListResult selected = page.finish();
