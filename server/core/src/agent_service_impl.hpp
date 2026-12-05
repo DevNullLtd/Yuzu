@@ -438,9 +438,14 @@ public:
     /// with it the write uses the short fan-out lease budget and, after the loop's first failed
     /// write, the remaining writes are skipped and counted as degrades (the commands are still
     /// dispatched). Null for every other caller: the ordinary budget, never skipped.
+    ///
+    /// `owner_key` (#9163) is the owner recorded with the dispatch; empty (the default) records no
+    /// owner. A write refused because the id is already recorded for a different owner is counted
+    /// as a degrade like any other write that did not happen.
     void record_command_dispatch(const std::string& command_id, const std::string& plugin,
                                  const std::string& action, const std::string& execution_id,
-                                 DispatchRecordLatch* latch = nullptr);
+                                 DispatchRecordLatch* latch = nullptr,
+                                 const std::string& owner_key = {});
 
     /// Replaces the production command-record lookup (the execution tracker's) with `fn`. FOR UNIT
     /// HARNESSES THAT HAVE NO POSTGRES ONLY: a service without a tracker and without this override

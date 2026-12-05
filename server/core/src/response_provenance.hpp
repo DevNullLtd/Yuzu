@@ -51,9 +51,15 @@ struct CommandRecord {
     std::string execution_id; ///< the tracked-execution / correlation id, or empty when none
     /// The dispatched action as the server recorded it (first writer wins, like `plugin`); empty
     /// when unknown (a record written before the column existed, or dispatched with no action).
-    /// Declared LAST so every existing `CommandRecord{plugin, execution_id}` aggregate keeps its
-    /// meaning. `resolve_response_provenance` does not read it.
+    /// Declared after `execution_id` so every existing `CommandRecord{plugin, execution_id}`
+    /// aggregate keeps its meaning. `resolve_response_provenance` does not read it.
     std::string action{};
+    /// The opaque owner key the server recorded for the dispatching operator session (first writer
+    /// wins, like `plugin`); empty when no owner was recorded (a record written before migration
+    /// 13, or a dispatch by a system / scheduler / hand-built caller). EMPTY OWNS NOTHING: a
+    /// reader that binds a poll to an owner must refuse a record whose owner is empty.
+    /// `resolve_response_provenance` does not read it.
+    std::string owner_key{};
 };
 
 /// One lookup of a command record. Returns nullopt for "no record" AND for a degraded read; the

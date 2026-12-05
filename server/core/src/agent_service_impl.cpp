@@ -2136,7 +2136,8 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin,
                                                const std::string& action,
                                                const std::string& execution_id,
-                                               DispatchRecordLatch* latch) {
+                                               DispatchRecordLatch* latch,
+                                               const std::string& owner_key) {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
     // detached gateway-forward-thread rationale (governance UAT 2026-05-06
     // Gate 7 re-review HIGH). A null tracker (not wired, or mid-shutdown) records nothing, which
@@ -2169,9 +2170,11 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
     }
     const bool recorded =
         tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
-                                                             execution_id, latch->lease_timeout())
+                                                             execution_id, latch->lease_timeout(),
+                                                             owner_key)
                           : tracker->record_command_dispatch(command_id, plugin, action,
-                                                             execution_id));
+                                                             execution_id, std::nullopt,
+                                                             owner_key));
     if (!recorded) {
         if (latch)
             latch->trip();

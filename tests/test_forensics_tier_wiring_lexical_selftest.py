@@ -303,6 +303,9 @@ def main() -> int:
         "prov-classified-command-no-construction": ("server.cpp", "detail::ClassifiedCommand zz{x};"),
         "prov-no-old-record-api": ("server.cpp", "agent_service_.record_execution_id(c, e);"),
         "prov-plugin-immutable": ("execution_tracker.cpp", 'const char* kSql = "SET plugin = EXCLUDED.plugin";'),
+        "prov-owner-immutable": ("execution_tracker.cpp",
+                                 'const char* kSql = "ON CONFLICT (command_id) DO UPDATE SET '
+                                 'owner_key = EXCLUDED.owner_key";'),
         "prov-tracker-scrub-by-recorded-plugin": ("execution_tracker.cpp",
                                                   'const char* kSql = "split_part(command_id, 1)";'),
     }
