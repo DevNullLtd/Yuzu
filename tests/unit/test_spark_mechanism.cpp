@@ -29790,13 +29790,13 @@ void run_w10_stage(const W10Stage& s) {
 // and the coverage drops); M31, arm_chain writing `ok = false` (the same assertions).
 TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10a)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
 TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10b)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
@@ -29806,19 +29806,19 @@ TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the c
 // no_wait.
 TEST_CASE("Registry chain (real mechanism): a refused chain wait leaves every node armed and "
           "names the cause no_wait, never complete (#7877 R3 A-5, W10c)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10c", RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::no_wait, ChainRig::kNodes, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a partial chain, "
           "never a failed establishment (#7877 R3 A-5, W10d)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
                    registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
           "and the chain is partial (#7877 R3 A-5, W10e)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
                    registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
 }
@@ -29830,7 +29830,7 @@ TEST_CASE("Registry chain (real mechanism): a node whose registration is refused
 // Mutation pinned: M38, the install stage after the repoint -> the keep half loses its chain.
 TEST_CASE("Registry chain (real mechanism): an install that throws at its entry keeps the watch's "
           "chain and never fails the commit (#7877 R3 A-5, W10f)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("establishment: the result's chain is disposed, nothing is installed") {
         run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
                        registry_chain::ChainCause::install_failed, 0, 0, 6});
@@ -30990,7 +30990,7 @@ TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-
 // admission counter, with W5).
 TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node resyncs by event and "
           "never consumes the target's notification (#7877 R3 A-6b, W4)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w4");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -31939,7 +31939,7 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // that CI never runs: it is a review-time check only, not a regression net.
 TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
           "once per episode (#7877 R3 A-6b, starvation)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig x("chain_starve_x");
     EvRig y("chain_starve_y");
     REQUIRE(x.ok);
@@ -32573,7 +32573,7 @@ TEST_CASE("Registry chain (real mechanism): an unreadable top node on a scratch 
 //   which path was taken. Both through skip_or_fail_registry.
 TEST_CASE("Registry chain (real mechanism): a hive unloaded under three armed dependents converges "
           "with a root chain and no permanent fault (#7877 R3 A-7, W20a)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     const bool chain_on = GENERATE(true, false);
     INFO((chain_on ? "chain = true" : "positive control: chain = false"));
     ScratchHive hive(chain_on ? "w20a" : "w20a0", {"A\\T1", "A\\T2", "A\\T3"});
@@ -32705,7 +32705,7 @@ TEST_CASE("Registry chain (real mechanism): with no chain control a watch with a
 // Mutation pinned: M10b (the floor read as zero): the verification launches inside the window.
 TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge does not launch owed "
           "chain debt before the floor (#7877 R3 A-6c, E2-12)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_a6c_e212");
     REQUIRE(rig.ok);
     const auto spec = registry_spec("HKCU", rig.path);
@@ -32825,7 +32825,7 @@ constexpr auto kNeverElapses = std::chrono::hours{24 * 365 * 10}; // far past an
 // b), M37 (unclaim_warn not restoring the stamp: section c). Production wiring.
 TEST_CASE("Registry chain (real mechanism): a per-watch warning is held off inside the hold-off, "
           "never on a fresh watch, and a failed log gives its claim back (#7877 R3 A-8, W24)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegRenameRig rig("chain_a8_w24");
     REQUIRE(rig.ok);
     EvenFailHook names; // before the harness: the hook runs on detached workers
@@ -32957,7 +32957,7 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
 // keys never closed (the handle bound).
 TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every superseded chain and "
           "leak no handle (#7877 R3 governance, handle cycles)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_safe3");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -33229,7 +33229,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
 // regardless of the count (variant 3: the unnamed-watch strike is switched off after a genuine ladder).
 TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike ladder per episode and "
           "then settles (#7877 R3 governance, unnamed-episode bound)",
-          "[spark][mechanism][windows][5719][7877][r3chain][r3chain-b]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     const int variant = GENERATE(0, 1, 2, 3);
     INFO("variant " << variant);
     EvRig rig("chain_unnamed_bound");

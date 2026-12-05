@@ -1904,7 +1904,9 @@ flip, with a red-first test each:
       watches; an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
       the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
       removes the sampled check; the `docs/user-manual/server-admin.md` Registry variable paragraph (about
-      `:7058`), which PR-B updates; and a Windows ASan run plus an Application Verifier run. They catch different
+      `:7058`), which PR-B updates; the agent shard F split (a named PR-B precondition: F is one shard, about 117 s of
+      its 240 s on the rig in the latest concurrent runs, and the rule is to split it when any run exceeds 120 s, or before PR-B adds cases; see
+      `docs/ci-architecture.md`, the Shard F paragraph); and a Windows ASan run plus an Application Verifier run. They catch different
       things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
       Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
       twenty-cycle handle pin in the tests catches only leaks. The nightly Windows ASan leg runs `--suite agent`
@@ -1922,7 +1924,12 @@ flip, with a red-first test each:
       with the existing seams); a registry path with a doubled separator is not cut specially; the warn-slot
       lookup has no `std::unreachable`; one lexical pin reads only the first occurrence of its token; and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate or
-      the one-component early return (the Windows cases do).
+      the one-component early return (the Windows cases do). An OPEN, unexplained intermittent result: the scratch-hive
+      case W20b (a hive force-unloaded while event verifications are parked) ended in 2 of 40 and 5 of 60 isolated rig
+      runs with one of three watches reporting coverage `None`, no fault and no retry, and never converged within
+      152 s (the case's verification interval is 86400 s, so no sampled check could repair it); it also failed once in 60
+      runs on the round 3 tree (923a5d469e), so it is not new in round 4. Whether it is a defect of the fire-converted
+      path or a test artefact is not decided; evidence in the round 5 record (outside the repo).
     - File default (#7877 item 48): decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
       a runtime off switch (#7876) alone does not stop the check being on by default at the flip.
     - The pre-flip measurement of Security-log behaviour (#7877 item 39) covers watched DIRECTORIES (File: default ON,

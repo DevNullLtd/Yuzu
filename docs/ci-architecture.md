@@ -5298,17 +5298,30 @@ is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention appli
 timeout, and the timeout is deliberately not raised.
 
 Measured on one Windows rig (an elevated Administrator token, December 2026), under the real
-concurrent arrangement (`meson test --suite agent --num-processes 4`, with
-`YUZU_R3_REQUIRE_QUIET=1`): in six runs of the current tree F took 103.5, 103.9, 104.3, 104.5,
-106.2 and 118.4 s; D 116.8 to 117.6 s; E 77.4 to 77.6 s. One of those six runs failed in F because a
-quiet-window case met a shared-node signal from a sibling shard, which the quiet setting turns
-into a failure by design; the other five runs passed 44 of 44.
-F was 85 to 88 s with 87 cases, and 110.7 s in one run with those same 87 cases, before the
-governance rounds added twelve. F is under the 120 s budget but is now consistently over 100 s and
-reached 118.4 s once. Against its 240 s timeout that is 43% to 49%; at the 2.1x contention factor
-this document uses for the server suite, 104 s becomes about 220 s, so F's budget is thin under
-contention. F is at the point where it should be split; the split is a build change that is not
-made here. These are single-rig, author-run figures, not CI timings: the budget for each shard
+concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
+`YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
+all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all
+three; A about 102 s; B about 123 s; C 393 to 404 s. On the tree before the governance round 4
+changes, six runs gave F 103.5, 103.9, 104.3, 104.5, 106.2 and 118.4 s, so F's wall time moves by
+about 13 s between runs and trees on this rig. F was 85 to 88 s with 87 cases before the governance
+rounds added twelve. Run alone, one at a time, F took 117 to 119 s in five runs, so on this rig four concurrent shards
+cost F nothing measurable (a ratio of about 1.0): its time is mostly fixed waits, and the 2.1x
+estimate below is therefore a worst case taken from another suite, not an observation of F. Three
+runs were slower (146.8 s concurrent, 149 s and 150 s serial); both serial ones failed in the
+hive-unload case W20b (see the chain row of docs/spark-flip-gate.md), an open intermittent result.
+F is under the 120 s budget by about 3 s in the other runs. Against its 240 s
+timeout 117 s is 49%, the same margin D has. At the 2.1x contention factor this document uses for
+the server suite (an estimate carried over, not a measurement of the agent shards), 104 s becomes
+about 220 s of the 240 s and 117 s becomes about 245 s, past the timeout, so F's budget under
+contention from other jobs is thin.
+F stays ONE shard. A split into two concurrent chain shards was built and reverted in the same
+change: the Windows chain cases write under the shared node `HKCU\Software`, and two shards doing so
+at the same time broke each other's exact-count checks (exact-count and quiet-window checks saw a
+sibling shard's write, in whole-suite concurrent runs on the rig).
+PR-B TRIGGER, a named precondition of PR-B: split F when any run exceeds 120 s, or before PR-B
+adds cases. A split must keep the cases that write under `HKCU\Software` in one shard, or give each
+shard its own sub-key, so that the concurrent shards no longer share that node.
+These are single-rig, author-run figures, not CI timings: the budget for each shard
 is at most 120 s, and past that the shard is split, never given a longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and

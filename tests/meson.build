@@ -1169,26 +1169,22 @@ endif
 # failures per the #5073 CI forensics over runs 2026-09-28..2026-10-01 (that per-job
 # table is kept outside the repo, so this figure cannot be re-derived from the tree);
 # the other 47 were ordinary test failures, which sharding does not touch. It is now
-# seven entries over the SAME binary (three from #5073, shard D from #8852, shard E from #7877 F2,
-# shard F from #7877 R3 A-9, shard G from #7877 R3 PR-A as the split of F), one positional tag spec
-# each, so they run as concurrent OS processes.
+# six entries over the SAME binary (three from #5073, shard D from #8852, shard E from #7877 F2,
+# shard F from #7877 R3 A-9), one positional tag spec each, so they run as concurrent OS processes.
 #
 # PARTITION RULE (shard order matters): a case runs in the LOWEST-numbered
 # shard that holds any one of its tags, EXCEPT the dedicated shards D (#8852), E
-# (#7877 F2), F (#7877 R3 A-9) and G (the split of F), which are carved FIRST, in the order
-# E, G, F, D: a case holding an E tag runs in E whatever other tags it has, a case holding a G
-# tag and no E tag runs in G, a case holding an F tag and no E or G tag runs in F whatever
-# other tags it has, and a case holding a D tag and no E, F or G tag runs in D whatever other
-# tags it has. Every G case carries [r3chain] too, so A to D and C's complement exclude it
-# through `~[r3chain]`.
+# (#7877 F2) and F (#7877 R3 A-9), which are carved FIRST, in the order E, F, D: a case
+# holding an E tag runs in E whatever other tags it has, a case holding an F tag and no E
+# tag runs in F whatever other tags it has, and a case holding a D tag and no E or F tag
+# runs in D whatever other tags it has.
 # Shard A is the OR of its tags, each AND NOT every tag shards D, E and F hold; shard B is
 # the OR of its tags, each AND NOT every tag shards A, D, E and F hold; shard C is the
 # AND-NOT complement of every carved tag (A, B, D, E and F), so a NEW test, or a new tag,
 # lands in shard C automatically and can never be silently dropped (it can only
 # drift the balance). Shard D is the OR of its tags, each AND NOT every tag shards E and F
-# hold; shard F is the OR of its tags, each AND NOT every tag shards E and G hold; shard G is
-# the OR of its tags, each AND NOT every tag shard E holds; shard E is the OR of its tags
-# alone.
+# hold; shard F is the OR of its tags, each AND NOT every tag shard E holds; shard E is the
+# OR of its tags alone.
 # In Catch2 a ',' inside ONE spec is OR, adjacent `[a][b]` is AND,
 # `~` negates, and a second positional spec is ANDed (never ORed) but, measured,
 # only onto the LAST comma-separated OR term: that is why each shard is exactly ONE
@@ -1271,19 +1267,19 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. The chain cases are the 61 Windows cases of
-# test_spark_mechanism.cpp ("Registry chain (real mechanism)", all under #ifdef _WIN32) and the 38
-# cross-platform pure model cases of test_spark_registry_chain.cpp. They were measured at 103 to 118 s
-# in ONE shard under the concurrent arrangement, so it is SPLIT: the 13 slowest Windows cases and two model cases carry
-# [r3chain-b] as well as [r3chain] and run in shard G; F keeps the other 48 Windows cases and the model
-# cases (so F is non-empty on Linux and macOS and the checker's 'matched ZERO cases' guard holds
-# there). G also holds two cross-platform model cases (the transient-cause table and the
-# never-launched floor case), so it is non-empty on Linux and macOS too and the same guard holds
-# for it. The chain cases keep
-# their [7877] tag and every other tag, and D, A, B and C carry ~[r3chain], so a [r3chain] case runs
-# in F or G only. A NEW slow chain case goes in G (tag it [r3chain-b] AND [r3chain]). The wall times
-# of D, F and G on the rig are in docs/ci-architecture.md, in the paragraph on shard F under
-# "agent-shard" entries, because they rot; they are re-measured whenever a chain case is added.
+# runs in D, which has almost no headroom. F holds the 61 Windows chain cases of
+# test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
+# under #ifdef _WIN32) and the 38 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
+# guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
+# carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
+# the rig are in docs/ci-architecture.md, in the paragraph on shard F under "agent-shard"
+# entries, because they rot; they are re-measured whenever a chain case is added.
+# F IS ONE SHARD ON PURPOSE. A split into two concurrent chain shards was tried and reverted: the
+# Windows chain cases write under the shared node HKCU\Software, and two shards doing so at the same
+# time broke each other's exact-count checks. PR-B TRIGGER (a named precondition of PR-B): split F
+# when any run exceeds 120 s, or before PR-B adds cases; a split must keep the cases that write
+# under that node in one shard, or give each shard its own sub-key.
 #
 # SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
 # (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about
@@ -1353,26 +1349,16 @@ agent_shard_b_tags = ['agent', 'liveness', 'mechanism', 'trigger_engine', 'log_h
 agent_shard_d_tags = ['7877']
 agent_shard_e_tags = ['f2sentinel']
 agent_shard_f_tags = ['r3chain']
-# Shard G (#7877 R3 PR-A, the split of F): the slow Registry chain cases carry [r3chain-b] AND
-# [r3chain]. F excludes [r3chain-b]; G is [r3chain-b] without the E tag; every other shard keeps
-# excluding [r3chain], which also excludes the G cases.
-agent_shard_g_tags = ['r3chain-b']
 _agent_e_terms = []
 _agent_e_excl = ''
 foreach t : agent_shard_e_tags
   _agent_e_terms += ['[' + t + ']' + agent_shard_suffix]
   _agent_e_excl += '~[' + t + ']'
 endforeach
-_agent_g_terms = []
-_agent_g_excl = ''
-foreach t : agent_shard_g_tags
-  _agent_g_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
-  _agent_g_excl += '~[' + t + ']'
-endforeach
 _agent_f_terms = []
 _agent_f_excl = ''
 foreach t : agent_shard_f_tags
-  _agent_f_terms += ['[' + t + ']' + _agent_e_excl + _agent_g_excl + agent_shard_suffix]
+  _agent_f_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
   _agent_f_excl += '~[' + t + ']'
 endforeach
 _agent_d_terms = []
@@ -1400,7 +1386,6 @@ agent_shard_specs = {
   'D': ','.join(_agent_d_terms),
   'E': ','.join(_agent_e_terms),
   'F': ','.join(_agent_f_terms),
-  'G': ','.join(_agent_g_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
@@ -1435,7 +1420,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
