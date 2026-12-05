@@ -876,7 +876,7 @@ inline bool parse_iis_application_host(std::string_view xml, const FileCtx& f, s
                 "site=" + name + ";store=" + (rec && !rec->store.empty() ? rec->store : std::string("-")) +
                 (key_used.empty() ? "" : ";httpsys=" + key_used);
             if (rec != nullptr && rec->unreadable) { // the record that holds the certificate could not be read
-                out.end().note(CoverageState::inaccessible, reason::unreadable);
+                out.end().note(CoverageState::inaccessible, detail::refusal_reason(rec->key_error)); // as win.httpsys does
                 continue;
             }
             auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{}, Use::presented,

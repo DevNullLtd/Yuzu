@@ -759,6 +759,20 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     });
     CHECK(iis.rows.empty());
     CHECK(iis.end.state == CoverageState::inaccessible);
+    CHECK(iis.end.reason == reason::permission_denied); // the HTTP.sys key answered 5, as win.httpsys reports it
+    CHECK(h.end.reason == reason::permission_denied);   // the same refused key, read by the HTTP.sys source
+
+    // the control: a record whose key opened but whose hash value could not be read is `unreadable`, for both
+    const std::string xml2 =
+        "<configuration><system.applicationHost><sites><site name=\"S\" id=\"1\"><bindings>"
+        "<binding protocol=\"https\" bindingInformation=\"10.0.0.1:443:\" /></bindings></site></sites>"
+        "</system.applicationHost></configuration>";
+    const auto iis2 = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host(xml2, ctx("win.iis", "schannel:iis", "applicationHost.config"),
+                                           std::span<const HttpSysRecord>(recs.data() + 1, 1), {}, out));
+    });
+    CHECK(iis2.rows.empty());
+    CHECK(iis2.end.reason == reason::unreadable);
 }
 
 TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",
