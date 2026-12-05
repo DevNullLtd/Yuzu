@@ -475,7 +475,7 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
         if (const auto attrs = f.next(); attrs && attrs->is_universal(der::kSet))
             read_attributes(b, *attrs, friendly, key_id);
         const std::string oid = oid_text(b, *id);
-        if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never read
+        if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never parsed
             if (key_id && w.key_ids.size() < cd::kMaxCertsPerContainer)
                 w.key_ids.push_back(*key_id);
             else

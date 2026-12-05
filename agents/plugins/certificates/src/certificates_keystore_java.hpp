@@ -8,10 +8,10 @@
 // The layouts were not written from memory: they are the ones keytool and BouncyCastle write, read back from real
 // fixtures (tests/unit/certificates_keystore_fixtures.hpp names the tool and command of each).
 //
-// A PRIVATE KEY IS NEVER OPENED. A key entry's protected blob is skipped by its length and never inspected; what
-// follows it, the certificate chain, is public. A JCEKS secret-key entry is a Java-serialised object whose length
-// cannot be known without parsing it, so it ends the read (StoreEnd::unsupported_entry) with the entries before it
-// kept.
+// A PRIVATE KEY IS NEVER PARSED OR RETURNED. A key entry's protected blob is skipped by its length and never
+// inspected; what follows it, the certificate chain, is public. A JCEKS secret-key entry is a Java-serialised object
+// whose length cannot be known without parsing it, so it ends the read (StoreEnd::unsupported_entry) with the entries
+// before it kept.
 //
 // EVERY LENGTH IS CHECKED AGAINST THE BYTES THAT REMAIN BEFORE IT IS USED, and nothing is allocated from a count the
 // file claims: a vector grows one certificate or one entry at a time, so a hostile entry count ends at the first read

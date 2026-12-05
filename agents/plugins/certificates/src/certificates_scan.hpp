@@ -8,7 +8,9 @@
 // extensions in kTier1Extensions and the names in kTier1Names. Tier 2 is sniffed (the first kSniffBytes) and read in
 // full only on a hit: a file with no extension or one of kTier2Extensions. A format that is recognised by name and
 // never parsed is reported without a read (`unsupported|format_unsupported`). Every other name is not a candidate and
-// is never opened: a private key file and anything unlisted included.
+// is never opened: a file with the extension `.key` and anything unlisted included. A private key file with no
+// extension is a tier 2 candidate: it is sniffed and never parsed, and read whole only if its first bytes also hold a
+// certificate or PKCS#7 block.
 //
 // SNIFF. A tier 2 file is a hit when its first bytes hold, at the start of a line, the BEGIN marker of a certificate or
 // PKCS#7 PEM block, or one of the binary magics (a JKS or JCEKS header, a SQLite header, a DER SEQUENCE with a valid
