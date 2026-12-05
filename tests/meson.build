@@ -523,7 +523,7 @@ agent_test_exe = executable(
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
-    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover and scan: the real plugin via LocalDispatcher, real init (cursor key); discover's real per-OS plan on the build host, scan's descriptor and refusals (never its real plan: it would walk the build host)
     'unit/test_certificates_keystore_java.cpp',  # cert scan: the JKS, JCEKS and BKS readers against files written by keytool and BouncyCastle (integrity values, bounds, key entries skipped)
     'unit/test_certificates_keystore_misc.cpp',  # cert scan: the NSS cert9 reader (a database written by NSS, deserialized in memory) and the formats recognised by name only
     'unit/test_certificates_keystore_pkcs.cpp',  # cert scan: the PKCS#12 reader (real openssl fixtures, built safes) and the key-derivation work budget it spends
