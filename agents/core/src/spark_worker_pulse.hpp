@@ -32,8 +32,10 @@
  * returns true only if a real interval was already over the deadline at the clock read and was
  * still open at the load. A worker that closed its interval before the load reads not stalled; a
  * `begin()` after the clock read leaves a stamp in the reader's future (a negative age, not
- * stalled). A reader delayed between the two steps can only under-report (one beat late), never
- * over-report. The read is bounded: one clock read, one load, no loop, no retry. The word is
+ * stalled). A reader delayed between the two steps can only under-report (one beat late). The
+ * load can return a word the worker has replaced an instant later, so a stalled read may lag a
+ * just-closed interval by one sample; it never reports an interval that was not open at the load.
+ * The read is bounded: one clock read, one load, no loop, no retry. The word is
  * lock-free (static_assert below), so a `stats()` that uses it takes no lock and the lock-order
  * argument in spark_mechanism.hpp (stats() runs under the engine lock from the heartbeat) holds
  * with "atomics plus a monotonic clock read".
