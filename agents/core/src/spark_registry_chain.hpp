@@ -2,20 +2,45 @@
  * spark_registry_chain.hpp - the pure half of the Registry ancestor event chain (#7877 R3 PR-A).
  *
  * WHAT THIS IS. The Registry mechanism (spark_registry.cpp, Windows only) watches a key and, with
- * the chain, also holds a NAME-only change notification on every configured ancestor of it (the
- * "chain nodes", c1 to c(K-1) for a path of K components), so that a rename or delete above the
- * watched key is an event and not only something the sampled verification finds. This header holds
+ * the chain, also tries to hold a NAME-only change notification on each configured ancestor of it
+ * that can be opened and registered (the "chain nodes", c1 to c(K-1) for a path of K components;
+ * the chain can be partial, see ChainCause), so that a rename or delete of such an ancestor is an
+ * event and not only something the sampled verification finds. This header holds
  * the part of that design that is a function of plain values: the constants, the cause table, and
  * the predicates the install and the periodic rule consult. It names no OS type, allocates
  * nothing, takes no lock and makes no OS call, so it compiles on every platform and is exercised
  * on Linux and macOS by tests/unit/test_spark_registry_chain.cpp (cases tagged
- * [spark][mechanism][7877]). The same shape as spark_registry_verdict.hpp.
+ * [spark][mechanism][7877][r3chain]). The same shape as spark_registry_verdict.hpp.
  *
  * THE DEBT HALF. The record of "an ancestor signalled and no decided verification has looked since"
  * (`ChainDebt`) and the five transitions that are the ONLY writers of its scalars live here as well,
  * because they are functions of plain values and Linux CI can then drive every row of the transition
- * table through them (design record 4.1 and 4.2). The verdict header promises no state transitions
+ * table through them (the ROWS legend below). The verdict header promises no state transitions
  * (its banner), which is why the chain is a header of its own.
+ *
+ * ROWS. The numbered rows in comments here and in spark_registry.cpp name the transitions of the
+ * chain debt (a row in a function that has its own table, such as resolve_verify_locked's verdict
+ * list, means that function's row):
+ *   1  a signal (an ancestor's name notification: `note_signal`).
+ *   2  an event verification is staged (`stage`); 2b a periodic due test that also finds debt owed
+ *      stages one job that serves both.
+ *   3  debt is due but the verification lane has no room: `due_at = now + sweep cadence`.
+ *   4  an event verification is launched (`launched`): the floor anchor moves.
+ *   5  a launch is refused or never launched (the snapshot stays valid); 5b the target fired
+ *      meanwhile and the job is converted into the re-arm (`fire_converted_void`); 5c the same
+ *      conversion from on_fire's Deferred arm.
+ *   6  a harvest that DECIDED (target `Same`, ancestor discard or steady-constrained):
+ *      (i) install, (ii) back to Idle, (iii) settle (`settle_decided`) when the install installed
+ *      or void the snapshot (`void_snapshot`) when it degraded at entry, and mark the resync owed
+ *      when it was an event verification of a Target watch, (iv) dispose the result, (v) push
+ *      that resync, (vi) a trailing signal restamps `due_at` (inside `settle_decided`).
+ *   7  a harvest that did not decide (a strike or an excused delete, or no result): install only
+ *      a chain the job attempted; the snapshot is void, the debt stays owed.
+ *   8  an ancestor re-commit: the snapshot is void before the commit, the commit installs.
+ *   9  a fault row or an appearance: the result is disposed, the snapshot void, the debt owed,
+ *      the re-establishing commit installs a chain.
+ *   10 a verification the target's fire turned into the re-arm (10a to 10e by what the result
+ *      was): the snapshot is void whatever the resolution.
  *
  * WHAT IT IS NOT. Nothing here decides a verdict, arms a handle, takes a lock or touches a RegWatch:
  * spark_registry.cpp does that under its lock and calls these functions for the arithmetic. The
@@ -24,10 +49,10 @@
  *
  * Counts. A "component" is one backslash-separated part of a configured key path. A path of K
  * components has K-1 candidate chain nodes (its ancestors; the watched key's own handle already
- * carries the NAME filter). With node 1 included (kRegChainIncludesNode1, owner ruling D9), the
+ * carries the NAME filter). With node 1 included (kRegChainIncludesNode1, an owner ruling), the
  * node count a complete chain holds is `held_components - 1`; `expected_nodes`,
  * `chain_observable`'s top-node rule and the install's cause all rest on that, so the constant is
- * not a free switch (design record FU4).
+ * not a free switch.
  */
 #pragma once
 
@@ -48,11 +73,17 @@ inline constexpr std::chrono::milliseconds kRegChainFloor{5'000};
 static_assert(kRegChainFloor.count() > 0, "a zero floor would let every signal launch at once");
 
 /// The wall-clock budget one chain arm may spend opening nodes, separate from the shelter walk's.
+/// It is longer than kRegHealthGrace and kRegCallerWaitBudget (50 ms each, spark_registry.cpp): an
+/// establishment, re-arm or retry whose arm spends more than the grace is reported once as
+/// "registry watch establishment pending past grace" (grace_check_locked), a Fault edge that
+/// clears at the commit (a healthy/faulted flap, not a stuck fault). The budget is checked at the
+/// top of each level, so one open that blocks is not bounded by it. Not changed here.
 inline constexpr std::chrono::milliseconds kRegChainTraversalBudget{100};
 static_assert(kRegChainTraversalBudget.count() > 0);
 
 /// The deepest path (in components) the chain arms; deeper is `too_deep` and no node is opened.
-/// The armed-node mask is a std::uint64_t, so this is also the widest chain.
+/// The armed-node mask is a std::uint64_t; at most kRegChainMaxDepth - 1 = 63 nodes are armed (a
+/// path of 64 components has 63 ancestors).
 inline constexpr std::uint8_t kRegChainMaxDepth = 64;
 static_assert(kRegChainMaxDepth <= 64, "the armed mask is a std::uint64_t");
 static_assert(kRegChainMaxDepth + 1 <= std::numeric_limits<std::uint8_t>::max(),
@@ -63,7 +94,7 @@ inline constexpr std::uint32_t kRegChainDebtStarvedFloors = 3;
 static_assert(kRegChainDebtStarvedFloors > 0);
 
 /// Node 1 (the key directly under the root, the hottest node) is armed under every root kind
-/// (owner ruling D9, 2026-12-01). See the banner: not a constant-only switch.
+/// (owner ruling, 2026-12-01). See the banner: not a constant-only switch.
 inline constexpr bool kRegChainIncludesNode1 = true;
 
 // -- The chain result and the cause table ------------------------------------------------------
@@ -294,7 +325,7 @@ using ChainTime = ChainClock::time_point;
 /// staging, launching, a refused or failed launch and a plain commit never clear it.
 ///
 /// Every write of a debt scalar goes through the functions below, except one: the sweeper's "due,
-/// no lane room" row writes `due_at = now + sweep_cadence()` directly (record row 3).
+/// no lane room" row writes `due_at = now + sweep_cadence()` directly (row 3 of the ROWS legend).
 ///
 /// Invariants the transitions keep (and the L1 cases assert): `settled <= gen`;
 /// `snap == 0 || (settled < snap && snap <= gen)`; `owed() == (gen != settled)`; `settled` and `gen`
@@ -382,7 +413,8 @@ constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::millisec
 /// site can be pinned to call: row 10 (`resolve_probe_locked`, right after the purpose flag is
 /// exchanged, for all of 10a to 10e), row 5b (the `!armed && verify_probe` conversion in
 /// `reconcile_probe_launches_locked`, through the shared refusal helper) and row 5c (`on_fire`'s
-/// Deferred arm). All three sites land with A-6; until then no production code calls this.
+/// Deferred arm). All three sites call it (spark_registry.cpp: resolve_probe_locked, the refusal helper of
+/// reconcile_probe_launches_locked, and on_fire's Deferred arm).
 constexpr void fire_converted_void(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
     if (d.snap != 0)
         void_snapshot(d, now, floor);

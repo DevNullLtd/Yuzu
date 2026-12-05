@@ -885,7 +885,8 @@ agent_test_exe = executable(
              '-DYUZU_PLUGIN_SRC_DIR="' +
              (meson.project_source_root() / 'agents' / 'plugins').replace('\\', '/') +
              '"'] +
-            # /bigobj: test_spark_mechanism.cpp (15k lines) and test_guardian_spark_runtime.cpp
+            # /bigobj: test_spark_mechanism.cpp (about 33k lines since #7877 R3; it was 15k when this flag
+            # was added) and test_guardian_spark_runtime.cpp
             # hit MSVC's hard C1128 limit (65,279 sections per object) in the nightly
             # windows-asan build. Same cliff, same fix as the yuzu_server_tests target
             # below. Free on every other compiler.
@@ -1260,13 +1261,14 @@ endif
 # ([mechanism]). The [7877] cases compile on every platform (the cross-platform verdict and default
 # cases), so D is non-empty on Linux and macOS too and the checker's 'matched ZERO cases' guard holds.
 #
-# SHARD F (#7877 R3 A-9, the Registry ancestor-chain cases): tag [r3chain], a DEDICATED shard
+# SHARD F (#7877 R3 PR-A, the Registry ancestor-chain cases): tag [r3chain], a DEDICATED shard
 # (agent_shard_f_tags), carved after E and before D. Shard D measured 118 s standalone on the
-# Windows rig with 134 cases before PR-A's cases, then 117 s (A-3), 132 s (A-5), 138 s (A-6a)
-# and 163 s (A-6b part 2, 176 cases) as the chain cases joined it. The budget is plan 8.7's
-# trigger of 120 s standalone for D, which is the 50% rule (docs/testing/unit-test-conventions.md)
-# applied to D's 240 s timeout: past it D is split, never given a longer timeout. F holds the
-# 51 Windows chain cases (40 at A-9, 47 with A-7, 49 with A-6c, 51 with A-8) of test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
+# Windows rig with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined
+# it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
+# (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
+# given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
+# runs in D, which has almost no headroom. F holds the 51 Windows chain cases of
+# test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
 # under #ifdef _WIN32) and the 36 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
@@ -1387,12 +1389,12 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # Per-shard meson timeouts. Only shard C is raised (#7135); A, B, D, E and F keep the old single
 # entry's 240s, because only C was measured to need more. E's 240s sits over a measured
 # standalone case time under its 100s budget (see SHARD E above). F's 240s is sized for the
-# chain cases' Windows case time of about 60 to 70s (the share of D's 163s at A-6b part 2 that
-# moved out; the rig agent measures D and F standalone after this split, see SHARD F above),
-# the same headroom ratio as E, and it stays 240s: past 120s standalone F is split, never given
+# chain cases' Windows case time (the measured figures are in docs/ci-architecture.md, Shard F
+# paragraph, because they rot), and it stays 240s: past 120s standalone F is split, never given
 # a longer timeout. D's 240s is sized against its
-# measured case time, about 105s for the 84 [7877] cases on the Windows rig (before dev's 7 File cases were merged in, not yet measured): 44% of 240s, under
-# the 50% budget rule, and about 2.3x headroom, in line with A's 240s over its ~98s once [7877]
+# measured case time, now 117 to 118 s for 100 cases on the Windows rig (49% of 240s, right at
+# the 50% budget rule, so almost no headroom; it was about 105s for 84 cases, 44%, before the
+# chain cases came and left); A's 240s sits over its ~98s once [7877]
 # is out. The figure and its source are in the commit message that added D, because it rots.
 #
 # SHARD C's 480s IS A DELIBERATE, TEMPORARY EXCEPTION to docs/testing/unit-test-conventions.md

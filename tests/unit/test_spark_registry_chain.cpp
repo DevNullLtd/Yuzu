@@ -1,17 +1,21 @@
 // test_spark_registry_chain.cpp - the pure half of the Registry ancestor event chain
-// (agents/core/src/spark_registry_chain.hpp, #7877 R3 PR-A, commits A-1 and A-2). Cross-platform: the
+// (agents/core/src/spark_registry_chain.hpp, #7877 R3 PR-A). Cross-platform: the
 // header names no Windows type, so this runs on Linux and macOS as well as Windows, which keeps
 // the chain's constants, cause table and predicates compiled and exercised off the one platform
 // whose translation unit (spark_registry.cpp) will include it. Tagged like the verdict tests
 // ([spark][mechanism][7877]) plus [r3chain] (commit A-9), so it runs in the dedicated agent shard
 // F on every OS; that also keeps shard F non-empty on Linux and macOS.
 //
-// This file holds the cases L2, L3, L6, L7 and L8 of the design record (commit A-1) and L1, the
-// chain-debt table (commit A-2). L1 drives the header's five debt transitions and the fire-converted
-// helper through a small test-local model of the rows of design record 4.2; the model owns every
-// field the header does not (probe state, the staged purpose, the retry deadline, the counters), and
-// the header owns the five debt scalars. The model pins the TABLE; it cannot see statement order or
-// call guards inside spark_registry.cpp, which are A-6's and the Windows cases' to prove.
+// This file holds the pure cases L2, L3, L6, L7 and L8 (constants, the cause table, predicates) and
+// L1, the chain-debt table. L1 drives the header's five debt transitions and the fire-converted
+// helper through a small test-local model of the rows (the ROWS legend in the header); the model
+// owns every field the header does not (probe state, the staged purpose, the retry deadline, the
+// counters), and the header owns the five debt scalars. The model pins the TABLE; it cannot see
+// statement order or call guards inside spark_registry.cpp, which the real-mechanism Windows cases
+// prove. It also ABSTRACTS retry timing: its row 5 retries at now plus a fixed seed where production
+// doubles the admission backoff, its fault restamp (row 9) uses the seed where production's
+// fail_backend_locked uses the 30 s doubling ladder, and its row 10d assumes the converted job
+// attempted a chain; the real timings are the Windows cases' to prove.
 //
 // Each case names the mutation that would break it.
 

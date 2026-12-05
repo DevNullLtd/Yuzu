@@ -623,7 +623,9 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
 
 // #7877 R3 A-3: the chain test controls default to unset and the chain counters to zero, with one
 // slot per cause, on every platform; the lock-free callback accessor refuses a non-Registry
-// mechanism. The surface is inert: nothing in the chain exists yet to move any of it.
+// mechanism. It asserts the defaults of the first chain controls (chain, chain_floor,
+// chain_traversal_budget, chain_hook); the later controls (failed_result_hook, warn_holdoff,
+// log_hook) are not asserted here. It carries no [r3chain] tag, so it runs in the generic shard.
 TEST_CASE("Registry chain test surface: controls unset, counters zero, one slot per cause "
           "(#7877 R3 A-3)",
           "[spark][mechanism][7877]") {
@@ -31824,7 +31826,8 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it when
 // nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer signal)
 // would see it, and that needs the lane full again at the exact floor, which no deterministic seam
-// holds. The Linux harness covers it.
+// holds. That mutation was checked in a throwaway Linux stand-in harness that is not in the tree and
+// that CI never runs: it is a review-time check only, not a regression net.
 TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
           "once per episode (#7877 R3 A-6b, starvation)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {

@@ -45,7 +45,8 @@ agents/core/src/spark_registry.cpp:
      literal, and the place of the move.
 
   4. The chain arm (#7877 R3 commit A-4; the design record's pins 1 to 5, 8 and 9). The ancestor
-     event chain holds a NAME-only notification on every configured ancestor of a watched key.
+     event chain tries to hold a NAME-only notification on each configured ancestor of a watched key
+     that it can open and register.
      Its arm, `void arm_chain(ProbeResult& r) noexcept`, is a body of its own (DEFINED ONCE and
      inline, so `body_of` reads the definition: a forward declaration or a second definition is
      reported), so that the `probe_once` pin above (exactly two opens) stays true. In that body:

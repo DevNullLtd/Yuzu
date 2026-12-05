@@ -5283,22 +5283,24 @@ given a longer timeout. No contention figure was measured for any agent shard: t
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
 E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
 the agent shards degrade like the server suite, not a measurement.
-Shard F (#7877 R3 A-9) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
-cases, carved after E and before D. Shard D measured 118 s standalone on the Windows rig with
-134 cases before the chain cases, then 117 s, 132 s, 138 s and 163 s (176 cases) as they joined
-it, against the 120 s trigger (the 50% budget rule applied to D's 240 s). F holds the Windows
-chain cases of `test_spark_mechanism.cpp` (40 at A-9, 47 with the A-7 refusal and hive cases, 49 with the A-6c seed and floor cases) and the 36 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, so it is non-empty on Linux and macOS (36 cases) and the
-checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
+Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
+cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
+does not runs in shard D, which has almost no headroom). F holds the 51 Windows chain cases of
+`test_spark_mechanism.cpp` and the 36 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 87 cases in all, so it is non-empty on Linux and macOS (36 cases)
+and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
 other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F only, and F
-carries `~[f2sentinel]`, so E stays first. Standalone wall times on the Windows rig (weecolin,
-quiet box, 2026-12-03, commit `ffbca72d3a`): D 118 s (100 cases, 98 passed, 2 skipped) and F
-45 s (76 cases: the 40 Windows chain cases and the 36 model cases, every case under 3 s), with E
-unchanged at 77 s. With the seven A-7 cases in F (quiet box, 2026-12-04): F 69 s (83 cases: the 47 Windows chain cases and the 36 model cases, every case under 3 s); with the two A-6c cases (the seed positive with its interval-0 control, and the E2-12 floor case) F is 85 cases and 73 s in the concurrent arrangement (three runs: 73.1, 73.7, 73.4 s) and D 118 s unchanged (100 cases). With the two A-8 cases (the #8848 warn hold-off, whose three sections shrink the hour to 2 s, so the longest section takes about 4.3 s, and the distinct-stamps case) F is 87 cases (the 49 plus 2 Windows chain cases and the 36 model cases) and 85.0, 86.9 and 87.5 s in the concurrent arrangement (three runs, weecolin, 2026-12-04, commit `004f02cbaa`), D 117.0 to 117.8 s (100 cases), E 77.4 to 77.6 s. The ffbca72d3a commit's concurrent `meson test --suite agent --num-processes 4` run
-passed 44 of 44 in 411 s (A 105 s, B 124 s, C 405 s, D 118 s, E 77 s, F 45 s). The figures are
-re-measured whenever a chain case is added; the budget for each is at most 120 s standalone, and
-past that the shard is split, never given a longer timeout. D at 118 s has almost no headroom,
-so a case added to D is a reason to re-measure.
+carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the Windows rig
+with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined it, which is
+why F exists; with them out D is 100 cases and 117 to 118 s (98 passed, 2 skipped), which is 49%
+of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that timeout, and
+the timeout is deliberately not raised. Measured on one Windows rig (weecolin, an elevated
+Administrator token, December 2026), under the real concurrent arrangement
+(`meson test --suite agent --num-processes 4`, 44 of 44 passing): F took 85.0, 86.9 and 87.5 s in
+three runs, and 110.7 s in a later single run of the same code; D 117.0 to 117.8 s; E 77 s. F stood
+alone at 85 s. These are single-rig, author-run figures, not CI timings, and the 110.7 s run is
+the reason F is re-measured whenever a chain case is added: the budget for each shard is at most
+120 s, and past that the shard is split, never given a longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`

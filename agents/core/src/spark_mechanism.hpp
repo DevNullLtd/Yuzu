@@ -34,9 +34,10 @@
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
  * With an interval above 0 the Registry mechanism also arms the ancestor event chain (#7877 R3
- * PR-A): a NAME-only notification on every ancestor of a watched path (one open per level per
- * arm), so a rename or delete above the key is an event, answered by one event verification per
- * watch per 5 s at most. The interval is the one switch: 0 means no chain and no extra open.
+ * PR-A): a NAME-only notification on each ancestor of a watched path that can be opened and
+ * registered (one open per level per arm; the chain can be partial), so a rename or delete of such
+ * an ancestor is an event, answered by one event verification per watch per 5 s at most. The
+ * interval is the one enable switch, not a rate governor: 0 means no chain and no extra open.
  * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT
@@ -1012,8 +1013,14 @@ using RegistryChainHook =
 /// Test controls for the Windows Registry mechanism (#2012/#3840 PR-B1). Same
 /// TU-boundary free-function shape as set_file_retire_fault_hook_for_test above,
 /// for the same reason (the class lives in spark_registry.cpp's anonymous
-/// namespace). Zero / empty means "leave unchanged"; a null `probe_hook` clears
-/// any installed hook. Set-then-use: no concurrent-access support.
+/// namespace). Each field's own comment says what an unset value does. For the older numeric
+/// tunables zero or empty leaves the current value unchanged; but `chain`, `warn_holdoff`, the
+/// chain's and the warn's hooks and the other fields marked "Assigned on every control call" are
+/// ASSIGNED each time (an unset value restores the default and a null hook clears the installed
+/// one). The chain seed is TRUE, so a later control call that leaves `chain` unset re-enables the
+/// chain for a case that pinned it off: pin it in every call. "chain" names three things: this
+/// control (the seed override), the mechanism's chain (the armed ancestor notifications) and the
+/// chain debt. Set-then-use: no concurrent-access support.
 struct RegistryMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its OS calls, with the subkey
     /// being probed. Parking here models a hung hive; throwing models a probe
@@ -1036,7 +1043,9 @@ struct RegistryMechanismTestControls {
     /// against the sweeper's own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
     std::size_t probe_lane_cap{0};
-    /// The cap of the VERIFICATION lane (periodic path checks only; production value 4).
+    /// The cap of the VERIFICATION lane (periodic path checks and chain event verifications;
+    /// production value 4). It does not reach the chain's own room test, which compares the
+    /// constant kRegVerifyLaneCap (see chain_due_locked).
     /// Zero leaves it unchanged, like `probe_lane_cap`.
     std::size_t verify_lane_cap{0};
     std::size_t drain_lane_cap{0};
@@ -1091,7 +1100,7 @@ struct RegistryMechanismTestControls {
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
     /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
-    /// of a periodic path check, counted in `verify_admission_rejected`; establishments,
+    /// of a path check (periodic or chain event), counted in `verify_admission_rejected`; establishments,
     /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
     /// unchanged") on every control call, so a later call clears it.
     bool verify_lane_fail_launch{false};
