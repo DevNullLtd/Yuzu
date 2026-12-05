@@ -30,7 +30,7 @@ the properties the threat model depends on:
      `audit_secret_route_refused(` with the command's tally, and `/api/command` calls the guarded
      `audit_secret_route_refused_fn(` (a refusal is audited as well as counted).
  10. The three wipe-on-destruction bodies are intact: `~ClassifiedCommand` calls `wipe_secrets(cmd_)`,
-     `~CommandSecrets` calls `zero()` and `~WipeCommandSecretsOnExit` calls `wipe()` on a non-null bag. Nothing else tests a destructor body, so either could be emptied
+     `~CommandSecrets` calls `zero()` and `~WipeCommandSecretsOnExit` calls `wipe()` on a non-null bag. Nothing else tests a destructor body, so any of them could be emptied
      with every test green.
  11. The agent wipes the bag the moment the plugin call returns, on every way out: in agent.cpp one
      `const WipeCommandSecretsOnExit wipe_secrets{secrets};` is declared before the
