@@ -6,6 +6,10 @@
  * Fixture provenance: the certificates are the committed discover corpus (cert_corpus_fixtures.hpp); a PEM, a
  * TRUSTED CERTIFICATE and a key block are built from them in the test. Nothing is a capture.
  *
+ * NOT COVERED HERE (filed): the certificate-file reader the shells bind (make_cert_file_reader in
+ * protocols_reader.cpp, which no test links, so its bound and buffer hand-off are not observed), the wipe of a
+ * configuration text in with_file, and the plugin seam's action_failed trailer and status.
+ *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - driver: a digest compared without the prefix, a resumed source read as complete when it ended before its
  *    cursor row, a cursor that repeats when the clock ran out before it moved, or a gap not counted fails the
@@ -497,8 +501,9 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
     CHECK_FALSE(resolve_binding(lb, bd2, memo, scratch).out_of_time);
     CHECK(lb.resolve == Resolve::resolved);
 
-    // a file one byte past the object bound, through the real file read the shells bind, is over the bound;
-    // the bound itself is allowed
+    // a file one byte past the object bound, read by read_config_file with the bound passed in, is over the bound;
+    // the bound itself is allowed. (The shells pass it in make_cert_file_reader, protocols_reader.cpp, which no
+    // test links: that choice of kMaxObjectBytes is not proved here.)
     const auto read_with = [](std::size_t bytes) {
         const std::string content(bytes, 'x');
         const ReaderFn reader = [&content](const std::string&, const std::vector<std::string>&, std::uint64_t offset,
