@@ -57,6 +57,8 @@
 #include "device_routes.hpp"   // DeviceRow
 #include "dispatch_caller.hpp" // DispatchCaller
 #include "echo_process_tree.hpp"
+#include "live_outcome.hpp"        // live::PollRecordDegradeFn (a callback type; no metrics header)
+#include "response_provenance.hpp" // CommandRecordLookupFn, SessionRecordOwnerAdmitsFn
 
 #include <httplib.h>
 
@@ -67,6 +69,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -224,6 +227,25 @@ public:
     using DenialStatusFn = std::function<int(const ConfinedDispatchOutcome&)>;
     void set_denial_status_fn(DenialStatusFn fn) { denial_status_fn_ = std::move(fn); }
 
+    /// The result polls (`/result`, `/device-net`, `/capture-sources/load`) read a stored row only
+    /// for a command id whose SERVER dispatch record names the plugin and the action THAT card
+    /// dispatched (echo/sql for the tree and the DNS/ARP panels, echo/status and echo/compatibility
+    /// for the capture-sources table) AND is owned by the polling session. All three setters must
+    /// be wired for any poll to render a result: an unwired lookup, an unwired owner closure or a
+    /// session the closure does not admit reads no row and renders the same pending card as for a
+    /// command with no rows yet (fail CLOSED, no oracle for which ids exist). A degraded lookup is
+    /// reported through `set_poll_record_degrade_fn` under the surface `echo_tree`; a miss, a
+    /// mismatch and an owner refusal are never reported.
+    /// The lookup is read per call (server.cpp wires the execution tracker, null-safe).
+    void set_command_record_fn(CommandRecordLookupFn fn) { command_record_fn_ = std::move(fn); }
+    /// ONE owner-admits closure, built once in server.cpp and shared with every other poll surface.
+    void set_record_owner_admits_fn(SessionRecordOwnerAdmitsFn fn) {
+        record_owner_admits_fn_ = std::move(fn);
+    }
+    void set_poll_record_degrade_fn(live::PollRecordDegradeFn fn) {
+        poll_record_degrade_fn_ = std::move(fn);
+    }
+
     /// External colleague review on PR #4143 (Doomgoose, BLOCKING, confirmed
     /// against ADR-0017 INV-4/INV-7 by direct source inspection): the two REST
     /// device-picker twins' PREVIOUS design intersected `fleet_read_fn_`'s
@@ -341,6 +363,13 @@ private:
     bool deny_fleet_wide_device_enumeration(const httplib::Request& req, httplib::Response& res,
                                             std::optional<auth::Session>* out_session = nullptr);
 
+    /// True iff the result poll for `command_id` may read stored rows: the dispatch record names
+    /// plugin `echo` and `action`, and the polling session owns it (`decide_poll_record_bind`).
+    /// False, with no lookup, for an unwired lookup or owner closure and for a command id that is
+    /// not `[A-Za-z0-9_-]`. Counts a lookup DEGRADE (only) on `echo_tree`.
+    [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
+                                   std::string_view action) const;
+
     AuthFn auth_fn_;
     PermFn perm_fn_;
     FleetReadFn fleet_read_fn_; ///< #4027 fix round — see set_fleet_read_fn's doc comment.
@@ -357,6 +386,9 @@ private:
     yuzu::MetricsRegistry* metrics_{nullptr};
     AuditAsSessionFn audit_as_session_fn_;
     DenialStatusFn denial_status_fn_;
+    CommandRecordLookupFn command_record_fn_;               // see set_command_record_fn
+    SessionRecordOwnerAdmitsFn record_owner_admits_fn_;     // see set_record_owner_admits_fn
+    live::PollRecordDegradeFn poll_record_degrade_fn_;      // see set_poll_record_degrade_fn
 
     std::mutex cache_mu_;
     std::unordered_map<std::string, ReconEntry> cache_;

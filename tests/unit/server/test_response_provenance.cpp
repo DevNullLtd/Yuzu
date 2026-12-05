@@ -920,3 +920,18 @@ TEST_CASE("provenance ingest: failure to record fails safe, and a reaped record 
         CHECK(unverified == 1); // the frame after it
     }
 }
+
+// #9163: the one command-id shape check every poll surface applies before a record lookup (hoisted
+// out of the device route so the Echo tree and the later surfaces share it).
+TEST_CASE("command_id_chars_ok accepts the minted shape and refuses anything else",
+          "[provenance][poll_bind]") {
+    using yuzu::server::command_id_chars_ok;
+    CHECK(command_id_chars_ok("echo-0123abcd_XYZ-9"));
+    CHECK(command_id_chars_ok("")); // emptiness is the caller's own test
+    CHECK_FALSE(command_id_chars_ok(std::string("echo-p\0x", 8)));
+    CHECK_FALSE(command_id_chars_ok("echo-p x"));
+    CHECK_FALSE(command_id_chars_ok("echo-p\r\n"));
+    CHECK_FALSE(command_id_chars_ok("echo-p/../x"));
+    CHECK_FALSE(command_id_chars_ok("echo-p\xC3\x28")); // invalid UTF-8
+    CHECK_FALSE(command_id_chars_ok("echo-p\xC3\xA9")); // a valid non-ASCII byte pair is still refused
+}

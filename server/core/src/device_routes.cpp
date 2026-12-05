@@ -61,14 +61,6 @@ void count_live_signal(yuzu::MetricsRegistry* metrics, const char* metric, const
     }
 }
 
-// True when every byte of a command id is in [A-Za-z0-9_-] (the shape the server mints).
-bool command_id_chars_ok(const std::string& id) noexcept {
-    for (const unsigned char c : id)
-        if (!(std::isalnum(c) || c == '_' || c == '-'))
-            return false;
-    return true;
-}
-
 // An htmx out-of-band swap that fills a card count-badge / KPI tile already in the DOM.
 // `cls` matches the placeholder element's class so styling survives the swap.
 std::string oob(const std::string& id, const std::string& cls, const std::string& text) {

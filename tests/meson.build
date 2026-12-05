@@ -6344,6 +6344,14 @@ test('record owner read site lexical gate (#9163)',
   # Reads every server/ and common/ source once, then about a dozen in-memory mutations.
   timeout: 120,
 )
+# #9163: the result polls bind a stored result to its dispatch record (plugin, action) and owner; the
+# gate pins the wiring structure and runs its own in-memory mutation self-test.
+test('poll owner binding wiring lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_poll_owner_binding_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
+)
 test('execution owner key tripwire',
   _python3_test,
   args: [files('test_execution_owner_key_tripwire.py')],

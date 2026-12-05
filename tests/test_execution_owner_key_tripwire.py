@@ -305,7 +305,11 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
     # #9163: `derive_dispatch_caller`'s record-owner stamp, `record_owner_of(execution_owner_key(sess))`.
     # The handler id is `<anonymous>` (the function has no string literal in its header).
-    (_SRC + "server.cpp", "<anonymous>"): 1,
+    # Also (#9163) the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
+    # built once beside `command_dispatch_caller_fn` and injected into every poll surface that binds an
+    # owner (the Echo tree now, hardware CI next): a second inline copy is a second derivation of the
+    # polling side's key, so the count is frozen at two (the stamp + the closure).
+    (_SRC + "server.cpp", "<anonymous>"): 2,
 }
 KEY_FRIENDS = frozenset({"execution_owner_key", "confined_list_scope", "owner_only_filter",
                          "record_owner_of"})

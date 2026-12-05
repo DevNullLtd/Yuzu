@@ -333,6 +333,14 @@ def main() -> int:
                      " (void(auto k = yuzu::server::execution_owner_key(sess)), \"\")"),
               "CHECK 6")
 
+    # #9163: the ONE owner-admits closure the poll surfaces share is built once in server.cpp.
+    admits = "return yuzu::server::execution_owner_key(sess).owns(rec);"
+    must_fail("a second inline owner-admits derivation in the frozen server.cpp handler", t.check_guards,
+              mutate(files, "server.cpp", admits, admits + " " + admits), "CHECK 6")
+    must_fail("the owner-admits closure's key bound to a variable instead of `.owns(`", t.check_guards,
+              mutate(files, "server.cpp", admits,
+                     "auto k = yuzu::server::execution_owner_key(sess); return k.owns(rec);"), "CHECK 6")
+
     # ---- CHECK 7: the key type ---------------------------------------------------------------
     must_fail("the record_owner_of friend removed", t.check_owner_key_type,
               mutate(files, "execution_scope_rules.hpp",

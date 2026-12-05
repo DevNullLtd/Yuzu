@@ -337,6 +337,7 @@
 #include "integrations_routes.hpp" // System "Integrations" page + its page script
 #include "viz_routes.hpp"
 #include "webhook_routes.hpp"
+#include "poll_record_degrade_metric.hpp" // #9163: make_poll_record_degrade_fn (the second degraded-lookup counter)
 #include "live_outcome.hpp" // #2146: kLiveInFlightMetric (the live-read gauge refreshed at the maintenance tick)
 #include "workflow_execute.hpp" // #2146: kWorkflowRun metric names, admit_workflow_run budget
 #include "workflow_routes.hpp"
@@ -19815,6 +19816,17 @@ private:
                                      execution_id, caller, /*broadcast_on_none=*/false);
         };
 
+        // The ONE owner-admits closure of the result polls that bind a stored result to the operator
+        // who dispatched it (#9163): `execution_owner_key(session).owns(record)`, true only for a
+        // non-empty key equal to the record's owner (a service-scoped session and an empty username
+        // have an empty key and own nothing). Built ONCE here and handed to every poll surface that
+        // takes it, so there is one derivation of the polling side's key and the route
+        // translation units name neither the key type nor the tracker.
+        const yuzu::server::SessionRecordOwnerAdmitsFn record_owner_admits_fn =
+            [](const yuzu::server::auth::Session& sess, const yuzu::server::CommandRecord& rec) {
+                return yuzu::server::execution_owner_key(sess).owns(rec);
+            };
+
         // ADR-1007 — a deliberate SIBLING of command_dispatch_caller_fn, not
         // a widening of it (see workflow_routes.hpp's ConcurrencyDispatchFn
         // doc comment for why). Routes through the identical dispatch_confined
@@ -23798,6 +23810,24 @@ private:
         // round — see the recorded-exception comment at their registration.
         echo_tree_routes_->set_fleet_read_fn(fleet_read_fn);
         echo_tree_routes_->set_metrics(&metrics_); // yuzu_echo_sources_push_total
+        // The result polls read a stored row only for a command id whose SERVER dispatch record
+        // names the plugin and action that card dispatched and is owned by the polling session
+        // (all three seams must be wired or no poll renders a result: fail closed). The lookup is
+        // the same tracker read the device cards use; `execution_tracker_` is read per call and a
+        // missing tracker reports a degrade so the poll reads nothing.
+        echo_tree_routes_->set_command_record_fn(
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+                if (!execution_tracker_) {
+                    if (degrade_reason)
+                        *degrade_reason = "tracker_unavailable";
+                    return std::nullopt;
+                }
+                return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+            });
+        echo_tree_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
+        echo_tree_routes_->set_poll_record_degrade_fn(
+            yuzu::server::live::make_poll_record_degrade_fn(&metrics_));
         // The capture-sources push stamps its rows from the session it resolved (never re-resolved).
         echo_tree_routes_->set_audit_as_session_fn(auth_routes_->audit_as_session_fn());
         // A refused push dispatch answers 403 (permission-class reasons) or 500 (catalogue fault),

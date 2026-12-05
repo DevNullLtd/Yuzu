@@ -30,12 +30,17 @@
 ///
 /// Header-only and dependency-free so it is unit-testable over a fake lookup.
 
+#include <cctype>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace yuzu::server::auth {
+struct Session; // yuzu/server/auth.hpp; only named by reference here, never defined
+}
 
 namespace yuzu::server {
 
@@ -74,6 +79,26 @@ using CommandRecordLookupFn =
 /// header names no session or owner type. An EMPTY function means "no owner check" (a surface that
 /// has not adopted owner binding yet); a present function that returns false refuses.
 using RecordOwnerAdmitsFn = std::function<bool(const CommandRecord&)>;
+
+/// The owner-admits closure of a route that holds the polling SESSION: `(session, record)`. The
+/// server builds ONE of these (`execution_owner_key(session).owns(record)`) and injects the same
+/// object into every poll surface that binds an owner, so a route names no owner type and the
+/// route's translation unit pulls in neither `execution_tracker.hpp` nor
+/// `execution_scope_rules.hpp`. The route binds the session into a `RecordOwnerAdmitsFn` for
+/// `decide_poll_record_bind`. An UNWIRED (empty) closure must be refused by the route, never read
+/// as "no owner check": `decide_poll_record_bind` treats an empty predicate as "do not check".
+using SessionRecordOwnerAdmitsFn = std::function<bool(const auth::Session&, const CommandRecord&)>;
+
+/// True when every byte of a command id is in [A-Za-z0-9_-], the shape the server mints. A NUL or
+/// an invalid UTF-8 byte in an id would make the record read fail inside PostgreSQL and count as a
+/// degraded store, so every surface that reads a record for a caller-supplied id refuses a
+/// malformed id with this BEFORE the lookup. Empty is accepted here (callers test emptiness).
+[[nodiscard]] inline bool command_id_chars_ok(const std::string& id) noexcept {
+    for (const unsigned char c : id)
+        if (!(std::isalnum(c) || c == '_' || c == '-'))
+            return false;
+    return true;
+}
 
 /// The verdict of `decide_poll_record_bind`.
 struct PollBindVerdict {
