@@ -3700,7 +3700,9 @@ TEST_CASE("REST DELETE: the path form is the removal route for a stored plain id
         CHECK(p->status == 200);
         CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
         CHECK_FALSE(holds_role(h, id, "Operator"));
-        CHECK(any_success_row(h));
+        const auto* prow_ok = audit_find(h, "rbac.role.unassigned", "success", audit_token(id));
+        REQUIRE(prow_ok != nullptr);
+        CHECK(prow_ok->detail == "Operator; removed=true");
     }
     // The grant at the limit is untouched by everything above.
     CHECK(holds_role(h, at_limit, "Operator"));
@@ -3715,6 +3717,82 @@ TEST_CASE("REST DELETE: the path form is the removal route for a stored plain id
     REQUIRE(q);
     CHECK(q->status == 200);
     CHECK(unassign_data(*q) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+}
+
+TEST_CASE("rbac_audit_target: an id at or under 256 bytes is exactly audit_token, a longer one is "
+          "cut and carries its length, and the result is always valid UTF-8",
+          "[rbac][a2][validation][audit]") {
+    // At the bound: unchanged, so every id a route accepts today keeps its audit target.
+    for (const size_t len : {size_t{1}, size_t{64}, size_t{255}, size_t{256}}) {
+        const std::string id(len, 'a');
+        CHECK(rbac_audit_target(id) == audit_token(id));
+    }
+    // Over the bound: the first 256 bytes plus the full length, nothing else.
+    for (const size_t len : {size_t{257}, size_t{3000}, size_t{8192}}) {
+        const std::string id(len, 'a');
+        INFO("len " << len);
+        const std::string t = rbac_audit_target(id);
+        CHECK(t == std::string(256, 'a') + "...len=" + std::to_string(len));
+        CHECK(t.size() < 300);
+    }
+    // Control bytes, spaces and '=' in the kept slice are neutralised exactly as audit_token does.
+    const std::string noisy = std::string("a\nb c=d,") + std::string(300, 'x');
+    CHECK(rbac_audit_target(noisy).substr(0, 8) == audit_token("a\nb c=d,"));
+    CHECK(rbac_audit_target(noisy).find('\n') == std::string::npos);
+    // A cut that lands inside a multi-byte character cannot leave invalid UTF-8 in the row.
+    std::string multi(255, 'a');
+    multi += "\xC3\xA9"; // U+00E9, bytes 255 and 256: the cut keeps the lead byte only
+    multi += std::string(100, 'b');
+    const std::string cut = rbac_audit_target(multi);
+    CHECK(sanitize_utf8_strict(cut) == cut);
+    CHECK(cut.find("...len=" + std::to_string(multi.size())) != std::string::npos);
+}
+
+TEST_CASE("REST A2: a stored principal id of 3000 bytes is removable on the path form and every "
+          "audit row for it carries a bounded target",
+          "[pg][rest][rbac][a2][validation][audit]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    const std::string id(3000, 'a');
+    {
+        auto lease = h.auth_db.pool().acquire();
+        REQUIRE(lease);
+        auto ins = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO rbac_store.principal_roles (principal_type, principal_id, role_name) "
+            "VALUES ('user', $1, 'Operator')",
+            std::vector<std::string>{id});
+        REQUIRE(ins.status() == PGRES_COMMAND_OK);
+    }
+    REQUIRE(holds_role(h, id, "Operator"));
+    const std::string target = rbac_audit_target(id);
+    REQUIRE(target.size() < 300);
+
+    // Refusals carry the bounded target, not the 3000-byte id.
+    h.audit_log.clear();
+    auto q = h.unassign_rest_by_query("Operator", id);
+    REQUIRE(q);
+    CHECK(q->status == 400);
+    CHECK(audit_find(h, "rbac.role.unassigned", "denied", target) != nullptr);
+    auto post = h.assign_rest("Operator",
+                              nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
+    REQUIRE(post);
+    CHECK(post->status == 400);
+    CHECK(audit_find(h, "rbac.role.assigned", "denied", target) != nullptr);
+
+    // The removal succeeds and its success row carries the bounded target.
+    h.audit_log.clear();
+    auto p = h.unassign_rest("Operator", id);
+    REQUIRE(p);
+    CHECK(p->status == 200);
+    CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    CHECK_FALSE(holds_role(h, id, "Operator"));
+    const auto* ok = audit_find(h, "rbac.role.unassigned", "success", target);
+    REQUIRE(ok != nullptr);
+    CHECK(ok->detail == "Operator; removed=true");
+    // No audit row of this request embeds the full id.
+    for (const auto& a : h.audit_log)
+        CHECK(a.target_id.size() < 300);
 }
 
 TEST_CASE("OpenAPI: both REST unassign operations document `removed` as a required boolean, and "

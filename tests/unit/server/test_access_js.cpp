@@ -54,9 +54,10 @@ TEST_CASE("access glue: the user actions call the existing routes with encoded, 
           "'/api/settings/users'", "'/api/settings/users/' + s", "'/role'",
           "'/api/v1/sessions?username=' + encodeURIComponent(name)",
           "encodeURIComponent(s)",
-          // A dot segment is resolved away by the browser even when percent-encoded, so a
-          // value made only of dots is refused instead of encoded.
-          "/^\\.+$/.test(s)",
+          // A dot segment ("." or "..") is resolved away by the browser even when
+          // percent-encoded, so those two are refused instead of encoded; "..." and longer are
+          // ordinary segments (a stored dot-only plain id over 64 bytes must reach the path form).
+          "/^\\.{1,2}$/.test(s)",
           // The role is checked against the only two values the route accepts.
           "role !== 'admin' && role !== 'user'",
           "r.auditFailed", "r.warning", "unknown(r)"}) {
@@ -92,12 +93,12 @@ TEST_CASE("access glue: assignments, derived cells and Your account call the exi
     CHECK_THAT(js, ContainsSubstring("full ? String(byRole.get(td.dataset.assignedFor) || 0) : 'Not shown'"));
 }
 
-TEST_CASE("access glue: Remove routes a dot-only name to the query form, and the toasts say what "
+TEST_CASE("access glue: Remove routes the names . and .. to the query form, and the toasts say what "
           "happened",
           "[access][js]") {
     const std::string& js = yuzu::server::kYuzuAccessJs;
     for (const char* token :
-         {// A dot-only name is NAME-valid but not a path segment (`seg` refuses it): query form.
+         {// "." and ".." are NAME-valid but not path segments (`seg` refuses them): query form.
           "var plain = !!id && NAME.test(id) && !!seg(id);",
           "'/assignments?principal_id=' + encodeURIComponent(id)",
           // The idempotent no-op is reported as such, not as a removal.
@@ -108,9 +109,12 @@ TEST_CASE("access glue: Remove routes a dot-only name to the query form, and the
           "return !!sw && !sw.checked;",
           "(enforcementOff() ? ' Enforcement is off, so the grant has no effect until it is "
           "enabled.' : '')",
-          // A successful enforcement change clears the page-top line first, so a stale Assign
-          // note cannot read "Enforcement is off" above a panel that now says On.
-          "say('ok', ''); // clear the page-top line"}) {
+          // A successful enforcement change clears the page-top NOTE first (not the red audit-gap
+          // line), so a stale Assign note cannot read "Enforcement is off" above a panel that now
+          // says On. The call sits directly before the message that is queued for the redraw.
+          "function clearNote() {", "if (ok) ok.textContent = '';",
+          "clearNote(); // an earlier Assign note may say enforcement is off\n"
+          "          return sayAfterSwap('acc-enforcement', 'ok', text);"}) {
         INFO(token);
         CHECK_THAT(js, ContainsSubstring(token));
     }

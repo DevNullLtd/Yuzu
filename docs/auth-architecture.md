@@ -4888,7 +4888,7 @@ the validity of the JSON response was not verified.
 a grant held one, opening a campaign is refused with `400` (`bad_request: principal_type, principal_id and
 role_name must be 1-1024 bytes without NUL`, followed by the first such grant: its position among the frozen grants, which is not an export row, its fields and scope each cut to
 64 bytes, and, when there are several, how many in all) and no campaign is created, because a frozen grant like that could never be attested. The grant is
-never dropped or shortened, and the export still lists it, so it can be found there and corrected (a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`, taking the group id from the export's `scope_group_id`).
+never dropped or shortened, and the export still lists it, so it can be found there and corrected (a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`, taking the group id from the export's `scope_group_id`; a fleet-wide user grant is removed with the path form of `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`, which applies no length check).
 
 **Lost COMMIT.** One history event is one committed decision transaction. When the connection drops after
 COMMIT was sent, the server cannot tell whether the decision was recorded and answers a write failure (503 on

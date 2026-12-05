@@ -62,10 +62,12 @@
 
   // ---- request paths ----
 
-  // One path segment from a stored string, or null when it cannot be sent safely.
+  // One path segment from a stored string, or null when it cannot be sent safely. A browser
+  // resolves the dot segments "." and ".." away even when percent-encoded, so those two are
+  // refused; "..." and longer are ordinary segments and are sent as they are.
   function seg(s) {
     s = String(s === undefined || s === null ? '' : s);
-    if (s === '' || /^\.+$/.test(s)) return null;
+    if (s === '' || /^\.{1,2}$/.test(s)) return null;
     return encodeURIComponent(s);
   }
 
@@ -78,6 +80,13 @@
     if (bad) bad.textContent = kind === 'bad' ? text : '';
     // The line sits above the panels; a refusal from a panel further down must not stay off-screen.
     if (kind === 'bad' && bad && bad.scrollIntoView) bad.scrollIntoView({ block: 'nearest' });
+  }
+
+  // Clear the page-top note only. say() also blanks the red audit-gap line, which an earlier
+  // action may have set and which must stay until the page is reloaded.
+  function clearNote() {
+    var ok = document.getElementById('acc-msg');
+    if (ok) ok.textContent = '';
   }
 
   function audit(r) {
@@ -257,8 +266,8 @@
     var tr = btn.closest('tr');
     var role = tr && tr.dataset.role, id = tr && tr.dataset.principalId;
     // The role always lands in the request path: a plain segment, re-checked here whatever the
-    // server drew. The id is a plain segment too (path form) unless it is a single sign-on id (or a
-    // dot-only name), which a path segment cannot carry and goes in the query form instead.
+    // server drew. The id is a plain segment too (path form) unless it is a single sign-on id (or
+    // the name "." or ".."), which a path segment cannot carry and goes in the query form instead.
     var plain = !!id && NAME.test(id) && !!seg(id);
     if (!role || !id || !NAME.test(role) || !seg(role) || !(NAME.test(id) || SSO.test(id)))
       return say('bad', 'That assignment cannot be removed from here.');
@@ -453,7 +462,7 @@
                      ' Other servers may take a few seconds to follow.' +
                      (typeof d.post_transition_administrators === 'number'
                        ? ' Administrators who keep access: ' + d.post_transition_administrators + '.' : '');
-          say('ok', ''); // clear the page-top line: an earlier Assign note may say enforcement is off
+          clearNote(); // an earlier Assign note may say enforcement is off
           return sayAfterSwap('acc-enforcement', 'ok', text);
         }
         if (unknown(r)) {

@@ -4003,7 +4003,9 @@ static const ToolDef kTools[] = {
     {"unassign_rbac_role",
      "Revoke a FLEET-WIDE RBAC role grant from a human user, immediately removing the "
      "standing authority it currently grants. principal_id is a local username or the exact "
-     "lower-case oidc: or saml: id of a single sign-on user. Requires the CALLER to hold a durable "
+     "lower-case oidc: or saml: id of a single sign-on user; a plain id longer than 64 bytes is "
+     "refused, and a stored one can be removed only through the REST path form "
+     "(DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}). Requires the CALLER to hold a durable "
      "Administrator role. A caller may NOT remove their own Administrator assignment through "
      "this tool (self-lockout guard); removing the fleet's LAST remaining authenticatable "
      "Administrator grant is refused even by another admin, by a check in the same "
@@ -32797,7 +32799,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // `principal_id`, as its target_id — matches this file's
                 // established `audit_token`/`log_token` convention
                 // (web_utils.hpp).
-                const std::string audit_target_id = audit_token(principal_id);
+                const std::string audit_target_id = rbac_audit_target(principal_id);
                 // principal_id shape (rbac_assignable_principal.hpp: a strict
                 // local username, or an exact lower-case oidc:/saml: id) is
                 // validated BEFORE the principal_type check below and BEFORE
@@ -33066,7 +33068,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!is_rbac_assignable_principal(principal_id)) {
                     // audit_token: the refused value is caller text (CWE-117).
                     (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
-                                   audit_token(principal_id), "invalid principal_id format");
+                                   rbac_audit_target(principal_id), "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
                                     "application/json");
                     return;
@@ -33076,7 +33078,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // An unknown but well-formed name stays an idempotent no-op.
                 if (!rbac_text_is_clean(role_name)) {
                     (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
-                                   audit_token(principal_id), "invalid_role_name");
+                                   rbac_audit_target(principal_id), "invalid_role_name");
                     res.set_content(
                         error_response(id, kInvalidParams,
                                        "invalid role format: role name must be valid text "
@@ -33101,7 +33103,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // still neutralised with `audit_token` before it reaches an
                 // audit row. Matches this file's established
                 // `audit_token`/`log_token` convention (web_utils.hpp).
-                const std::string audit_target_id = audit_token(principal_id);
+                const std::string audit_target_id = rbac_audit_target(principal_id);
                 const std::string audit_role = audit_token(role_id);
 
                 // Self-target guard (#397/#403 — third call site; shared via

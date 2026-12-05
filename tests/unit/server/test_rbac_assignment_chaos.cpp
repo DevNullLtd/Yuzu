@@ -276,9 +276,11 @@ ParkedRace race_mutual_removal_parked(RbacRoleHarness& h) {
     // never left parked behind a lock this thread still holds.
     try {
         if (out.locked) {
-            // A long window is safe: the guard's 2 s lock_timeout starts per waiter when it ARRIVES
-            // at the lock, not when this test starts polling, and the poll stops at the first
-            // sample that sees both parked. The extra time is paid only by a run that fails.
+            // The guard's 2 s lock_timeout starts per waiter when it ARRIVES at the lock, not when
+            // this test starts polling, so the 5 s bound covers a slow poll start, not a second
+            // worker that arrives more than 2 s after the first (the first would time out and
+            // `parked` would stay false, a visible CHECK failure). The poll stops at the first
+            // sample that sees both parked, so the extra time is paid only by a run that fails.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
             while (std::chrono::steady_clock::now() < deadline) {
                 // At least two: a stray lock waiter elsewhere in the database must not make a

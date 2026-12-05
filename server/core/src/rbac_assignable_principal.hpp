@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
+#include <yuzu/log_token.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 #include "utf8_sanitize.hpp" // the ONE strict-UTF-8 definition (sanitize_utf8_strict), pure header
@@ -43,7 +45,27 @@
 /// exactly as they agree on `rbac_assignable_roles.hpp`. An id that passes here may still carry
 /// bytes a log line or an audit row must not embed raw: every embed of a caller-supplied id
 /// goes through `audit_token` / `log_token` (web_utils.hpp), including on the refusal path.
+/// An id used as an audit row's `target_id` goes through `rbac_audit_target` below, which adds a
+/// length bound: the DELETE path form accepts a stored plain id of any length up to the URI cap,
+/// and `target_id` sits under a btree index that refuses a key of about 2.7 KB, which would fail
+/// the audit write after the removal had committed.
 namespace yuzu::server {
+
+/// Longest slice of a caller-supplied principal id that an audit row's `target_id` carries.
+inline constexpr std::size_t kRbacAuditTargetMaxBytes = 256;
+
+/// The audit `target_id` for a principal id: `log_token` of the id when it is at most
+/// `kRbacAuditTargetMaxBytes`, else `log_token` of its first `kRbacAuditTargetMaxBytes` bytes
+/// followed by `...len=<full byte length>`. An id at or under the bound is therefore unchanged
+/// (`audit_token` and this function agree on it). The result is always valid UTF-8: a cut inside a
+/// multi-byte sequence is mapped to `_` by `log_token`. EXTEND this, never inline a second copy:
+/// every audit row of the A2 assign/unassign surface (REST and MCP, denied and success) uses it.
+[[nodiscard]] inline std::string rbac_audit_target(std::string_view principal_id) {
+    if (principal_id.size() <= kRbacAuditTargetMaxBytes)
+        return ::yuzu::log_token(principal_id);
+    return ::yuzu::log_token(principal_id.substr(0, kRbacAuditTargetMaxBytes)) +
+           "...len=" + std::to_string(principal_id.size());
+}
 
 /// True iff `principal_id` may be the target of an A2 assign or unassign. See the file comment.
 [[nodiscard]] inline bool is_rbac_assignable_principal(const std::string& principal_id) {
