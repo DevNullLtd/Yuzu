@@ -292,6 +292,12 @@ CertStorePage read_cert_store_page(CertStoreLocation location, const std::string
 CertStoreFind read_cert_store_item_by_sha1(CertStoreLocation location, const std::string& store_name,
                                            const std::array<std::uint8_t, 20>& sha1,
                                            std::chrono::milliseconds deadline) {
+    if (!valid_cert_store_name(store_name)) { // host data reaches here: refused before any worker or open
+        CertStoreFind refused;
+        refused.status = BoundedStatus::Completed;
+        refused.open_error = kStoreNameRefusedError;
+        return refused;
+    }
     return detail::run_bounded_read<CertStoreFind>(
         g_cert_find_slot, deadline, "cert_store_find",
         [location, store = store_name, sha1] { return find_by_sha1_raw(location, store, sha1); });

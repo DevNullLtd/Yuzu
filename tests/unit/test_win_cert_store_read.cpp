@@ -537,6 +537,42 @@ TEST_CASE("a find by thumbprint answers the identity only, and tells absent from
     CHECK(absent.open_error == win::kStoreAbsentError);
 }
 
+TEST_CASE("a store name is accepted only as a plain local name", "[bounded_os_call][agent][cert_store]") {
+    using std::string_literals::operator""s;
+    // refused: a computer prefix, a path, a drive or stream colon, a NUL, a control byte, nothing, too long
+    for (const std::string& name : {"\\\\host\\My"s, "My\\.."s, "a/b"s, "a\\b"s, "a:b"s, "My\0x"s, "My\n"s, ""s,
+                                    std::string(65, 'a'), "caf\xC3\xA9"s}) {
+        INFO("name of " << name.size() << " bytes");
+        CHECK_FALSE(win::valid_cert_store_name(name));
+    }
+    // accepted: the stores a configuration names, and the 64-byte edge
+    for (const std::string& name : {"My"s, "Root"s, "Remote Desktop"s, "WebHosting"s, "a-b_c.d"s, std::string(64, 'a')}) {
+        INFO(name);
+        CHECK(win::valid_cert_store_name(name));
+    }
+}
+
+TEST_CASE("the shipped find refuses a store name before any worker starts, on every OS",
+          "[bounded_os_call][agent][cert_store]") {
+    // Off Windows a worker that ran would answer open_error 120 (no certificate stores here); a refused name
+    // answers 123 instead, so 123 shows the check came first. A valid name is the control: it reaches the worker.
+    const std::array<std::uint8_t, 20> thumb{1};
+    for (const std::string& name : {std::string("\\\\host\\My"), std::string("My\\.."), std::string("a:b"), std::string()}) {
+        const auto r = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
+                                                         win::kCertStoreFindDeadline);
+        INFO("name of " << name.size() << " bytes");
+        REQUIRE(r.status == BoundedStatus::Completed);
+        CHECK(r.open_error == win::kStoreNameRefusedError);
+        CHECK_FALSE(r.found);
+    }
+#ifndef _WIN32
+    const auto reached = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "My", thumb,
+                                                           win::kCertStoreFindDeadline);
+    REQUIRE(reached.status == BoundedStatus::Completed);
+    CHECK(reached.open_error == 120);
+#endif
+}
+
 TEST_CASE("a find over an encoding past the object bound is found, over the bound and carries no id",
           "[bounded_os_call][agent][cert_store]") {
     const std::array<std::uint8_t, 20> thumb{9};
