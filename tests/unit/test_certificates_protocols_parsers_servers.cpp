@@ -850,3 +850,71 @@ TEST_CASE("protocols servers: make_setting withholds a value that names a PIN an
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").value ==
           "pkcs11:token=x;object=k");
 }
+
+TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash nginx keeps", "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto value_of = [&](const std::string& directive) {
+        NginxState st;
+        const auto r = run([&](Emitter& out) {
+            REQUIRE(parse_nginx_conf("http { server { " + directive + " } }\n", f, st, out, nullptr));
+        });
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.end.state == CoverageState::complete);
+        return S(r.rows[0]).value;
+    };
+    // the regex a quoted server_name needs (the braces force the quotes): every backslash stays
+    CHECK(value_of(R"(server_name "~^(?<y>\d{4})\.example\.com$";)") == R"(~^(?<y>\d{4})\.example\.com$)");
+    // the escapes nginx does unescape: a quote, the other quote, a backslash; \t \r \n are control characters
+    CHECK(value_of(R"(server_name "a\"b" 'c\'d' "e\\f";)") == R"(a"b c'd e\f)");
+    CHECK(value_of(R"(server_name "g\th\ri\nj";)") == "g\th\ri\nj");
+    // the control for the unquoted form, which has never dropped a backslash
+    CHECK(value_of(R"(server_name ~^a\d+$;)") == R"(~^a\d+$)");
+    // a backslash last before the closing quote escapes it, as nginx does: the string runs on to the next quote
+    CHECK(value_of(R"(server_name "x\" y";)") == R"(x" y)");
+}
+
+TEST_CASE("protocols servers: a quoted Apache argument keeps every backslash but one before a backslash or its quote",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    const auto value_of = [&](const std::string& directive) {
+        ApacheState st;
+        const auto r = run([&](Emitter& out) { REQUIRE(parse_apache_conf(directive + "\n", f, st, out, nullptr)); });
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.end.state == CoverageState::complete);
+        return S(r.rows[0]).value;
+    };
+    CHECK(value_of(R"(SSLCipherSuite "C:\Apache24\conf\x" )") == R"(C:\Apache24\conf\x)");
+    CHECK(value_of(R"(SSLCipherSuite "a\"b" 'c\'d' "e\\f")") == R"(a"b c'd e\f)");
+    // the other quote is no escape inside a quote: \' stays inside a double-quoted argument
+    CHECK(value_of(R"(SSLCipherSuite "g\'h")") == R"(g\'h)");
+}
+
+TEST_CASE("protocols servers: an unterminated Apache quote drops the line and ends the source partial",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    ApacheState st;
+    const auto r = run([&](Emitter& out) {
+        // the quote on the first line is never closed: no row may be made of the swallowed rest of the line
+        REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\nSSLProtocol all -SSLv3\n", f, st, out, nullptr));
+    });
+    CHECK(r.end.state == CoverageState::partial);
+    CHECK(r.end.reason == reason::malformed_config);
+    REQUIRE(r.rows.size() == 1); // the next line is its own line and is read
+    CHECK(S(r.rows[0]).key == "sslprotocol");
+
+    // an unterminated quote on a section line is dropped too
+    ApacheState st2;
+    const auto s = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("<VirtualHost \"*:443>\nSSLProtocol all\n</VirtualHost>\n", f, st2, out, nullptr));
+    });
+    CHECK(s.end.state == CoverageState::partial);
+    CHECK(s.end.reason == reason::malformed_config);
+
+    // the control: the same directives with the quote closed end complete and make both rows
+    ApacheState st3;
+    const auto c = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\"\nSSLProtocol all -SSLv3\n", f, st3, out, nullptr));
+    });
+    CHECK(c.end.state == CoverageState::complete);
+    CHECK(c.rows.size() == 2);
+}

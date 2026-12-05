@@ -142,8 +142,19 @@ public:
         if (c == '"' || c == '\'') {
             ++i_;
             while (i_ < t_.size() && t_[i_] != c) {
-                if (t_[i_] == '\\' && i_ + 1 < t_.size())
-                    ++i_;
+                if (t_[i_] == '\\' && i_ + 1 < t_.size()) {
+                    // nginx's own rule (ngx_conf_read_token): a backslash is dropped before a quote or a backslash
+                    // and \t \r \n are the control characters; before any other character it stays, as written
+                    // (a regex such as "~^(?<y>\d{4})" keeps its \d)
+                    const char e = t_[i_ + 1];
+                    if (e == '"' || e == '\'' || e == '\\') {
+                        ++i_;
+                    } else if (e == 't' || e == 'r' || e == 'n') {
+                        tok.text += e == 't' ? '\t' : e == 'r' ? '\r' : '\n';
+                        i_ += 2;
+                        continue;
+                    }
+                }
                 if (t_[i_] == '\n')
                     ++line_;
                 tok.text += t_[i_++];
@@ -399,8 +410,11 @@ struct ApacheState {
 
 namespace detail {
 
-/// Apache argument splitting: whitespace separated, double or single quotes group.
-inline std::vector<std::string> apache_args(std::string_view s) {
+/// Apache argument splitting: whitespace separated, double or single quotes group. Inside a quote a backslash
+/// is dropped only before a backslash or the active quote (Apache's substring_conf); before any other character
+/// it stays, as written. nullopt when a quote is never closed: the rest of the line would be one swallowed
+/// argument, so the caller drops the line and ends the source partial.
+inline std::optional<std::vector<std::string>> apache_args(std::string_view s) {
     std::vector<std::string> out;
     std::size_t i = 0;
     while (i < s.size()) {
@@ -412,12 +426,13 @@ inline std::vector<std::string> apache_args(std::string_view s) {
         if (s[i] == '"' || s[i] == '\'') {
             const char q = s[i++];
             while (i < s.size() && s[i] != q) {
-                if (s[i] == '\\' && i + 1 < s.size())
+                if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '\\' || s[i + 1] == q))
                     ++i;
                 a += s[i++];
             }
-            if (i < s.size())
-                ++i;
+            if (i >= s.size())
+                return std::nullopt;
+            ++i; // the closing quote
         } else {
             while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0)
                 a += s[i++];
@@ -474,8 +489,12 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 sec.ordinal = ++st.vhosts_opened;
             if (sp != std::string_view::npos) {
                 const auto a = detail::apache_args(inner.substr(sp));
-                if (!a.empty())
-                    sec.endpoint = a[0];
+                if (!a) { // an unterminated quote in the section line: the line is dropped, the source is partial
+                    out.end().partial(reason::malformed_config);
+                    return true;
+                }
+                if (!a->empty())
+                    sec.endpoint = (*a)[0];
             }
             if (!detail::may_open(st.sections.size(), sec.name, out.end()) || !detail::name_fits(sec.endpoint, out.end()))
                 return false; // an Apache section (or its endpoint) too deep or too long to keep ends the source
@@ -484,7 +503,12 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         }
         const auto sp = line.find_first_of(" \t");
         const auto name = lower_ascii(sp == std::string_view::npos ? line : line.substr(0, sp));
-        const auto args = sp == std::string_view::npos ? std::vector<std::string>{} : detail::apache_args(line.substr(sp));
+        auto parsed_args = detail::apache_args(sp == std::string_view::npos ? std::string_view{} : line.substr(sp));
+        if (!parsed_args) { // an unterminated quote: the line is dropped, never a row from the swallowed rest
+            out.end().partial(reason::malformed_config);
+            return true;
+        }
+        const auto args = std::move(*parsed_args);
         auto* vh = detail::apache_vhost(st);
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
