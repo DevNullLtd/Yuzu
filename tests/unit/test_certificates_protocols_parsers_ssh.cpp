@@ -1,5 +1,5 @@
 /**
- * test_protocols_parsers_ssh.cpp -- the certificates plugin's sshd_config and ssh_config parser on
+ * test_certificates_protocols_parsers_ssh.cpp -- the certificates plugin's sshd_config and ssh_config parser on
  * the shared lexer: algorithm lists with their prefixes, Match and Host scopes, first value wins,
  * and the file references. Portable, no I/O. Specimens are CONSTRUCTED from sshd_config(5) and
  * ssh_config(5); none is a capture.

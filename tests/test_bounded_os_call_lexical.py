@@ -25,7 +25,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (g) no spelling of `read_file_content_chunk` (agents/core/include/yuzu/agent/file_content_read.hpp)
       in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
-      .claude/routed-concerns-software-estate.md).
+      .claude/routed-concerns-software-estate.md). The certificates plugin has two: the Linux shell of
+      `discover` and protocols_reader.cpp, the one reader TU of the protocols report on every OS.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -56,9 +57,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (ADR-3010 and the protocols report): the Linux trust roots of
            # certificates `discover` (one file at a time through fs_read::read_bounded), and the config files and
-           # directory typing byte of the certificates protocols report
+           # directory typing byte of the certificates protocols report (one reader TU for every OS)
            ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
-           ("certificates/src/protocols_linux.cpp", "read_file_content_chunk")}
+           ("certificates/src/protocols_reader.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

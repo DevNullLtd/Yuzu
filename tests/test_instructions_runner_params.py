@@ -99,6 +99,17 @@ class ContractShapedParameters(unittest.TestCase):
                                       def_id="security.certificates.discover")
         self.assertEqual(params, {"source_kinds": "trust"})
 
+    def test_certificates_protocols_gets_a_family_the_plugin_accepts(self):
+        # parse_protocols_request refuses any family outside empty, all, tls, ssh and ipsec with bad_family; the
+        # synthesised value is the first of the definition's closed set, and the plugin must take it.
+        params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
+                                      def_id="security.certificates.protocols")
+        self.assertEqual(params, {"family": "all"})
+        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
+        accepted = {"all"} | set(re.findall(r'family != "(\w+)"', action))
+        self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
+        self.assertIn(params["family"], accepted)
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.

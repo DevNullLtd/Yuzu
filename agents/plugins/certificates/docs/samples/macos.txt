@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash f9a4be0a217c
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash a634283e7deb
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
@@ -234,4 +234,20 @@ discover|ok|-|seq=1|q=dddc1b02|as_of=-|coverage=partial
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
+
+== action=protocols
+proto|tls|openssl|both|default|mac.openssl|/private/etc/ssl/openssl.cnf|ssl_conf|minprotocol|implementation_default
+proto|tls|openssl|both|default|mac.openssl|/opt/homebrew/etc/openssl@3/openssl.cnf|ssl_conf|minprotocol|implementation_default
+coverage|mac.openssl|file|complete|-|rows=2
+coverage|mac.nginx|file|complete|absent|rows=0
+coverage|mac.apache|file|complete|-|rows=0
+coverage|mac.java|file|complete|absent|rows=0
+coverage|mac.sshd|file|inaccessible|link_not_followed|rows=0
+coverage|mac.ssh|file|inaccessible|link_not_followed|rows=0
+coverage|mac.strongswan|file|complete|absent|rows=0
+coverage|mac.openvpn|file|complete|absent|rows=0
+coverage|mac.profiles|unsupported|unsupported|profiles_not_readable|rows=0
+coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows=0
+protocols|ok|-|seq=1|q=1ddaaa17|coverage=partial
+[result_status] UNDECLARED / UNKNOWN / 
 

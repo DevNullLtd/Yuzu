@@ -1,10 +1,15 @@
 /**
  * protocols_win.cpp -- the Windows boundaries of the protocol report. Every decision is in
- * protocols_legs.hpp; the file and directory binding is shared (protocols_linux.cpp).
+ * protocols_legs.hpp; the file and directory binding is shared (protocols_reader.cpp).
+ *
+ * CERTIFICATES a binding names: a sha1 reference is one yuzu::agent::win::read_cert_store_item_by_sha1 call on the
+ * machine store (the system store is opened read-only by agent-core; only the SHA-256 identity comes back), a
+ * path reference one read through the shared certificate-file reader.
  *
  * REGISTRY. Only yuzu::agent::win::read_hklm_values (agent-core, ADR-3008): the subkeys and value names
- * are compile-time constants in protocols_legs.hpp, plus the one host-derived SQL Server instance key,
- * which the leg accepts only through valid_sql_instance_key. No Reg* call is made here.
+ * are compile-time constants in protocols_legs.hpp, plus the one host-derived SQL Server instance key (a name
+ * the leg listed in the 64-bit or the 32-bit view and reads from the view that listed it), which the leg
+ * accepts only through valid_sql_instance_key (ADR-3008 D5's one exception). No Reg* call is made here.
  *
  * PATHS. The leg spells paths with `\` or `/`; the walker's form is `/` separated (`X:/dir/file`), so
  * every path is converted on the way in. %windir%, %ProgramData% and %ProgramFiles% are the machine
@@ -49,6 +54,13 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     };
     b.list_dir = [ops, no_mounts](const std::string& dir, std::size_t max) {
         return list_config_dir(*ops, walk_form(dir), max, no_mounts, read_chunk_call);
+    };
+    b.read_cert_file = [read = make_cert_file_reader(no_mounts, deadline)](const std::string& path, std::string& out) {
+        return read(walk_form(path), out);
+    };
+    b.find_cert = [](const std::string& store, const std::array<std::uint8_t, 20>& sha1) {
+        return yuzu::agent::win::read_cert_store_item_by_sha1(yuzu::agent::win::CertStoreLocation::LocalMachine, store, sha1,
+                                                              yuzu::agent::win::kCertStoreFindDeadline);
     };
     b.read_reg = [](const yuzu::agent::win::RegRequest& req) {
         return yuzu::agent::win::read_hklm_values(req, yuzu::agent::win::kRegistryReadDeadline);
