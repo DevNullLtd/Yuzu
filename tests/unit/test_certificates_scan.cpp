@@ -96,6 +96,7 @@ struct FakeTree {
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
+    std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
 
     [[nodiscard]] cd::FileLeg leg() {
@@ -139,6 +140,10 @@ struct FakeTree {
             if (offset == 0) {
                 ++reads_from_zero;
                 ++read_number[path];
+            }
+            if (const auto d = deny_from_read.find(path); d != deny_from_read.end() && read_number[path] >= d->second) {
+                c.status = cd::rd::ReadStatus::permission_denied;
+                return c;
             }
             std::string served = it->second;
             if (mutate)
@@ -341,6 +346,37 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         REQUIRE(walked.gaps.size() == 1);
         CHECK(walked.gaps[0].state == "partial");
         CHECK(walked.gaps[0].reason == "store_changed_during_read");
+    }
+    SECTION("the second read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+        bool stop = false;
+        tree.mutate = [&](const std::string&, std::size_t read_number, std::string&) {
+            if (read_number == 2)
+                stop = true; // the clock runs out as the second read begins
+        };
+        cd::FileLeg leg = tree.leg();
+        leg.stop = [&] { return stop; };
+        const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.empty());
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].state == "partial");
+        CHECK(c.gaps[0].reason == "deadline_exceeded");
+    }
+    SECTION("the second read fails: its own reason, not a content change, and no object") {
+        tree.deny_from_read["/r/big.pem"] = 2;
+        const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+        CHECK(walked.items.empty());
+        REQUIRE(walked.gaps.size() == 1);
+        CHECK(walked.gaps[0].reason == "permission_denied");
+    }
+    SECTION("the control: a second read that is not cut and does not differ delivers the certificate with no gap") {
+        bool stop = false;
+        tree.mutate = [&](const std::string&, std::size_t, std::string&) {}; // nothing changes, no stop
+        cd::FileLeg leg = tree.leg();
+        leg.stop = [&] { return stop; };
+        const Walked walked = walk_all(cd::file_reader(root, leg));
+        CHECK(walked.items.size() == 1);
+        CHECK(walked.gaps.empty());
     }
     SECTION("a file that arrives in one chunk call is read once, never twice") {
         FakeTree small;

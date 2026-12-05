@@ -793,17 +793,19 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             Found f;
             f.path = path;
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
-                const auto digest = [](const std::string& b) {
-                    ::yuzu::shared::Sha256 h;
-                    h.update(b.data(), b.size());
-                    return h.raw_digest();
-                };
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
-                const bool same = again.stop == read.stop && again.bytes.size() == read.bytes.size() &&
-                                  digest(again.bytes) == digest(read.bytes);
-                OPENSSL_cleanse(again.bytes.data(), again.bytes.size());
-                if (!same) // nothing from a file that did not read the same twice is parsed or emitted
+                const WipeOnExit wipe_again{again.bytes};
+                // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
+                // never a content change. In every case nothing from the file is parsed or emitted.
+                if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
+                    if (const auto gap = detail::read_gap(again.status))
+                        return emit_gap(path, *gap);
+                    return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
+                }
+                if (again.stop == rd::ReadStop::budget_time || again.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                if (again.stop != read.stop || again.bytes != read.bytes) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
             }
             f.stamp = read.stamp;
