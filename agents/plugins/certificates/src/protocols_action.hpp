@@ -529,12 +529,6 @@ struct Covered {
     std::size_t rows = 0;
 };
 
-[[nodiscard]] inline bool digest_is(const ::yuzu::shared::Sha256& running, const std::array<unsigned char, 16>& want) {
-    auto copy = running;
-    const auto d = copy.raw_digest();
-    return std::equal(want.begin(), want.end(), d.begin());
-}
-
 [[nodiscard]] inline std::array<unsigned char, 16> digest_of(const ::yuzu::shared::Sha256& running) {
     auto copy = running;
     const auto d = copy.raw_digest();
@@ -641,7 +635,7 @@ struct Covered {
             if (index < first_row) { // the prefix: counted and digested, never resolved or written
                 digest_row();
                 if (index == first_row) {
-                    if (!detail::digest_is(running, cur.digest)) {
+                    if (detail::digest_of(running) != cur.digest) {
                         stop = Stop::mismatch;
                         return false;
                     }
@@ -682,6 +676,7 @@ struct Covered {
         } catch (...) {
             threw = true;
         }
+        const auto own_gap = [&] { return is_gap(end.state, end.reason) && !end.reason.empty(); }; // a reason of its own
         const auto close_source = [&](CoverageState state, std::string_view why) { // this source is over; the next is next
             covered.push_back({spec.id, spec.source_kind, state, why, written});
             if (is_gap(state, why))
@@ -693,7 +688,7 @@ struct Covered {
         };
         // a source that is over without a validated prefix, or whose prefix changed: its own reason when it has one
         const auto close_changed = [&] {
-            const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
+            const bool own = own_gap();
             close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_changed);
         };
 
@@ -705,13 +700,12 @@ struct Covered {
         if (stop == Stop::mismatch) {
             close_changed();
         } else if (clock_stop || stop == Stop::budget) {
+            const bool own = own_gap();
             if (resumed && written == 0) { // NO PROGRESS: this slice moved the cursor nowhere, so the source ends here
-                const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
                 close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_work_budget);
                 if (si + 1 < selected.size())
                     ended = true; // the clock (or the budget) is spent: the next source starts the next slice
             } else {
-                const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
                 covered.push_back({spec.id, spec.source_kind, own ? end.state : CoverageState::partial,
                                    own ? end.reason : reason::slice_continues, written});
                 next.source_index = static_cast<std::uint32_t>(si);
