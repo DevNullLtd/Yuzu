@@ -684,15 +684,21 @@ metadata:
     with origin default and the value os_default or implementation_default, never a guessed list.
     A binding row carries the cert_id of the certificate it names, the same 64 hex SHA-256 that the
     discover action reports as the id of that certificate's cert row, so the two actions join on
-    cert_id; its resolve token says how the reference was read, and a certificate behind a link is
-    never followed, so it reads link_not_followed. Only an allow-listed set of keys of each source is
+    cert_id when discover reports that certificate (always for a thumbprint in a Windows system store; on
+    Linux and macOS only for a certificate in a store or trust directory discover reads, not one a service
+    names from an application directory); a presented binding that names a file with several
+    certificates takes the first, and a file with any block that does not decode is not_a_certificate.
+    Its resolve token says how the reference was read, and a certificate behind a link is never
+    followed, so it reads link_not_followed. Only an allow-listed set of keys of each source is
     copied: a private key, a password, a pre-shared key or a PIN is never read into a row, and a
-    certificate file that also holds a private key block is read only for the certificate. Read-only:
-    nothing is changed. Bounds: a slice works for at most 30 seconds and holds at most 8 MiB, a source offers at most 20000
-    rows, a value over 16 KiB is reported as a dash with its length, and a certificate file over
-    4 MiB is reported over_object_bound; every source the request selects has one coverage row
-    stating whether all of it was read, so an empty result is never confusable with an unread one
-    and coverage=complete is evidence only of what each coverage row states. A source that cannot
+    certificate file that also holds a private key block is read into a wiped buffer and decoded only
+    for its certificates (a key block is never decoded). Read-only: nothing is changed. Bounds: a slice stops starting new
+    work after 30 seconds (a read, find or listing already in flight runs to its own end) and writes at most 8 MiB,
+    a source offers at most 20000 rows, a value over 16 KiB is reported as a dash with its length, and a
+    certificate file over 4 MiB is reported over_object_bound; each slice carries a coverage row for every
+    source it read or continued, so across the slices of one report every selected source has one, and an
+    empty result is never confusable with an unread one; coverage=complete is evidence only of what
+    each coverage row states, and a link met while reading a source keeps the answer partial. A source that cannot
     be read on this OS is a coverage row with the state unsupported and a closed reason; it does
     not make the answer partial. One call is one slice of the report: repeat the call with the token
     of the cursor row of the previous slice until a slice answers without one; the report is read
@@ -721,8 +727,8 @@ spec:
         type: string
         displayName: Protocol Family
         description: >
-          Optional: report one family of sources, tls, ssh or ipsec, or all (the same as empty). A
-          family outside the list is refused with bad_family before anything is read.
+          Optional: report one family of sources, tls, ssh or ipsec, or all; omit the parameter to report
+          every family. A family outside the list is refused with bad_family before anything is read.
         validation:
           enum: ["all", "tls", "ssh", "ipsec"]
       implementation:
@@ -743,7 +749,7 @@ spec:
           first slice. A cursor is valid only in the agent process that issued it, for this request
           (family and implementation): a token the agent did not issue, one from before an agent
           restart and one carried to a changed request are refused with bad_cursor before anything is
-          read.
+          read: start the report again with no cursor.
         validation:
           maxLength: 1024
 
@@ -752,7 +758,7 @@ spec:
       - name: row_kind
         type: string
         values: [proto, binding, coverage, cursor, protocols]
-        description: 'Row shape discriminator (field 0). Values: proto (one setting of one source), binding (one certificate a service names), coverage (one per source selected), cursor (the token to continue) and protocols (the last row of every slice).'
+        description: 'Row shape discriminator (field 0). Values: proto (one setting of one source), binding (one certificate a service names), coverage (one per source read or continued in this slice), cursor (the token to continue) and protocols (the last row of every slice).'
         example: proto
         platforms: [windows, linux, darwin]
       - name: field_1
@@ -762,7 +768,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry, command or unsupported). protocols: the reason, or "-".'
+        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported). protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, key_unavailable, boundaries_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS).'
         example: nginx
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -787,7 +793,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section). binding: the endpoint the certificate is for.'
+        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for.'
         example: http
         platforms: [windows, linux, darwin]
       - name: field_8
@@ -802,12 +808,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_10
         type: string
-        description: 'binding: the cert_id, the SHA-256 of the exact encoded bytes of the certificate the reference names (lowercase hex; the id of discover''s cert row), or "-" when it was not resolved.'
+        description: 'binding: the cert_id, the SHA-256 of the encoded certificate the reference names (lowercase hex; the id of discover''s cert row when discover reports that certificate), or "-" when it was not resolved. A presented binding to a file with several certificates takes the first, in block order; a file with any block that does not decode is not_a_certificate.'
         example: "-"
         platforms: [windows, linux, darwin]
       - name: field_11
         type: string
-        description: 'binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not.'
+        description: 'binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not. unsupported_ref is a reference of a kind the report never reads (a URI form, an sshd key or certificate path, a libreswan nickname, or a hash that is not a SHA-1).'
         example: resolved
         platforms: [windows, linux, darwin]
       - name: field_12
@@ -824,7 +830,7 @@ spec:
   readablePayload: "Report certificate protocols (family=${family}, implementation=${implementation})"
 
   gather:
-    # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out; the plugin bounds each slice itself.
+    # The response window: a device is timed out after max(ttlSeconds, 660) seconds (docs/yaml-dsl-spec.md), far beyond the plugin's own 30 second work bound per slice.
     ttlSeconds: 300
 
   approval:
