@@ -786,6 +786,8 @@ TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL,
     CHECK_FALSE(valid_sql_instance_key(".."));
     CHECK_FALSE(valid_sql_instance_key("a..b"));
     CHECK_FALSE(valid_sql_instance_key(".hidden"));
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16."));
+    CHECK_FALSE(valid_sql_instance_key("."));
     CHECK_FALSE(valid_sql_instance_key("MSSQL 16"));
     CHECK(valid_sql_instance_key(std::string(64, 'a')));
     CHECK_FALSE(valid_sql_instance_key(std::string(65, 'a')));
