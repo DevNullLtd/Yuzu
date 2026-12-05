@@ -19,7 +19,7 @@ The Echo producer accepts its legacy `echo_rows_ge` matcher with a threshold of 
 
 **Quantified sets after cutover.** Echo SQL now sets OK/FULL when SQLite reaches the end of a query and CONSTRAINED/PARTIAL when a row exists beyond the 10,000-row cap. Older agents leave status undeclared, even after cutting an answer at the cap. A witnessed match can establish presence. For absence or an exact count, the server requires an explicit Full declaration and every numbered output frame from one command attempt. An identical replay counts once. Rows from separate attempts cannot fill a gap. Agents or relays that omit these fields leave coverage Unknown. A device with an undecidable answer is excluded and increments `agents_failed`. **Mixed server builds and rollback are outside the deployment contract.** An older server that writes to this database can finalize a pending ANY, NONE, ALL or COUNT WHERE set as empty and complete, with `agents_failed` equal to zero. The broader risk of an older writer accessing a newer database remains tracked in [#3894](https://github.com/DevNullLtd/Yuzu/issues/3894).
 
-ResponseStore migration 5 builds the execution/agent/frame index. PostgreSQL holds writes to the responses table during the index build.
+ResponseStore migration 5 builds the execution/agent/frame index. Migration 6 adds the attempt UUID, output position, terminal frame count and completeness columns and creates the unique terminal-marker index. PostgreSQL holds writes to the responses table during these index builds. Rows written before migration 6 lack the provenance required for Full.
 
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 

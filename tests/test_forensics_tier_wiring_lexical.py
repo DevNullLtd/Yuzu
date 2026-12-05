@@ -220,7 +220,8 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"resolve_forensics_visible\(\{[^}]*?(?P<k>\.metrics=&metrics_)\}",
      "the resolver needs the metrics registry (the withheld-read counter)"),
     ("materializer",
-     r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
+     r"(?P<k>result_set_members\(\*response_store_," + _FP +
+     r",p,kResultSetMembersPageRows,ResultSetStore::kMaxMembersPerSet,&stop_requested_\))",
      "the result-set materializer must read through result_set_members with the plugin set"),
 ]
 
@@ -467,7 +468,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
         ("prov-one-record-read", r"->lookup_command_record\(", 1,
          "the dispatch record is read in exactly one place (resolve_response_provenance)"),
         ("prov-resolved-once-per-frame",
-         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,resp\.output\(\)==\"__keepalive__\")?\)", 4,
+         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,unnumbered_control_frame\(resp\)&&resp\.output\(\)==\"__keepalive__\")?\)", 4,
          "each ingest path (direct Subscribe, gateway proxy) resolves provenance once per frame: "
          "RUNNING and terminal branch, two paths"),
         ("prov-notify-sites", r"(?<![:\w])notify_exec_tracker\(", 6,
