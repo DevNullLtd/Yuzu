@@ -23,18 +23,20 @@
 // The class of a key is part of the wire contract between agent and server
 // builds, not only within one build: a key whose class differs between the
 // agent's and the server's table makes the server reject the payload (ADR-0073
-// D3). So kIntervalKeys is frozen per release; a new interval key ships in the
-// server first. A new STATE key is safe in either order (unlisted means state).
+// D3). So an existing key never changes class, and an addition to
+// kIntervalKeys ships in the server first. A new STATE key is safe in either
+// order (unlisted means state).
 //
 // The tag caps (D1) live here, next to the class table: at most 512 keys, at
 // most 64 KiB per key or value, at most 256 KiB of keys and values in total,
 // every key and value valid UTF-8. The three numeric caps are the gateway's
 // today (yuzu_gw_heartbeat_buffer.erl: MAX_STATUS_TAGS, MAX_TAG_ITEM_BYTES,
 // MAX_TAG_BYTES_TOTAL); the gateway REPAIRS invalid UTF-8 where this header
-// DROPS it, which is safe because a dropped value never reaches the gateway. The agent applies them
-// with apply_tag_caps() BEFORE it diffs against its base and computes the digest, so the digest
-// covers exactly the set that is sent. A value is dropped, never truncated: a truncated value would
-// be published as a real one.
+// DROPS it, which is safe because a dropped value never reaches the gateway.
+// The agent applies the caps with apply_tag_caps() BEFORE it diffs against its
+// base and computes the digest, so the digest covers exactly the set that is
+// sent. A value is dropped, never truncated: a truncated value would be
+// published as a real one.
 //
 // Pure: no I/O, no store or wire types, no clock. Allowed under the
 // common/include firewall (#2549); shared by the agent (emitter) and the server
@@ -240,6 +242,12 @@ struct Classification {
     return {TagClass::State, false};
 }
 
+/// The one declared prefix whose keys come from plugins, not the agent core;
+/// apply_tag_caps() admits its keys after every agent-core key.
+inline constexpr std::string_view kPluginFactPrefix = "yuzu.plugin.";
+static_assert(kStatePrefixes[0] == kPluginFactPrefix,
+              "kPluginFactPrefix must be a declared prefix");
+
 /// True for a key listed exactly in kStateKeys (not merely under a prefix).
 [[nodiscard]] constexpr bool is_exact_state_key(std::string_view key) noexcept {
     for (const auto k : kStateKeys) {
@@ -362,15 +370,19 @@ struct CappedTags {
 ///   1. a key or value over kMaxItemBytes, or a key or value that is not valid
 ///      UTF-8, is dropped (key_oversize, value_oversize, invalid_utf8, checked
 ///      in that order);
-///   2. the rest are admitted in four tiers, each in key byte order: INTERVAL
-///      keys, then exactly listed STATE keys, then STATE keys under a declared
-///      prefix, then unlisted STATE keys. Admission stops at the first key that
+///   2. the rest are admitted in five tiers, each in key byte order: INTERVAL
+///      keys; exactly listed STATE keys; STATE keys under an agent-core prefix
+///      (`yuzu.spark_`, `yuzu.sync.`); plugin facts (`yuzu.plugin.`); unlisted
+///      STATE keys. Admission stops at the first key that
 ///      would pass kMaxTags keys or kMaxTotalBytes of keys and values; that key
 ///      and every key after it are dropped with the reason that stopped
 ///      admission (count_cap or total_cap).
-/// The tiers keep core health keys (`yuzu.plugins_failed`, `yuzu.spark_*`
-/// totals, `yuzu.dedup_degraded`, ...) ahead of plugin facts, which sort before
-/// them in byte order: an overflow drops plugin facts, not the keys alerts read.
+/// The tiers keep every agent-core key the server reads (`yuzu.plugins_failed`,
+/// `yuzu.dedup_degraded`, the per-mechanism `yuzu.spark_<type>_*` keys, the
+/// `yuzu.sync.<source>.*` skip keys, ...) ahead of plugin facts, which sort
+/// before most of them in byte order: an overflow drops plugin facts and
+/// unlisted keys, never an agent-core key, while the core set (112 listed keys
+/// plus the core prefix families) stays far below the caps.
 /// The order is the agent's local choice; the server checks the caps but never
 /// re-runs this function, so it does not affect the digest contract.
 /// Deterministic: the same input gives the same output, so the digest the
@@ -378,10 +390,12 @@ struct CappedTags {
 [[nodiscard]] inline CappedTags apply_tag_caps(const std::map<std::string, std::string>& tags) {
     CappedTags out;
     using Entry = const std::pair<const std::string, std::string>*;
-    std::vector<Entry> interval;
-    std::vector<Entry> listed;   // exact kStateKeys
-    std::vector<Entry> prefixed; // under a declared prefix
-    std::vector<Entry> unlisted;
+    // One vector per admission tier, admitted in this order.
+    std::vector<Entry> interval;    // kIntervalKeys
+    std::vector<Entry> listed;      // exact kStateKeys
+    std::vector<Entry> core_prefix; // under yuzu.spark_ or yuzu.sync.
+    std::vector<Entry> plugin;      // under yuzu.plugin.
+    std::vector<Entry> unlisted;    // the STATE default
     for (const auto& kv : tags) {
         if (kv.first.size() > kMaxItemBytes) {
             out.dropped.push_back({kv.first, DropReason::KeyOversize});
@@ -395,8 +409,10 @@ struct CappedTags {
             unlisted.push_back(&kv);
         } else if (is_exact_state_key(kv.first)) {
             listed.push_back(&kv);
+        } else if (kv.first.starts_with(kPluginFactPrefix)) {
+            plugin.push_back(&kv);
         } else {
-            prefixed.push_back(&kv);
+            core_prefix.push_back(&kv);
         }
     }
     // std::map iterates in std::string order, which compares as unsigned char
@@ -428,7 +444,8 @@ struct CappedTags {
     };
     admit(interval, out.interval);
     admit(listed, out.state);
-    admit(prefixed, out.state);
+    admit(core_prefix, out.state);
+    admit(plugin, out.state);
     admit(unlisted, out.state);
     return out;
 }

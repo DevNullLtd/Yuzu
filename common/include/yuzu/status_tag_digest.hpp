@@ -22,9 +22,9 @@
 // is compiled into each). They were computed by an independent implementation
 // (Python hashlib), so a change to the canonical form fails both suites.
 //
-// What it is NOT: an unauthenticated desync-detection value. It is not keyed or
-// signed and is not an integrity, tamper-evidence or audit control; an agent
-// can only describe its own tags, which it could misreport anyway. 128 bits is
+// What it is NOT: an integrity, tamper-evidence or audit control. It is an
+// unkeyed, unsigned desync check; an agent can only describe its own tags,
+// which it could misreport anyway. 128 bits is
 // ample against accidental collisions, which is all a sync check needs.
 //
 // Versioning: the server verifies only the prefixes it implements. This file
@@ -39,13 +39,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -97,29 +95,22 @@ inline void append_u32le(std::string& out, std::size_t n) {
     return a.size() < b.size();
 }
 
-/// True when iterating a `const Range&` yields lvalue references, so a
-/// string_view into an element outlives the loop iteration.
-template <class Range>
-concept yields_lvalue_elements =
-    std::is_lvalue_reference_v<decltype(*std::begin(std::declval<const Range&>()))>;
-
 } // namespace detail
 
 /// The v1 canonical byte string the digest hashes. Exposed for the tests; the
 /// production callers use state_digest_v1().
-/// `pairs` is any range whose iterator yields an LVALUE element with `.first`
-/// and `.second` convertible to std::string_view (std::map, std::unordered_map,
-/// google::protobuf::Map, a vector of pairs). The function keeps string_views
-/// into those elements while it sorts, so a range that yields elements by value
-/// (a transform view, a generator) would leave them dangling: the requires
-/// clause refuses it at compile time. Precondition: keys are unique (every map
-/// type is); a duplicate key makes the result depend on input order.
-template <class Range>
-    requires detail::yields_lvalue_elements<Range>
-[[nodiscard]] std::string canonical_state_bytes_v1(const Range& pairs) {
-    std::vector<std::pair<std::string_view, std::string_view>> sorted;
+/// `pairs` is any range of elements with `.first` and `.second` convertible to
+/// std::string_view (std::map, std::unordered_map, google::protobuf::Map, a
+/// vector of pairs, a view that yields pairs by value). Each key and value is
+/// COPIED while iterating, so nothing borrowed outlives the element it came
+/// from, whatever the range's iterator does (the copy is bounded by the D1 caps).
+/// Precondition: keys are unique (every map type is); a duplicate key makes the
+/// result depend on input order.
+template <class Range> [[nodiscard]] std::string canonical_state_bytes_v1(const Range& pairs) {
+    std::vector<std::pair<std::string, std::string>> sorted;
     for (const auto& kv : pairs)
-        sorted.emplace_back(std::string_view{kv.first}, std::string_view{kv.second});
+        sorted.emplace_back(std::string{std::string_view{kv.first}},
+                            std::string{std::string_view{kv.second}});
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
         return detail::key_bytes_less(a.first, b.first);
     });
@@ -140,9 +131,7 @@ template <class Range>
 /// The v1 digest of a STATE set ("v1:" + 32 lowercase hex). Throws
 /// std::runtime_error only if libcrypto cannot allocate or run SHA-256, and
 /// std::length_error for an item over 4 GiB (impossible within the tag caps).
-template <class Range>
-    requires detail::yields_lvalue_elements<Range>
-[[nodiscard]] std::string state_digest_v1(const Range& pairs) {
+template <class Range> [[nodiscard]] std::string state_digest_v1(const Range& pairs) {
     const std::string bytes = canonical_state_bytes_v1(pairs);
     const std::unique_ptr<EVP_MD_CTX, detail::EvpMdCtxFree> ctx{EVP_MD_CTX_new()};
     std::array<unsigned char, EVP_MAX_MD_SIZE> md{};

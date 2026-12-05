@@ -22,7 +22,8 @@ What it checks, over every `.cpp`/`.hpp`/`.h` under `agents/core/src` and `agent
 The header's three lists are read between their `// BEGIN <name>` and `// END <name>` markers.
 
 Lexical only. Comments (`//` and `/* */`) are removed by a small scanner that knows string,
-character and raw-string literals, so a `//` inside a string does not hide the rest of the line.
+character (including u/U/L/u8-prefixed) and raw-string literals and C++14 digit separators
+(`1'000`), so a `//` inside a string does not hide the rest of the line.
 Blind spots: a key spelled without the `yuzu.` literal at its head (for example assembled from two
 variables or a format string), a key emitted outside agents/core (plugins reach the heartbeat only
 through `yuzu.plugin.<p>.` facts, plugin_heartbeat_tags.hpp), a literal inside `#if 0`, and
@@ -85,6 +86,9 @@ def string_literals(text):
                 i = j + 1
             else:
                 i += 1
+        elif c == "'" and i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_") \
+                and not re.search(r"(?<![A-Za-z0-9_])(?:u8|[uUL])$", text[max(0, i - 3):i]):
+            i += 1  # a C++14 digit separator (1'000) or the tail of an identifier, not a literal
         elif c == "'":
             j = i + 1
             while j < n and text[j] != "'" and text[j] != "\n":
@@ -209,6 +213,17 @@ class SelfTest(unittest.TestCase):
         files = self.files + [("agents/core/src/new.cpp",
                                'f("http://x", tags["yuzu.after_a_url"]);')]
         self.assertTrue(any("after_a_url" in p for p in problems(self.header, files)))
+
+    def test_digit_separator_does_not_hide_a_key(self):
+        files = self.files + [("agents/core/src/new.cpp",
+                               'auto x = 1\'000; tags["yuzu.after_a_separator"] = v;')]
+        self.assertTrue(any("after_a_separator" in p for p in problems(self.header, files)))
+
+    def test_prefixed_char_literal_is_still_a_literal(self):
+        # u'"' is a character literal holding a quote; it must not open a string.
+        files = self.files + [("agents/core/src/new.cpp",
+                               'char16_t q = u\'"\'; tags["yuzu.after_a_char16"] = v;')]
+        self.assertTrue(any("after_a_char16" in p for p in problems(self.header, files)))
 
     def test_raw_string_and_hyphen_keys_are_seen(self):
         files = self.files + [("agents/core/src/new.cpp",

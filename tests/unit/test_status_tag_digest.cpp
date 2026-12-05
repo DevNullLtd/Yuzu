@@ -328,18 +328,6 @@ static_assert(st::kIntervalKeys ==
                                               "yuzu.perf_disk_lat_ms", "yuzu.net_rtt_p50_ms",
                                               "yuzu.net_retrans_pct", "yuzu.net_throughput_bps"});
 
-// cs-CS1: a range that yields elements by value is refused at compile time (the function keeps
-// string_views into the elements while it sorts).
-namespace {
-using ByValueRange = decltype(std::views::iota(0, 1) | std::views::transform([](int) {
-                                  return std::pair<std::string, std::string>{"k", "v"};
-                              }));
-} // namespace
-static_assert(!st::detail::yields_lvalue_elements<ByValueRange>);
-static_assert(st::detail::yields_lvalue_elements<std::map<std::string, std::string>>);
-static_assert(st::detail::yields_lvalue_elements<std::unordered_map<std::string, std::string>>);
-static_assert(st::detail::yields_lvalue_elements<std::vector<std::pair<std::string, std::string>>>);
-
 namespace {
 std::map<std::string, st::DropReason> drops_of(const st::CappedTags& out) {
     std::map<std::string, st::DropReason> m;
@@ -430,17 +418,28 @@ TEST_CASE("apply_tag_caps: drop-reason precedence is key_oversize, value_oversiz
 
 TEST_CASE("apply_tag_caps: interval keys are admitted before state under the total cap",
           "[status_tags][caps]") {
+    // Four LISTED state keys that sort BEFORE every interval key ("yuzu.a..." / "yuzu.c..." <
+    // "yuzu.net_..."), sized so the four alone reach the total exactly. A single byte-order pass
+    // (or any order that is not interval-first) would admit all four and drop the interval keys.
+    const std::vector<std::string> early{"yuzu.agent_version", "yuzu.arch",
+                                         "yuzu.command_pool_busy", "yuzu.command_pool_queued"};
     std::map<std::string, std::string> tags;
-    // State bytes alone fill the total; the interval keys still get in, the last state key goes.
-    for (char c = 'a'; c <= 'd'; ++c)
-        tags.emplace(std::string("yuzu.plugin.p.") + c, std::string(65520, 'v'));
+    std::size_t key_bytes = 0;
+    for (const auto& k : early) {
+        REQUIRE(st::is_exact_state_key(k));
+        REQUIRE(k < std::string{"yuzu.net_"});
+        key_bytes += k.size();
+    }
+    const std::size_t each = (st::kMaxTotalBytes - key_bytes) / 4;
+    for (const auto& k : early)
+        tags.emplace(k, std::string(each, 'v'));
     for (const auto k : st::kIntervalKeys)
         tags.emplace(std::string{k}, "1");
     const auto out = st::apply_tag_caps(tags);
     CHECK(out.interval.size() == 6);
     CHECK(out.state.size() == 3);
     const auto d = drops_of(out);
-    CHECK(d.at("yuzu.plugin.p.d") == st::DropReason::TotalCap);
+    CHECK(d.at("yuzu.command_pool_queued") == st::DropReason::TotalCap);
 }
 
 TEST_CASE("apply_tag_caps: the stop reason is sticky", "[status_tags][caps]") {
@@ -479,4 +478,61 @@ TEST_CASE("apply_tag_caps: core keys outrank plugin facts on overflow (admission
     const auto d = drops_of(out);
     CHECK(d.at("yuzu.zz_unlisted") == st::DropReason::CountCap);
     CHECK(d.count("yuzu.plugin.p.k10599") == 1);
+}
+
+TEST_CASE("apply_tag_caps: agent-core prefix families outrank plugin facts",
+          "[status_tags][caps]") {
+    // yuzu.plugin. sorts before yuzu.spark_ and yuzu.sync.; the server reads the per-mechanism
+    // Spark keys and the daily-sync skip keys, so they must survive a plugin-fact overflow.
+    auto tags = n_plugin_keys(600);
+    tags.emplace("yuzu.spark_file_watch_rejected", "2");
+    tags.emplace("yuzu.sync.installed_software.skip_streak", "3");
+    const auto out = st::apply_tag_caps(tags);
+    CHECK(out.state.count("yuzu.spark_file_watch_rejected") == 1);
+    CHECK(out.state.count("yuzu.sync.installed_software.skip_streak") == 1);
+    CHECK(out.state.size() == st::kMaxTags);
+    for (const auto& d : out.dropped) {
+        CHECK(d.key.starts_with(st::kPluginFactPrefix));
+        CHECK(d.reason == st::DropReason::CountCap);
+    }
+}
+
+namespace {
+/// A non-conforming input iterator that keeps the current element INSIDE itself and overwrites
+/// it on every increment (cs-CS3): a function that kept views into elements would read freed or
+/// overwritten data. The digest copies each key and value, so the result must equal a map's.
+struct StashingRange {
+    std::vector<std::pair<std::string, std::string>> src;
+    struct It {
+        const std::vector<std::pair<std::string, std::string>>* v;
+        std::size_t i;
+        std::pair<std::string, std::string> cur;
+        const std::pair<std::string, std::string>& operator*() {
+            cur = (*v)[i];
+            return cur;
+        }
+        It& operator++() {
+            ++i;
+            cur = {std::string(64, '#'), std::string(64, '#')};
+            return *this;
+        }
+        bool operator!=(const It& o) const { return i != o.i; }
+    };
+    It begin() const { return {&src, 0, {}}; }
+    It end() const { return {&src, src.size(), {}}; }
+};
+} // namespace
+
+TEST_CASE("state_digest_v1: owns every key and value, whatever the range yields",
+          "[status_tags][digest]") {
+    const std::map<std::string, std::string> m{
+        {"yuzu.os", "linux"}, {"yuzu.arch", std::string(100, 'x')}, {"yuzu.healthy", "1"}};
+    const auto want = st::state_digest_v1(m);
+    const std::vector<std::pair<std::string, std::string>> src(m.begin(), m.end());
+    // A view that yields pairs BY VALUE (a temporary per element).
+    const auto transformed = src | std::views::transform([](const auto& kv) {
+                                 return std::pair<std::string, std::string>{kv.first, kv.second};
+                             });
+    CHECK(st::state_digest_v1(transformed) == want);
+    CHECK(st::state_digest_v1(StashingRange{src}) == want);
 }
