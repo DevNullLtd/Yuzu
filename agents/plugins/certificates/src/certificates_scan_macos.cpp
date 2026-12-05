@@ -23,7 +23,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
         const ScanRoot root{std::string(spec.path), spec.depth};
         plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     }
-    plan.push_back(status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"}));
+    plan.push_back(user_profiles_source());
     return plan;
 }
 

@@ -525,6 +525,13 @@ struct LocalUsers {
     return s;
 }
 
+/// The one row that says the per-user profile directories of Windows and macOS are not read (D6: nothing measured
+/// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
+/// they report is one definition, pinned by a test.
+[[nodiscard]] inline cd::Source user_profiles_source() {
+    return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
+}
+
 /// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
 /// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
 /// failed source, never a walk of wherever it resolves.
