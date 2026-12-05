@@ -1190,8 +1190,9 @@ inline SourceSpec sqlserver() {
         // through valid_sql_instance_key (ADR-3008 D5, whose one exception this is). A 32-bit SQL Server registers
         // under WOW6432Node, which only the 32-bit view shows as this key, so the instances are listed in BOTH
         // views, the names merged case-insensitively with the 64-bit view first, and each instance is read from
-        // the view that listed it. A view that cannot be listed is noted by Src::reg (inaccessible) and the other
-        // is still read; an absent 32-bit root is simply no instances.
+        // the view that listed it. A view that answers an error is noted by Src::reg (inaccessible) and the other is
+        // still read; a call that did not answer (a timeout or a held slot) ends every later registry call of the
+        // source, so the other view is then neither listed nor read; an absent 32-bit root is simply no instances.
         struct Instance {
             std::string name;
             bool wow64;
