@@ -81,7 +81,7 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// restart. Pinned by "#2833 — a shutdown-window unwatch failure is counted but has NO
 /// heartbeat egress" in test_spark_mechanism.cpp.
 ///
-/// The `yuzu.spark_mechs` CSV lists only mechanisms that are registered AND FUNCTIONAL.
+/// The `yuzu.spark_mechs` CSV lists only mechanisms that are registered AND NOT REPORTED INERT.
 /// An inert mechanism, one that started but could not bind its OS facility (no systemd
 /// system bus in a container, OpenSCManager denied, IOCP creation failed), or one whose
 /// worker is in persistent pass failure (Registry and File; three consecutive failed passes,
@@ -147,7 +147,7 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         return;
     }
     tags["yuzu.spark_running"] = "1";
-    // Capability: the registered AND functional mechanism types, as a CSV.
+    // Capability: the registered AND not-reported-inert mechanism types, as a CSV.
     std::string mechs;
     for (const auto& [type, ms] : by_type) {
         // `.inert` here is deliberately the UNION of boot-inert and every runtime cause

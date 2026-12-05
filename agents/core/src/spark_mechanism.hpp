@@ -240,8 +240,10 @@ struct SparkMechanismStats {
     /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
     /// (spark_engine.cpp) both read, since any kind of gap means "not currently
     /// serviceable" for their purposes.
-    /// `inert == false` means only that no boot-time refusal, failed-pass episode or
-    /// pass past the stall deadline was seen. It is not proof the worker is serving: a worker
+    /// `inert == false` means only that none of the causes listed above that apply to this
+    /// mechanism was seen (a boot-time refusal, a failed-pass episode, a dead worker, a lost
+    /// bus, a pass past the stall deadline; Registry has no pulse, so the stall clause does
+    /// not apply to it). It is not proof the worker is serving: a worker
     /// deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but
     /// starve an obligation (the pulse measures an interval, not progress) both read not inert.
     bool inert{false};
