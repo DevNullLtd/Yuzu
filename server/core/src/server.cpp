@@ -17324,6 +17324,147 @@ private:
         auth_routes_->emit_event(event_type, req, attrs, payload_data, sev);
     }
 
+    void materialize_pending_result_sets(const std::vector<PendingSet>& pending, int64_t now) {
+        constexpr int64_t kPendingTimeoutSeconds = 300; // give up waiting after 5m
+        for (const auto& p : pending) {
+            if (stop_requested_.load(std::memory_order_acquire))
+                break;
+            if (p.source_execution_id.empty())
+                continue;
+            bool terminal = false;
+            // Targeted agents that never answered: absent from a set filled at
+            // the timeout, and not counted in agents_failed. Never 0 without
+            // proof that every agent answered.
+            int64_t targeted = 0, responded = 0, dropped = 0;
+            bool count_unreadable = false; // filled as incomplete without the count
+            if (execution_tracker_) {
+                auto sum = execution_tracker_->get_summary(p.source_execution_id);
+                targeted = sum.agents_targeted;
+                responded = sum.agents_responded;
+                terminal = targeted > 0 && responded >= targeted;
+            }
+            const bool timed_out = now - p.created_at > kPendingTimeoutSeconds;
+            if (!terminal && !timed_out)
+                continue;
+            // Only a set about to be filled pays for the dropped-answer count. A
+            // count that cannot be read skips the set for this tick (it retries on
+            // the next) and never reads as zero; once the set is three timeouts
+            // old it is filled as incomplete instead of staying pending.
+            if (execution_tracker_) {
+                const auto lost =
+                    execution_tracker_->count_response_dropped(p.source_execution_id);
+                const auto use = rs_matcher::fill_count_decision(
+                    lost, now - p.created_at, kPendingTimeoutSeconds * 3);
+                if (!lost) {
+                    static RefusalLogThrottle unreadable_log(
+                        std::chrono::seconds(30));
+                    if (unreadable_log.should_warn(p.id))
+                        spdlog::warn("result set {}: dropped-answer count for "
+                                     "execution {} unreadable; {} (at most one "
+                                     "log per 30 s per set)",
+                                     p.id, p.source_execution_id,
+                                     use ? "the set is filled as incomplete "
+                                           "once its members are read"
+                                         : "fill retried next tick");
+                }
+                if (!use)
+                    continue;
+                count_unreadable = !lost;
+                dropped = *use;
+            }
+            // An agent counted as responded whose answer was not persisted is
+            // absent from the stored rows the membership is built from: unanswered.
+            const int64_t agents_unanswered = rs_matcher::unanswered_agent_count(
+                targeted, responded, execution_tracker_ != nullptr, dropped);
+
+            // Membership: every responder whose (status,
+            // output) satisfies the pending row's matcher.
+            // rs_matcher centralises the per-producer rule —
+            // empty matcher = SUCCESS responders; echo_rows_ge
+            // = SUCCESS with ≥N rows; column/op/value = a
+            // matching output row (PR-D, design §3.3).
+            // #4990: the read excludes the Forensics plugins (see
+            // result_set_members.hpp); a degraded read skips this set for this
+            // tick rather than risk a false-empty membership (ADR-0039) - it
+            // retries on the next 2s tick.
+            std::vector<std::string> members;
+            int64_t agents_failed = 0;
+            if (response_store_) {
+                auto found =
+                    result_set_members(*response_store_, forensics_plugins(), p,
+                                       kResultSetMembersPageRows, ResultSetStore::kMaxMembersPerSet,
+                                       &stop_requested_);
+                if (!found)
+                    continue;
+                if (found->read_failed) {
+                    result_set_store_->mark_failed(p.id, "source response page unavailable after three attempts");
+                    metrics_.counter("yuzu_result_sets_total", {{"source_kind", p.source_kind},
+                        {"result", "materialize_failed"}}).increment();
+                    continue;
+                }
+                if (found->quantified && (count_unreadable || dropped > 0)) {
+                    // The tracker counts devices with a dropped frame but does not
+                    // identify them here. Publishing their remaining frames could
+                    // turn an incomplete answer into evidence of absence.
+                    result_set_store_->mark_failed(p.id, "incomplete source response stream");
+                    metrics_.counter("yuzu_result_sets_total",
+                                     {{"source_kind", p.source_kind},
+                                      {"result", "materialize_failed"}}).increment();
+                    continue;
+                }
+                if (found->truncated) {
+                    // The read hit its row bound before the stored rows ran
+                    // out: a membership that is incomplete in a way
+                    // agents_failed cannot express. Fail the set closed rather
+                    // than publish it as partial.
+                    spdlog::warn("result set {} not materialized: more than {} "
+                                 "response rows for execution {}",
+                                 p.id, ResultSetStore::kMaxMembersPerSet,
+                                 p.source_execution_id);
+                    result_set_store_->mark_failed(
+                        p.id, "response rows exceed the members read bound");
+                    metrics_
+                        .counter("yuzu_result_sets_total",
+                                 {{"source_kind", p.source_kind},
+                                  {"result", "materialize_failed"}})
+                        .increment();
+                    continue;
+                }
+                agents_failed = found->agents_failed;
+                members = std::move(*found);
+            }
+            if (agents_failed > 0)
+                spdlog::warn("result set {} materialized partial: {} agent(s) "
+                             "answered execution {} with a failure or a partly "
+                             "completed answer and never matched",
+                             p.id, agents_failed, p.source_execution_id);
+            if (result_set_store_->materialize(p.id, members, agents_failed,
+                                              agents_unanswered)) {
+                metrics_
+                    .counter("yuzu_result_sets_total",
+                             {{"source_kind", p.source_kind},
+                              {"result", "materialized"}})
+                    .increment();
+                // Counted once, for the fill that actually happened.
+                if (count_unreadable)
+                    metrics_
+                        .counter("yuzu_result_sets_total",
+                                 {{"source_kind", p.source_kind},
+                                  {"result", "count_unreadable"}})
+                        .increment();
+            } else {
+                // Don't count a materialization that didn't happen
+                // (review finding bug_008); surface the failure so
+                // SRE can alert on a stuck pending row.
+                metrics_
+                    .counter("yuzu_result_sets_total",
+                             {{"source_kind", p.source_kind},
+                              {"result", "materialize_failed"}})
+                    .increment();
+            }
+        }
+    }
+
     void start_web_server() {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
         if (cfg_.https_enabled) {
@@ -20808,7 +20949,6 @@ private:
                 // on this thread rather than running its own — the reap is a single
                 // guarded/advisory-locked pass regardless of which thread calls it.
                 constexpr int kGuardianReapEveryNTicks = 1800; // ~60 minutes at 2s/tick
-                constexpr int64_t kPendingTimeoutSeconds = 300; // give up waiting after 5m
                 // ADR-0039: response_store_'s reap_expired() piggybacks this same
                 // thread at a ~60-minute cadence (matches the old in-process
                 // cleanup thread's default `cleanup_interval_min`), independently
@@ -20907,6 +21047,8 @@ private:
                 // clock, adversarial-round C1). Tolerance ignores sub-3s jitter;
                 // a stopped/slewed-back wall clock accumulates until it crosses it.
                 ClockDriftMonitor session_clock_monitor{/*tolerance_ms=*/3000};
+                // The future joins its one outstanding read before the maintenance thread exits.
+                ResultSetFillPass fill_pass;
                 int tick = 0;
                 while (!stop_requested_.load(std::memory_order_acquire)) {
                     // kMaintTickSecs one-second slices per tick (interruptible),
@@ -20960,137 +21102,18 @@ private:
                             }
                         }
 
-                        // 1) Materialise terminal pending sets (result-set store
-                        // only; the thread may be running solely for the response
-                        // or Guardian reap — JC-6 decoupling).
-                        if (rs_ok)
-                        for (const auto& p : result_set_store_->list_pending()) {
-                            if (stop_requested_.load(std::memory_order_acquire))
-                                break;
-                            if (p.source_execution_id.empty())
-                                continue;
-                            bool terminal = false;
-                            // Targeted agents that never answered: absent from a set filled at
-                            // the timeout, and not counted in agents_failed. Never 0 without
-                            // proof that every agent answered.
-                            int64_t targeted = 0, responded = 0, dropped = 0;
-                            bool count_unreadable = false; // filled as incomplete without the count
-                            if (execution_tracker_) {
-                                auto sum = execution_tracker_->get_summary(p.source_execution_id);
-                                targeted = sum.agents_targeted;
-                                responded = sum.agents_responded;
-                                terminal = targeted > 0 && responded >= targeted;
-                            }
-                            const bool timed_out = now - p.created_at > kPendingTimeoutSeconds;
-                            if (!terminal && !timed_out)
-                                continue;
-                            // Only a set about to be filled pays for the dropped-answer count. A
-                            // count that cannot be read skips the set for this tick (it retries on
-                            // the next) and never reads as zero; once the set is three timeouts
-                            // old it is filled as incomplete instead of staying pending.
-                            if (execution_tracker_) {
-                                const auto lost =
-                                    execution_tracker_->count_response_dropped(p.source_execution_id);
-                                const auto use = rs_matcher::fill_count_decision(
-                                    lost, now - p.created_at, kPendingTimeoutSeconds * 3);
-                                if (!lost) {
-                                    static RefusalLogThrottle unreadable_log(
-                                        std::chrono::seconds(30));
-                                    if (unreadable_log.should_warn(p.id))
-                                        spdlog::warn("result set {}: dropped-answer count for "
-                                                     "execution {} unreadable; {} (at most one "
-                                                     "log per 30 s per set)",
-                                                     p.id, p.source_execution_id,
-                                                     use ? "the set is filled as incomplete "
-                                                           "once its members are read"
-                                                         : "fill retried next tick");
-                                }
-                                if (!use)
-                                    continue;
-                                count_unreadable = !lost;
-                                dropped = *use;
-                            }
-                            // An agent counted as responded whose answer was not persisted is
-                            // absent from the stored rows the membership is built from: unanswered.
-                            const int64_t agents_unanswered = rs_matcher::unanswered_agent_count(
-                                targeted, responded, execution_tracker_ != nullptr, dropped);
-
-                            // Membership: every responder whose (status,
-                            // output) satisfies the pending row's matcher.
-                            // rs_matcher centralises the per-producer rule —
-                            // empty matcher = SUCCESS responders; echo_rows_ge
-                            // = SUCCESS with ≥N rows; column/op/value = a
-                            // matching output row (PR-D, design §3.3).
-                            // #4990: the read excludes the Forensics plugins (see
-                            // result_set_members.hpp); a degraded read skips this set for this
-                            // tick rather than risk a false-empty membership (ADR-0039) - it
-                            // retries on the next 2s tick.
-                            std::vector<std::string> members;
-                            int64_t agents_failed = 0;
-                            if (response_store_) {
-                                auto found =
-                                    result_set_members(*response_store_, forensics_plugins(), p);
-                                if (!found)
-                                    continue;
-                                if (found->quantified && (count_unreadable || dropped > 0)) {
-                                    // The tracker counts devices with a dropped frame but does not
-                                    // identify them here. Publishing their remaining frames could
-                                    // turn an incomplete answer into evidence of absence.
-                                    result_set_store_->mark_failed(p.id, "incomplete source response stream");
-                                    metrics_.counter("yuzu_result_sets_total",
-                                                     {{"source_kind", p.source_kind},
-                                                      {"result", "materialize_failed"}}).increment();
-                                    continue;
-                                }
-                                if (found->truncated) {
-                                    // The read hit its row bound before the stored rows ran
-                                    // out: a membership that is incomplete in a way
-                                    // agents_failed cannot express. Fail the set closed rather
-                                    // than publish it as partial.
-                                    spdlog::warn("result set {} not materialized: more than {} "
-                                                 "response rows for execution {}",
-                                                 p.id, ResultSetStore::kMaxMembersPerSet,
-                                                 p.source_execution_id);
-                                    result_set_store_->mark_failed(
-                                        p.id, "response rows exceed the members read bound");
-                                    metrics_
-                                        .counter("yuzu_result_sets_total",
-                                                 {{"source_kind", p.source_kind},
-                                                  {"result", "materialize_failed"}})
-                                        .increment();
-                                    continue;
-                                }
-                                agents_failed = found->agents_failed;
-                                members = std::move(*found);
-                            }
-                            if (agents_failed > 0)
-                                spdlog::warn("result set {} materialized partial: {} agent(s) "
-                                             "answered execution {} with a failure or a partly "
-                                             "completed answer and never matched",
-                                             p.id, agents_failed, p.source_execution_id);
-                            if (result_set_store_->materialize(p.id, members, agents_failed,
-                                                              agents_unanswered)) {
-                                metrics_
-                                    .counter("yuzu_result_sets_total",
-                                             {{"source_kind", p.source_kind},
-                                              {"result", "materialized"}})
-                                    .increment();
-                                // Counted once, for the fill that actually happened.
-                                if (count_unreadable)
-                                    metrics_
-                                        .counter("yuzu_result_sets_total",
-                                                 {{"source_kind", p.source_kind},
-                                                  {"result", "count_unreadable"}})
-                                        .increment();
-                            } else {
-                                // Don't count a materialization that didn't happen
-                                // (review finding bug_008); surface the failure so
-                                // SRE can alert on a stuck pending row.
-                                metrics_
-                                    .counter("yuzu_result_sets_total",
-                                             {{"source_kind", p.source_kind},
-                                              {"result", "materialize_failed"}})
-                                    .increment();
+                        // Keep one fill pass in flight. Slow response pages leave the maintenance
+                        // clock free for retention, deadline sweeps and revocation work. There is
+                        // no queued pass; the next idle tick fetches the current pending rows.
+                        if (rs_ok) {
+                            try {
+                                fill_pass.poll(
+                                    [this] { return result_set_store_->list_pending(); },
+                                    [this, now](const std::vector<PendingSet>& pending) {
+                                        materialize_pending_result_sets(pending, now);
+                                    });
+                            } catch (const std::exception& error) {
+                                spdlog::error("result-set fill pass unavailable: {}", error.what());
                             }
                         }
 

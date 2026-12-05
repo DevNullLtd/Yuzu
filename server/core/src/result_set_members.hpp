@@ -14,6 +14,9 @@
 /// producers refuse such a source before they dispatch (`plugin_may_seed_result_set`).
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -65,6 +68,27 @@ struct ResultSetMembers : std::vector<std::string> {
     bool truncated{false};
     /// Whole-answer quantifiers need a proven response stream before publishing membership.
     bool quantified{false};
+    /// A maintenance walk exhausted its retries on a single page. No membership may be published.
+    bool read_failed{false};
+};
+
+/// One maintenance-thread caller polls this pass. A busy pass skips the tick without
+/// queuing another. The future joins on destruction before the worker's stores are released.
+class ResultSetFillPass {
+public:
+    template <class Fetch, class Fill> void poll(Fetch fetch, Fill fill) {
+        if (active_.valid()) {
+            if (active_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            active_.get();
+        }
+        auto pending = fetch();
+        if (!pending.empty())
+            active_ = std::async(std::launch::async, std::move(fill), std::move(pending));
+    }
+
+private:
+    std::future<void> active_;
 };
 
 /// Rows the members read takes per store query. The read pages until a page comes back short.
@@ -75,7 +99,8 @@ inline constexpr int kResultSetMembersPageRows = 500;
 /// by (agent_id, insertion id) across page boundaries, assembling one answer alongside each bounded frame page.
 inline std::optional<ResultSetMembers> quantified_result_set_members(
     ResponseStore& responses, const ResponseTierFilter& tier, const PendingSet& pending,
-    const rs_matcher::ParsedMatcher& matcher, int page_rows, int max_rows) {
+    const rs_matcher::ParsedMatcher& matcher, int page_rows, int max_rows,
+    const std::atomic<bool>* stopping) {
     // Above this bound absence cannot be established. Fail just the affected agent closed.
     constexpr std::size_t max_answer_bytes = 2 * 1024 * 1024;
     ResultSetMembers members;
@@ -105,9 +130,22 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
         // Each stored frame can carry 2 MiB of output plus separately bounded error detail.
         // Limit each DB page before libpq and the copied result materialize those values.
         page.limit = std::min({page_rows, max_rows - read + 1, 8});
-        auto rows = responses.query_by_execution(pending.source_execution_id, tier, page);
-        if (!rows)
-            return std::nullopt;
+        // The background fill retries only this page, holding its existing keyset cursor.
+        const int max_attempts = stopping ? 3 : 1;
+        std::optional<std::vector<StoredResponse>> rows;
+        for (int attempt = 0; !rows && attempt < max_attempts; ++attempt) {
+            if (stopping && stopping->load(std::memory_order_acquire))
+                return std::nullopt;
+            rows = responses.query_by_execution(pending.source_execution_id, tier, page);
+        }
+        if (!rows) {
+            if (!stopping)
+                return std::nullopt;
+            ResultSetMembers failed;
+            failed.quantified = true;
+            failed.read_failed = true;
+            return failed;
+        }
         for (const auto& frame : *rows) {
             if (++read > max_rows) {
                 members.truncated = true;
@@ -166,7 +204,8 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
 [[nodiscard]] inline std::optional<ResultSetMembers>
 result_set_members(ResponseStore& responses, const ForensicsPluginSet* plugins,
                    const PendingSet& pending, int page_rows = kResultSetMembersPageRows,
-                   int max_rows = ResultSetStore::kMaxMembersPerSet) {
+                   int max_rows = ResultSetStore::kMaxMembersPerSet,
+                   const std::atomic<bool>* stopping = nullptr) {
     const auto tier = plugins ? ResponseTierFilter::exclude(*plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
     ResultSetMembers members;
@@ -177,8 +216,10 @@ result_set_members(ResponseStore& responses, const ForensicsPluginSet* plugins,
     // The matcher is one text for the whole set: parsed once here, asked about every row below.
     const rs_matcher::ParsedMatcher matcher(pending.matcher);
     if (matcher.quantified())
-        return quantified_result_set_members(responses, tier, pending, matcher, page_rows, max_rows);
+        return quantified_result_set_members(responses, tier, pending, matcher, page_rows, max_rows, stopping);
     for (int read = 0;;) {
+        if (stopping && stopping->load(std::memory_order_acquire))
+            return std::nullopt;
         auto rows = responses.query_by_execution(pending.source_execution_id, tier, page);
         if (!rows)
             return std::nullopt;

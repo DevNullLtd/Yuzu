@@ -5021,6 +5021,45 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members->front() == "agent-json");
         CHECK(members->agents_failed == 0);
     }
+    SECTION("a healthy multi-frame answer keeps all 10000 distinct rows") {
+        std::string first = "__schema__|name";
+        std::string second;
+        for (int i = 0; i < 10000; ++i) {
+            auto& frame = i < 5000 ? first : second;
+            if (!frame.empty())
+                frame += '\n';
+            frame += std::to_string(i);
+        }
+        second += "\n__total__|10000";
+        put_exec_row(responses, exec, "agent", 1, first, 100, 1);
+        put_exec_row(responses, exec, "agent", 1, second, 101, 1);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"count_where","op":"eq","n":10000,"where":{"column":"name","op":"exists"}})";
+        std::atomic<bool> stopping{false};
+        const auto members = result_set_members(
+            responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10, &stopping);
+        REQUIRE(members);
+        REQUIRE(members->size() == 1);
+        CHECK(members->front() == "agent");
+        CHECK_FALSE(members->read_failed);
+    }
+    SECTION("cancelled and unavailable quantified pages never return partial members") {
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"exists"}})";
+        const auto* tier = &yuzu::server::test::forensics_plugin_set();
+        std::atomic<bool> stopping{true};
+        CHECK_FALSE(result_set_members(responses, tier, pending, 1, 10, &stopping));
+        stopping = false;
+        exec_sql(db.dsn(), "ALTER TABLE response_store.responses RENAME TO unavailable_responses");
+        const auto failed = result_set_members(responses, tier, pending, 1, 10, &stopping);
+        REQUIRE(failed);
+        CHECK(failed->read_failed);
+        CHECK(failed->empty());
+    }
     SECTION("one undeclared terminal frame prevents an absence claim in either order") {
         for (const std::string id : {"old-first", "old-last"}) {
             const bool old_first = id == "old-first";
@@ -5262,7 +5301,7 @@ TEST_CASE("materialise: the maintenance tick passes agents_failed and fails a tr
     REQUIRE(retry_at != std::string::npos);
     CHECK(retry_at - skip_at < 900); // the throttled warn's arguments, nothing else, in between
     const auto unanswered_at = src.find("const int64_t agents_unanswered", retry_at);
-    const auto members_at = src.find("result_set_members(*response_store_, forensics_plugins(), p)",
+    const auto members_at = src.find("result_set_members(*response_store_, forensics_plugins(), p, kResultSetMembersPageRows, ResultSetStore::kMaxMembersPerSet, &stop_requested_)",
                                      unanswered_at);
     REQUIRE(members_at != std::string::npos);
     CHECK(members_at - unanswered_at < 2000);
@@ -5972,4 +6011,32 @@ TEST_CASE("instruction-result sets: a stale-source refusal writes one denied row
         const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
         refused("/api/v1/result-sets/" + id + "/re-eval", "", id);
     }
+}
+
+TEST_CASE("a busy quantified fill lets maintenance continue and joins at shutdown",
+          "[result_set][async][fill_pass]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> completed{0};
+    int scans = 0;
+    const auto fetch = [&] {
+        ++scans;
+        return std::vector<int>{42};
+    };
+    const auto fill = [&](const std::vector<int>& page) {
+        started.set_value();
+        if (released.wait_for(std::chrono::seconds(10)) == std::future_status::ready)
+            completed.store(page.at(0));
+    };
+    {
+        ResultSetFillPass pass;
+        pass.poll(fetch, fill);
+        REQUIRE(started.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        pass.poll(fetch, fill);
+        CHECK(scans == 1);
+        CHECK(completed == 0);
+        release.set_value();
+    }
+    CHECK(completed == 42);
 }
