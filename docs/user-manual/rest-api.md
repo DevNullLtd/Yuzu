@@ -6449,9 +6449,9 @@ field rather than a header/status code.
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
 `certificates`,
-`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every action of the tier except the read actions `list`, `details` and `discover` of `certificates`; `certificates.scan` carries one), so the
+`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it when the plugin's actions carry an execute gate (every action of the tier except the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan` carries one), so the
 check is refused and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details` or `discover`) has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`) has no
 execute gate: it is dispatched, its answer is withheld from the evaluator, and the agent's `status` is `unknown`. A check on
 `certificates.scan` is gated and is refused like the rest of the tier (`blocked`, reason `gated`).
 Check output of such a policy is never stored, and the evaluator would not read it if it were (a stored Forensics row is
