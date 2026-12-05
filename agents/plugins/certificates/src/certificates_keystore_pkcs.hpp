@@ -23,7 +23,7 @@
 //
 // A PRIVATE OPENSSL CONTEXT, THE DEFAULT PROVIDER ONLY. The PKCS#12 reader works in a context of its own
 // (OSSL_LIB_CTX_new) and touches the process's global one never. No provider is loaded into it, so only what the
-// default provider carries is available: a safe that needs the legacy provider (RC2, RC4, DES) is reported
+// default provider carries is available: a safe that needs the legacy provider (RC2, RC4, RC5, DES; a PBES2 safe by its encryption scheme) is reported
 // `partial|legacy_cipher_unavailable` on every OS and is never decrypted, so the same bytes give the same answer on
 // all three (the legacy module is not shipped with the agent and the only other route is an internal OpenSSL
 // symbol). PKCS12_unpack_p7encdata ignores the private context, so a safe is decrypted only through

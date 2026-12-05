@@ -265,7 +265,7 @@ cannot be interrupted: the action's deadline can be overshot by one, and the per
 slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
 
 **The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
-default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, DES) is
+default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
 `partial|legacy_cipher_unavailable` on every OS: the module is not shipped with the vcpkg static OpenSSL and the only other
 route is an internal symbol, so legacy cannot be proved on all three OSes, and the same bytes must give the same
 answer on all three. Widening it is one decision once it is measured on all three.
