@@ -55,7 +55,7 @@ inline constexpr std::array<std::string_view, 3> kTier1Names = {"cacerts", "jsse
 inline constexpr std::array<std::string_view, 12> kTier2Extensions = {
     ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
 };
-/// Recognised by name and reported without a read: no reader exists for them (D3).
+/// Recognised by name and reported without a read: no reader exists for them (ADR-3010 D10b).
 inline constexpr std::array<std::string_view, 3> kUnsupportedExtensions = {".kdb", ".bcfks", ".uber"};
 inline constexpr std::string_view kUnsupportedName = "cert8.db";
 
@@ -384,7 +384,7 @@ inline constexpr std::array<RootSpec, 7> kLinuxRoots = {{
     {"/usr/lib/jvm", 4},
     {"/usr/java", 4},
 }};
-/// Below each local user's home (Linux only: D6 leaves the per-user profiles of Windows and macOS unread).
+/// Below each local user's home (Linux only: ADR-3010 D10a leaves the per-user profiles of Windows and macOS unread).
 inline constexpr std::array<RootSpec, 4> kLinuxUserRoots = {{
     {".pki/nssdb", 1},
     {".mozilla/firefox", 2},
@@ -420,7 +420,7 @@ inline constexpr std::size_t kMaxScanUsers = 64;
 
 /// The roots a Windows plan holds, from the known folders the shell resolved (in the walker's form, nothing from an
 /// environment variable). A folder that did not resolve contributes nothing; the shell says so. No path is ever
-/// built under the users directory: the per-user profiles are `not_attempted|user_dir_unmeasured` (D6).
+/// built under the users directory: the per-user profiles are `not_attempted|user_dir_unmeasured` (ADR-3010 D10a).
 [[nodiscard]] inline std::vector<ScanRoot> windows_roots(const std::optional<std::string>& program_data,
                                                          const std::optional<std::string>& program_files,
                                                          const std::optional<std::string>& program_files_x86,
@@ -525,7 +525,7 @@ struct LocalUsers {
     return s;
 }
 
-/// The one row that says the per-user profile directories of Windows and macOS are not read (D6: nothing measured
+/// The one row that says the per-user profile directories of Windows and macOS are not read (ADR-3010 D10a: nothing measured
 /// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
 /// they report is one definition, pinned by a test.
 [[nodiscard]] inline cd::Source user_profiles_source() {

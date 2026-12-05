@@ -1,6 +1,6 @@
 // certificates_scan_macos.cpp -- the macOS shell of the certificates `scan` action (ADR-3010): the roots of
 // certificates_scan.hpp's table, each a walk source over the shared file source with the network mounts the OS
-// reports refused. The per-user profile directories are not read (D6: nothing measured them): one coverage row,
+// reports refused. The per-user profile directories are not read (ADR-3010 D10a: nothing measured them): one coverage row,
 // `not_attempted` with `user_dir_unmeasured`.
 
 #include "certificates_scan.hpp"

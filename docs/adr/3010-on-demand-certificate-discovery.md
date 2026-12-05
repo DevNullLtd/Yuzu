@@ -225,17 +225,17 @@ read from `/etc/passwd` by a bounded no-follow read) the NSS, Firefox, snap Fire
 directories. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
-system drive. **D6 (ruling, 2026-12-04): the per-user profile directories of Windows and macOS are not read.** Nothing
+system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
 measured them under antivirus, cloud placeholders or consent prompts, so each is one coverage row,
 `not_attempted` with `user_dir_unmeasured`; Linux local-user NSS profiles are read (no placeholder or prompt
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
-file counts and times per root on the lab hosts go in the pull request and any change is a decision-log entry.
+file counts and times per root on the lab hosts go in the pull request and any change is recorded in the pull request.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension or a configuration or text extension, read in full only when its first 64 KiB hold a certificate or PKCS#7 PEM
 block at the start of a line, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; a `.key` file and every unlisted name is never
 opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS
-cert9. **D3 (ruling): NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
+cert9. **NSS cert8 (Berkeley DB), BCFKS, IBM KDB and BouncyCastle UBER are recognised by name and
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 

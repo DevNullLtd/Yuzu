@@ -2,7 +2,7 @@
 // certificates_scan.hpp's tables, resolved through the known-folder API (never an environment variable), each a walk
 // source over the shared file source. The leg is the shared Windows walker (fs_walk_win.hpp: no reparse point is
 // followed at any component, fixed local volumes only, re-asked at every open) and the bounded one-call content
-// reader. The per-user profile directories are not read (D6: nothing measured them under antivirus and cloud
+// reader. The per-user profile directories are not read (ADR-3010 D10a: nothing measured them under antivirus and cloud
 // placeholders): one coverage row, `not_attempted` with `user_dir_unmeasured`. No path in this file is built under
 // the users directory.
 
