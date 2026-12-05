@@ -152,7 +152,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "scan"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -329,5 +329,77 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
             break;
     }
     CHECK(coverage_rows >= 1); // every source the slices entered is named, whether or not it held a match
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+// ---- `scan`, on the same loaded plugin ----
+//
+// The two plugin-level cases of the scan action live here, with the loader helpers. The real per-OS plan is NOT run
+// by a unit test (it would walk /etc, /opt and the users' profile directories of whatever host builds this): what a
+// real host answers is proved by the real-host round, and every rule of the plan is proved over an injected tree in
+// test_certificates_scan.cpp.
+
+TEST_CASE("certificates plugin: scan is declared on all three legs and its text states the bounds the code holds",
+          "[certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    std::vector<std::string> actions;
+    for (const char* const* a = d->actions; *a != nullptr; ++a)
+        actions.emplace_back(*a);
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "scan"});
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "scan")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+    CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(found->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->rung == 1);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+    }
+    // each bound the text states is the constant the agent enforces
+    const std::string note = found->linux_leg.fallback;
+    CHECK(note.find(std::to_string(cd::kFileWindowBytes / (1024 * 1024)) + " MiB") != std::string::npos);
+    CHECK(note.find(std::to_string(cd::kSniffBytes / 1024) + " KiB") != std::string::npos);
+    for (const char* format : {"NSS cert8", "BCFKS", "IBM KDB", "BouncyCastle UBER", "Windows SST"})
+        CHECK(note.find(format) != std::string::npos);
+    for (const auto* leg : {&found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
+    CHECK(note.find("changeit") == std::string::npos); // the default password's text is one constant, nowhere else
+}
+
+TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is refused with exit code 1 and no read",
+          "[certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto refuse = [&](std::string_view action, std::vector<std::pair<std::string, std::string>> params,
+                            std::string_view reason) {
+        const auto r = run(*plugin, action, std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|invalid|" + std::string(reason) + "|seq=0|q="));
+    };
+    // each action refuses the other's source kinds, so neither silently reads nothing
+    refuse("scan", {{"source_kinds", "trust"}}, "bad_source_kinds");
+    refuse("scan", {{"source_kinds", "machine,file"}}, "bad_source_kinds");
+    refuse("discover", {{"source_kinds", "file"}}, "bad_source_kinds");
+    refuse("scan", {{"where", "container.formt eq jks"}}, "unknown_key"); // a typo is never an empty answer
+    refuse("scan", {{"where", "ks.opened_with near x"}}, "unknown_operator");
+    refuse("scan", {{"expires_within_days", "30"}}, "as_of_required");
+    refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
     plugin->descriptor->shutdown(ctx.get());
 }
