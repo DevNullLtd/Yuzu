@@ -397,9 +397,9 @@ inline constexpr std::array<std::string_view, 4> kOidPbes2Supported = {
     "2.16.840.1.101.3.4.1.22", // aes-192-cbc
     "2.16.840.1.101.3.4.1.42", // aes-256-cbc
     "1.2.840.113549.3.7"};     // des-ede3-cbc
-// ... and the ciphers that need the legacy provider (rc2-cbc, rc5-cbc, des-cbc)
-inline constexpr std::array<std::string_view, 3> kOidPbes2Legacy = {"1.2.840.113549.3.2", "1.2.840.113549.3.9",
-                                                                    "1.3.14.3.2.7"};
+// ... and the ciphers that need the legacy provider (rc2-cbc, rc4, rc5-cbc, des-cbc)
+inline constexpr std::array<std::string_view, 4> kOidPbes2Legacy = {"1.2.840.113549.3.2", "1.2.840.113549.3.4",
+                                                                    "1.2.840.113549.3.9", "1.3.14.3.2.7"};
 
 /// One certificate of a safe, with what its bag says about it.
 struct SafeCert {

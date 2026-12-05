@@ -373,6 +373,7 @@ TEST_CASE("pkcs12 legacy: a PBES2 safe whose encryption scheme needs the legacy 
     const std::string aes256 = oid(std::string("\x60\x86\x48\x01\x65\x03\x04\x01\x2A", 9));
     const std::string rc2_cbc = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x03\x02", 8));
     const std::string des_cbc = oid(std::string("\x2B\x0E\x03\x02\x07", 5));
+    const std::string rc4 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x03\x04", 8));
     const std::string other_scheme = oid(std::string("\x2A\x03\x04\x05", 4)); // a cipher this reader does not know
     const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
     const std::string enc_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06", 9));
@@ -387,7 +388,7 @@ TEST_CASE("pkcs12 legacy: a PBES2 safe whose encryption scheme needs the legacy 
     const auto pfx_of = [&](const std::string& safes) {
         return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, seq(safes)))));
     };
-    for (const std::string& legacy : {rc2_cbc, des_cbc}) {
+    for (const std::string& legacy : {rc2_cbc, rc4, des_cbc}) {
         const Read r = read_p12(pfx_of(safe_with(legacy)));
         CHECK(r.file.objects.empty());
         CHECK(has_gap(r.file, "partial", "legacy_cipher_unavailable"));
