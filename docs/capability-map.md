@@ -1044,7 +1044,7 @@ Recursive-descent `ScopeEngine` parser (`scope_engine.cpp`, 859 lines). 10 binar
 
 ### 19.4 Hierarchical Management Groups :white_check_mark: `T2`
 
-`ManagementGroupStore` with `parent_id` for nesting. `get_children()` returns direct children. `get_ancestor_ids()` / `get_descendant_ids()` traverse the hierarchy. Static membership (manual add/remove) and dynamic membership (a group stores a scope expression; `refresh_dynamic_membership()` replaces the dynamic members with a list of agents the caller resolved, and the server calls it once, at creation, for the auto-created `Service: {name}` groups). Well-known root group. REST CRUD + hierarchy endpoints. Group-scoped role assignments for access control. The `/groups` dashboard page reads the group tree, one group's details and its members through `/fragments/groups/{list,detail,members}` (read-only; members narrowed to the caller's scope).
+`ManagementGroupStore` with `parent_id` for nesting. `get_children()` returns direct children. `get_ancestor_ids()` / `get_descendant_ids()` traverse the hierarchy. Static membership (manual add/remove) and dynamic membership (a group stores a scope expression; `refresh_dynamic_membership()` replaces the dynamic members with a list of agents the caller resolved, and no production code calls it today, so members of a group created through the API are added by an operator). Well-known root group. REST CRUD + hierarchy endpoints. Group-scoped role assignments for access control. The `/groups` dashboard page reads the group tree, one group's details and its members through `/fragments/groups/{list,detail,members}` (read-only; members narrowed to the caller's scope).
 
 ### 19.5 Device Discovery (Unmanaged Endpoints) :white_check_mark: `T2`
 

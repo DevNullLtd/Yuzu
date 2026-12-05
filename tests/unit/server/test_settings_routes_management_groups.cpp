@@ -16,6 +16,7 @@
 #include "settings_routes.hpp"
 
 #include "management_group_store.hpp"
+#include "mgmt_group_cascade_rows.hpp"
 #include "pg/pg_pool.hpp"
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
@@ -31,9 +32,11 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -89,11 +92,22 @@ struct MgmtGroupsHarness {
     // `calls`; the two switches make the `attempted` row or the outcome rows unstorable.
     bool attempt_audit_ok{true};
     bool outcome_audit_ok{true};
+    /// The per-grant `management_group.role_cascade_removed` rows of a group delete cannot be stored.
+    bool fail_unassign_rows{false};
+    /// Cascade rows: the hook refuses the row with this zero-based index and every later one
+    /// (SIZE_MAX: never), and counts every attempt.
+    std::size_t fail_cascade_from{static_cast<std::size_t>(-1)};
+    std::size_t cascade_attempts{0};
+    /// Every (securable, operation) the permission callback was asked, in order.
+    std::vector<std::string> perm_asked;
     // The session / the grant disappear once an `attempted` row has been STORED (the audit write
     // can wait on the pool, so authority is decided again after it). They write their own 401 /
     // 403 into the response, as the production callbacks do.
     bool session_gone_after_attempt{false};
     bool perm_revoked_after_attempt{false};
+    /// The grant is absent from the first check (a caller without the permission): the callback
+    /// writes its own 403, as the production one does.
+    bool perm_denied{false};
     /// After an `attempted` row is stored the request resolves to a DIFFERENT principal
     /// ("intruder"): the production resolver falls through cookie -> Bearer -> X-Yuzu-Token, so
     /// with the first credential gone a second credential on the same request resolves.
@@ -168,9 +182,10 @@ struct MgmtGroupsHarness {
             return s;
         };
         auto admin_fn = [](const httplib::Request&, httplib::Response&) { return true; };
-        auto perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string&,
-                              const std::string&) {
-            if (perm_revoked_after_attempt && attempted_stored()) {
+        auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                              const std::string& securable, const std::string& operation) {
+            perm_asked.push_back(securable + "/" + operation);
+            if (perm_denied || (perm_revoked_after_attempt && attempted_stored())) {
                 res.status = 403;
                 return false;
             }
@@ -185,7 +200,10 @@ struct MgmtGroupsHarness {
                                     const std::string& target_id,
                                     const std::string& detail) -> bool {
             const bool attempted = result == "attempted";
-            const bool ok = attempted ? attempt_audit_ok : outcome_audit_ok;
+            const bool cascade = action == "management_group.role_cascade_removed";
+            const bool ok = (attempted ? attempt_audit_ok : outcome_audit_ok) &&
+                            !(fail_unassign_rows && cascade) &&
+                            !(cascade && cascade_attempts++ >= fail_cascade_from);
             const bool alive = !(session_gone_after_attempt && attempted_stored()) &&
                                !(session_gone_after_recheck && post_attempted_auth_calls > 0) &&
                                !(session_gone_at_attempted && attempted);
@@ -201,7 +219,10 @@ struct MgmtGroupsHarness {
                    const std::string& action, const std::string& result,
                    const std::string& target_type, const std::string& target_id,
                    const std::string& detail) -> bool {
-                const bool ok = result == "attempted" ? attempt_audit_ok : outcome_audit_ok;
+                const bool cascade = action == "management_group.role_cascade_removed";
+                const bool ok = (result == "attempted" ? attempt_audit_ok : outcome_audit_ok) &&
+                                !(fail_unassign_rows && cascade) &&
+                                !(cascade && cascade_attempts++ >= fail_cascade_from);
                 calls.push_back({action, result, target_type, target_id, detail, ok,
                                  session.username, /*bound=*/true});
                 return ok;
@@ -223,6 +244,19 @@ struct MgmtGroupsHarness {
                          "name=" + httplib::encode_uri_component(name) +
                              "&parent_id=" + parent_id + "&membership_type=static",
                          "application/x-www-form-urlencoded");
+    }
+    /// DELETE the Settings form's way (hx-delete on the group's button).
+    auto del(const std::string& id) { return sink.Delete("/api/settings/management-groups/" + id); }
+    /// Every management_group.delete row stored, of any result.
+    std::vector<AuditRow> delete_rows() const {
+        std::vector<AuditRow> out;
+        for (const auto& c : stored())
+            if (c.action == "management_group.delete")
+                out.push_back(c);
+        return out;
+    }
+    bool group_id_exists(const std::string& id) const {
+        return mgmt_group_store.get_group(id).has_value();
     }
     /// Names of every group in the store.
     std::vector<std::string> group_names() const {
@@ -250,6 +284,18 @@ void exec_sql(const std::string& dsn, const char* sql) {
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
     std::unique_ptr<PGresult, decltype(&PQclear)> r{PQexec(conn.get(), sql), &PQclear};
     REQUIRE(PQresultStatus(r.get()) == PGRES_COMMAND_OK);
+}
+
+// The same statement for a caller that runs INSIDE a route handler (an `after_attempted_hook`):
+// CHECK, never REQUIRE, so a failure is reported without throwing through the handler.
+void exec_sql_in_hook(const std::string& dsn, const char* sql) {
+    std::unique_ptr<PGconn, decltype(&PQfinish)> conn{PQconnectdb(dsn.c_str()), &PQfinish};
+    const bool connected = PQstatus(conn.get()) == CONNECTION_OK;
+    CHECK(connected);
+    if (!connected)
+        return;
+    std::unique_ptr<PGresult, decltype(&PQclear)> r{PQexec(conn.get(), sql), &PQclear};
+    CHECK(PQresultStatus(r.get()) == PGRES_COMMAND_OK);
 }
 
 } // namespace
@@ -944,4 +990,604 @@ TEST_CASE("Settings group create: a failure row's detail is the token, a space a
         details.push_back(rows[1].detail);
     }
     CHECK(details[0] != details[1]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Settings page group delete is audit-first like create, and writes the same rows as
+// DELETE /api/v1/management-groups/{id} (test_rest_mgmt_group_audit_first.cpp): an `attempted`
+// row before the delete, the session and the permission decided again, the outcome row, and a
+// key of `members=<n> descendants=<n> name=<group name>` on every row.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+std::string make_group(MgmtGroupsHarness& h, const std::string& name,
+                       const std::string& parent = {}) {
+    ManagementGroup g;
+    g.name = name;
+    g.parent_id = parent;
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto id = h.mgmt_group_store.create_group(g);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+/// None of the strings a database error could carry reaches the page, the toast or a row.
+void expect_no_database_text(const httplib::Response& res, const std::vector<AuditRow>& rows) {
+    for (const char* leak : {"relation \"", "does not exist", "management_groups", "ERROR",
+                             "delete failed", "query failed", "mg_renamed"}) {
+        CHECK(res.body.find(leak) == std::string::npos);
+        CHECK(res.get_header_value("HX-Trigger").find(leak) == std::string::npos);
+        for (const auto& r : rows)
+            CHECK(r.detail.find(leak) == std::string::npos);
+    }
+}
+} // namespace
+
+TEST_CASE("Settings group delete: an unstorable attempted row refuses with 503, a toast and "
+          "deletes nothing",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Audit Down");
+    h.attempt_audit_ok = false;
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto toast = toast_of(*res);
+    CHECK(toast.value("level", "") == "error");
+    CHECK(toast.value("message", "") == "Audit log unavailable: the group was not deleted");
+
+    CHECK(h.group_id_exists(gid));
+    REQUIRE(h.calls.size() == 1); // exactly the failing attempted row, no outcome row
+    CHECK(h.calls[0].action == "management_group.delete");
+    CHECK(h.calls[0].result == "attempted");
+    CHECK_FALSE(h.calls[0].stored);
+    CHECK(h.stored().empty());
+}
+
+TEST_CASE("Settings group delete: success writes attempted then success with the id and the "
+          "counts, and refreshes the section",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto parent = make_group(h, kMarkupName);
+    const auto child = make_group(h, "Delete Child", parent);
+    REQUIRE(h.mgmt_group_store.add_member(parent, "agent-1").has_value());
+    REQUIRE(h.mgmt_group_store.add_member(child, "agent-2").has_value());
+    GroupRoleAssignment grant;
+    grant.group_id = parent;
+    grant.principal_type = "user";
+    grant.principal_id = "alice";
+    grant.role_name = "Operator";
+    REQUIRE(h.mgmt_group_store.assign_role(grant).has_value());
+
+    auto res = h.del(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(res->body.find("<img") == std::string::npos);
+    CHECK_FALSE(h.group_id_exists(parent));
+    CHECK_FALSE(h.group_id_exists(child)); // the delete cascades
+
+    const auto rows = h.delete_rows();
+    const std::string key = std::string("members=1 descendants=1 name=") + kMarkupName;
+    // The success row also carries the number of grants removed (alice's, on the parent).
+    const std::string success_key =
+        std::string("members=1 descendants=1 roles_removed=1 name=") + kMarkupName;
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].target_type == "ManagementGroup");
+    CHECK(rows[0].target_id == parent);
+    CHECK(rows[0].detail == key);
+    CHECK(rows[0].bound);
+    CHECK(rows[0].principal == "admin");
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].target_id == parent);
+    CHECK(rows[1].detail == success_key);
+    // The permission callback was asked for ManagementGroup:Delete, before the attempted row and
+    // again after it, and for nothing else.
+    CHECK(h.perm_asked == std::vector<std::string>{"ManagementGroup/Delete", "ManagementGroup/Delete"});
+    CHECK(rows[1].bound);
+    CHECK(rows[1].principal == "admin");
+}
+
+TEST_CASE("Settings group delete: a lost outcome row keeps the delete and shows a warning toast",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Outcome Lost");
+    h.outcome_audit_ok = false;
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto toast = toast_of(*res);
+    CHECK(toast.value("level", "") == "warning");
+    CHECK(toast.value("message", "") == "Group deleted, but its audit record could not be stored");
+    CHECK_FALSE(h.group_id_exists(gid));
+    REQUIRE(h.calls.size() == 2);
+    CHECK(h.calls[0].result == "attempted");
+    CHECK(h.calls[0].stored);
+    CHECK(h.calls[1].result == "success");
+    CHECK_FALSE(h.calls[1].stored);
+}
+
+TEST_CASE("Settings group delete: refusals that need no write leave no audit row, delete nothing "
+          "and carry a fixed-text toast",
+          "[pg][settings][management-groups][mgmt-audit-first][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Refused");
+
+    SECTION("the root group is a 403") {
+        auto res = h.del(ManagementGroupStore::kRootGroupId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("<span class=\"feedback-error\">cannot delete root group</span>") !=
+              std::string::npos);
+        CHECK(toast_of(*res).value("message", "") == "cannot delete root group");
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("an unknown group is a 404") {
+        auto res = h.del("deadbeef0000");
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("<span class=\"feedback-error\">group not found</span>") !=
+              std::string::npos);
+        CHECK(toast_of(*res).value("message", "") == "group not found");
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("a group id over 256 bytes is a 404") {
+        auto res = h.del(std::string(257, 'a'));
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("a caller without ManagementGroup:Delete is a 403") {
+        h.perm_denied = true;
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("no session on the first resolution is a 401 before any row") {
+        h.no_session_on_first_auth_call = true;
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(h.auth_calls == 1); // the route stopped at the first answer
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("an unreadable group is a 503 with fixed text, never a 404 or database text") {
+        exec_sql(db.dsn(), "DROP TABLE management_group_store.management_groups CASCADE");
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("<span class=\"feedback-error\">Management group store "
+                             "unavailable, try again</span>") != std::string::npos);
+        CHECK(toast_of(*res).value("level", "") == "error");
+        expect_no_database_text(*res, {});
+        // The group table is gone, so the group's existence cannot be asserted here.
+    }
+
+    CHECK(h.calls.empty()); // not even a refused attempt
+}
+
+TEST_CASE("Settings group delete: a missing group store refuses with the fixed text, a toast and "
+          "no audit row",
+          "[settings][management-groups][mgmt-audit-first]") {
+    // No Postgres needed: the route is registered with a null group store.
+    Config cfg{};
+    auth::AuthManager auth_mgr{};
+    auth::AutoApproveEngine auto_approve{};
+    std::shared_mutex oidc_mu;
+    std::unique_ptr<oidc::OidcProvider> oidc_provider;
+    yuzu::server::test::TestRouteSink sink;
+    std::vector<AuditRow> calls;
+
+    auto auth_fn = [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "admin";
+        s.role = auth::Role::admin;
+        return s;
+    };
+    auto admin_fn = [](const httplib::Request&, httplib::Response&) {
+        return true;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) {
+        return true;
+    };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) {
+        return true;
+    };
+    auto audit_read_fn = [&calls](const httplib::Request&, const std::string& action,
+                                  const std::string& result, const std::string& target_type,
+                                  const std::string& target_id, const std::string& detail) -> bool {
+        calls.push_back({action, result, target_type, target_id, detail, true});
+        return true;
+    };
+    SettingsRoutes routes;
+    routes.register_routes(
+        sink, auth_fn, admin_fn, perm_fn, audit_fn, cfg, auth_mgr, auto_approve,
+        /*api_token_store=*/nullptr, /*mgmt_group_store=*/nullptr,
+        /*tag_store=*/nullptr,
+        /*update_registry=*/nullptr, /*runtime_config_store=*/nullptr,
+        /*audit_store=*/nullptr,
+        /*gateway_enabled=*/false, []() -> std::size_t { return 0; },
+        []() -> std::string { return "[]"; }, oidc_mu, oidc_provider,
+        /*metrics_registry=*/nullptr, /*step_up_fn=*/{}, audit_read_fn);
+
+    auto res = sink.Delete("/api/settings/management-groups/abc123");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("<span class=\"feedback-error\">Management group store unavailable, "
+                         "try again</span>") != std::string::npos);
+    CHECK(toast_of(*res).value("level", "") == "error");
+    CHECK(calls.empty());
+}
+
+TEST_CASE("Settings group delete: a store fault on the delete answers 503 with fixed text, writes "
+          "failure/store_error and leaks no database text",
+          "[pg][settings][management-groups][mgmt-audit-first][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Store Down");
+    // Between the attempted row and the delete: make the delete itself fail.
+    h.after_attempted_hook = [&db] {
+        exec_sql_in_hook(db.dsn(),
+                         "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed");
+    };
+
+    yuzu::test::LogCapture cap;
+    auto res = h.del(gid);
+    cap.stop();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("<span class=\"feedback-error\">Management group store unavailable, "
+                         "try again</span>") != std::string::npos);
+    CHECK(toast_of(*res).value("message", "") == "Management group store unavailable, try again");
+    // The cause is recorded in the server log (by the store, once), not on the page, the toast or
+    // the audit rows.
+    CHECK(cap.text().find("delete_group_recording_grants") != std::string::npos);
+    CHECK(cap.text().find("rolled back") != std::string::npos);
+
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=Store Down");
+    expect_no_database_text(*res, rows);
+}
+
+TEST_CASE("Settings group delete: a group removed between the read and the delete is a 404 with a "
+          "group_not_found failure row",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Raced");
+    h.after_attempted_hook = [&h, gid] {
+        CHECK(h.mgmt_group_store.delete_group(gid).has_value());
+    };
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 404);
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=Raced");
+}
+
+TEST_CASE("Settings group delete: a session, a different principal or a grant gone after the "
+          "attempted row deletes nothing and writes a revoked failure row",
+          "[pg][settings][management-groups][mgmt-audit-first][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Revoked");
+    std::string token;
+    int status = 0;
+    std::string toast_message;
+
+    SECTION("session gone") {
+        h.session_gone_after_attempt = true;
+        token = "session_revoked";
+        status = 401;
+        toast_message = "Session no longer valid: the group was not deleted";
+    }
+    SECTION("a different principal") {
+        h.other_principal_after_attempt = true;
+        token = "session_revoked";
+        status = 401;
+        toast_message = "Session no longer valid: the group was not deleted";
+    }
+    SECTION("permission revoked") {
+        h.perm_revoked_after_attempt = true;
+        token = "permission_revoked";
+        status = 403;
+        toast_message = "Permission revoked: the group was not deleted";
+    }
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == status);
+    CHECK(toast_of(*res).value("message", "") == toast_message);
+    CHECK(h.group_id_exists(gid));
+
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == token + " members=0 descendants=0 name=Revoked");
+    CHECK(rows[1].bound);
+    CHECK(rows[1].principal == "admin");
+}
+
+TEST_CASE("Settings group delete: a member count that cannot be read is unreadable and the "
+          "delete still succeeds",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Unreadable Members");
+    exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_members CASCADE");
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(h.group_id_exists(gid));
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == "members=unreadable descendants=0 name=Unreadable Members");
+    CHECK(rows[1].detail == "members=unreadable descendants=0 roles_removed=0 name=Unreadable Members");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The delete takes the group's role grants (and every descendant's) with it, so it records ONE
+// `management_group.role_cascade_removed` row per grant, the same rows as the REST delete
+// (test_rest_mgmt_group_audit_first.cpp). The grants are read inside the delete's own
+// transaction: a read that fails refuses the delete and nothing is deleted.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+constexpr const char* kCascade = "management_group.role_cascade_removed";
+
+std::vector<AuditRow> cascade_rows(const MgmtGroupsHarness& h) {
+    std::vector<AuditRow> out;
+    for (const auto& c : h.stored())
+        if (c.action == kCascade)
+            out.push_back(c);
+    return out;
+}
+
+void grant(MgmtGroupsHarness& h, const std::string& group, const std::string& principal,
+           const std::string& role) {
+    GroupRoleAssignment a;
+    a.group_id = group;
+    a.principal_type = "user";
+    a.principal_id = principal;
+    a.role_name = role;
+    REQUIRE(h.mgmt_group_store.assign_role(a).has_value());
+}
+} // namespace
+
+TEST_CASE("Settings group delete: one cascade row per removed grant, in the deleted group and "
+          "below it, after the delete's own success row",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto parent = make_group(h, "Grant Parent");
+    const auto child = make_group(h, "Grant Child", parent);
+    const auto other = make_group(h, "Grant Other");
+    grant(h, parent, "alice", "Operator");
+    grant(h, parent, "bob", "Viewer");
+    grant(h, child, "carol", "Operator");
+    grant(h, other, "dave", "Viewer"); // not below the deleted group: not touched, not recorded
+
+    auto res = h.del(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK_FALSE(h.group_id_exists(parent));
+    CHECK_FALSE(h.group_id_exists(child));
+    CHECK(h.mgmt_group_store.get_group_roles(other).size() == 1);
+
+    const auto rows = cascade_rows(h);
+    REQUIRE(rows.size() == 3);
+    std::set<std::string> details;
+    for (const auto& r : rows) {
+        CHECK(r.result == "success");
+        CHECK(r.target_type == "ManagementGroup");
+        CHECK(r.bound);
+        CHECK(r.principal == "admin");
+        details.insert(r.target_id + "|" + r.detail);
+    }
+    CHECK(details == std::set<std::string>{
+                         parent + "|alice:Operator; cascade_of=" + parent,
+                         parent + "|bob:Viewer; cascade_of=" + parent,
+                         child + "|carol:Operator; cascade_of=" + parent});
+    // Written after the delete's own attempted and success rows.
+    const auto all = h.stored();
+    REQUIRE(all.size() == 5);
+    CHECK(all[0].action == "management_group.delete");
+    CHECK(all[0].result == "attempted");
+    CHECK(all[1].action == "management_group.delete");
+    CHECK(all[1].result == "success");
+    CHECK(all[2].action == kCascade);
+}
+
+TEST_CASE("Settings group delete: grants past the row cap are named in ONE roles_truncated row, "
+          "never dropped silently",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Many Grants");
+    const std::size_t total = kMgmtGroupDeleteGrantRowCap + 2;
+    for (std::size_t i = 0; i < total; ++i) {
+        char who[16];
+        std::snprintf(who, sizeof who, "user%04zu", i);
+        grant(h, gid, who, "Viewer");
+    }
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = cascade_rows(h);
+    REQUIRE(rows.size() == kMgmtGroupDeleteGrantRowCap + 1);
+    CHECK(rows.front().detail == "user0000:Viewer; cascade_of=" + gid);
+    CHECK(rows[kMgmtGroupDeleteGrantRowCap - 1].detail == "user0499:Viewer; cascade_of=" + gid);
+    CHECK(rows.back().detail == "roles_truncated=2; cascade_of=" + gid);
+    CHECK(rows.back().target_id == gid);
+}
+
+TEST_CASE("Settings group delete: a grant read that fails inside the delete refuses it (503, a "
+          "toast, nothing deleted, a store_error row, no cascade row)",
+          "[pg][settings][management-groups][mgmt-audit-first][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Grants Unreadable");
+    grant(h, gid, "alice", "Operator");
+    // The group table, the member table and the descendant walk still answer; only the grant
+    // read inside the delete transaction fails, and it fails the whole transaction.
+    exec_sql(db.dsn(), "ALTER TABLE management_group_store.management_group_roles "
+                       "RENAME TO mg_roles_renamed");
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("<span class=\"feedback-error\">Management group store unavailable, "
+                         "try again</span>") != std::string::npos);
+    CHECK(toast_of(*res).value("level", "") == "error");
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(h.group_id_exists(gid)); // rolled back: nothing was deleted
+
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=Grants Unreadable");
+    expect_no_database_text(*res, rows);
+    CHECK(cascade_rows(h).empty());
+}
+
+TEST_CASE("Settings group delete: a lost cascade row keeps the delete and marks the response "
+          "Sec-Audit-Failed",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Grant Row Lost");
+    grant(h, gid, "alice", "Operator");
+    h.fail_unassign_rows = true;
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(toast_of(*res).value("level", "") == "warning");
+    CHECK_FALSE(h.group_id_exists(gid));
+    CHECK(h.delete_rows().size() == 2); // attempted + success
+    CHECK(cascade_rows(h).empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 6: the delete's COMMIT not acknowledged, and the shortfall evidence.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Settings group delete: an unacknowledged COMMIT is resolved by the transaction status: "
+          "committed is a delete, aborted is store_error, unsettled is outcome_unknown",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+
+    SECTION("it did commit: the group is gone, with its cascade rows") {
+        const auto gid = make_group(h, "Lost Ack");
+        grant(h, gid, "alice", "Operator");
+        h.mgmt_group_store.set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit);
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_FALSE(h.group_id_exists(gid));
+        const auto rows = h.delete_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].result == "success");
+        CHECK(rows[1].detail == "members=0 descendants=0 roles_removed=1 name=Lost Ack");
+        CHECK(cascade_rows(h).size() == 1);
+    }
+    SECTION("the database says it aborted: the group is still there") {
+        const auto gid = make_group(h, "Failed Commit");
+        grant(h, gid, "alice", "Operator");
+        h.mgmt_group_store.set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete);
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.group_id_exists(gid));
+        const auto rows = h.delete_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].detail == "store_error members=0 descendants=0 name=Failed Commit");
+        CHECK(cascade_rows(h).empty());
+    }
+    SECTION("nothing settles it: outcome_unknown, with its own text and the grants in the log") {
+        const auto gid = make_group(h, "Unknown Outcome");
+        grant(h, gid, "alice", "Operator");
+        h.mgmt_group_store.set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+        yuzu::test::LogCapture cap(spdlog::level::err);
+        auto res = h.del(gid);
+        cap.stop();
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.group_id_exists(gid));
+        // Not "try again": check first.
+        CHECK(toast_of(*res).value("message", "").find("outcome of the delete is unknown") !=
+              std::string::npos);
+        CHECK(toast_of(*res).value("message", "").find("try again, ") == std::string::npos);
+        const auto rows = h.delete_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=Unknown Outcome");
+        expect_no_database_text(*res, rows);
+        CHECK(cascade_rows(h).empty());
+        CHECK(cap.text().find(gid + ":alice:Operator") != std::string::npos);
+        CHECK(cap.text().find("0 audit row(s) written") != std::string::npos);
+    }
+}
+
+TEST_CASE("Settings group delete: a cascade row lost part way stops the writer, marks the response "
+          "and names the unrecorded grants in the log",
+          "[pg][settings][management-groups][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    const auto gid = make_group(h, "Midstream");
+    for (const char* who : {"u1", "u2", "u3", "u4", "u5"})
+        grant(h, gid, who, "Viewer");
+    h.fail_cascade_from = 2;
+
+    yuzu::test::LogCapture cap(spdlog::level::err);
+    auto res = h.del(gid);
+    cap.stop();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(toast_of(*res).value("level", "") == "warning");
+    CHECK_FALSE(h.group_id_exists(gid));
+    CHECK(cascade_rows(h).size() == 2);
+    CHECK(h.cascade_attempts == 3); // the writer stopped at the first refusal
+    const auto drows = h.delete_rows();
+    REQUIRE(drows.size() == 2);
+    CHECK(drows[1].detail == "members=0 descendants=0 roles_removed=5 name=Midstream");
+    const auto log = cap.text();
+    CHECK(log.find("3 grant(s) not recorded") != std::string::npos);
+    CHECK(log.find(gid + ":u3:Viewer") != std::string::npos);
+    CHECK(log.find(gid + ":u1:Viewer") == std::string::npos);
 }
