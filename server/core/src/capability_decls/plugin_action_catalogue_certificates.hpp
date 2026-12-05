@@ -33,7 +33,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertificates{{
+inline constexpr std::array<CommandCapability, 6> kPluginActionCatalogueCertificates{{
     {
         .plugin = "certificates",
         .action = "list",
