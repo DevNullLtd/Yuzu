@@ -1061,7 +1061,7 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
     ListFloor floor;
     for (std::size_t pages = 0;; ++pages) {
         REQUIRE(pages < 10);
-        const ListResult page = ops.list_page(dir, floor, 8);
+        const ListResult page = ops.list_page(dir, floor, 8, {});
         REQUIRE_FALSE(page.error);
         CHECK(page.dev != 0);
         CHECK(page.file_id != 0);
@@ -1075,6 +1075,15 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
         floor = {page.entries.back().name, false};
     }
     CHECK(joined == names_of(whole)); // the pages together equal list()
+
+    // The stop hook through the real seam: a hook that is already true is asked before the first batch, so the page
+    // is interrupted with no entries, no error and no identity.
+    const ListResult cut = ops.list_page(dir, {}, 8, [] { return true; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.entries.empty());
+    CHECK(cut.dev == 0);
+    CHECK(cut.file_id == 0);
 }
 
 TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
