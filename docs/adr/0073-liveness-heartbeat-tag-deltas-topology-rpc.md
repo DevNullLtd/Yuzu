@@ -4126,8 +4126,8 @@ refers to `gateway_attested_peer_cert_pem`, which is field 8, and is correct.
 - Slice 3 adds `StatusTags` (carried as `bytes`), `HeartbeatRequest.status_tags_pb` (field 6) and
   `RegisterRequest.status_tags_pb` (field 10), marks `HeartbeatRequest` field 3 (`status_tags`)
   `[deprecated = true]` with its ADR-0073 comment (nothing deleted or reserved, D15), regenerates
-  the gateway gpb modules, and makes the minimal compiling removal of every field-3 reader and
-  writer. Its `estimate_bytes/1` change adds `byte_size(status_tags_pb)` plus that field's tag and
+  the gateway gpb modules, and makes the minimal compiling removal of every C++ field-3 reader and
+  writer (the gateway's Erlang field-3 reads stay until slice 7, below). Its `estimate_bytes/1` change adds `byte_size(status_tags_pb)` plus that field's tag and
   length prefix (at most 6 bytes, so the estimate stays an upper bound), with a `status_tags_pb`
   case in the upper-bound eunit. The gateway's existing coalescing already keeps the newest
   heartbeat's fields, so `status_tags_pb` passes through it unchanged.
@@ -4182,7 +4182,10 @@ not a decision, is to send four deltas and then the full set on the fifth.
 - D3 and *Tests*, the lexical test that no source reads or writes heartbeat fields 3 or 4: it is
   split. Field 3 is covered for the C++ sources from slice 3 and for the gateway's Erlang from
   slice 7, when the gateway's per-tag checks and its other field-3 reads (the status-tags term of
-  `estimate_bytes/1` among them) go; field 4 is covered everywhere from slice 8.
+  `estimate_bytes/1` among them) go; field 4 is covered everywhere from slice 8. The test scans
+  production source only; test trees are out of its scope, so a test may send field 3 or 4 on
+  purpose (the bound cases below do), and the other test sites that write `status_tags` move to
+  `status_tags_pb` in the slice that removes their reader.
 - D4, "its `status_tags_pb` (field 8) never enters gateway state": field 10. D4's
   `estimate_bytes/1` counting the new fields in slice 3: the tag field in slice 3, the topology
   digest in slice 8. D4's keep-newest whole-heartbeat coalescing: slice 8.
@@ -4211,12 +4214,18 @@ not a decision, is to send four deltas and then the full set on the fifth.
   checks, the tag-strip path and the gateway's other field-3 reads (the status-tags term of
   `estimate_bytes/1` among them), and nothing of field 4.
   Field 3 stays in the proto (D15), so gpb still decodes it from any agent, and once the per-tag
-  checks are gone nothing else bounds it. Slice 7 must therefore replace the status-tags term of
-  `estimate_bytes/1` rather than delete it: either the estimate counts the encoded heartbeat
-  envelope generically, so an unknown or deprecated field is still counted, or the gateway drops
-  field 3 at ingress under a declared exemption from the lexical test. Slice 7 names the mechanism
-  it chose and adds an eunit case in which a heartbeat carrying a large field 3 is still counted
-  or dropped, never buffered uncounted. The lexical test covers production source; a test that
-  sends field 3 on purpose, as that case does, is exempt, and the other test sites that write
-  `status_tags` move to `status_tags_pb` in the slice that removes their reader.
+  checks are gone nothing else bounds it. Slice 7 therefore replaces the status-tags term of
+  `estimate_bytes/1` rather than deleting it, and keeps everything `screen_tags` enforces today
+  on that field: the per-heartbeat estimate, the check that a heartbeat without its snapshot fits
+  one chunk (`CHUNK_BYTES`), and a bound on the decoded map's size in memory. The preferred
+  mechanism is to drop field 3 at ingress, under a declared exemption from the lexical test, so it
+  never reaches the buffer. If slice 7 instead counts the decoded heartbeat generically (every
+  declared field, deprecated ones included; gpb discards undeclared fields at decode), it must
+  keep a tag-count bound or state the memory-to-estimate ratio it accepts, and a heartbeat that
+  field 3 alone pushes past one chunk is then dropped whole as `heartbeat_oversize` where today
+  only its tags are stripped (a behaviour change for slice 7's changelog fragment). Slice 7 names
+  the mechanism it chose and adds eunit cases in which a large field 3, and a field 3 that makes
+  a snapshot-less heartbeat larger than one chunk, are dropped or stripped, never buffered
+  uncounted or admitted over a chunk. Slice 8 does the same for field 4 (`fleet_snapshot_json`)
+  when it removes the snapshot handling: the same choice, the same bounds, the same eunit cases.
 - Slice 9, "the peer-guard override": moves to slice 8.
