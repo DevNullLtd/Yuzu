@@ -40,9 +40,11 @@ non-empty and different, the upsert changes nothing (not `created_at`, not `exec
 call returns false with `owner_conflict` set. That is not a store degrade:
 `AgentServiceImpl::record_command_dispatch` does not trip the per-loop `DispatchRecordLatch`, does not
 count it in `yuzu_exec_correlation_write_degrade_total`, and "check PostgreSQL health first" does not
-apply to it. It still marks the NEW execution id's correlation lost and counts the unrecorded dispatch
-(the safe direction: its responses are stored `~unverified`), and the tracker logs it at ERROR,
-throttled, naming the command id and never the owner. There is no new metric. The conflict is
+apply to it. It still marks the NEW execution id's correlation lost and counts the unrecorded dispatch.
+Its replies are NOT stored `~unverified`: the FIRST record still exists, so a reply attaches to the
+first record's plugin and execution id. Only the new execution's silent targets read `unknown`
+(`mark_correlation_lost`), and the unrecorded count widens the outbox redelivery horizon. The tracker
+logs it at ERROR, throttled, naming the command id and never the owner. There is no new metric. The conflict is
 unreachable today (ids are server-minted 128-bit random values, and the only latched fan-out, the
 Guardian rule push, records an empty owner); the guard is defence in depth. The dispatch itself is not
 stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no age
