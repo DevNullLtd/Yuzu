@@ -4180,14 +4180,17 @@ not a decision, is to send four deltas and then the full set on the fifth.
 - D2, the `RegisterRequest` sketch: "fields 1-7 unchanged" and `status_tags_pb = 8` become
   "fields 1-9 unchanged" and `status_tags_pb = 10`.
 - D3 and *Tests*, the lexical test that no source reads or writes heartbeat fields 3 or 4: it is
-  split, field 3 in slice 3 and field 4 in slice 8.
+  split. Field 3 is covered for the C++ sources from slice 3 and for the gateway's Erlang from
+  slice 7, when the gateway's per-tag checks and its other field-3 reads (the status-tags term of
+  `estimate_bytes/1` among them) go; field 4 is covered everywhere from slice 8.
 - D4, "its `status_tags_pb` (field 8) never enters gateway state": field 10. D4's
   `estimate_bytes/1` counting the new fields in slice 3: the tag field in slice 3, the topology
   digest in slice 8. D4's keep-newest whole-heartbeat coalescing: slice 8.
 - D10, *Proto*: field 3 is deprecated in slice 3 and field 4 in slice 8, not both at once; D10's
   gateway snapshot items and D13's retirement of the two snapshot drop reasons land in slice 8.
 - D13, the peer-guard RPC set: it grows from five to six in slice 7b (`proxy_reattach`) and to
-  seven in slice 8 (`proxy_topology`), and its `static_assert` changes in each, not once.
+  seven in slice 8 (`proxy_topology`), and its `static_assert` changes in each, not once; the
+  pre-seeded denied series go from 40 to 48 in slice 7b and to 56 in slice 8.
 - D15's list of fields 3 and 4 deprecated together: as for D10.
 - *Consequences*, the changelog: slice 3's fragment names the tag protos and the field-3
   deprecation, with no new RPCs; slice 8's names the topology protos, the field-4 deprecation and
@@ -4195,7 +4198,10 @@ not a decision, is to send four deltas and then the full set on the fifth.
 - Slice 3, the topology and reattach protos, heartbeat field 4's deprecation, "add Register field
   8", the field-3/4 reader and writer removal, the agent's field-4 attach and the server's field-4
   reads, and the topology-digest bound in `estimate_bytes/1`: cut to the tag subset above; the
-  topology parts go to slice 8 and `ProxyReattach` to slice 7b.
+  topology parts go to slice 8 and `ProxyReattach` to slice 7b. Slice 3's "The gateway's handling
+  of fields 3 and 4 (the per-tag checks and snapshot coalescing) goes in slice 7": the field-3
+  handling stays in slice 7, and the field-4 handling, snapshot coalescing included, goes in
+  slice 8.
 - Slice 3, "topology until slice 9 ... `/viz` has no topology from slice 3 to slice 9", and
   *Sequencing*, "From slice 3, status tags and topology are inert on `dev` (tags until slices 4-6,
   topology until slice 9)": from slice 3 only the tags are inert (until slice 6); topology is
