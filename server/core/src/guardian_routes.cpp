@@ -2466,11 +2466,13 @@ std::string GuardianRoutes::render_guard_page_fragment(
         // the sites that could actually double-count (fleet/baseline additive
         // rollups) already fire it for the identical (agent, rule) pair whenever
         // those views are rendered.
-        if (baseline_count > 0)
+        //
+        // S3 (#4041, governance SEC-2/AR-2): never on the REDUCED page. A fold row exists only
+        // for a DEPLOYED Guard whose OS target matches the device, so even an in-scope row tells
+        // a confined caller the Guard sits in a deployed Baseline and which OS it targets: facts
+        // the reduced page otherwise withholds and its REST and MCP twins never give.
+        if (baseline_count > 0 && !confined)
             for (const auto& [aid, aos] : agent_os) {
-                // The fold derives its rows from the REGISTRY, not from status rows, so the
-                // status-row filter above does not reach it: filter it by the same scope.
-                if (confined && in_scope.count(aid) == 0) continue;
                 if (has_real_status(seen, aid, guard_id)) continue;
                 if (guardian::guardian_guard_supported_on_platform(aos, spark_type)) continue;
                 if (!guardian::os_target_matches(os_target_raw, aos)) continue;
@@ -2895,9 +2897,11 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // target_type=Agent. `target_type="GuaranteedState"` matches every other
     // rule/guard-scoped verb in this file (guaranteed_state.rule.*,
     // guaranteed_state.baseline.*). GuardianRoutes::AuditFn returns a persist bool,
-    // but both calls below deliberately ignore it (set-and-proceed, the idiom of
-    // this file's read fragments): a transient audit hiccup must not blank this
-    // operator's lens, and a denial is not a leak. Mutations differ: they fail
+    // and both view rows below proceed whatever it says (set-and-proceed, the idiom
+    // of this file's read fragments): a transient audit hiccup must not blank this
+    // operator's lens, and a denial is not a leak. The confined row goes through
+    // `emit_behavioral_audit`, so its failure sets `Sec-Audit-Failed: true`; the
+    // global row is a direct call whose result is dropped (unchanged by #4041). Mutations differ: they fail
     // closed (update/delete/enable) per ADR-0033 §9.
     //
     // S3 (#4041): read admission is the ADR-0017 list-read gate (`list_read_fn_`), the SAME closure
@@ -2939,14 +2943,17 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                     return;
                 }
                 // Confined: render first (the audit row carries the number of device rows shown),
-                // no controls whatever the caller's global Write/Delete grants say.
+                // no controls whatever the caller's global Write/Delete grants say. The row goes
+                // through `emit_behavioral_audit` so a persist failure sets `Sec-Audit-Failed:
+                // true`; the page still renders (set-and-proceed, the HTML posture). The global
+                // branch above keeps its direct call, unchanged.
                 std::size_t shown = 0;
                 auto body = render_guard_page_fragment(guard_id, false, false, gate.scope, &shown);
-                if (audit_fn_)
-                    audit_fn_(req, "guaranteed_state.rule.view", "success", "GuaranteedState",
-                              guard_id,
-                              "per-guard agent status drilldown via dashboard fragment "
-                              "scope=confined agents=" + std::to_string(shown));
+                (void)detail::emit_behavioral_audit(
+                    audit_fn_, req, res, "guaranteed_state.rule.view", "success",
+                    "GuaranteedState", guard_id,
+                    "per-guard agent status drilldown via dashboard fragment "
+                    "scope=confined agents=" + std::to_string(shown));
                 res.set_content(std::move(body), "text/html; charset=utf-8");
             });
 

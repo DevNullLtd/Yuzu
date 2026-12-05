@@ -646,9 +646,13 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
     // global `perm_fn_` with no confinement and no audit. It now takes the same contract as its
     // v1 twin below, keeping only the LEGACY BODY SHAPE (`policy_id`, `summary{..,blocked,total}`,
     // `agents[]`, no `{data,meta}` envelope):
-    //   * `deny_service_scoped_` stays in front: a service-scoped token is refused exactly as
-    //     before (`require_fleet_read` would otherwise admit one with a tag-derived scope, a
-    //     separate decision S3 does not make);
+    //   * the id is checked against the audit-trail floor (no byte below 0x20, at most 256 bytes)
+    //     FIRST, before every row this route can write: the route regex accepts `[^/]+`, httplib
+    //     routes on the decoded path, the id reaches `target_id` on the view row, and the decoded
+    //     path reaches the service-scoped denial row's detail (`refuse_unsafe_policy_id_a4`);
+    //   * `deny_service_scoped_` comes next: a service-scoped token is refused with the
+    //     `compliance.fragment.access_denied` row (`require_fleet_read` would otherwise admit one
+    //     with a tag-derived scope, a separate decision S3 does not make);
     //   * `fleet_read_fn_` is the SOLE read gate, never stacked with `perm_fn_` -- a group-only
     //     caller is admitted to its own devices (an admission widening; the bare gate over-denied
     //     it, it never disclosed to it);
@@ -657,18 +661,20 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
     //   * a `compliance.agent_statuses.view` row (detail `agents=N surface=rest-legacy`) is
     //     written FAIL-CLOSED: a persist failure answers 503 + `retry_after_ms` 5000 (the v1
     //     posture, rest_audit.hpp), because `check_result` is the raw output of an
-    //     operator-authored instruction;
-    //   * the id reaches that row and the route regex accepts `[^/]+`, so it must clear the
-    //     audit-trail floor (no control byte, bounded length) before anything is read or written.
+    //     operator-authored instruction.
     sink.Get(R"(/api/compliance/([^/]+))",
         [this](const httplib::Request& req, httplib::Response& res) {
+            const auto policy_id = req.matches[1].str();
+            // Before the service-scoped deny, the gate and any audit write; static message.
+            if (detail::refuse_unsafe_policy_id_a4(res, policy_id))
+                return;
             if (deny_service_scoped_(req, res))
                 return;
             if (!fleet_read_fn_) {
                 spdlog::error("GET /api/compliance/{{id}}: fleet_read_fn_ unwired -- "
                               "misconfigured call site; failing closed");
                 res.status = 503;
-                res.set_content(R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})", "application/json");
+                res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
                 return;
             }
             // SOLE gate (never stacked with perm_fn_): renders 401/403/503 itself on denial.
@@ -677,21 +683,18 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
                 return;
             if (!api_) {
                 res.status = 503;
-                res.set_content(R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})", "application/json");
+                res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
                 return;
             }
 
-            auto policy_id = req.matches[1].str();
-            // Before any store read or audit write; a static message, never request data.
-            if (!auth::agent_id_is_audit_safe(policy_id)) {
-                res.status = 400;
-                res.set_content(detail::a4_error(res, "Invalid policy id."), "application/json");
-                return;
-            }
             auto statuses = api_->policy_agent_statuses(policy_id);
             if (!statuses) {
                 res.status = 503;
-                res.set_content(R"({"error":{"code":503,"message":"policy store degraded"},"meta":{"api_version":"v1"}})", "application/json");
+                // The retry overload, not a partial `A4ErrorOpts` designated initialiser (that
+                // spelling is the existing -Wmissing-field-initializers class; not added to here).
+                res.set_content(detail::error_json_a4(503, "policy store degraded",
+                                                      detail::ensure_correlation_id(res), 5000, {}),
+                                "application/json");
                 return;
             }
 
@@ -727,19 +730,17 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
     // ── /api/v1/compliance* + /api/v1/polic* — REST v1 twins of the legacy
     // /api/compliance*, /api/policies*, /api/policy-fragments routes above
     // (api-parity #4034). All five call the SAME shared builders
-    // (compliance_model.hpp) the legacy routes' JSON bodies above are
-    // hand-rolled duplicates of — Rule 1, docs/api-twin-recipe.md §1.
-    // `GET /api/v1/compliance/{id}` is the one exception to plain
-    // `perm_fn_`: its per-agent status list is a fan-out read of per-agent
+    // (compliance_model.hpp), Rule 1, docs/api-twin-recipe.md §1; of the
+    // legacy routes above, `GET /api/compliance/{id}` uses them too (#4041).
+    // The per-policy read is the exception to plain `perm_fn_` on BOTH
+    // surfaces: its per-agent status list is a fan-out read of per-agent
     // data, so the routed-concerns RBAC row requires `fleet_read_fn_`
-    // (require_fleet_read) as its SOLE gate instead — never stacked with
-    // perm_fn_. The other four (aggregate/definition reads, no per-agent
-    // identity data) stay unaudited, matching the legacy routes' existing
-    // posture. `GET /api/v1/compliance/{id}` is the one exception on BOTH
-    // axes: its per-agent list names agent_ids fleet-wide AND its
-    // `check_result` field can carry raw, unrestricted agent-instruction
-    // output, so it gets a FAIL-CLOSED (503) `emit_behavioral_audit` trail,
-    // not a set-and-proceed one — see that route's own comment.
+    // (require_fleet_read) as its SOLE gate — never stacked with perm_fn_ —
+    // and its `check_result` field can carry raw agent-instruction output,
+    // so both the v1 route and its legacy twin write a FAIL-CLOSED (503)
+    // `emit_behavioral_audit` row, not a set-and-proceed one. The other
+    // four v1 routes (aggregate/definition reads, no per-agent identity
+    // data) stay on `perm_fn_` and unaudited, like their legacy twins.
 
     // GET /api/v1/policy-fragments -- list all fragments (MCP twin:
     // list_policy_fragments)

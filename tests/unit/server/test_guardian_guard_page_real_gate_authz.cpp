@@ -20,9 +20,9 @@
  * gate fail on the route's behaviour (a group-only caller is refused), not on a missing symbol.
  * If the fix names the setter differently, update the one line in `wire_list_read`.
  *
- * Today (red): the page is on the bare global `perm_fn_`, so a group-only caller is refused and
- * the page is built from the whole fleet. Cases marked PIN already hold today and exist so the
- * fix cannot move them by accident.
+ * Before #4041 the page sat on the bare global `perm_fn_`, so a group-only caller was refused and
+ * the page was built from the whole fleet. Cases marked PIN held before the change too and exist
+ * so a later change cannot move them by accident.
  */
 
 #include "audit_store.hpp"
@@ -366,7 +366,7 @@ void check_golden(const std::string& cell, const std::string& html) {
 
 } // namespace
 
-// G1 + the child-group edge. Red today: 403 (the bare gate is a global-only check).
+// G1 + the child-group edge. Before #4041: 403 (the bare gate was a global-only check).
 TEST_CASE("guard page: a group-only caller sees exactly its own devices",
           "[guardian][guard_page][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
@@ -439,7 +439,7 @@ TEST_CASE("guard page: a confined caller gets no definition, no activity tile an
     }
 }
 
-// Engaged-empty (rulings 3.2): a group role whose group holds no agents is deny-all, never the
+// Engaged-empty: a group role whose group holds no agents is deny-all, never the
 // fleet. The page renders (the caller IS admitted), with no device and a zero tally.
 TEST_CASE("guard page: an engaged-empty scope shows no device and never the fleet tally",
           "[guardian][guard_page][authz][pg]") {
@@ -453,7 +453,7 @@ TEST_CASE("guard page: an engaged-empty scope shows no device and never the flee
     CHECK(res.body.find("No device reports yet.") != std::string::npos);
 }
 
-// Deny subtracts from an allow (rulings 3.2).
+// Deny subtracts from an allow (ADR-0017).
 TEST_CASE("guard page: a deny role subtracts a device from the allow",
           "[guardian][guard_page][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
@@ -539,7 +539,7 @@ TEST_CASE("guard page: guaranteed_state.rule.view is audited for both shapes, th
     }
 }
 
-// SEC-3 (ruling: confined page only). A view row that cannot persist still renders the confined
+// SEC-3 (confined page only). A view row that cannot persist still renders the confined
 // page (set-and-proceed) but says so in `Sec-Audit-Failed: true`. The global page is unchanged:
 // it renders and sets no header.
 TEST_CASE("guard page: a failed view audit sets Sec-Audit-Failed on the confined page only",
@@ -597,8 +597,7 @@ TEST_CASE("guard page: PIN - an unknown guard id for a confined caller is the no
     CHECK(rows[0].detail.find("scope=confined agents=0") != std::string::npos);
 }
 
-// G8. An unwired list-read gate must refuse, never fall through to an ungated render. Red today:
-// the page has no such gate, so a global holder is served the full page.
+// G8. An unwired list-read gate must refuse, never fall through to an ungated render.
 TEST_CASE("guard page: an unwired list-read gate is a 503, never an ungated page",
           "[guardian][guard_page][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);

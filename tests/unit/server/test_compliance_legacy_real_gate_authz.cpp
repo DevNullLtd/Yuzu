@@ -18,10 +18,10 @@
  * (test_route_sink.hpp), so the control-byte case hands the handler the decoded path httplib
  * would route on.
  *
- * Today (red) the route sits on the bare global `perm_fn_`: a group-only caller is refused, no
- * audit row is written, and the denial row for a caller with no grant has the action
- * `auth.permission_required`. The cases marked PIN already hold today and exist so the fix cannot
- * move them by accident.
+ * Before #4041 the route sat on the bare global `perm_fn_`: a group-only caller was refused, no
+ * audit row was written, and the denial row for a caller with no grant had the action
+ * `auth.permission_required`. Cases marked PIN held before the change too and exist so a later
+ * change cannot move them by accident.
  */
 
 #include "audit_store.hpp"
@@ -306,7 +306,7 @@ bool has_none_of(const std::string& body, std::initializer_list<const char*> nee
 
 } // namespace
 
-// C1. Red today: 403 (the bare gate is a global-only check).
+// C1. Before #4041: 403 (the bare gate was a global-only check).
 TEST_CASE("legacy /api/compliance/{id}: a group-only caller gets exactly its own devices",
           "[compliance][rest][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -405,7 +405,7 @@ TEST_CASE("legacy /api/compliance/{id}: PIN - a global caller's summary equals t
     CHECK(res.j["agents"][0].contains("last_fix_at"));
 }
 
-// C3b. Red today: the legacy route writes no audit row at all.
+// C3b. Before #4041 the legacy route wrote no audit row at all.
 TEST_CASE("legacy /api/compliance/{id}: a served read writes one compliance.agent_statuses.view row",
           "[compliance][rest][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -432,7 +432,7 @@ TEST_CASE("legacy /api/compliance/{id}: a served read writes one compliance.agen
     }
 }
 
-// C4. Red today: 200 with the whole fleet's rows. FAIL CLOSED (ruling 2): 503, retryable, and no
+// C4. Before #4041: 200 with the whole fleet's rows. FAIL CLOSED: 503, retryable, and no
 // row data in the body.
 TEST_CASE("legacy /api/compliance/{id}: an audit-persist failure is a retryable 503 with no row data",
           "[compliance][rest][authz][audit][pg]") {
@@ -448,8 +448,8 @@ TEST_CASE("legacy /api/compliance/{id}: an audit-persist failure is a retryable 
                                  "\"agents\""}));
 }
 
-// C5. Red today: the bare gate writes `auth.permission_required`. After the fix the fleet-read
-// gate's action is `auth.fleet_read_required` (the one denial-action change, precedent #6936).
+// C5. Before #4041 the bare gate wrote `auth.permission_required`; the fleet-read gate's action is
+// `auth.fleet_read_required` (precedent #6936).
 TEST_CASE("legacy /api/compliance/{id}: a caller with no grant is refused with the fleet-read "
           "denial row",
           "[compliance][rest][authz][audit][pg]") {
@@ -466,7 +466,7 @@ TEST_CASE("legacy /api/compliance/{id}: a caller with no grant is refused with t
     CHECK(r.view_calls() == 0); // a refusal is not a served read
 }
 
-// C6. PIN (holds today): a service-scoped token stays refused (ruling 3, `deny_service_scoped_`
+// C6. PIN (holds today): a service-scoped token stays refused (`deny_service_scoped_`
 // stays in front), even though bob's scope would admit it through the fleet-read gate.
 TEST_CASE("legacy /api/compliance/{id}: PIN - a service-scoped token is refused and sees no rows",
           "[compliance][rest][authz][pg]") {
@@ -479,7 +479,7 @@ TEST_CASE("legacy /api/compliance/{id}: PIN - a service-scoped token is refused 
     CHECK(r.view_calls() == 0);
 }
 
-// C7. Red today: the legacy-open fleet is served but with no audit row.
+// C7. Before #4041 the legacy-open fleet was served with no audit row.
 TEST_CASE("legacy /api/compliance/{id}: RBAC off serves the fleet and still audits the read",
           "[compliance][rest][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -509,7 +509,7 @@ TEST_CASE("compliance siblings: PIN - a group-only caller is refused on the flee
     }
 }
 
-// Added by the rulings (section 3.1): the route regex accepts `[^/]+`, so a policy id reaches the
+// The route regex accepts `[^/]+`, so a policy id reaches the
 // new audit row. The fix answers a 400 at the audit-trail floor (`auth::agent_id_is_audit_safe`)
 // before any store read or audit write, so a refused id leaves no row at all and no request data
 // in the refusal. Pinned strictly: a served read, or any control byte at the audit seam, fails.
@@ -535,7 +535,7 @@ TEST_CASE("legacy /api/compliance/{id}: a control byte in the policy id never re
     CHECK(res.body.find('\x01') == std::string::npos);
 }
 
-// SEC-1 (governance, ruling 1). The floor runs BEFORE every row the route can write, the
+// SEC-1 (governance). The floor runs BEFORE every row the route can write, the
 // service-scoped denial row included: a service-scoped token used to reach `deny_service_scoped_`
 // first, whose denial detail carries the decoded path, so a CR/LF in the id reached the audit
 // store. Every caller class is driven, because each one reaches a different first row.
@@ -638,7 +638,7 @@ TEST_CASE("legacy /api/compliance/{id}: a degraded policy store is an A4 503 wit
 }
 
 // PIN (holds today, no database): a status the model has no bucket for is counted in `total` and
-// in no bucket. Decision for the unknown-status tally (ruling 3.3): pin today's behaviour, which
+// in no bucket. Decision for the unknown-status tally: pin today's behaviour, which
 // is also the store aggregate's, so a global caller's body stays byte-identical to the aggregate;
 // whether such a status should surface somewhere is a follow-up, not part of this change.
 TEST_CASE("confined_policy_compliance: PIN - an unrecognised status is in total and in no bucket",

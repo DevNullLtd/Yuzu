@@ -55,10 +55,10 @@ std::string route_segment(const std::string& flat, std::string_view marker) {
 
 } // namespace
 
-// The legacy per-policy compliance route: sole read gate is the fleet-read gate (never stacked
-// with perm_fn_), `deny_service_scoped_` stays in front, and the body is built from the confined
-// tally, not from the store's own unfiltered aggregate. Red today: the route is on perm_fn_ and
-// reads `api_->compliance_summary`.
+// The legacy per-policy compliance route: the audit-safe floor on the id runs first (before the
+// service-scoped denial row, whose detail carries the decoded path), then `deny_service_scoped_`,
+// then the fleet-read gate as the sole read gate (never stacked with perm_fn_), and the body is
+// built from the confined tally, not from the store's own unfiltered aggregate.
 TEST_CASE("legacy /api/compliance/{id} wiring (LEXICAL pin, not behaviour): fleet-read gate, "
           "confined tally, no store aggregate",
           "[compliance][wiring][lexical][s3]") {
@@ -74,13 +74,16 @@ TEST_CASE("legacy /api/compliance/{id} wiring (LEXICAL pin, not behaviour): flee
     REQUIRE(deny != std::string::npos);
     REQUIRE(gate != std::string::npos);
     CHECK(deny < gate); // the service-token refusal runs before the gate admits anything
+    CHECK(count_occurrences(seg, "detail::refuse_unsafe_policy_id_a4(res,policy_id)") == 1);
+    const auto floor = seg.find("detail::refuse_unsafe_policy_id_a4(res,policy_id)");
+    REQUIRE(floor != std::string::npos);
+    CHECK(floor < deny); // no row of any kind before the id is known to be audit-safe
     CHECK(count_occurrences(seg, "api_->compliance_summary(") == 0);
     CHECK(count_occurrences(seg, "confined_policy_compliance(") == 1);
 }
 
 // The guard page route: its read admission is the list-read gate, `deny_service_scoped_` stays in
 // front, and the Write and Delete probes that only decide which buttons to draw stay on perm_fn_.
-// Red today: the route's read admission is `perm_fn_(req,res,"GuaranteedState","Read")`.
 TEST_CASE("guard page wiring (LEXICAL pin, not behaviour): read admission is the list-read gate",
           "[guardian][wiring][lexical][s3]") {
     const std::string flat = squeeze(comment_free_source("guardian_routes.cpp"));
@@ -102,7 +105,7 @@ TEST_CASE("guard page wiring (LEXICAL pin, not behaviour): read admission is the
 }
 
 // server.cpp hands the guard page its gate from the SAME list_read_fn closure the REST and MCP
-// twins use, once, before register_routes runs. Red today: no such statement.
+// twins use, once, before register_routes runs.
 TEST_CASE("guardian_routes_ wiring (LEXICAL pin, not behaviour): the list-read closure is wired "
           "once, before register_routes",
           "[guardian][wiring][lexical][s3]") {
