@@ -4054,8 +4054,8 @@ the cost on 2026-12-03.
   (`unattested_gateway`) under `enforce` and, under `audit`, is admitted, counted
   `path=gateway_reattach` and fires `YuzuAgentReregistrationUnattestedGateway`, and an S1 variant
   with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an
-  operator sees a gateway that sends neither field before turning on `enforce`; an owner-restart test shows the two fields
-  survive in the owner row, and a replay-path test shows the replay worker sends them; a TSan run
+  operator sees a gateway that sends neither field before turning on `enforce`; an owner-restart
+  test shows the two fields survive in the owner row, and a replay-path test shows the replay worker sends them; a TSan run
   covers a concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a
   reattach in flight; and `tests/test_reregistration_gate_wiring_lexical.py` is extended so that
   `ProxyReattach` must call the shared gate.
@@ -4095,7 +4095,8 @@ the cost on 2026-12-03.
   contract (`docs/user-manual/upgrading.md`): every server, gateway and agent runs that build, with
   no order between components. The rollout order that follows applies only to an upgrade between
   production releases, which the contract supports from the first production release onward, as
-  each release's upgrade notes state (the 2026-12-05 contract amendment, PR #9619). For such an
+  each release's upgrade notes state (the 2026-12-05 "Deployment contract amendment" in
+  `upgrading.md`, which lands with PR #9619 ahead of this PR). For such an
   upgrade, upgrade gateways to the release that ships `ProxyReattach` with both fields (an older
   gateway, or a missing field, reads as `unattested_gateway`, a restart lockout under `enforce`).
   Restart each gateway, for its upgrade and to load the setting (one restart can do both), only if
@@ -4244,8 +4245,10 @@ not a decision, is to send four deltas and then the full set on the fifth.
   sent in field 3 are then always discarded, where today they are kept unless over a bound: from
   slice 3 no agent of this build writes field 3, so the drop affects only a hostile agent or an
   agent of an earlier build. Slice 7's changelog fragment says so, and if slice 7 ships after the
-  first production release, its upgrade notes state the component order that keeps an earlier
-  agent's tags (the deployment contract amendment, PR #9619). Slice 7 adds eunit cases in which a heartbeat carrying a
+  first production release, its upgrade notes state that an earlier agent's field-3 tags are
+  discarded and its tags stay dark until that agent is upgraded (the "Deployment contract
+  amendment" in `docs/user-manual/upgrading.md`, which lands with PR #9619 before this ADR
+  is accepted). Slice 7 adds eunit cases in which a heartbeat carrying a
   large field 3, and one whose field 3 alone would push it past one chunk, reach the buffer without
   field 3. Another mechanism would need a further dated update of this ADR.
   Slice 8 does the same for field 4 (`fleet_snapshot_json`, a `bytes` field) when it removes the
