@@ -75,6 +75,14 @@ struct ListResult {
     std::uint64_t file_id{0};
 };
 
+// The page a stop hook cut: no entries, no error, no identity, `interrupted` set. Built field by field so the
+// aggregate needs no designated initialiser (-Wmissing-field-initializers, warning_level=3).
+inline ListResult interrupted_page() {
+    ListResult r;
+    r.interrupted = true;
+    return r;
+}
+
 struct FileView {
     std::uint64_t size{0};
     std::int64_t mtime{0};

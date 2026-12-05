@@ -460,7 +460,7 @@ public:
                   [&page](std::string_view name) { return page.wants(name); },
                   [&page](DirEntry&& de) { page.add(std::move(de)); }, &stop, &interrupted);
         if (interrupted)
-            return ListResult{.interrupted = true};
+            return interrupted_page();
         if (out.error)
             return out;
         ListResult selected = page.finish();
