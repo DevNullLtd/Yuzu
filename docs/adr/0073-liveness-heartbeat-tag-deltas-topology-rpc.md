@@ -3972,6 +3972,9 @@ the shared helper still writes `agent.reregistration_refused` with result `failu
   Register, ProxyRegister and now reattach.
 - D14, "Authority is unchanged": replay and reattach authority rests on three things, not two: the
   gateway's peer authorization, the agent's durable enrolled status, and the WP01 proof of identity.
+- *Tests*, Gateway eunit: "replay sends `ProxyReattach` with exactly the three fields" becomes the
+  five fields (`agent_id`, `session_id`, `observed_peer` and the two witnessed fields, 4 and 5);
+  `observed_peer` is still the raw origin, never the `unknown` display substitute.
 - Slice 7b: "replay sends ids" becomes ids plus the two witnessed fields, and "all three Register
   copies ... removed" keeps these two fields on the owner row and the pending row; the server half
   adds the gate call and the `UNPROVEN` mapping.
@@ -4033,7 +4036,7 @@ placed in the gateway is unchanged from #8356: a compromised, pin-authorized gat
 certificate (`docs/pki-architecture.md`, residual R-6), so this closes the unauthenticated-caller
 hole for reattach, not a malicious gateway.
 
-**Accepted memory cost.** About 1–2 KB per agent while a client certificate is presented (PR
+**Accepted memory cost.** About 1 to 2 KB per agent while a client certificate is presented (PR
 #9384's governance review estimated about 0.9 KiB of PEM for a P-256 agent leaf; an RSA-2048 leaf is
 larger), and close to nothing for a session that presented none (an empty binary and a boolean). The
 PEM is an off-heap reference-counted binary shared by the pending and owner rows, so it falls in the
@@ -4051,7 +4054,7 @@ the cost on 2026-12-03.
   (`unattested_gateway`) under `enforce` and, under `audit`, is admitted, counted
   `path=gateway_reattach` and fires `YuzuAgentReregistrationUnattestedGateway`, and an S1 variant
   with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an
-  operator sees version skew before turning on `enforce`; an owner-restart test shows the two fields
+  operator sees a gateway that sends neither field before turning on `enforce`; an owner-restart test shows the two fields
   survive in the owner row, and a replay-path test shows the replay worker sends them; a TSan run
   covers a concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a
   reattach in flight; and `tests/test_reregistration_gate_wiring_lexical.py` is extended so that
@@ -4085,16 +4088,22 @@ the cost on 2026-12-03.
   first enrolments over a certless bootstrap, and certificates since expired or superseded by
   re-enrolment), and reattach counts the same session again on each restart, so it never reaches
   zero and is read per path, not as "must be 0".
-- Upgrade notes, `docs/user-manual/upgrading.md` and `docs/user-manual/gateway.md`: before
-  `enforce`, set `witness_client_cert` on every gateway's agent listener (the listener reads it at
-  start) and upgrade gateways to the release that ships `ProxyReattach` with both fields (an older
+- Upgrade notes, `docs/user-manual/upgrading.md` and `docs/user-manual/gateway.md`. In every
+  deployment, set `witness_client_cert` on every gateway's agent listener before `enforce` (the
+  listener reads it at start; in a fresh deployment, set it before the gateway first starts). A
+  deployment of a build before the first production release follows the hard-cutover deployment
+  contract (`docs/user-manual/upgrading.md`): every server, gateway and agent runs that build, with
+  no order between components. The rollout order that follows applies only to an upgrade between
+  production releases, which the contract supports from the first production release onward, as
+  each release's upgrade notes state (the 2026-12-05 contract amendment, PR #9619). For such an
+  upgrade, upgrade gateways to the release that ships `ProxyReattach` with both fields (an older
   gateway, or a missing field, reads as `unattested_gateway`, a restart lockout under `enforce`).
   Restart each gateway, for its upgrade and to load the setting (one restart can do both), only if
   every agent it holds runs a build with the #5183 reconnect fix (0.15.0 or later), and otherwise
   upgrade those agents first: a gateway restart disconnects every agent on that node, and an agent
-  without the fix stays wedged afterwards. Do not turn on `enforce` until every gateway has
-  restarted with the setting. Expect agents whose session connected without a certificate to
-  disconnect once at each server restart under `enforce`; verify in `audit` that
+  without the fix stays wedged afterwards. In every deployment, do not turn on `enforce` until
+  every gateway has started with the setting. Expect agents whose session connected without a
+  certificate to disconnect once at each server restart under `enforce`; verify in `audit` that
   `YuzuAgentReregistrationUnattestedGateway` is silent, then turn on `enforce`. `gateway.md`'s
   description of the breaker-neutral WP01 replay refusal is updated for reattach's disconnect.
 - `docs/enterprise-readiness-soc2-first-customer.md`'s WP01 control text adds `ProxyReattach`, the
@@ -4233,8 +4242,10 @@ not a decision, is to send four deltas and then the full set on the fifth.
   with D4's "no longer decodes, counts, size-checks or UTF-8-repairs individual tags". The drop
   site is the lexical test's declared gateway exemption (field 3 here; slice 8 adds field 4). Tags
   sent in field 3 are then always discarded, where today they are kept unless over a bound: from
-  slice 3 no current agent writes field 3, so only a pre-slice-3 or hostile agent is affected, and
-  slice 7's changelog fragment says so. Slice 7 adds eunit cases in which a heartbeat carrying a
+  slice 3 no agent of this build writes field 3, so the drop affects only a hostile agent or an
+  agent of an earlier build. Slice 7's changelog fragment says so, and if slice 7 ships after the
+  first production release, its upgrade notes state the component order that keeps an earlier
+  agent's tags (the deployment contract amendment, PR #9619). Slice 7 adds eunit cases in which a heartbeat carrying a
   large field 3, and one whose field 3 alone would push it past one chunk, reach the buffer without
   field 3. Another mechanism would need a further dated update of this ADR.
   Slice 8 does the same for field 4 (`fleet_snapshot_json`, a `bytes` field) when it removes the
