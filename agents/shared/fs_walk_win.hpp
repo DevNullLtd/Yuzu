@@ -361,9 +361,11 @@ enum class BatchResult {
 /// the attributes, its file reference number); `.` and `..` are skipped. Records are chained by NextEntryOffset
 /// and the chain ends at a record whose offset is 0, so bytes after the last record are never read; every field is
 /// checked against `batch` first (the OS is trusted for the shape, never for the bound). `sink` answers false to
-/// stop: the result is then `truncated`.
-template <class Sink>
-[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink) {
+/// stop: the result is then `truncated`. `wanted` is asked with each record's WTF-8 name before the entry is
+/// built: a name it refuses is skipped (its attributes and file id are not read into an entry, `sink` is not
+/// called) but the chain is still followed and validated; the name itself is always decoded.
+template <class Sink, class Wanted>
+[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink, Wanted&& wanted) {
     const auto load32 = [&batch](std::size_t at) {
         std::uint32_t v = 0;
         std::memcpy(&v, batch.data() + at, sizeof(v));
@@ -388,12 +390,15 @@ template <class Sink>
         std::u16string units(name_bytes / 2, u'\0');
         std::memcpy(units.data(), batch.data() + at + kDirInfoFileName, name_bytes);
         if (units != u"." && units != u"..") {
-            DirEntry e;
-            e.name = wtf8_from_utf16(units);
-            e.type = entry_type_from_attributes(attributes);
-            e.file_id = load64(at + kDirInfoFileId); // unique per volume only: dev stays 0 on this leg
-            if (!sink(std::move(e)))
-                return BatchResult::truncated;
+            std::string name = wtf8_from_utf16(units);
+            if (wanted(std::string_view{name})) {
+                DirEntry e;
+                e.name = std::move(name);
+                e.type = entry_type_from_attributes(attributes);
+                e.file_id = load64(at + kDirInfoFileId); // unique per volume only: dev stays 0 on this leg
+                if (!sink(std::move(e)))
+                    return BatchResult::truncated;
+            }
         }
         if (next == 0)
             return BatchResult::more;
@@ -406,14 +411,17 @@ template <class Sink>
 /// Appends the records of one batch to `out`. `cap` is the per-directory cap: the first real record past it
 /// sets out.truncated and stops.
 [[nodiscard]] inline BatchResult append_dir_batch(std::span<const std::byte> batch, std::size_t cap, ListResult& out) {
-    return decode_dir_batch(batch, [&](DirEntry&& e) {
-        if (out.entries.size() >= cap) {
-            out.truncated = true;
-            return false;
-        }
-        out.entries.push_back(std::move(e));
-        return true;
-    });
+    return decode_dir_batch(
+        batch,
+        [&](DirEntry&& e) {
+            if (out.entries.size() >= cap) {
+                out.truncated = true;
+                return false;
+            }
+            out.entries.push_back(std::move(e));
+            return true;
+        },
+        [](std::string_view) { return true; });
 }
 
 /// The next batch of records: its bytes (valid until the next call), an empty span at the end of the
@@ -474,10 +482,13 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
         }
         if (batch->empty())
             break;
-        if (decode_dir_batch(*batch, [&page](DirEntry&& e) {
-                page.add(std::move(e));
-                return true;
-            }) == BatchResult::malformed) {
+        if (decode_dir_batch(
+                *batch,
+                [&page](DirEntry&& e) {
+                    page.add(std::move(e));
+                    return true;
+                },
+                [&page](std::string_view name) { return page.wants(name); }) == BatchResult::malformed) {
             out.error = true;
             break;
         }

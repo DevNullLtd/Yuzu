@@ -561,6 +561,70 @@ TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a flo
           std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
 }
 
+TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a name it can take is",
+          "[fs_walk][fs_win][interrupted]") {
+    const std::string b = batch({Rec{u"a"}, dot(u"."), Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});
+    const auto decode = [&b](const PageSelector& page, std::vector<std::string>& built) {
+        return decode_dir_batch(
+            bytes_of(b),
+            [&built](DirEntry&& e) {
+                built.push_back(e.name);
+                return true;
+            },
+            [&page](std::string_view name) { return page.wants(name); });
+    };
+
+    // Floor "c", exclusive: a, b and c are not decoded into entries; d and e are. The chain is followed to its end
+    // past the refused records.
+    std::vector<std::string> built;
+    CHECK(decode(PageSelector({"c", false}, 4), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"d", "e"});
+
+    // Positive control: with no floor every name is built, the dot entry still is not.
+    built.clear();
+    CHECK(decode(PageSelector({}, 9), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c", "d", "e"});
+
+    // A full page (cap 2, three kept) refuses names above its largest kept one: d and e are refused, a to c are not.
+    // A malformed record after refused ones is still malformed.
+    PageSelector full({}, 2);
+    for (const char* n : {"a", "b", "c"})
+        full.add(DirEntry{n, Type::file});
+    built.clear();
+    CHECK(decode(full, built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c"});
+    std::string torn = b;
+    torn.resize(torn.size() - 8);
+    CHECK(decode_dir_batch(bytes_of(torn), [](DirEntry&&) { return true; },
+                           [](std::string_view) { return false; }) == BatchResult::malformed);
+}
+
+TEST_CASE("fs_walk_win: list_page_from_batches asks the stop hook before every batch and a true answer is an "
+          "interrupted page",
+          "[fs_walk][fs_win][interrupted]") {
+    const auto source = [] { return serve({batch({Rec{u"a"}}), batch({Rec{u"b"}}), batch({Rec{u"c"}})}); };
+    int asked = 0;
+    // Positive control: a hook that never fires leaves the page whole; it is asked before each of three batches and
+    // before the end-of-directory answer.
+    const ListResult whole = list_page_from_batches(source(), {}, 9, [&asked] {
+        ++asked;
+        return false;
+    });
+    CHECK_FALSE(whole.interrupted);
+    CHECK(names_of(whole) == std::vector<std::string>{"a", "b", "c"});
+    CHECK(asked == 4);
+
+    // Firing on the third ask abandons the page after two batches: no entries, no error, no truncation.
+    asked = 0;
+    const ListResult cut = list_page_from_batches(source(), {}, 9, [&asked] { return ++asked == 3; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK_FALSE(cut.truncated);
+    CHECK(cut.entries.empty());
+    CHECK(asked == 3);
+    CHECK(list_page_from_batches(source(), {}, 9, {}).entries.size() == 3); // an empty hook is never asked
+}
+
 TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {
     ListResult bad = list_page_from_batches(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8);
     CHECK(bad.error);
