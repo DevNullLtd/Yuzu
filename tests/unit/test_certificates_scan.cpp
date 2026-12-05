@@ -985,7 +985,7 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     REQUIRE(pem.items.size() == 1);
     REQUIRE(pem.items[0].occ.offset.has_value());
     CHECK(pem.items[0].occ.discriminator == std::to_string(*pem.items[0].occ.offset));
-    CHECK(*pem.items[0].occ.offset == 10); // the block's offset after the preface line, as before
+    CHECK(*pem.items[0].occ.offset == 10); // the block's offset after the preface line
 }
 
 TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
