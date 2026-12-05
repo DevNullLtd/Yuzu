@@ -345,6 +345,16 @@ inline void wipe(std::string& s) {
     s.clear();
 }
 
+/// The same for a byte buffer (a decoded object's DER): the whole capacity, through a volatile pointer, then
+/// emptied.
+inline void wipe(std::vector<unsigned char>& v) {
+    v.resize(v.capacity());
+    volatile unsigned char* p = v.data();
+    for (std::size_t i = 0; i < v.size(); ++i)
+        p[i] = 0;
+    v.clear();
+}
+
 /// True when `text` names a PKCS#11 PIN (`pin-value` or `pin-source`, ASCII case folded) anywhere in it. The one
 /// spelling list: opaque_ref (references) and make_setting (setting values) both test it here.
 [[nodiscard]] inline bool names_pin(std::string_view text) {

@@ -7,6 +7,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "certificates_discover.hpp"
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp"
 
@@ -202,10 +203,11 @@ TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held
 
 TEST_CASE("protocols model: the objects guard empties every object's DER on a normal exit and on a throw",
           "[protocols][model]") {
-    struct Obj {
-        std::string der;
-    };
-    std::vector<Obj> objects{{std::string(48, 'k')}, {"short"}, {}};
+    // the production type: parse_cert_file's FileObject, whose DER is a byte vector
+    using Obj = yuzu::certificates_discover::FileObject;
+    std::vector<Obj> objects(3);
+    objects[0].der.assign(48, 'k');
+    objects[1].der.assign({'s', 'h', 'o', 'r', 't'});
     {
         const detail::WipeObjectsOnExit guard{objects};
         CHECK(objects[0].der.size() == 48); // wiped at the end of the scope, not at its start
@@ -213,7 +215,9 @@ TEST_CASE("protocols model: the objects guard empties every object's DER on a no
     for (const auto& o : objects)
         CHECK(o.der.empty());
 
-    std::vector<Obj> again{{"secret"}, {"more"}};
+    std::vector<Obj> again(2);
+    again[0].der.assign(6, 's');
+    again[1].der.assign(4, 'm');
     try {
         const detail::WipeObjectsOnExit guard{again};
         throw std::runtime_error("a decoder threw mid-loop");
