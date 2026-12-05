@@ -210,9 +210,10 @@ history:
     `spark_file: worker ran one pass for N ms (stall deadline M ms): the file mechanism read inert from
     the deadline until the pass ended`. Nothing is logged when the stall begins, because a stuck thread
     cannot log. `boot_inert` is untouched: Guardian still treats the mechanism as armable (a rule is not
-    reclassified Unsupported). A stall that holds the mechanism's lock makes `watch()` wait for it
-    rather than fail: it is neither refused nor completed until the pass ends. The File worker has no death path to report (it leaves its loop only when
-    stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
+    reclassified Unsupported). If the mechanism's lock is held across the stalled interval, either by
+    the worker's own pass or by a caller thread the worker is waiting on, `watch()` waits for the lock
+    rather than failing and is neither refused nor completed until the lock is released. The File worker has no death path to report (it leaves its loop only
+    when stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
     wait that dies or wedges is not detected, nor is a hung operating system call on the detached probe,
     verify or re-arm lanes; the wire carries no cause (#8987); on Windows a pass in flight across a long
     suspend can read stalled on wake; forced native thread termination is not proven covered. The
@@ -365,10 +366,20 @@ Verified safe to change now:
   stalled inside a pass (#8985 Stage 2): they fold into `inert`
   and never into `boot_inert`, so its rules stay supported rather than `Unsupported`; a dead
   Service thread then refuses new watches (a failed arm, not an unsupported rule), while a stalled worker is
-  never refused as unsupported (a stalled File worker that holds the mechanism lock makes `watch()` wait for
-  it rather than fail). Where Guardian records
-  such a refused arm, and whether a later reconcile retries it, has not been verified: a check for
-  the flip.
+  never refused as unsupported (if the mechanism lock is held across a File stall, by the worker's own pass or
+  by a caller thread the worker is waiting on, `watch()` waits for the lock rather than failing, and
+  is neither refused nor completed until the lock is released).
+  Where Guardian records such a refused arm, and whether a later reconcile retries it, has not
+  been verified: a check for the flip.
+  At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall shows up as a
+  failed arm, not only as a wait: the runtime gives each arm `backend_op_deadline` (5 s by default,
+  `guardian_spark_runtime.hpp`), an arm still unresolved when it passes is failed and the rule is
+  left errored, not handled by the legacy path (the code comments say a timed-out arm retries on the
+  next push like any other arm failure), and the blocked arm holds the engine's per-type mechanism-
+  operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it. The
+  engine's own arm is the non-waiting one, so the deadline is applied when the maintenance pass on
+  the heartbeat cadence expires the claim. This is read from the code and comments and was not
+  measured with a stalled worker.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
   (§Health/status surface), so no server code validates status tokens yet. This is the
   cheapest moment to introduce one; rung 4 owns its wiring.
@@ -2055,9 +2066,20 @@ consumer of `inert` needs and two further recorded limits.
    **Status (2026-12-04, #8985 Stage 2, the File mechanism on Windows).** The File mechanism now leaves
    `yuzu.spark_mechs` while one pass of its worker thread, the pass's tail after it releases the lock, or a
    wait of that thread for the mechanism's lock has lasted longer than 180 s. A stalled worker is inert but
-   not boot-inert, so Guardian still treats it as armable (a rule is not reclassified Unsupported); a stall
-   that holds the mechanism's lock makes `watch()` wait for the lock rather than fail, neither refused
-   nor completed until the pass ends; the state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
+   not boot-inert, so Guardian still treats it as armable (a rule is not reclassified Unsupported); if the
+   mechanism's lock is held across the stalled interval, by the worker's own pass or by a caller thread
+   the worker is waiting on, `watch()` waits for the lock rather than failing, neither refused nor
+   completed until the lock is released.
+   At the Guardian layer (dormant while `prefer_spark_` is false) a lock-held stall shows up as a
+   failed arm, not only as a wait: the runtime gives each arm `backend_op_deadline` (5 s by default,
+   `guardian_spark_runtime.hpp`), an arm still unresolved when it passes is failed and the rule is
+   left errored, not handled by the legacy path (the code comments say a timed-out arm retries on
+   the next push like any other arm failure), and the blocked arm holds the engine's per-type
+   mechanism-operations mutex (`spark_engine.cpp`), so other File arms and disarms queue behind it.
+   The engine's own arm is the non-waiting one, so the deadline is applied when the maintenance pass
+   on the heartbeat cadence expires the claim. This is read from the code and comments and was not
+   measured with a stalled worker.
+   The state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
    one pass for N ms (stall deadline M ms): the file mechanism read inert from the deadline until the pass
    ended`). Nothing is logged at onset, so a stall that never ends shows only as `file` missing with no
    start error and no `worker pass failed` lines; only an agent restart clears it, and a stop waits for the
