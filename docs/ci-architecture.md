@@ -2722,12 +2722,12 @@ label still fails loud.
 cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
 Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
 root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
-`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are five exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because the CI leg's account is not LocalSystem and its token privileges are unmeasured (CI run 43294719354, #7637); CI may therefore never prove those three cases. They are proven on the rig, under an elevated Administrator and under NT AUTHORITY\SYSTEM, and the SYSTEM run is rig-only: it is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal in a quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that the last chain case reports, and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set (the rig scripts set it). The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -5260,9 +5260,10 @@ directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 the 2026-10-04 re-balance; A's did not; D did not exist yet).
 Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
 (#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
-walk-level cases), 84 of them at the last rig run (91 once the File cases merged from dev joined, not yet measured), mostly Windows-only but compiled on every
+walk-level cases), 100 of them on the current tree (84 when D was first measured, before the File cases merged from dev
+and the Registry chain work), mostly Windows-only but compiled on every
 platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
-holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
+holds there. They take 117 to 118 s on the Windows rig, 49% of D's 240 s (it was about 105 s, 44%, at 84 cases), against 189 s
 for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
 `flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
@@ -5285,24 +5286,30 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 58 Windows chain cases of
+does not runs in shard D, which has almost no headroom). F holds the 61 Windows chain cases of
 `test_spark_mechanism.cpp` and the 38 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 96 cases in all, so it is non-empty on Linux and macOS (38 cases)
-and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
-other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F only, and F
-carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the Windows rig
-with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined it, which is
-why F exists; with them out D is 100 cases and 117 to 118 s (98 passed, 2 skipped), which is 49%
-of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that timeout, and
-the timeout is deliberately not raised. Measured on one Windows rig (weecolin, an elevated
-Administrator token, December 2026), under the real concurrent arrangement
-(`meson test --suite agent --num-processes 4`, 44 of 44 passing in all three runs): F took 98.9, 99.2
-and 104.6 s, D 116.7 to 117.4 s, E 75.8 to 77.6 s. F was 85 to 88 s with 87 cases and 110.7 s once
-before the governance round added nine cases (the repair, unnamed-watch, handle-cycle and stop
-cases), so F now sits near the 100 s mark and over it in one of three runs: it is under the 120 s
-budget, but a further chain case should be weighed against splitting F, not added silently. These are single-rig, author-run figures, not CI timings, and the 110.7 s run is
-the reason F is re-measured whenever a chain case is added: the budget for each shard is at most
-120 s, and past that the shard is split, never given a longer timeout.
+`test_spark_registry_chain.cpp`, 99 cases in all, so it is non-empty on Linux and macOS (38
+cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
+and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
+only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
+Windows rig with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined it,
+which is why F exists; with them out D is 100 cases and 117 to 118 s (98 passed, 2 skipped), which
+is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that
+timeout, and the timeout is deliberately not raised.
+
+Measured on one Windows rig (an elevated Administrator token, December 2026), under the real
+concurrent arrangement (`meson test --suite agent --num-processes 4`, with
+`YUZU_R3_REQUIRE_QUIET=1`): in six runs of the current tree F took 103.5, 103.9, 104.3, 104.5,
+106.2 and 118.4 s; D 116.8 to 117.6 s; E 77.4 to 77.6 s. One of those six runs failed in F because a
+quiet-window case met a shared-node signal from a sibling shard, which the quiet setting turns
+into a failure by design; the other five runs passed 44 of 44.
+F was 85 to 88 s with 87 cases, and 110.7 s in one run with those same 87 cases, before the
+governance rounds added twelve. F is under the 120 s budget but is now consistently over 100 s and
+reached 118.4 s once. Against its 240 s timeout that is 43% to 49%; at the 2.1x contention factor
+this document uses for the server suite, 104 s becomes about 220 s, so F's budget is thin under
+contention. F is at the point where it should be split; the split is a build change that is not
+made here. These are single-rig, author-run figures, not CI timings: the budget for each shard
+is at most 120 s, and past that the shard is split, never given a longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`

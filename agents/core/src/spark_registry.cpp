@@ -1307,6 +1307,11 @@ struct RegWatch {
     /// Set when the ChainPartial warn was claimed; cleared by the install of a complete (or root)
     /// chain, so a partial episode warns once.
     bool chain_partial_warned{false};
+    /// The unnamed-watch strike ladder of the current unnamed episode has run to its fault (see
+    /// finish_verify_locked): set when the third strike of a streak was an unnamed-watch strike;
+    /// cleared when a commit records a NON-empty name. While set, a decided event verification of
+    /// an unnamed watch settles normally instead of striking again.
+    bool unnamed_strike_spent{false};
     /// Set by install_chain_locked when the pull-forward applies; consumed by
     /// apply_chain_repair_pull_locked once the caller has made its own last_verify_at stamp (a
     /// commit stamps it after the install, so the pull must come after that stamp).
@@ -2931,9 +2936,9 @@ private:
             w.chain_partial_warned = false; // a complete (or root) chain ends the episode
         if (registry_chain::is_transient_partial(cause) && !registry_chain::is_partial(previous_cause) &&
             previous_cause != ChainCause::off && path_verify_interval().count() > 0) {
-            // PROMPT REPAIR of a transient degrade (governance UP-3; a scheduling rule beyond the
-            // debt table, which it does not touch, and beyond E4-2, which still settles a decided
-            // harvest over an installed partial chain). A complete or root chain was just REPLACED
+            // PROMPT REPAIR of a transient degrade (a scheduling rule beyond the debt table, which it
+            // does not touch, and beyond the rule that an installed partial chain still settles a
+            // decided harvest). A complete or root chain was just REPLACED
             // by a partial one for a TRANSIENT cause (registry_chain::is_transient_partial: the
             // arm's time budget, a resource error, no wait): without this the watch stays partial
             // until its next PERIODIC verification, which can be a whole interval away (the
@@ -2942,8 +2947,9 @@ private:
             // so this only moves its next-due time to about one floor from now: last_verify_at is
             // set so that `now - last_verify_at >= interval` holds after one chain floor, and
             // next_wake_locked already reads last_verify_at, so the sweeper's existing wait
-            // computes the new wake (no new wait point). It never makes a verification due sooner
-            // than it already was, it launches through the ordinary staging (the verification
+            // computes the new wake (no new wait point). It never makes the verification due LATER
+            // than it already was, it needs a previous chain that exists (`previous_cause` is not
+            // `off`: a first install gets no pull), it launches through the ordinary staging (the verification
             // lane's room test and the admission backoff apply unchanged), and it is used AT MOST
             // ONCE per partial episode: it needs a NON-partial previous chain, and an episode ends
             // only when a complete or root chain installs, so a repair that also degrades (the
@@ -3036,6 +3042,7 @@ private:
         if (!w.committed_name.empty()) {
             commit_name_recorded_.fetch_add(1, std::memory_order_relaxed);
             w.name_missing_warned = false;
+            w.unnamed_strike_spent = false; // a recorded name ends the unnamed episode
         } else if ((w.mode == WatchMode::Target && !w.subkey.empty()) ||
                    (w.mode == WatchMode::Ancestor && !held_is_hive_root(w))) {
             commit_name_missing_.fetch_add(1, std::memory_order_relaxed);
@@ -3334,20 +3341,28 @@ private:
         // else sets it, and every site that clears `verify_probe` consumes it). Read once, here,
         // before any step below consumes it.
         const bool event = w.chain.snap != 0;
-        // UNNAMED WATCH, EVENT VERIFICATION (governance UP-4): with no recorded name the primary
-        // compare (held name against the commit-time name) is disabled, so after a persistent
-        // rename of an ancestor the held key and the fresh key can still agree and the answer reads
-        // `Decided Same`: the debt settles, a chain with a vanished level installs and a resync is
-        // pushed, and the watch is deaf until the next periodic check. An event verification of
-        // such a watch therefore cannot DECIDE: it is taken as one undecided result (a strike,
-        // through the existing row 7 path, with its warn and its third-strike fault, after which
-        // the backend retry re-establishes the watch and records a name). Known cost: a watch that
-        // can never record a name now takes that strike ladder after an ancestor signal, where it
-        // used to read Same; the cost is bounded by a signal occurring, and the PERIODIC
-        // verification of such a watch (snap == 0) is unchanged.
-        if (event && gate == StrikeGate::Decided && !w.subkey.empty() && w.committed_name.empty() &&
-            !held_is_hive_root(w)) {
+        // UNNAMED-WATCH STRIKE (an event verification of a watch with no recorded name): with no
+        // recorded name the primary compare (held name against the commit-time name) is disabled,
+        // so after a persistent rename of an ancestor the held key and the fresh key can still
+        // agree and the answer reads `Decided Same`: the debt settles, a chain with a vanished
+        // level installs and a resync is pushed, and the watch is deaf until the next periodic
+        // check. An event verification of such a watch therefore cannot DECIDE: it is taken as
+        // one undecided result (a strike, through the existing row 7 path, with its warn and its
+        // third-strike fault, after which the backend retry re-establishes the watch and tries to
+        // record a name). BOUND: ONE strike ladder per unnamed episode. When a ladder ends in its
+        // fault because of these strikes, `unnamed_strike_spent` is set, and from then on a decided
+        // event verification of the still-unnamed watch settles normally (Same settles the debt)
+        // until a commit records a non-empty name, which clears the flag. Without that flag a
+        // watch that can never record a name would loop: strike three times, fault, retry,
+        // re-commit with the name still empty and the debt still owed, strike again. After the one
+        // ladder the original gap remains for such a watch: a persistent rename of an ancestor is
+        // not observed by an event verification until a name is recorded. The PERIODIC
+        // verification of an unnamed watch (snap == 0) is unchanged.
+        bool unnamed_converted = false;
+        if (event && gate == StrikeGate::Decided && !w.unnamed_strike_spent && !w.subkey.empty() &&
+            w.committed_name.empty() && !held_is_hive_root(w)) {
             gate = StrikeGate::Strike;
+            unnamed_converted = true;
             chain_unnamed_strikes_.fetch_add(1, std::memory_order_relaxed);
         }
         if (gate == StrikeGate::Excuse) {
@@ -3383,6 +3398,8 @@ private:
             // owed as for rows 1-4: a Target watch's debt is the synthetic fire, an Ancestor
             // watch's is the appearance bit (an existing debt is never cleared).
             w.unverifiable_streak = 0;
+            if (unnamed_converted)
+                w.unnamed_strike_spent = true; // the ladder ran: settle normally until a name is recorded
             verify_strike_faults_.fetch_add(1, std::memory_order_relaxed);
             if (w.mode == WatchMode::Target) {
                 w.needs_resync = true;
@@ -3415,7 +3432,7 @@ private:
         if (r.has_value() && r->ok &&
             (decided || r->chain_result == registry_chain::ChainResult::Attempted))
             installed = install_chain_locked(w, *r, work);
-        apply_chain_repair_pull_locked(w); // the harvest's own stamp is the staging one, already made
+        apply_chain_repair_pull_locked(w); // takes the minimum with whatever stamp stands
         // (ii) the Idle / grace tail (today's, moved up).
         w.probe = ProbeState::Idle;
         w.grace_counted = false; // as after a commit

@@ -6,8 +6,9 @@
 // ([spark][mechanism][7877]) plus [r3chain] (commit A-9), so it runs in the dedicated agent shard
 // F on every OS; that also keeps shard F non-empty on Linux and macOS.
 //
-// This file holds the pure cases L2, L3, L6, L7 and L8 (constants, the cause table, predicates) and
-// L1, the chain-debt table. L1 drives the header's five debt transitions and the fire-converted
+// This file holds the pure cases L2, L3, L6, L7, L8 and L9 (constants, the cause table, predicates,
+// the transient/permanent classification of a partial cause) and L1, the chain-debt table, plus a
+// floor_due case (a never-launched watch is due at once). L1 drives the header's five debt transitions and the fire-converted
 // helper through a small test-local model of the rows (the ROWS legend in the header); the model
 // owns every field the header does not (probe state, the staged purpose, the retry deadline, the
 // counters), and the header owns the five debt scalars. The model pins the TABLE; it cannot see
@@ -86,10 +87,9 @@ TEST_CASE("Registry chain L2: the other constants hold their ruled values",
     CHECK(kRegChainTraversalBudget == std::chrono::milliseconds{100});
     CHECK(kRegChainMaxDepth == 64);
     CHECK(kRegChainDebtStarvedFloors == 3);
-    // D9 (ruled 2026-12-01): node 1 is armed under every root kind. expected_nodes, the
+    // Owner ruling (2026-12-01): node 1 is armed under every root kind. expected_nodes, the
     // top-node rule of chain_observable and the L7 and L8 expectations below all take node 1 as
-    // a candidate, so flipping this constant alone is not a switch (design record FU4): this
-    // pin fails first.
+    // a candidate, so flipping this constant alone is not a switch: this pin fails first.
     static_assert(kRegChainIncludesNode1);
     CHECK(kRegChainIncludesNode1);
     // The armed mask is a std::uint64_t and the saturated component count must fit a uint8_t.
@@ -494,20 +494,20 @@ TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r
 }
 
 // ---------------------------------------------------------------------------------------------
-// L1: the chain-debt table (design record 4.1 to 4.4)
+// L1: the chain-debt table (the ROWS legend in spark_registry_chain.hpp)
 // ---------------------------------------------------------------------------------------------
 //
-// The model below is test code. It restates the rows of the transition table (4.2) as functions
-// over a `Watch` that holds a ChainDebt plus the fields a row reads or writes around it. Every
-// write of a debt scalar goes through the header's functions (the rule 4.1 states for production);
+// The model below is test code. It restates the rows of the transition table (the ROWS legend in the
+// header) as functions over a `Watch` that holds a ChainDebt plus the fields a row reads or writes
+// around it. Every write of a debt scalar goes through the header's functions (the production rule);
 // everything else is the model's. Two limits, stated once: (1) it checks the table, not the
 // statements in spark_registry.cpp, so a mutation of a production call site or of statement order is
-// not caught here (M9 is review-only; the call sites are A-6's); (2) the row 5c field order below is
-// the model's own declared order. Where the delivery plan's errata amend the baseline, the errata
-// are followed and the line says so (E2-1: a conversion resets verify_admission_attempts; E3-2: every
-// snapshot-consuming conversion goes through fire_converted_void).
+// not caught here (that is review-only; the call sites are proven by the real-mechanism Windows
+// cases); (2) the row 5c field order below is the model's own declared order. Two behaviours are
+// modelled as the code has them: a conversion resets verify_admission_attempts, and every
+// snapshot-consuming conversion goes through fire_converted_void.
 
-namespace l1 {
+namespace { // the L1 model: test-local helpers, internal linkage
 
 using std::chrono::milliseconds;
 
@@ -749,8 +749,8 @@ bool run_row6(Watch& w, ChainTime now, const std::vector<Step>& order, bool inst
               bool throw_at_push) {
     (void)begin_harvest(w);
     const bool event = w.d.snap != 0; // read at the harvest's entry
-    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a Target
-    // (E5-1): the push below is that harvest's own, never a `needs_resync` restored by an earlier
+    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a Target:
+    // the push below is that harvest's own, never a `needs_resync` restored by an earlier
     // Emit whose submit threw (that debt belongs to the Idle block and its backoff).
     const bool stage_resync = event && target;
     bool pushed = false;
@@ -839,7 +839,7 @@ void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
     REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && !w.armed));
     const bool was_verification = begin_harvest(w);
     if (was_verification && !w.armed)
-        fire_converted_void(w.d, now, kFloor); // the shared guarded helper (E3-2)
+        fire_converted_void(w.d, now, kFloor); // the shared guarded helper
     switch (sub) {
     case Sub::a:
         w.probe = Probe::Deferred; // defer_commit_unconfirmed_locked
@@ -888,9 +888,8 @@ Watch after_one_cycle() {
     return w;
 }
 
-} // namespace l1
+} // namespace
 
-using namespace l1;
 
 TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
           "[spark][mechanism][7877][r3chain]") {
@@ -1514,7 +1513,7 @@ TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verification with owed debt "
+TEST_CASE("Registry chain L1 scenario 19: a Deferred periodic verification with owed debt "
           "is converted",
           "[spark][mechanism][7877][r3chain]") {
     // Every debt scalar untouched, at BOTH conversion sites (row 5c, the Deferred arm of on_fire,
@@ -1552,7 +1551,7 @@ TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verificatio
     }
 }
 
-TEST_CASE("Registry chain L1 scenario 20 (E5-1): a periodic Same with a restored resync pending "
+TEST_CASE("Registry chain L1 scenario 20: a periodic Same with a restored resync pending "
           "pushes no Emit",
           "[spark][mechanism][7877][r3chain]") {
     // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`), never

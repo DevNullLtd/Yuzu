@@ -1894,15 +1894,30 @@ flip, with a red-first test each:
       0 where the watched keys carry auditing SACLs; the default is 0, off) before enabling it anywhere. With the
       default, flipping leaves the Registry parent-rename deaf watch (#7836 loss 6) open; enabling it is an estate
       decision.
-    - Ancestor event chain (#7877 R3 PR-A, dormant until the flip, which is PR-B): before the chain is relied on
-      the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at depth
-     , the sibling-churn wake rate under a shared writable ancestor, the Security-log events per
-      chain open on an audited subtree, the end-to-end latency and the rename-loop throughput and the
-      sweeper cost at 50, 200 and 500 watches; an export of the chain counters (partial, starved, install
-      failed, lines held off), which is #7658; the runtime off switch (#7876), since the chain has no switch of its
-      own and interval 0 plus a restart also removes the sampled check; and a Windows ASan or Application Verifier
-      run (handle, double close and dangling wait faults are not caught by the tests). The sampled check is the
-      backstop for every gap the chain has (a partial chain, the spent one-shot wait, a re-pointed link).: decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
+    - Ancestor event chain (#7877 R3 PR-A). It is dormant until PR-B (the follow-up change that flips the
+      Registry verification default) through TWO independent layers: no Registry spark watch is armed while
+      `prefer_spark_` is false, AND the factory interval is 0, which keeps the chain off. Before the chain is
+      relied on the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at
+      depth; the sibling-churn wake rate under a shared writable ancestor; the Security-log events per chain open on an
+      audited subtree; the end-to-end latency and the rename-loop throughput; the sweeper cost at 50, 200 and 500
+      watches; an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
+      the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
+      removes the sampled check; the `docs/user-manual/server-admin.md` Registry variable paragraph (about
+      `:7058`), which PR-B updates; and a Windows ASan run plus an Application Verifier run. They catch different
+      things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
+      Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
+      twenty-cycle handle pin in the tests catches only leaks. The sampled check backstops a PERSISTENT change
+      only: a rename away and back through a gap in the chain, and a link re-pointed away and back, are noticed by
+      neither path.
+    - Known gaps of the chain's tests (R3 PR-A): about 71 older Registry cases run with the chain OFF (the
+      shipped configuration is chain-on); a lane-full repair case, an everything-refused-then-recovery case and a
+      case where the log hook and the failed-result hook both throw were not built (the first two are covered in
+      substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
+      with the existing seams); a registry path with a doubled separator is not cut specially; the warn-slot
+      lookup has no `std::unreachable`; one lexical pin reads only the first occurrence of its token; and the Linux
+      model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate or
+      the one-component early return (the Windows cases do).
+    - File default (#7877 item 48): decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
       a runtime off switch (#7876) alone does not stop the check being on by default at the flip.
     - The pre-flip measurement of Security-log behaviour (#7877 item 39) covers watched DIRECTORIES (File: default ON,
       every 5 s, and a UNC path means a periodic NTLM sign-in) as well as Registry keys; neither is measured.
@@ -2182,6 +2197,16 @@ flip, with a red-first test each:
       name is back at its commit-time value, so nothing differs. Not closed for the sampled check; the ancestor event chain
       (R3 PR-A) notices it only through an ancestor it holds a live notification on. The case "a parent renamed away and back inside one interval is not
       noticed, a documented residual" pins the sampled check alone (it runs with the chain off).
+    - **A watch that never records a name (R3 PR-A, the unnamed-watch strike).** After an ancestor signal, an event
+      verification of a watch whose commit recorded no name strikes instead of reading Same (the primary compare is off,
+      so a persistent rename could otherwise settle as unchanged). The bound is ONE strike ladder per unnamed episode
+      (three strikes, a fault, the backend retry); after it a decided verification of the still-unnamed watch settles
+      normally, so the original gap, an unobserved persistent rename of an unnamed watch, remains until a commit
+      records a name. The periodic verification of such a watch is unchanged.
+    - **A transient chain degrade (R3 PR-A, the prompt repair).** When a re-arm replaces a complete chain with a partial
+      one for a transient cause, the periodic repair is pulled forward to about one floor, ONCE. A first-commit partial
+      chain gets no pull (it waits for its first periodic verification, up to the interval), and a cause that persists
+      after the one repair waits the full interval again.
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
@@ -2341,8 +2366,9 @@ flip, with a red-first test each:
     renamed away and later restored, with its shelter; and the compound of a hung verification, `stop()`, a
     never-draining read and the hard exit of the process (the stop should finish in under 7 s with exit code 3 and no
     crash dump). (5) Two test gaps: the DENY-ACL case has not been measured
-    under LOCAL SYSTEM, the identity of the Windows CI runner (`deploy/windows/README.md`), so a red first CI run there
-    would mean the case itself does not hold under that identity (a broken leg), not that the mechanism regressed; and
+    under the Windows CI runner's own token (the CI leg's account is NOT LocalSystem and its token is unmeasured; see
+    `docs/ci-architecture.md`), so a red first CI run there would mean the case itself does not hold under that
+    identity (a broken leg), not that the mechanism regressed; and
     `verify_launch_failed` has no test (`verify_refused` is only asserted to stay 0 under a saturated lane). (6) Shard B
     timing: the five round 4 File cases add roughly 10 to 15 s to the Windows agent shard that holds them (an estimate
     from the single-case run times, not a shard measurement); no post-change shard B timing exists, so measure it on

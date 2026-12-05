@@ -111,7 +111,7 @@ enum class ChainResult : std::uint8_t { NotAttempted, Attempted };
 ///   complete         every candidate node armed, nothing degraded, and a wait to deliver the signals
 ///                    (a Target at depth 1 has no candidate and needs none)
 ///   root             a root-held Ancestor result: zero nodes, complete for its depth
-///   denied ...       the degrades arm_chain records, in the design record's order
+///   denied ...       the degrades arm_chain records, in the order arm_chain records them
 ///   install_failed   the install degraded at its own entry
 ///   stale            a KEPT chain whose node count no longer matches the new held depth
 enum class ChainCause : std::uint8_t {
@@ -161,6 +161,12 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
 ///              error that is NOT a resource error: resource errors are `exhausted`, so what is left
 ///              cannot be told from a persistent refusal), install_failed and stale (not an arm
 ///              failure: the install did not run, or the kept chain no longer fits the depth)
+/// Which resource codes reach `exhausted`: arm_chain maps ONLY ERROR_NO_SYSTEM_RESOURCES and
+/// ERROR_NOT_ENOUGH_MEMORY (at an open or a notify) to `exhausted`, plus an allocation failure, a
+/// throw out of the arm and the deterministic ERROR_INVALID_DATA of a prefix that cannot be cut; any
+/// other resource-like code is `denied` (an open) or `notify_failed` (a registration). The
+/// deterministic ERROR_INVALID_DATA case is harmless here: a permanent cause cannot have a complete
+/// predecessor, and the pull needs one.
 ///   not partial  off, complete, root
 [[nodiscard]] constexpr bool is_transient_partial(ChainCause c) noexcept {
     switch (c) {
