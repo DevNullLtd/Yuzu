@@ -23,8 +23,11 @@
  * opened again for each. The control is
  * fs_read::read_bounded's stamp check: every chunk must carry the stamp of the first one (device, file id,
  * size, modification time and the OS's change time), a moved stamp ends the read `changed` with no bytes,
- * and the file is then reported unreadable with none of it parsed. No second control is added: the rows are
- * allow-listed settings scoped to a source, and no hash or certificate identity is derived from the text.
+ * and the file is then reported unreadable with none of it parsed. No second control is added, for either
+ * consumer of this reader: (1) a configuration file, whose rows are allow-listed settings scoped to a source;
+ * and (2) a certificate file a binding names (make_cert_file_reader, up to kMaxObjectBytes), whose SHA-256 becomes
+ * the binding's cert_id: there the same stamp control applies, and a rewrite it cannot see can give an id no file
+ * ever had (or not_a_certificate), never a row of another file's settings.
  * What the stamp cannot see is the reader's own list (fs_read.hpp, #9364): a same-size rewrite inside one
  * timestamp tick of the volume; any rewrite on a volume that keeps no change time (FAT, exFAT); a mapped
  * write whose times have not moved yet; and, on Windows, a writer that sets the change time back. Such a

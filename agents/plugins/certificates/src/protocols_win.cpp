@@ -7,8 +7,9 @@
  * path reference one read through the shared certificate-file reader.
  *
  * REGISTRY. Only yuzu::agent::win::read_hklm_values (agent-core, ADR-3008): the subkeys and value names
- * are compile-time constants in protocols_legs.hpp, plus the one host-derived SQL Server instance key,
- * which the leg accepts only through valid_sql_instance_key. No Reg* call is made here.
+ * are compile-time constants in protocols_legs.hpp, plus the one host-derived SQL Server instance key (a name
+ * the leg listed in the 64-bit or the 32-bit view and reads from the view that listed it), which the leg
+ * accepts only through valid_sql_instance_key (ADR-3008 D5's one exception). No Reg* call is made here.
  *
  * PATHS. The leg spells paths with `\` or `/`; the walker's form is `/` separated (`X:/dir/file`), so
  * every path is converted on the way in. %windir%, %ProgramData% and %ProgramFiles% are the machine

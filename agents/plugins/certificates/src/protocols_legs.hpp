@@ -208,7 +208,7 @@ struct SourceSpec {
     std::string_view id;
     Family family = Family::tls;
     std::string_view implementation;
-    std::string_view source_kind; ///< file, registry, command or unsupported
+    std::string_view source_kind; ///< file, registry or unsupported
     CollectFn collect;
 };
 

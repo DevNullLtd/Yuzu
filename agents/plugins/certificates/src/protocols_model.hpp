@@ -57,8 +57,9 @@ enum class Family { tls, ssh, ipsec };
 enum class Role { client, server, both, unknown };
 enum class Origin { explicit_, default_, unknown };
 enum class RefKind { sha1, path, none };
-/// What the action's resolver found when it read the certificate a binding names. `unsupported_ref`: the
-/// reference was cut by make_binding (a URI form, a PIN). `not_attempted`: nothing resolved it (a parser leaves
+/// What the action's resolver found when it read the certificate a binding names. `unsupported_ref`: a
+/// reference of a kind the report never reads: one make_binding cut (a URI form, a PIN), an ssh key or
+/// certificate path, a libreswan NSS nickname, or a hash that is not a SHA-1. `not_attempted`: nothing resolved it (a parser leaves
 /// it, a binding with no reference keeps it). The rest are the resolver's answers (protocols_action.hpp).
 enum class Resolve {
     unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates,

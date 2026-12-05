@@ -2,14 +2,14 @@
 
 /**
  * win_cert_store_read.hpp -- bounded reads of the Windows system certificate stores, for the
- * certificates plugin's `discover` action (ADR-3010).
+ * certificates plugin's `discover` and `protocols` actions (ADR-3010).
  *
  * WHY THIS LIVES IN AGENT-CORE
  * ----------------------------
  * CertEnumSystemStore and CertOpenStore on a system store have no deadline of their own: opening one
  * can reach a directory server or a stalled registry hive. Bounding the wait needs a detached worker,
  * whose code must not live in a plugin the agent can unload (bounded_single_flight.hpp, ADR-3008 D1).
- * Plugins call the two exported functions and never the driver.
+ * Plugins call the three exported functions and never the driver.
  *
  * THREE READS, ONE SLOT EACH
  * --------------------------

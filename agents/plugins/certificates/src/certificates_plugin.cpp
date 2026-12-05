@@ -2516,8 +2516,8 @@ public:
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
-        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` retries the
-        // draw on each call and answers internal_error/key_unavailable while there is none.
+        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` and `protocols` retry
+        // the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
     }

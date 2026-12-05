@@ -6,9 +6,10 @@
 // through the Emitter; no I/O, no retained row list. Every parser copies only the keys of its
 // constexpr allow-list and drops every other line unparsed.
 //
-// The formats come from the vendors' documentation and none is proved on a lab host yet
-// (kUnverifiedSources in protocols_legs.hpp names the sources whose own format or read still needs a
-// spike); an approximation of a grammar emits what it cannot evaluate as written with origin explicit.
+// The formats come from the vendors' documentation and are tested against constructed fixtures, not captures.
+// A source whose format no capture proves is not parsed at all: win.winrm, win.ipsec, mac.profiles and
+// mac.managed_prefs are `unsupported` coverage rows with closed reasons (protocols_legs.hpp). An approximation of
+// a grammar emits what it cannot evaluate as written with origin explicit.
 
 #include "protocols_model.hpp"
 

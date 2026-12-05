@@ -9,8 +9,9 @@
 // unparsed; a `secrets` block, an inline `<key>` block, a `keyMaterial` element and every private-key
 // or password key are never read into a row, a scope or a value. No key directive is followed.
 //
-// The mac profile and managed-preference parsers are UNVERIFIED (kUnverifiedSources, protocols_legs.hpp): their
-// allow-lists come from Apple's profile documentation and still need a capture on a lab Mac.
+// Four sources have no parser here and are not read at all: win.winrm, win.ipsec, mac.profiles and
+// mac.managed_prefs are `unsupported` coverage rows with closed reasons (protocols_legs.hpp), because no capture
+// proves their format; a parser is added with the capture that proves it.
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_servers.hpp"

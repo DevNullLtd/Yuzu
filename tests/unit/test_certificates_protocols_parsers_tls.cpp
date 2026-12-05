@@ -3,7 +3,7 @@
  * value bound, the sink stop rule, allow-lists) and the OS-level TLS parsers. Portable, no I/O.
  *
  * Fixture provenance: every specimen is CONSTRUCTED from the vendor documentation of the format it
- * imitates; none is a capture. The README source table marks each source verified or unverified.
+ * imitates; none is a capture. A source whose format no capture proves is `unsupported` (protocols_legs.hpp), not parsed.
  */
 #include <catch2/catch_test_macros.hpp>
 

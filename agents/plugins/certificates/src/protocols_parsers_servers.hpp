@@ -631,7 +631,7 @@ inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std:
 } // namespace detail
 
 /// HTTP.sys certificate bindings: one binding row per record; scope `store=<name>;appid=<hex>`
-/// (the action's resolver reads the store from the scope). A record that could not be read has no row and
+/// (the action's resolver reads the store from Binding::store, which this parser sets from the record). A record that could not be read has no row and
 /// makes the source inaccessible; one whose hash is not a SHA-1 is a binding with ref_kind none and resolve
 /// unsupported_ref.
 inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {
