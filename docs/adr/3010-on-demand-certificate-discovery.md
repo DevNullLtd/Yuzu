@@ -60,9 +60,9 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates action is dispatched, but its answer is withheld from the evaluator, so
-  the target reads `unknown`; a refusal reason that shows such a check as `blocked` is a separate change
-  to the policy engine.
+- A policy check on a certificates read action (`list`, `details` or `discover`) is dispatched, but its answer
+  is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` is gated
+  (D10) and shows `blocked`, because it is refused before anything is sent.
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
