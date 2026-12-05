@@ -205,11 +205,13 @@ history:
     after it releases the lock, and any wait of that thread for the mechanism's lock. A worker that stays
     in that interval past the deadline reads inert, so `file` leaves `yuzu.spark_mechs` and the shipped
     `YuzuSparkFileMechanismInert` rule (a deficit rule that names no cause) can fire after its 10 minute
-    hold. It clears by itself when the pass ends, and the worker then logs one warning-level line,
+    hold. It clears by itself when the pass ends, and the worker then logs one warning-level line
+    (unless the agent is stopping: the loop exits first and nothing is logged),
     `spark_file: worker ran one pass for N ms (stall deadline M ms): the file mechanism read inert from
     the deadline until the pass ended`. Nothing is logged when the stall begins, because a stuck thread
-    cannot log. `boot_inert` is untouched: Guardian still treats the mechanism as armable and `watch()`
-    is still accepted. The File worker has no death path to report (it leaves its loop only when
+    cannot log. `boot_inert` is untouched: Guardian still treats the mechanism as armable (a rule is not
+    reclassified Unsupported). A stall that holds the mechanism's lock makes `watch()` wait for it
+    rather than fail: it is neither refused nor completed until the pass ends. The File worker has no death path to report (it leaves its loop only when
     stopped), so `worker_dead` stays false. Accepted limits (owner rulings): a worker parked in its idle
     wait that dies or wedges is not detected, nor is a hung operating system call on the detached probe,
     verify or re-arm lanes; the wire carries no cause (#8987); on Windows a pass in flight across a long
@@ -362,8 +364,9 @@ Verified safe to change now:
   mechanisms gained in #8985 (worker thread dead, system bus lost on Linux, pass stalled) and for a File worker
   stalled inside a pass (#8985 Stage 2): they fold into `inert`
   and never into `boot_inert`, so its rules stay supported rather than `Unsupported`; a dead
-  Service thread then refuses new watches (a failed arm, not an unsupported rule), while a stalled worker
-  still accepts them. Where Guardian records
+  Service thread then refuses new watches (a failed arm, not an unsupported rule), while a stalled worker is
+  never refused as unsupported (a stalled File worker that holds the mechanism lock makes `watch()` wait for
+  it rather than fail). Where Guardian records
   such a refused arm, and whether a later reconcile retries it, has not been verified: a check for
   the flip.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
@@ -2046,17 +2049,20 @@ consumer of `inert` needs and two further recorded limits.
    the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
    (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
    refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a
-   pass in flight across a long suspend can read stalled on wake, because the steady clock counts
-   sleep there, and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
+   pass in flight across a long suspend can read stalled on wake, because the steady clock is taken to count
+   sleep there (an owner premise, not measured), and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
    remainder for any other mechanism.
    **Status (2026-12-04, #8985 Stage 2, the File mechanism on Windows).** The File mechanism now leaves
    `yuzu.spark_mechs` while one pass of its worker thread, the pass's tail after it releases the lock, or a
    wait of that thread for the mechanism's lock has lasted longer than 180 s. A stalled worker is inert but
-   not boot-inert, so Guardian still treats it as armable and `watch()` is still accepted; the state clears
-   by itself when the pass ends, and the worker then logs one warning-level line (`spark_file: worker ran
+   not boot-inert, so Guardian still treats it as armable (a rule is not reclassified Unsupported); a stall
+   that holds the mechanism's lock makes `watch()` wait for the lock rather than fail, neither refused
+   nor completed until the pass ends; the state clears by itself when the pass ends, and the worker then logs one warning-level line, unless the agent is stopping (`spark_file: worker ran
    one pass for N ms (stall deadline M ms): the file mechanism read inert from the deadline until the pass
    ended`). Nothing is logged at onset, so a stall that never ends shows only as `file` missing with no
-   start error and no `worker pass failed` lines; only an agent restart clears it. `YuzuSparkFileMechanismInert`
+   start error and no `worker pass failed` lines; only an agent restart clears it, and a stop waits for the
+   stuck worker with no bound of its own, so that stop is ended by the 20 s `ShutdownDeadlineGuard` (exit
+   code 4), not completed cleanly. `YuzuSparkFileMechanismInert`
    reads the deficit of the `file` series whatever the cause, so it can fire for a stall after its 10
    minute hold with no rule change. The File worker has no death path to report: it leaves its loop only
    when stopped. Accepted limits (owner rulings): a worker that dies or wedges while parked in its idle wait
