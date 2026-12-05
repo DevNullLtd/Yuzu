@@ -106,7 +106,9 @@ class ContractShapedParameters(unittest.TestCase):
                                       def_id="security.certificates.protocols")
         self.assertEqual(params, {"family": "all"})
         action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
-        accepted = {"all"} | set(re.findall(r'family != "(\w+)"', action))
+        # every spelling the parser compares against, read from the source with no seed: removing `all` from
+        # parse_protocols_request (the `family == "all"` line) turns this red
+        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
         self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
         self.assertIn(params["family"], accepted)
 
