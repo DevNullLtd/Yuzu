@@ -1757,6 +1757,68 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
 }
 
+TEST_CASE("protocols legs: stock macOS ssh configs are read at the /private form and end at the crypto.conf link",
+          "[protocols][legs]") {
+    // The files macOS ships (measured on one macOS 27 host): the main file includes /etc/ssh/<kind>_config.d/*, whose
+    // 100-macos.conf includes /etc/ssh/crypto.conf, and crypto.conf is itself a link to crypto/apple.conf.
+    struct Stock {
+        const char* id;
+        const char* kind;
+        const char* dropin;
+    };
+    const Stock stock[] = {
+        {"mac.sshd", "sshd", "UsePAM yes\nAcceptEnv LANG LC_*\nInclude /etc/ssh/crypto.conf\n"},
+        {"mac.ssh", "ssh", "Host *\n  SendEnv LANG LC_*\n  Include /etc/ssh/crypto.conf\n"},
+    };
+    for (const auto& s : stock) {
+        const std::string kind = s.kind;
+        const std::string main = "/private/etc/ssh/" + kind + "_config";
+        const std::string dir = main + ".d";
+        const std::string dropin = dir + "/100-macos.conf";
+        const auto make = [&](bool crypto_is_link) {
+            Fake f;
+            // /etc is a link, so every spelling under it answers `link`: only the /private form is a real file
+            f.file_status["/etc/ssh/" + kind + "_config"] = ReadStatus::link;
+            f.file_status["/etc/ssh/" + kind + "_config.d/100-macos.conf"] = ReadStatus::link;
+            f.file_status["/etc/ssh/crypto.conf"] = ReadStatus::link;
+            f.dir_status["/etc/ssh/" + kind + "_config.d"] = ListStatus::link;
+            f.files[main] = "Include /etc/ssh/" + kind + "_config.d/*\n";
+            f.dirs[dir] = {"100-macos.conf"};
+            f.files[dropin] = s.dropin;
+            if (crypto_is_link)
+                f.file_status["/private/etc/ssh/crypto.conf"] = ReadStatus::link;
+            else
+                f.files["/private/etc/ssh/crypto.conf"] =
+                    "Ciphers aes128-gcm@openssh.com\nKexAlgorithms ecdh-sha2-nistp256\nMACs hmac-sha2-256\n";
+            return f;
+        };
+        INFO(s.id);
+
+        // The link inside the tree is named and never followed: the source ends inaccessible with no row (an
+        // incomplete source states no default), and the listing and every read were made at the /private form.
+        auto linked = make(true);
+        const auto g = collect(find(plan_macos(), s.id), linked);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::link_not_followed);
+        CHECK(g.rows.empty());
+        CHECK(linked.calls == std::vector<std::string>{"read " + main, "list " + dir, "read " + dropin,
+                                                       "read /private/etc/ssh/crypto.conf"});
+
+        // The control: crypto.conf as a regular file is read, so the source is complete and carries its three
+        // keys (this fails if any /etc spelling were read, since each of them answers `link`).
+        auto plain = make(false);
+        const auto h = collect(find(plan_macos(), s.id), plain);
+        CHECK(h.end.state == CoverageState::complete);
+        for (const std::string key : {"|ciphers|", "|kexalgorithms|", "|macs|"}) {
+            INFO(key);
+            CHECK(std::any_of(h.rows.begin(), h.rows.end(), [&](const std::string& row) {
+                return row.find(key) != std::string::npos && row.find("/private/etc/ssh/crypto.conf:") != std::string::npos;
+            }));
+        }
+        CHECK(plain.calls.size() == 4);
+    }
+}
+
 TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and the managed preferences are unsupported too",
           "[protocols][legs]") {
     Fake f;
