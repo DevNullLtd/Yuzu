@@ -5145,6 +5145,14 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);
         put_echo_frame(responses, exec, "agent", "__schema__|name\nalpha\n__total__|1", 1, 1, 2,
                        kRetryAttempt);
+        put_echo_frame(responses, exec, "stripped", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_exec_row(responses, exec, "stripped", 1, "__schema__|name\nalpha\n__total__|1", 100, 0);
+        put_echo_frame(responses, exec, "full-conflict", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "full-conflict", "__schema__|name\nalpha\n__total__|1",
+                       1, 1, 1, kRetryAttempt);
+        put_echo_frame(responses, exec, "agree", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "agree", "__schema__|name\nbeta\n__total__|1",
+                       1, 1, 1, kRetryAttempt);
         PendingSet pending;
         pending.source_execution_id = exec;
         pending.source_kind = "echo_query";
@@ -5161,8 +5169,10 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
                                                   pending, 1, 10);
             CAPTURE(kind);
             REQUIRE(found);
-            CHECK(found->empty());
-            CHECK(found->agents_failed == 1);
+            const auto expected = k == "any" ? std::vector<std::string>{}
+                                             : std::vector<std::string>{"agree"};
+            CHECK(static_cast<const std::vector<std::string>&>(*found) == expected);
+            CHECK(found->agents_failed == 3);
         }
     }
     SECTION("a healthy multi-frame answer keeps all 10000 distinct rows") {
