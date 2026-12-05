@@ -10,8 +10,8 @@ explicitly listed." This is that test.
 
 What it checks, over every `.cpp`/`.hpp`/`.h` under `agents/core/src` and `agents/core/include`:
 
-  1. Every complete key literal (`"yuzu.<chars>"`, chars in [A-Za-z0-9_.], not ending in `.` or
-     `_`) is listed EXACTLY in the header's kIntervalKeys or kStateKeys. A declared prefix does not
+  1. Every complete key literal (a string literal, raw strings included, whose content starts
+     `yuzu.`, holds no whitespace, and does not end in `.` or `_`) is listed EXACTLY in the header's kIntervalKeys or kStateKeys. A declared prefix does not
      excuse a complete static key: static keys are listed one by one.
   2. Every prefix literal (one ending in `.` or `_`, the head of a key built by concatenation) is
      one of the header's kStatePrefixes.
@@ -21,9 +21,12 @@ What it checks, over every `.cpp`/`.hpp`/`.h` under `agents/core/src` and `agent
 
 The header's three lists are read between their `// BEGIN <name>` and `// END <name>` markers.
 
-Lexical only. Blind spots: a key spelled without the `yuzu.` literal at its head (for example
-assembled from two variables), a key emitted outside agents/core (plugins reach the heartbeat only
-through `yuzu.plugin.<p>.` facts, plugin_heartbeat_tags.hpp), and a literal inside `#if 0`. A
+Lexical only. Comments (`//` and `/* */`) are removed by a small scanner that knows string,
+character and raw-string literals, so a `//` inside a string does not hide the rest of the line.
+Blind spots: a key spelled without the `yuzu.` literal at its head (for example assembled from two
+variables or a format string), a key emitted outside agents/core (plugins reach the heartbeat only
+through `yuzu.plugin.<p>.` facts, plugin_heartbeat_tags.hpp), a literal inside `#if 0`, and
+adjacent-literal concatenation (`"yuzu." "x"` is seen as the prefix `yuzu.`). A
 `"yuzu.` literal that is not a tag key at all would have to be listed too: a loud false-red, never
 a false-green. The self-test applies in-memory mutations and requires each to be caught.
 
@@ -40,7 +43,56 @@ SCAN_DIRS = [ROOT / "agents" / "core" / "src", ROOT / "agents" / "core" / "inclu
 SUFFIXES = {".cpp", ".hpp", ".h"}
 TAG = "test_status_tag_classes_complete"
 
-KEY_LITERAL = re.compile(r'"(yuzu\.[A-Za-z0-9_.]*)"')
+RAW_OPEN = re.compile(r'(?:u8|[uUL])?R"([^ ()\\\t\n]{0,16})\(')
+
+
+def string_literals(text):
+    """The contents of every string literal in C/C++ source, comments skipped.
+
+    A small scanner, not a regex over lines: it tracks // and /* */ comments, ordinary string and
+    character literals (with escapes) and raw strings R"d(...)d", so a `//` inside a string is
+    not taken for a comment and a literal inside a block comment is not taken for code.
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif c == '"' or c == "R":
+            m = RAW_OPEN.match(text, i) if c == "R" or text[i - 1:i] in ("u", "U", "L", "8") else None
+            if c == "R" and m:
+                close = ")" + m.group(1) + '"'
+                j = text.find(close, m.end())
+                end = n if j < 0 else j
+                out.append(text[m.end():end])
+                i = n if j < 0 else j + len(close)
+            elif c == '"':
+                j = i + 1
+                buf = []
+                while j < n and text[j] != '"' and text[j] != "\n":
+                    if text[j] == "\\" and j + 1 < n:
+                        buf.append(text[j:j + 2])
+                        j += 2
+                    else:
+                        buf.append(text[j])
+                        j += 1
+                out.append("".join(buf))
+                i = j + 1
+            else:
+                i += 1
+        elif c == "'":
+            j = i + 1
+            while j < n and text[j] != "'" and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+        else:
+            i += 1
+    return out
 
 
 def header_list(text, name):
@@ -52,12 +104,12 @@ def header_list(text, name):
 
 
 def agent_literals(files):
-    """{literal: [path, ...]} over the scanned sources (// comments stripped)."""
+    """{literal: [path, ...]}: every string literal under the scanned sources that starts `yuzu.`."""
     found = {}
     for path, text in files:
-        for line in text.splitlines():
-            code = re.sub(r"//.*", "", line)
-            for lit in KEY_LITERAL.findall(code):
+        for lit in string_literals(text):
+            # A key has no whitespace; a literal with any is prose (a log or error message).
+            if lit.startswith("yuzu.") and not any(ch.isspace() for ch in lit):
                 found.setdefault(lit, []).append(path)
     return found
 
@@ -149,8 +201,38 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(any("byte order" in p for p in problems(header, self.files)))
 
     def test_comment_mention_does_not_count(self):
-        files = self.files + [("agents/core/src/new.cpp", '// see "yuzu.only_in_a_comment"')]
+        files = self.files + [("agents/core/src/new.cpp",
+                               '// see "yuzu.only_in_a_comment"\n/* and "yuzu.in_a_block" */')]
         self.assertEqual(problems(self.header, files), [])
+
+    def test_slashes_inside_a_string_do_not_hide_a_key(self):
+        files = self.files + [("agents/core/src/new.cpp",
+                               'f("http://x", tags["yuzu.after_a_url"]);')]
+        self.assertTrue(any("after_a_url" in p for p in problems(self.header, files)))
+
+    def test_raw_string_and_hyphen_keys_are_seen(self):
+        files = self.files + [("agents/core/src/new.cpp",
+                               'tags[R"(yuzu.raw_key)"] = "1"; tags["yuzu.has-hyphen"] = "1";')]
+        found = problems(self.header, files)
+        self.assertTrue(any("raw_key" in p for p in found))
+        self.assertTrue(any("has-hyphen" in p for p in found))
+
+    def test_stale_prefix_is_caught(self):
+        header = self.header.replace('    "yuzu.sync.",\n', '    "yuzu.sync.",\n    "yuzu.gone.",\n', 1)
+        self.assertNotEqual(header, self.header, "stale mutation: yuzu.sync. prefix not found")
+        self.assertTrue(any("yuzu.gone." in p for p in problems(header, self.files)))
+
+    def test_duplicate_and_overlap_are_caught(self):
+        dup = self.header.replace('    "yuzu.healthy",\n', '    "yuzu.healthy",\n    "yuzu.healthy",\n', 1)
+        self.assertTrue(any("duplicates" in p for p in problems(dup, self.files)))
+        overlap = self.header.replace('    "yuzu.healthy",\n',
+                                      '    "yuzu.healthy",\n    "yuzu.perf_cpu_pct",\n', 1)
+        self.assertTrue(any("both classes" in p for p in problems(overlap, self.files)))
+
+    def test_interval_count_change_is_caught(self):
+        header = self.header.replace('    "yuzu.perf_cpu_pct",\n', "", 1)
+        self.assertNotEqual(header, self.header, "stale mutation: interval entry not found")
+        self.assertTrue(any("exactly six" in p for p in problems(header, self.files)))
 
 
 def main():
