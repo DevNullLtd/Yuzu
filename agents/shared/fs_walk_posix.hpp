@@ -186,6 +186,8 @@ struct SearchLeg {
     std::function<RootState(const std::string& path)> root_state;
 };
 
+inline constexpr std::size_t kStopPollNames = 1024; // names between two asks of a paged listing's stop hook
+
 namespace posix_detail {
 
 inline constexpr std::size_t kMaxReadAt = 16u * 1024 * 1024; // per read_at call; more is refused, never cut
@@ -442,12 +444,23 @@ public:
     /// whole directory through a PageSelector, so memory is bounded by `cap` and only the names that can still
     /// enter the page are typed (a name that cannot is never stat'ed). Acquisition, the directory's identity
     /// (device and inode of the OPENED directory, which is never 0) and the error rules are list()'s.
-    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap) const {
+    ///
+    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of the enumeration, wanted
+    /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
+    /// abandons the page: ListResult{interrupted = true}, nothing else. A directory of fewer names is asked once.
+    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) const {
         PageSelector page(floor, cap);
         ListResult out;
+        bool interrupted = false;
         enumerate(dir, (std::numeric_limits<std::size_t>::max)(), out,
                   [&page](std::string_view name) { return page.wants(name); },
-                  [&page](DirEntry&& de) { page.add(std::move(de)); });
+                  [&page](DirEntry&& de) { page.add(std::move(de)); }, &stop, &interrupted);
+        if (interrupted) {
+            ListResult cut;
+            cut.interrupted = true;
+            return cut;
+        }
         if (out.error)
             return out;
         ListResult selected = page.finish();
@@ -577,8 +590,10 @@ private:
     // The listing both list() and list_page() are: acquire `dir` hop by hop, read the identity of the opened
     // directory (a listing without a device is not one), then type every entry `wanted` names and hand it to
     // `take`. A failure leaves `out.error` set (and `out.cause` for an open that failed) and no entries.
+    // `stop` and `interrupted` come together (list() passes neither): see list_page.
     template <class Wanted, class Take>
-    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take) const {
+    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take,
+                   const std::function<bool()>* stop = nullptr, bool* interrupted = nullptr) const {
         const Acquired a = acquire(dir);
         if (!a.opened()) {
             out.error = true;
@@ -598,9 +613,14 @@ private:
 
         const int fd = a.fd();
         bool untyped = false;
+        std::size_t names = 0;
         shared::DirWalkResult walked;
         guarded([&] {
             walked = shared::walk_dir_capped(a.get(), cap, [&](const struct dirent* e) {
+                if (stop != nullptr && *stop && names++ % kStopPollNames == 0 && (*stop)()) {
+                    *interrupted = true;
+                    return false;
+                }
                 if (!wanted(std::string_view{e->d_name}))
                     return true;
                 if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
@@ -814,8 +834,9 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
     const auto fs = std::make_shared<const PosixFs>(network_mounts, std::move(on_access));
     FsOps ops;
     ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
-    ops.list_page = [fs](const std::string& dir, const ListFloor& floor, std::size_t cap) {
-        return fs->list_page(dir, floor, cap);
+    ops.list_page = [fs](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                         const std::function<bool()>& stop) {
+        return fs->list_page(dir, floor, cap, stop);
     };
     ops.open_file = [fs](const std::string& path) { return fs->open_file(path); };
     ops.now = [] { return std::chrono::steady_clock::now(); };

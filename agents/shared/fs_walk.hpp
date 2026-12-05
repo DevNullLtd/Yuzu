@@ -67,6 +67,9 @@ struct ListResult {
     bool error{false};                // the directory could not be listed
     ListError cause{ListError::none}; // meaningful only when `error`; none reads as unreadable
     bool truncated{false};            // the listing was cut at the cap the caller passed
+    // A paged read (FsOps::list_page) stopped part-way because its stop hook said so: no entries, no error, no
+    // identity. Never set by list().
+    bool interrupted{false};
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
@@ -123,8 +126,13 @@ struct FsOps {
     /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
     /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
     /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
-    /// `list` apply unchanged.
-    std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap)> list_page;
+    /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; when it answers true the leg
+    /// returns ListResult{interrupted = true} with no entries, and the walker ends the slice at the last completed
+    /// entry. How often a leg asks is the leg's own bound (fs_walk_posix.hpp: every kStopPollNames names;
+    /// fs_walk_win.hpp: once per directory batch).
+    std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                             const std::function<bool()>& stop)>
+        list_page;
     // nullopt = not opened: a link, not a regular file, refused or gone.
     std::function<std::optional<FileView>(const std::string& path)> open_file;
     std::function<std::chrono::steady_clock::time_point()> now;
@@ -500,7 +508,10 @@ private:
         std::uint64_t dev0 = 0;      // the identity the first page reported
         std::uint64_t id0 = 0;
         for (;;) {
-            ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries);
+            ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
+                                          [this] { return time_up() || rows_capped(); });
+            if (lr.interrupted) // cut by the deadline or the row cap part-way through the page: nothing of it was used
+                return stop(time_up() ? Stop::budget_time : Stop::section_rows);
             if (lr.error)
                 return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
                                       : lr.cause == ListError::dataless        ? Cause::dataless

@@ -456,10 +456,17 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
 /// above `floor`, sorted, `truncated` when an entry remained. `error` with no entries when the source failed or a
 /// batch was malformed: a half-read directory is never a page. dev and file_id are the caller's to fill.
 [[nodiscard]] inline ListResult list_page_from_batches(const DirBatchSource& next_batch, const ListFloor& floor,
-                                                       std::size_t cap) {
+                                                       std::size_t cap, const std::function<bool()>& stop = {}) {
     PageSelector page(floor, cap);
     ListResult out;
     for (;;) {
+        // `stop` (may be empty) is asked before every batch, so a page is abandoned after at most one 64 KiB batch
+        // (about 600 records at the 106-byte minimum record) past the moment it turns true: ListResult{interrupted}.
+        if (stop && stop()) {
+            ListResult cut;
+            cut.interrupted = true;
+            return cut;
+        }
         const auto batch = next_batch();
         if (!batch) {
             out.error = true;
@@ -640,7 +647,8 @@ struct Stamp {
 /// with no entries. A volume that keeps no file index reports file_id 0, and the walker then refuses to page
 /// that directory (see PAGED DIRECTORIES on walk_ordered), so it behaves exactly as it does without paging.
 [[nodiscard]] inline ListResult list_directory_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
-                                                    const DriveClassTest& drive_class) {
+                                                    const DriveClassTest& drive_class,
+                                                    const std::function<bool()>& stop) {
     ListResult failed;
     failed.error = true;
     const auto wide = native_path_from_walk(dir);
@@ -654,8 +662,9 @@ struct Stamp {
         return failed;
     std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t));
     bool restart = true;
-    ListResult page = list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap);
-    if (page.error)
+    ListResult page =
+        list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap, stop);
+    if (page.error || page.interrupted)
         return page;
     page.dev = info.dwVolumeSerialNumber;
     page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
@@ -782,8 +791,9 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
 [[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
     FsOps ops;
     ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };
-    ops.list_page = [drive_class](const std::string& dir, const ListFloor& floor, std::size_t cap) {
-        return list_directory_page(dir, floor, cap, drive_class);
+    ops.list_page = [drive_class](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                  const std::function<bool()>& stop) {
+        return list_directory_page(dir, floor, cap, drive_class, stop);
     };
     ops.open_file = [drive_class](const std::string& path) { return open_regular_file(path, drive_class); };
     ops.now = [] { return std::chrono::steady_clock::now(); };

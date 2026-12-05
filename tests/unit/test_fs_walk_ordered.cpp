@@ -125,8 +125,9 @@ struct Rig {
         };
         // The paged listing is decorated the same way: the directory's own identity, the entries' ids, a cause.
         const auto inner_page = o.list_page;
-        o.list_page = [this, inner_page](const std::string& d, const ListFloor& floor, std::size_t cap) {
-            ListResult r = inner_page(d, floor, cap);
+        o.list_page = [this, inner_page](const std::string& d, const ListFloor& floor, std::size_t cap,
+                                         const std::function<bool()>& stop) {
+            ListResult r = inner_page(d, floor, cap, stop);
             if (r.error)
                 if (const auto c = causes.find(d); c != causes.end())
                     r.cause = c->second;
@@ -1808,4 +1809,96 @@ TEST_CASE("PageSelector: the floor, the cut, the run rule and the gap twin", "[f
         CHECK_FALSE(page.wants("."));
         CHECK_FALSE(page.wants(""));
     }
+}
+
+// ---- a paged listing ends part-way when the walk's deadline or row cap fires (#9314) ----
+
+namespace {
+
+/// Wraps the rig's list_page so that every call costs `cost` on the fake clock and then asks the stop hook once,
+/// as a leg does part-way through the enumeration: a true answer is an interrupted page, with no entries.
+struct StopAsking {
+    std::chrono::milliseconds cost{0};
+    int calls{0};
+    int interrupted{0};
+
+    void wrap(Rig& r, FsOps& ops) {
+        const auto inner = ops.list_page;
+        ops.list_page = [this, &r, inner](const std::string& d, const ListFloor& floor, std::size_t cap,
+                                          const std::function<bool()>& stop) {
+            ++calls;
+            r.fs.clock += cost;
+            if (stop && stop()) {
+                ++interrupted;
+                ListResult cut;
+                cut.interrupted = true;
+                return cut;
+            }
+            return inner(d, floor, cap, stop);
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("walk_ordered paged: a page cut by the deadline ends the slice at the last completed entry and the "
+          "resumed slices visit every entry once",
+          "[fs_walk][paged][interrupted]") {
+    Rig r;
+    paged_root(r, 25); // three pages of 10, 10, 5
+    StopAsking asks{10ms};
+    Strs all;
+    fsr::Position pos;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 6);
+        auto ops = r.ops();
+        asks.wrap(r, ops);
+        r.visits.clear();
+        const auto res = walk_ordered("/r", pos, paged(10), ops, r.fs.clock + 15ms, r.visitor());
+        all.insert(all.end(), r.visits.begin(), r.visits.end());
+        if (res.stop == Stop::complete)
+            break;
+        CHECK(res.stop == Stop::budget_time);
+        CHECK(res.advanced);
+        CHECK(res.gaps.empty());
+        CHECK_FALSE(res.restarted);
+        pos = res.position;
+    }
+    CHECK(slices == 2);          // 10 + 10 entries cut by the deadline twice, then the last 5
+    CHECK(asks.interrupted == 2); // the cut is the page, not the top-of-pass check
+    CHECK(all == paths_of("/r", r.fs.dirs["/r"]));
+    CHECK_FALSE(has_duplicates(all));
+}
+
+TEST_CASE("walk_ordered paged: a page cut by the row cap is a section_rows stop; with no stop the same directory "
+          "completes in one call",
+          "[fs_walk][paged][interrupted]") {
+    Rig r;
+    paged_root(r, 25);
+    bool full = false;
+    StopAsking asks{0ms};
+    auto ops = r.ops();
+    asks.wrap(r, ops);
+    const auto inner = ops.list_page;
+    ops.list_page = [&](const std::string& d, const ListFloor& floor, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        if (asks.calls == 1)
+            full = true; // the caller's own hook (a byte budget, a yield) fires while the second page is read
+        return inner(d, floor, cap, stop);
+    };
+    const auto cut = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes,
+                                  [&full] { return full; });
+    CHECK(cut.stop == Stop::section_rows);
+    CHECK(asks.interrupted == 1);
+    CHECK(r.visits.size() == 10);
+    CHECK(cut.advanced);
+
+    // Positive control: the same directory, a stop hook that never fires, is whole in one call and three pages.
+    Rig whole;
+    paged_root(whole, 25);
+    const auto res = slice(whole, {}, paged(10));
+    CHECK(res.stop == Stop::complete);
+    CHECK(whole.fs.page_calls.size() == 3);
+    CHECK(whole.visits == paths_of("/r", whole.fs.dirs["/r"]));
 }

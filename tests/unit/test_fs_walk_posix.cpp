@@ -1223,7 +1223,7 @@ TEST_CASE("fs_walk_posix: list_page pages a real directory in sorted, disjoint p
     ListFloor floor;
     for (std::size_t pages = 0;; ++pages) {
         REQUIRE(pages < 10);
-        const ListResult page = ops.list_page(dir, floor, 8);
+        const ListResult page = ops.list_page(dir, floor, 8, {});
         REQUIRE_FALSE(page.error);
         CHECK(page.dev == whole.dev);         // the identity of the opened directory, as list() reports it
         CHECK(page.file_id == whole.file_id);
@@ -1239,6 +1239,49 @@ TEST_CASE("fs_walk_posix: list_page pages a real directory in sorted, disjoint p
         floor = {names.back(), false};
     }
     CHECK(joined == names_of(whole));
+}
+
+TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and every kStopPollNames names, and a "
+          "true answer is an interrupted page with nothing else",
+          "[fs_walk][fs_posix][interrupted]") {
+    Tree t;
+    make_files(t.root / "small", 30);
+    make_files(t.root / "big", 2 * kStopPollNames + 1); // names 0, 1024 and 2048 are asked
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string small = (t.root / "small").string();
+    const std::string big = (t.root / "big").string();
+
+    int asked = 0;
+    const auto never = [&asked] {
+        ++asked;
+        return false;
+    };
+    // Positive control: a hook that never fires leaves the page whole, and a small directory is asked once.
+    const ListResult whole = ops.list_page(small, {}, 100, never);
+    CHECK_FALSE(whole.interrupted);
+    CHECK_FALSE(whole.error);
+    CHECK(whole.entries.size() == 30);
+    CHECK(asked == 1);
+    asked = 0;
+    CHECK(ops.list_page(big, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 3);
+    CHECK(ops.list_page(small, {}, 100, {}).entries.size() == 30); // an empty hook is never asked
+
+    const ListResult cut = ops.list_page(small, {}, 100, [] { return true; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK_FALSE(cut.truncated);
+    CHECK(cut.entries.empty());
+
+    // The poll counts every name, wanted or not: a floor above all of them still asks, and a hook that fires on its
+    // second ask cuts the big directory part-way.
+    asked = 0;
+    const ListResult above = ops.list_page(big, {"zzz", false}, 10, never);
+    CHECK(above.entries.empty());
+    CHECK(asked == 3);
+    asked = 0;
+    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).interrupted);
+    CHECK(asked == 2);
 }
 
 TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
@@ -1257,7 +1300,7 @@ TEST_CASE("fs_walk_posix: list_page never stats or opens a refused mount point a
     const std::string mount = (t.root / "d" / "n000003x").string();
     std::vector<std::string> log;
     const auto ops = make_fs_ops(std::vector<std::string>{mount}, [&log](const std::string& p) { log.push_back(p); });
-    const ListResult page = ops.list_page((t.root / "d").string(), {}, 100);
+    const ListResult page = ops.list_page((t.root / "d").string(), {}, 100, {});
     REQUIRE_FALSE(page.error);
     const auto type_of = [&](const std::string& name) {
         const auto it = std::ranges::find(page.entries, name, &DirEntry::name);
