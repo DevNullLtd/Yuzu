@@ -418,6 +418,9 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # echo.configure's `db_budget_bytes`: any valid value is a real write of the agent's Echo budget
 # (the documented default included, which would lower or raise a non-default budget and, when
 # lowering, delete history for good), so that row is skipped by name instead (_UNSAFE_TO_SYNTHESISE).
+# `source_kinds` (certificates.discover) is a closed vocabulary (machine, user, service, policy, enterprise,
+# trust) and the plugin refuses any other value with `bad_source_kinds`; `trust` is the read-only kind every
+# OS answers.
 
 
 def _contract_string(name: str) -> str | None:
@@ -425,6 +428,8 @@ def _contract_string(name: str) -> str | None:
         return "0"
     if name == "to":
         return str(int(time.time()))
+    if name == "source_kinds":
+        return "trust"
     return None
 
 

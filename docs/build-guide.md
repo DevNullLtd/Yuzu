@@ -65,7 +65,7 @@ pointing at a populated `vcpkg_installed`.
 
 | Set | Ports | Selected by |
 |---|---|---|
-| base (always) | grpc[codegen], protobuf, abseil, spdlog, nlohmann-json, cli11, cpp-httplib, sqlite3, openssl, zlib (Windows hand-wired grpc link, `_libzlib` in the root `meson.build`; also server/core), libxml2 (autoruns plugin) | always |
+| base (always) | grpc[codegen], protobuf, abseil, spdlog, nlohmann-json, cli11, cpp-httplib, sqlite3, openssl, zlib (Windows hand-wired grpc link, `_libzlib` in the root `meson.build`; also server/core), libxml2 (autoruns and certificates plugins) | always |
 | `server` | libpq, xmlsec, drogon, libxlsxwriter (pulls in minizip) | default feature |
 | `tests` | catch2 (`x64 \| arm64` only) | default feature |
 | `agent` | none today (placeholder) | explicit `--x-feature=agent` |

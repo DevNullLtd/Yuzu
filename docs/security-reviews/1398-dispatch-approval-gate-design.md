@@ -176,11 +176,17 @@ meaning would corrupt audit rows.
 API token's session) joins these two as a field the orchestrator must thread to every
 step. It is not an approval field and only narrows: the permission binder adds the
 ITServiceOwner ceiling for a flagged caller, so a bundle step cannot exceed the token's
-ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`, so every
-session-derived caller carries it; MCP `quarantine_caller` stamps it from the session's
-`token_scope_service`, while the other hand-built callers (the REST `caller_from_session`
-helpers, `DeploymentRoutes::caller_from_session`) do not, and a NEW construction site that
-rebuilds a caller for a session must carry it.
+ceiling on its minter's grant. Stamped: `ServerImpl::derive_dispatch_caller`, so every
+session-derived caller carries it (including the dashboard, workflow and instruction-execute
+caller functions), the MCP `execute_bundle` handler, MCP `quarantine_caller` and the REST
+`postBundles` `pre_caller` (each from the session's `token_scope_service`), and
+`BundleOrchestrator::dispatch` forwards the field to every step it rebuilds. Not stamped: the
+REST `caller_from_session` helpers (quarantine create and release, and the echo
+retention-paused purge through `resolve_secondary_caller`), the REST result-set create literal,
+`DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire path),
+headless and `system` callers, and the `deny_all` fail-closed fallbacks. A NEW construction
+site that rebuilds a caller for a session must carry it;
+`tests/test_dispatch_caller_stamping_sites_lexical.py` pins the list and fails on an unlisted site.
 
 **F-fix (security, Decision 5 requirement 1) — provenance is typed, not a bare
 bool.** The original `bool approval_satisfied` would read, on a deployment
@@ -422,6 +428,11 @@ excluded by construction per Decision 1):
 - Row count (184 across 45+55+34+42+5+3 in the six fragments) and the
   20-invalid-definition count (18 `manual` + 2 `none`) both independently
   reproduced by architect's own audit — exact match.
+  That is the count at authoring time. `EXPECTED_TOTAL_ROWS` in
+  `tests/test_capability_gate_consistency.py` holds the current total (261), and
+  `plugin_action_catalogue_file_search.hpp` holds 2 of those rows
+  (`file_search.search` and `file_search.package_files`, both
+  `AdminOrApproval`).
 
 ## Content remap (rung 1, 20 definitions currently outside the valid
 `{auto, role-gated, always}` vocabulary)

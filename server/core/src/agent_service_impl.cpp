@@ -2134,6 +2134,7 @@ private:
 
 void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin,
+                                               const std::string& action,
                                                const std::string& execution_id,
                                                DispatchRecordLatch* latch) {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
@@ -2167,9 +2168,10 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
         return;
     }
     const bool recorded =
-        tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, execution_id,
-                                                             latch->lease_timeout())
-                          : tracker->record_command_dispatch(command_id, plugin, execution_id));
+        tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id, latch->lease_timeout())
+                          : tracker->record_command_dispatch(command_id, plugin, action,
+                                                             execution_id));
     if (!recorded) {
         if (latch)
             latch->trip();
