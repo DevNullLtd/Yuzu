@@ -89,9 +89,11 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// worker that is dead, has lost its system bus or is stalled inside one pass (#8985), is
 /// EXCLUDED, because it is not currently serviceable:
 /// a boot-inert mechanism and a DEAD Service worker refuse every watch(); a failed-pass File or
-/// Registry episode, a stalled File worker, a bus-lost Service worker and a stalled Service
-/// worker still accept it but cannot serve it until the cause clears (a stalled File worker
-/// clears when its pass ends). Listing it would advertise a capability the
+/// Registry episode, a bus-lost Service worker and a stalled Service worker still accept it but
+/// cannot serve it until the cause clears. A stalled File worker is not boot-inert either, so
+/// Guardian still treats it as armable; if the stall holds the mechanism lock, watch() waits
+/// for it (neither refused nor completed until the pass ends), and the stall clears when the
+/// pass ends. Listing it would advertise a capability the
 /// agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
 /// reached independently).
@@ -145,9 +147,10 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         // NOT the narrower boot-inert-only signal Guardian's capability filter reads
         // (guardian_engine.cpp's reconcile_rule_locked, #4685): a failed-pass File or
         // Registry episode, and a File worker stalled inside a pass (#8985; boot_inert
-        // untouched), stay armable there (the watch is accepted and served once a pass
-        // succeeds or ends), but have nothing to serve right now, so they correctly drop out
-        // of THIS CSV for that same window. A DEAD Service worker is inert yet its rule also
+        // untouched), stay armable there (a failed-pass episode accepts the watch and serves
+        // it once a pass succeeds; a stall that holds the mechanism lock makes watch() wait
+        // until the pass ends), but have nothing to serve right now, so they correctly drop
+        // out of THIS CSV for that same window. A DEAD Service worker is inert yet its rule also
         // stays in Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
         // new arm attempt is refused by watch() and logged (design doc R5.7 (g)(5)).
         if (ms.inert)

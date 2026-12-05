@@ -3926,10 +3926,12 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
         // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
         // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
-        // watch(); so is a File worker stalled inside a pass (an active interval past the
-        // 180 s stall deadline, #8985): boot_inert is untouched, so its rule stays in this
-        // set and the stall clears when the pass ends. `registered` tracks every type this
-        // engine has ANY mechanism for, regardless of boot_inert - it backs the
+        // watch(). A File worker stalled inside a pass (an active interval past the 180 s
+        // stall deadline, #8985) never sets boot_inert, so Guardian still treats it as armable:
+        // its rule stays in this set and is not reclassified Unsupported, and the stall clears
+        // when the pass ends. If the stall holds the mechanism lock, watch() waits for it
+        // rather than failing. `registered` tracks every type this engine has ANY mechanism
+        // for, regardless of boot_inert - it backs the
         // Unsupported-branch log split below (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;

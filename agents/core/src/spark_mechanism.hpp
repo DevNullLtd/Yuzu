@@ -221,9 +221,11 @@ struct SparkMechanismStats {
     ///    File raises it the same way while its IOCP worker has been inside one pass longer than
     ///    the stall deadline (`stalled`, #8985; the worker's one parked stretch is its
     ///    GetQueuedCompletionStatus wait). A File worker stalled in a pass is NOT boot-inert:
-    ///    watch() is still accepted, and the flag clears by itself when the pass ends. A File
-    ///    worker parked in that wait never reads `stalled` (it reads `inert` only through a
-    ///    failed-pass episode, above).
+    ///    a stall never sets `boot_inert`, so Guardian still treats the mechanism as armable.
+    ///    If the stall holds the mechanism lock, watch() waits for it rather than failing: it
+    ///    is neither refused nor completed until the pass ends. The flag clears by itself when
+    ///    the pass ends. A File worker parked in that wait never reads `stalled` (it reads
+    ///    `inert` only through a failed-pass episode, above).
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
@@ -239,9 +241,11 @@ struct SparkMechanismStats {
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
-    /// episode still accepts watch() and serves it once a pass next succeeds, so it is
-    /// NOT boot-inert, and no RUNTIME cause (`stalled`, `worker_dead`, `backend_down`, #8985)
-    /// ever sets it. Declared AFTER `inert` deliberately: every stats() implementation
+    /// episode is NOT boot-inert (a failed-pass episode still accepts watch() and serves it
+    /// once a pass next succeeds; a File stall that holds the mechanism lock makes watch()
+    /// wait until the pass ends), and no RUNTIME cause (`stalled`, `worker_dead`,
+    /// `backend_down`, #8985) ever sets it. Declared AFTER `inert` deliberately: every
+    /// stats() implementation
     /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
     /// initializer, and C++20 requires designated-initializer order to match declaration
     /// order. The sole consumer today is Guardian's capability filter
@@ -268,6 +272,10 @@ struct SparkMechanismStats {
     /// The mechanism's worker thread has terminated on an error and will not run again until
     /// the agent restarts (#8985). Never cleared while the mechanism runs; reset by stop().
     /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    /// File has no writer: its run() has no outer try, so an escaping exception ends the
+    /// process rather than leaving a silent dead worker, and the worker leaves run() only
+    /// when stop_ is set. Any future File death path must publish `worker_dead` and must not
+    /// bypass the pulse.
     bool worker_dead{false};
     /// The Linux Service mechanism has lost its system-bus connection, or the bus has no
     /// org.freedesktop.systemd1 owner (at the worker's first check, on a reopen, or when the

@@ -1716,16 +1716,19 @@ public:
         established_ = nullptr; // after the worker is joined, like emit_/fault_ above
     }
 
-    /// Takes no lock: callable from any thread without coordinating with mu_. Three reads,
-    /// each taken exactly ONCE into a local (#4685 / governance Gate-8 risk-7, #8985): the two
-    /// flag atomics and the stall pulse (pulse_, one acquire load of its word plus a monotonic
-    /// clock read: owner ruling 65 amended "atomics-only" to "atomics plus a monotonic clock
-    /// read"). `.inert`, `.boot_inert` and `.stalled` are all derived from those SAME three
-    /// locals, so the `boot_inert => inert` and `stalled => inert` implications hold within this
-    /// one returned snapshot without a lock or a cross-field runtime assert across
+    /// Takes no lock: callable from any thread without coordinating with mu_. Three cause
+    /// reads plus the deadline load, each taken exactly ONCE into a local (#4685 / governance
+    /// Gate-8 risk-7, #8985): the two flag atomics and the stall pulse (pulse_, one acquire
+    /// load of its word plus a monotonic clock read: owner ruling 65 amended "atomics-only"
+    /// to "atomics plus a monotonic clock read"), and `stall_deadline_ns_` as a fourth, relaxed
+    /// load. `.inert`, `.boot_inert` and `.stalled` are all derived from those SAME three
+    /// cause locals, so the `boot_inert => inert` and `stalled => inert` implications hold
+    /// within this one returned snapshot without a lock or a cross-field runtime assert across
     /// independently-sampled atomics. A runtime cause (`degraded_`, a stalled pass) NEVER sets
-    /// `.boot_inert`: Guardian arms against `!boot_inert`, so a stalled worker stays armable
-    /// (watch() is still accepted) and its `inert` clears when the pass ends. `worker_dead` and
+    /// `.boot_inert`: Guardian arms against `!boot_inert`, so a stalled worker is still treated
+    /// as armable (a rule is not reclassified Unsupported) and its `inert` clears when the pass
+    /// ends. If the stall holds mu_ (the lock-wedge case), watch() waits for it rather than
+    /// failing: neither refused nor completed until the pass ends. `worker_dead` and
     /// `backend_down` stay false: this worker only leaves run() under stop_.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = boot_inert_.load(std::memory_order_acquire);
@@ -5596,6 +5599,10 @@ private:
         // verify_lane_, rearm_lane_) and their workers, caller-thread paths in
         // watch()/unwatch()/stop() (including stop()'s own post-join completion wait), and a
         // worker parked in this idle wait (owner ruling 67).
+        // There is no `worker_dead` writer for this worker (#8985): this function has no outer
+        // try, so an exception that escapes it ends the process rather than leaving a silent
+        // dead worker, and it returns only when stop_ is set. Any future death path must
+        // publish `worker_dead` and must not bypass the pulse.
         const SparkWorkerPulse::Scope pulse_scope(pulse_);
         std::unique_lock lk(mu_);
         while (!stop_.load(std::memory_order_acquire)) {
@@ -5628,9 +5635,11 @@ private:
             // No mechanism lock is held here. If the interval that is ending ran past the stall
             // deadline, the mechanism read inert from the deadline until now: say so once, off
             // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
-            // then still reads stalled, which is true). A stuck worker cannot log its own
-            // onset. try/catch: run() has no outer try, so an escaping logger exception would
-            // leave the thread function.
+            // then still reads stalled, which is true). This is reached when a pass ends and the
+            // worker returns to its wait; if stop_ is set when the pass ends, the loop exits
+            // first and nothing is logged (`stalled` still clears). A stuck worker cannot log
+            // its own onset. try/catch: run() has no outer try, so an escaping logger exception
+            // would leave the thread function.
             {
                 const auto ran = pulse_.active_for();
                 const auto deadline =
@@ -5943,7 +5952,8 @@ private:
     std::atomic<bool> boot_inert_{false};
     /// RUNTIME degradation (#4685): the worker's pass-failure episode above has
     /// crossed kFileWorkerInertAfterFailures. watch() is still accepted while
-    /// this is true - the obligation is served once a pass next succeeds.
+    /// this is true - the obligation is served once a pass next succeeds. (A stalled pass,
+    /// pulse_ below, is a separate cause that never sets this flag.)
     /// Written from both start() (cleared on a successful bind) and run() (see
     /// note_pass_outcome_locked above).
     std::atomic<bool> degraded_{false};
