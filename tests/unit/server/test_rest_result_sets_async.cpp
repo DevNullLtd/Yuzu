@@ -533,6 +533,13 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
         deliver("mixed", retry[i]);
     for (int i : {0, 1, 1, 2, 3, 4, 4})
         deliver("repeat", first[i]);
+    // A complete retry can resolve an incomplete predecessor. Two fully evidenced
+    // attempts with opposite verdicts leave this device unresolved.
+    put_echo_frame(responses, exec, "recover", "__schema__|name", 1);
+    put_echo_frame(responses, exec, "recover", "__schema__|name\n__total__|0", 1, 1, 1, kRetryAttempt);
+    put_echo_frame(responses, exec, "disagree", "__schema__|name\nbeta\nbeta\n__total__|2", 1, 1);
+    put_echo_frame(responses, exec, "disagree", "__schema__|name\nalpha\n__total__|1", 1, 1, 1,
+                   kRetryAttempt);
     put_echo_frame(responses, exec, "partial", "__schema__|name\nbeta\n__total__|1", 1, 1, 2);
     put_echo_frame(responses, exec, "no-terminal", "__schema__|name\nbeta\n__total__|1", 1);
     put_echo_frame(responses, exec, "literal", "__schema__|name", 1);
@@ -541,13 +548,13 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     const auto members = result_set_members(
         responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
     REQUIRE(members);
-    CHECK(members->agents_failed == 6);
+    CHECK(members->agents_failed == 7);
     REQUIRE(h.store->materialize(row->id, *members, members->agents_failed).has_value());
     const auto read = h.sink.dispatch("GET", "/api/v1/result-sets/" + row->id + "/members", "");
     REQUIRE(read);
     REQUIRE(read->status == 200);
     CHECK(nlohmann::json::parse(read->body).at("data").at("device_ids") ==
-          std::vector<std::string>{"empty", "literal", "repeat"});
+          std::vector<std::string>{"empty", "literal", "recover", "repeat"});
     auto verify_count = [&](const char* op, std::vector<std::string> expected) {
         auto counted = pending.front();
         counted.matcher = nlohmann::json{{"kind", "count_where"}, {"op", op}, {"n", 2},
