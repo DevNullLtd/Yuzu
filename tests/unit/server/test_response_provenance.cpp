@@ -153,6 +153,9 @@ const CommandRecord kBindRec{.plugin = "echo", .execution_id = "e1", .action = "
 TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade only for a real one",
           "[server][provenance][poll_bind][security]") {
     const RecordOwnerAdmitsFn owner_a = [](const CommandRecord& r) { return r.owner_key == "owner-a"; };
+    // The owner policy of a row: NoOwnerCheck, RequireOwner with `owner_a`, or RequireOwner with an
+    // UNWIRED (empty) predicate, which must refuse.
+    enum class Pol { None, Require, RequireUnwired };
 
     struct Row {
         const char* name;
@@ -161,7 +164,7 @@ TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade onl
         std::string degrade;
         std::optional<std::string_view> plugin;
         std::optional<std::string_view> action;
-        RecordOwnerAdmitsFn owner;
+        Pol policy;
         bool bound;
         std::string reported;
         bool lookup_called;
@@ -178,47 +181,66 @@ TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade onl
     CommandRecord other_action = kBindRec;
     other_action.action = "sql";
 
+    using enum Pol;
     const std::vector<Row> rows = {
-        // fail closed, nothing reported
-        {"empty id", "", kBindRec, "", "echo", "tree", owner_a, false, "", false, false},
-        {"no expected plugin", "c", kBindRec, "", std::nullopt, "tree", owner_a, false, "", false,
+        // fail closed before any lookup, nothing reported
+        {"empty id", "", kBindRec, "", "echo", "tree", Require, false, "", false, false},
+        {"malformed id (space)", "c d", kBindRec, "", "echo", "tree", Require, false, "", false,
          false},
-        {"empty expected plugin", "c", kBindRec, "", "", "tree", owner_a, false, "", false, false},
-        {"empty expected action", "c", kBindRec, "", "echo", "", owner_a, false, "", false, false},
-        {"miss", "c", std::nullopt, "", "echo", "tree", owner_a, false, "", true, false},
-        {"plugin mismatch", "c", other_plugin, "", "echo", "tree", owner_a, false, "", true, false},
-        {"action mismatch", "c", other_action, "", "echo", "tree", owner_a, false, "", true, false},
-        {"legacy record with no action", "c", legacy, "", "echo", "tree", owner_a, false, "", true,
+        {"malformed id (NUL)", std::string("c\0d", 3), kBindRec, "", "echo", "tree", Require, false,
+         "", false, false},
+        {"malformed id (slash), no owner check", "c/d", kBindRec, "", "echo", "tree", None, false, "",
+         false, false},
+        {"RequireOwner with an unwired predicate", "c", kBindRec, "", "echo", "tree", RequireUnwired,
+         false, "", false, false},
+        {"RequireOwner with an unwired predicate, plugin only", "c", kBindRec, "", "echo",
+         std::nullopt, RequireUnwired, false, "", false, false},
+        // fail closed after the argument checks, nothing reported
+        {"no expected plugin", "c", kBindRec, "", std::nullopt, "tree", Require, false, "", false,
          false},
-        {"owner mismatch", "c", other_owner, "", "echo", "tree", owner_a, false, "", true, true},
-        {"record with no owner", "c", no_owner, "", "echo", "tree", owner_a, false, "", true, true},
+        {"empty expected plugin", "c", kBindRec, "", "", "tree", Require, false, "", false, false},
+        {"empty expected action", "c", kBindRec, "", "echo", "", Require, false, "", false, false},
+        // fail closed after the one lookup, nothing reported
+        {"miss", "c", std::nullopt, "", "echo", "tree", Require, false, "", true, false},
+        {"plugin mismatch", "c", other_plugin, "", "echo", "tree", Require, false, "", true, false},
+        {"action mismatch", "c", other_action, "", "echo", "tree", Require, false, "", true, false},
+        {"legacy record with no action", "c", legacy, "", "echo", "tree", Require, false, "", true,
+         false},
+        {"owner mismatch", "c", other_owner, "", "echo", "tree", Require, false, "", true, true},
+        {"record with no owner", "c", no_owner, "", "echo", "tree", Require, false, "", true, true},
         // a degrade is reported, with or without a record
-        {"degrade, no record", "c", std::nullopt, "query_failed", "echo", "tree", owner_a, false,
+        {"degrade, no record", "c", std::nullopt, "query_failed", "echo", "tree", Require, false,
          "query_failed", true, false},
         {"degrade with the matching record returned", "c", kBindRec, "pool_exhausted", "echo",
-         "tree", owner_a, false, "pool_exhausted", true, false},
-        {"degrade with the matching record, no owner predicate", "c", kBindRec, "pool_exhausted",
-         "echo", "tree", {}, false, "pool_exhausted", true, false},
+         "tree", Require, false, "pool_exhausted", true, false},
+        {"degrade with the matching record, NoOwnerCheck", "c", kBindRec, "pool_exhausted", "echo",
+         "tree", None, false, "pool_exhausted", true, false},
         // bound
-        {"plugin only", "c", kBindRec, "", "echo", std::nullopt, {}, true, "", true, false},
-        {"plugin and action", "c", kBindRec, "", "echo", "tree", {}, true, "", true, false},
-        {"plugin and owner", "c", kBindRec, "", "echo", std::nullopt, owner_a, true, "", true, true},
-        {"plugin, action and owner", "c", kBindRec, "", "echo", "tree", owner_a, true, "", true,
+        {"NoOwnerCheck, plugin only", "c", kBindRec, "", "echo", std::nullopt, None, true, "", true,
+         false},
+        {"NoOwnerCheck, plugin and action (the device cards)", "c", kBindRec, "", "echo", "tree",
+         None, true, "", true, false},
+        {"NoOwnerCheck binds a record with no owner", "c", no_owner, "", "echo", "tree", None, true,
+         "", true, false},
+        {"plugin and owner", "c", kBindRec, "", "echo", std::nullopt, Require, true, "", true, true},
+        {"plugin, action and owner", "c", kBindRec, "", "echo", "tree", Require, true, "", true,
          true},
-        {"plugin only, legacy record without an action", "c", legacy, "", "echo", std::nullopt, {},
-         true, "", true, false},
+        {"NoOwnerCheck, legacy record without an action, plugin only", "c", legacy, "", "echo",
+         std::nullopt, None, true, "", true, false},
     };
     for (const auto& r : rows) {
         INFO(r.name);
         BindLookup lk{.rec = r.rec, .degrade = r.degrade};
         bool owner_called = false;
-        RecordOwnerAdmitsFn owner;
-        if (r.owner)
-            owner = [&](const CommandRecord& rec) {
+        OwnerPolicy policy = NoOwnerCheck{};
+        if (r.policy == Require)
+            policy = RequireOwner{[&](const CommandRecord& rec) {
                 owner_called = true;
-                return r.owner(rec);
-            };
-        const auto v = decide_poll_record_bind(lk.fn(), r.id, r.plugin, r.action, owner);
+                return owner_a(rec);
+            }};
+        else if (r.policy == RequireUnwired)
+            policy = RequireOwner{};
+        const auto v = decide_poll_record_bind(lk.fn(), r.id, r.plugin, r.action, policy);
         CHECK(v.bound == r.bound);
         CHECK(v.degrade_reason == r.reported);
         CHECK((lk.calls > 0) == r.lookup_called);
@@ -226,11 +248,15 @@ TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade onl
     }
 }
 
-TEST_CASE("poll bind: an unwired lookup binds nothing and is not a degrade",
+TEST_CASE("poll bind: an unwired lookup binds nothing and is not a degrade, under either policy",
           "[server][provenance][poll_bind][security]") {
-    const auto v = decide_poll_record_bind(CommandRecordLookupFn{}, "c", "echo", "tree", {});
-    CHECK_FALSE(v.bound);
-    CHECK(v.degrade_reason.empty());
+    const RecordOwnerAdmitsFn admit_all = [](const CommandRecord&) { return true; };
+    for (const OwnerPolicy& policy :
+         {OwnerPolicy{NoOwnerCheck{}}, OwnerPolicy{RequireOwner{admit_all}}}) {
+        const auto v = decide_poll_record_bind(CommandRecordLookupFn{}, "c", "echo", "tree", policy);
+        CHECK_FALSE(v.bound);
+        CHECK(v.degrade_reason.empty());
+    }
 }
 
 TEST_CASE("response provenance: the sentinel is in the Forensics set and can never be a plugin name",

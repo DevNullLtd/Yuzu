@@ -182,19 +182,16 @@ HwCiAffordances HardwareRoutes::affordances_for(const httplib::Request& req, con
 
 bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string& command_id,
                                  const std::string& plugin) const {
-    // Unwired lookup or owner closure: fail CLOSED. `decide_poll_record_bind` reads an EMPTY owner
-    // predicate as "do not check an owner", so an unwired closure must be refused here.
-    if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)
-        return false;
-    // A NUL or invalid UTF-8 byte would make the record read fail inside PostgreSQL and count as a
-    // degraded store: refuse a malformed id before any lookup (same check as the device card).
-    if (!command_id_chars_ok(command_id))
-        return false;
-    const auto verdict = decide_poll_record_bind(
-        deps_.command_record_fn, command_id, plugin, std::nullopt /*the operator chose the action*/,
-        [this, &session](const CommandRecord& rec) {
+    // The helper refuses an unwired lookup, an unwired owner closure (an EMPTY RequireOwner::fn
+    // fails closed) and a malformed id, all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (deps_.record_owner_admits_fn)
+        admits = [this, &session](const CommandRecord& rec) {
             return deps_.record_owner_admits_fn(session, rec);
-        });
+        };
+    // No fixed action: the operator chose it.
+    const auto verdict = decide_poll_record_bind(
+        deps_.command_record_fn, command_id, plugin, std::nullopt, RequireOwner{std::move(admits)});
     // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
     // which command ids exist.
     if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)

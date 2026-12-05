@@ -170,6 +170,70 @@ TEST_CASE("record_owner_of: the stamp is the principal's username, empty for a k
     CHECK_FALSE(execution_owner_key(make_session("carol")).owns(record_owned_by(stamped)));
 }
 
+TEST_CASE("record_owner_storable: strict UTF-8, no NUL, 1..255 bytes",
+          "[execution][owner_key][9163]") {
+    using namespace std::string_literals;
+    SECTION("storable") {
+        CHECK(record_owner_storable("mina"));
+        CHECK(record_owner_storable("mina@example.com"));
+        CHECK(record_owner_storable("\xC3\xA9"));             // U+00E9, two bytes
+        CHECK(record_owner_storable("\xE2\x82\xAC"));        // U+20AC, three bytes
+        CHECK(record_owner_storable("\xF0\x9F\x98\x80"));    // U+1F600, four bytes
+        CHECK(record_owner_storable("\xED\x9F\xBF"));        // U+D7FF, just below the surrogates
+        CHECK(record_owner_storable("\xEE\x80\x80"));        // U+E000, just above them
+        CHECK(record_owner_storable("\xF4\x8F\xBF\xBF"));    // U+10FFFF, the last scalar value
+        CHECK(record_owner_storable(std::string(255, 'a')));
+    }
+    SECTION("empty") {
+        CHECK_FALSE(record_owner_storable(""));
+    }
+    SECTION("a NUL") {
+        CHECK_FALSE(record_owner_storable("mi\0na"s));
+        CHECK_FALSE(record_owner_storable("\0"s));
+    }
+    SECTION("invalid UTF-8") {
+        CHECK_FALSE(record_owner_storable("\xFF"));
+        CHECK_FALSE(record_owner_storable("mina\xFF"));
+        CHECK_FALSE(record_owner_storable("\x80"));                // a stray continuation byte
+        CHECK_FALSE(record_owner_storable("\xC0\x80"));            // overlong NUL
+        CHECK_FALSE(record_owner_storable("\xC1\xBF"));            // overlong
+        CHECK_FALSE(record_owner_storable("\xE0\x80\x80"));        // overlong, three bytes
+        CHECK_FALSE(record_owner_storable("\xF0\x80\x80\x80"));    // overlong, four bytes
+        CHECK_FALSE(record_owner_storable("\xED\xA0\x80"));        // a surrogate, U+D800
+        CHECK_FALSE(record_owner_storable("\xED\xBF\xBF"));        // a surrogate, U+DFFF
+        CHECK_FALSE(record_owner_storable("\xF4\x90\x80\x80"));    // above U+10FFFF
+        CHECK_FALSE(record_owner_storable("\xF5\x80\x80\x80"));    // a lead byte that never starts a scalar
+        CHECK_FALSE(record_owner_storable("\xE2\x82"));            // truncated, three-byte lead
+        CHECK_FALSE(record_owner_storable("\xC3"));                // truncated, two-byte lead
+        CHECK_FALSE(record_owner_storable("\xF0\x9F\x98"));        // truncated, four-byte lead
+        CHECK_FALSE(record_owner_storable("\xC3(" ));              // a lead followed by a non-continuation
+    }
+    SECTION("the length bound is bytes, not characters") {
+        CHECK_FALSE(record_owner_storable(std::string(256, 'a')));
+        std::string wide;
+        for (int i = 0; i < 85; ++i)
+            wide += "\xE2\x82\xAC"; // 255 bytes
+        CHECK(record_owner_storable(wide));
+        CHECK_FALSE(record_owner_storable(wide + "a"));
+    }
+}
+
+TEST_CASE("record_owner_of: an owner that cannot be stored records empty and so owns nothing",
+          "[execution][owner_key][9163]") {
+    using namespace std::string_literals;
+    CHECK(record_owner_of(execution_owner_key(make_session(std::string(255, 'a')))) ==
+          std::string(255, 'a'));
+    for (const std::string& name :
+         {"mi\0na"s, "bad\xFF"s, "\xC0\x80"s, "\xED\xA0\x80"s, "\xE2\x82"s, std::string(256, 'a')}) {
+        const auto key = execution_owner_key(make_session(name));
+        CHECK_FALSE(key.empty()); // the session still has a key for the VISIBILITY checks
+        const auto stamped = record_owner_of(key);
+        CHECK(stamped.empty()); // but the record carries none
+        // So the polling session owns nothing it dispatched, and fails closed.
+        CHECK_FALSE(key.owns(record_owned_by(stamped)));
+    }
+}
+
 TEST_CASE("ExecutionOwnerKey: a default-constructed key owns nothing",
           "[execution][owner_key][5557]") {
     const ExecutionOwnerKey key;

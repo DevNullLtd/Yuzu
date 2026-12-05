@@ -5,7 +5,9 @@
 
 #include <yuzu/server/auth.hpp>
 
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -118,14 +120,62 @@ private:
     return owner.key_;
 }
 
+/// #9163: true when `s` can be stored as `command_execution.owner_key`: non-empty, at most 255
+/// bytes, no NUL, and STRICTLY valid UTF-8 (no overlong form, no surrogate, nothing above U+10FFFF,
+/// no truncated or stray continuation byte). PostgreSQL TEXT refuses a NUL and an invalid UTF-8
+/// byte, so an unstorable owner would fail the whole record INSERT and leave the command with no
+/// record at all (replies unverified, Forensics-tier). Pure: no I/O.
+[[nodiscard]] inline bool record_owner_storable(std::string_view s) noexcept {
+    constexpr std::size_t kMaxOwnerBytes = 255;
+    if (s.empty() || s.size() > kMaxOwnerBytes)
+        return false;
+    const auto byte = [&](std::size_t i) { return static_cast<unsigned char>(s[i]); };
+    const auto cont = [&](std::size_t i) { return (byte(i) & 0xC0U) == 0x80U; };
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = byte(i);
+        if (c == 0x00U)
+            return false;
+        if (c < 0x80U) {
+            ++i;
+        } else if (c >= 0xC2U && c <= 0xDFU) { // C0 and C1 would be overlong
+            if (i + 1 >= s.size() || !cont(i + 1))
+                return false;
+            i += 2;
+        } else if (c >= 0xE0U && c <= 0xEFU) {
+            if (i + 2 >= s.size() || !cont(i + 1) || !cont(i + 2))
+                return false;
+            if (c == 0xE0U && byte(i + 1) < 0xA0U) // overlong
+                return false;
+            if (c == 0xEDU && byte(i + 1) > 0x9FU) // a surrogate, U+D800..U+DFFF
+                return false;
+            i += 3;
+        } else if (c >= 0xF0U && c <= 0xF4U) {
+            if (i + 3 >= s.size() || !cont(i + 1) || !cont(i + 2) || !cont(i + 3))
+                return false;
+            if (c == 0xF0U && byte(i + 1) < 0x90U) // overlong
+                return false;
+            if (c == 0xF4U && byte(i + 1) > 0x8FU) // above U+10FFFF
+                return false;
+            i += 4;
+        } else {
+            return false; // a stray continuation byte, 0xF5..0xFF
+        }
+    }
+    return true;
+}
+
 /// #9163: the string `DispatchCaller::record_owner` carries, i.e. what is written to
 /// `command_execution.owner_key` for a dispatch made by the key's principal. A narrow record-stamping
 /// adapter, NOT a general string extractor: its only legitimate caller is the stamping in
 /// `ServerImpl::derive_dispatch_caller`, and the string it returns is compared on the read side only
 /// through `ExecutionOwnerKey::owns(const CommandRecord&)`. Empty for an empty key, so a
-/// service-scoped session and an empty username record `''` (owns nothing).
+/// service-scoped session and an empty username record `''` (owns nothing). Also empty when the key
+/// is not `record_owner_storable` (an account name that is not valid UTF-8, holds a NUL or is longer
+/// than 255 bytes): the command still runs and is recorded, with an owner that owns nothing, so its
+/// result polls fail closed instead of the record INSERT failing.
 [[nodiscard]] inline std::string record_owner_of(const ExecutionOwnerKey& owner) {
-    return owner.key_;
+    return record_owner_storable(owner.key_) ? owner.key_ : std::string{};
 }
 
 /// Is `exec` visible to a caller whose fleet-read scope is `scope`? Mirrors

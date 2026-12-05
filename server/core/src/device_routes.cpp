@@ -692,11 +692,12 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // any mismatch all read no row, and the caller sees the same pending/timeout card as for a
         // command with no rows yet, so the answer is no oracle for which ids exist.
         // The verdict is the ONE shared `decide_poll_record_bind` (response_provenance.hpp); this
-        // surface passes NO owner predicate (it binds the plugin and the action only).
+        // surface passes `NoOwnerCheck{}` (it binds the plugin and the action only; the owner
+        // bind is a later PR).
         const auto record_binds = [this](const std::string& cid, const std::string& plugin,
                                          const std::string& action) -> bool {
             const auto verdict = yuzu::server::decide_poll_record_bind(
-                command_record_fn_, cid, plugin, action, /*owner_admits=*/{});
+                command_record_fn_, cid, plugin, action, yuzu::server::NoOwnerCheck{});
             // Only a degraded read is counted: a miss or a mismatch would signal which command
             // ids exist. The reason is mapped onto the closed label set.
             if (!verdict.degrade_reason.empty())

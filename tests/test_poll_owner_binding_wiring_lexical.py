@@ -17,14 +17,15 @@ ECHO TREE (server/core/src/echo_tree_routes.{hpp,cpp} + server.cpp):
      wires `set_command_record_fn(` and `set_poll_record_degrade_fn(make_poll_record_degrade_fn(&metrics_))`,
      each once.
   2. echo_tree_routes.cpp calls `decide_poll_record_bind(` exactly once, inside
-     `EchoTreeRoutes::poll_binds_`, after the unwired-seam refusal (`!command_record_fn_ ||
-     !record_owner_admits_fn_` returns false: an EMPTY owner predicate means "do not check an owner"
-     to the helper, so an unwired closure must be refused before it) and after the
-     `command_id_chars_ok` refusal; a degrade is counted only when the verdict names one, under the
-     surface `echo_tree`.
+     `EchoTreeRoutes::poll_binds_`, with `RequireOwner{std::move(admits)}` (never `NoOwnerCheck`),
+     where `admits` is built from the injected closure only when it is wired (an unwired closure is an
+     EMPTY `RequireOwner::fn`, which the helper refuses: the unwired-lookup, unwired-closure and
+     malformed-id refusals live in the helper, pinned in test_live_service_ceiling_wiring_lexical.py);
+     a poll tick's first lookup degrade is counted once under the surface `echo_tree` and the tick's
+     later lookups are skipped (`if (tick.lookup_degraded) return false;` BEFORE the helper call).
   3. Every `poll_command(` call passes a `<name>_bound` verdict as its last argument, declared
-     BEFORE it as `const bool <name>_bound = poll_binds_(*session, <id>, "<action>")` with the SAME
-     command id; the (id, action) pairs are exactly the seven the cards dispatch: the five echo/sql
+     BEFORE it as `const bool <name>_bound = poll_binds_(*session, <id>, "<action>", tick)` with the
+     SAME command id, the ids of one route sharing one `PollTickState tick;` (3, 2 and 2 ids); the (id, action) pairs are exactly the seven the cards dispatch: the five echo/sql
      ids (pcmd tcmd hcmd dcmd acmd), `scmd` echo/status and `ccmd` echo/compatibility. The file's
      `dispatch_fn_("echo", "<action>"` literals are pinned too, so the poll pairs cannot drift from
      the dispatch pairs. `poll_command` returns before `responses_fn(` when not bound.
@@ -52,9 +53,9 @@ HARDWARE ACTIONS (server/core/src/hardware_routes.{hpp,cpp} + server.cpp), the
       = yuzu::server::live::make_poll_record_degrade_fn(&metrics_)`. No second owner closure and no
       second `execution_owner_key(` in the hardware wiring.
   H2. hardware_routes.cpp calls `decide_poll_record_bind(` exactly once, inside
-      `HardwareRoutes::poll_binds_`, after the unwired-seam refusal and the `command_id_chars_ok`
-      refusal, with the id-derived `plugin` and NO fixed action (`std::nullopt`: the operator chose
-      it); a degrade is counted only when the verdict names one, under the surface `hardware_ci`;
+      `HardwareRoutes::poll_binds_`, with `RequireOwner{std::move(admits)}` (an unwired closure is an
+      empty predicate the helper refuses), the id-derived `plugin` and NO fixed action
+      (`std::nullopt`: the operator chose it); a degrade is counted only when the verdict names one, under the surface `hardware_ci`;
       the body names no `execution_owner_key`.
   H3. The ci/result route reads stored rows (`responses_fn(command_id, tier, id)`) only behind
       `bound ?`, where `bound` is set from `poll_binds_(*poll_session, command_id, plugin)` BEFORE the
@@ -180,19 +181,25 @@ def problems(files: dict[str, str]) -> list[str]:
     if pb is None:
         errs.append(f"{ECHO_CPP}: EchoTreeRoutes::poll_binds_ not found")
     else:
-        i_unwired = pb.find("if (!command_record_fn_ || !record_owner_admits_fn_) return false;")
-        i_chars = pb.find("if (!command_id_chars_ok(command_id)) return false;")
+        i_tick = pb.find("if (tick.lookup_degraded) return false;")
         i_dec = pb.find("decide_poll_record_bind(")
-        if not (0 <= i_unwired < i_chars < i_dec):
-            errs.append(f"{ECHO_CPP}: poll_binds_ must refuse an unwired lookup or owner closure, then a "
-                        f"malformed id, BEFORE decide_poll_record_bind")
-        if "record_owner_admits_fn_(session, rec)" not in pb:
-            errs.append(f"{ECHO_CPP}: poll_binds_ must pass the injected owner closure bound to the session")
+        if not (0 <= i_tick < i_dec):
+            errs.append(f"{ECHO_CPP}: poll_binds_ must skip the rest of a tick after its first lookup "
+                        f"degrade, BEFORE decide_poll_record_bind")
+        if not re.search(r"if \(record_owner_admits_fn_\) admits = \[this, &session\]\(const CommandRecord& "
+                         r"rec\) \{ return record_owner_admits_fn_\(session, rec\); \};", pb):
+            errs.append(f"{ECHO_CPP}: poll_binds_ must build the owner predicate from the injected closure "
+                        f"bound to the session, only when the closure is wired")
+        if "RequireOwner{std::move(admits)}" not in pb or "NoOwnerCheck" in pb:
+            errs.append(f"{ECHO_CPP}: poll_binds_ must decide with RequireOwner{{std::move(admits)}}, "
+                        f"never NoOwnerCheck")
         if '"echo", action' not in pb:
             errs.append(f'{ECHO_CPP}: poll_binds_ must bind plugin "echo" and the caller\'s action')
-        if not re.search(r'if \(!verdict\.degrade_reason\.empty\(\) && poll_record_degrade_fn_\) '
-                         r'poll_record_degrade_fn_\("echo_tree", verdict\.degrade_reason\);', pb):
-            errs.append(f"{ECHO_CPP}: poll_binds_ must count ONLY a verdict degrade, on surface echo_tree")
+        if not re.search(r'if \(!verdict\.degrade_reason\.empty\(\)\) \{ tick\.lookup_degraded = true; '
+                         r'if \(poll_record_degrade_fn_\) poll_record_degrade_fn_\("echo_tree", '
+                         r'verdict\.degrade_reason\); \}', pb):
+            errs.append(f"{ECHO_CPP}: poll_binds_ must count ONLY a verdict degrade, once per tick, on "
+                        f"surface echo_tree")
         if not re.search(r"return verdict\.bound;", pb):
             errs.append(f"{ECHO_CPP}: poll_binds_ must return verdict.bound")
 
@@ -206,7 +213,14 @@ def problems(files: dict[str, str]) -> list[str]:
         if not (0 <= i_b < i_r):
             errs.append(f"{ECHO_CPP}: poll_command must return before responses_fn( when not bound")
     decls = [(mm.start(), mm.group(1), mm.group(2), mm.group(3))
-             for mm in re.finditer(r'const bool (\w+)_bound = poll_binds_\(\*session, (\w+), "(\w+)"\);', cpp)]
+             for mm in re.finditer(r'const bool (\w+)_bound = poll_binds_\(\*session, (\w+), "(\w+)", tick\);',
+                                   cpp)]
+    ticks = [mm.start() for mm in re.finditer(r"\bPollTickState tick;", cpp)]
+    per_tick = [sum(1 for d in decls if lo < d[0] < hi)
+                for lo, hi in zip(ticks, ticks[1:] + [len(cpp)])]
+    if per_tick != [3, 2, 2] or len(re.findall(r"\bpoll_binds_\(\*session", cpp)) != len(decls):
+        errs.append(f"{ECHO_CPP}: each poll route must declare ONE `PollTickState tick;` before its ids "
+                    f"(3, 2 and 2 poll_binds_ calls, all passing `tick`); found {per_tick}")
     if {(d[2], d[3]) for d in decls} != ECHO_POLL_PAIRS or len(decls) != len(ECHO_POLL_PAIRS):
         errs.append(f"{ECHO_CPP}: the poll_binds_ (command id, action) pairs must be exactly "
                     f"{sorted(ECHO_POLL_PAIRS)} (found {sorted((d[2], d[3]) for d in decls)})")
@@ -344,14 +358,13 @@ def hardware_problems(files: dict[str, str], srv: str) -> list[str]:
     if pb is None:
         errs.append(f"{HW_CPP}: HardwareRoutes::poll_binds_ not found")
     else:
-        i_unwired = pb.find("if (!deps_.command_record_fn || !deps_.record_owner_admits_fn) return false;")
-        i_chars = pb.find("if (!command_id_chars_ok(command_id)) return false;")
-        i_dec = pb.find("decide_poll_record_bind(")
-        if not (0 <= i_unwired < i_chars < i_dec):
-            errs.append(f"{HW_CPP}: poll_binds_ must refuse an unwired lookup or owner closure, then a "
-                        f"malformed id, BEFORE decide_poll_record_bind")
-        if "deps_.record_owner_admits_fn(session, rec)" not in pb:
-            errs.append(f"{HW_CPP}: poll_binds_ must pass the injected owner closure bound to the session")
+        if not re.search(r"if \(deps_\.record_owner_admits_fn\) admits = \[this, &session\]\(const CommandRecord& "
+                         r"rec\) \{ return deps_\.record_owner_admits_fn\(session, rec\); \};", pb):
+            errs.append(f"{HW_CPP}: poll_binds_ must build the owner predicate from the injected closure "
+                        f"bound to the session, only when the closure is wired")
+        if "RequireOwner{std::move(admits)}" not in pb or "NoOwnerCheck" in pb:
+            errs.append(f"{HW_CPP}: poll_binds_ must decide with RequireOwner{{std::move(admits)}}, "
+                        f"never NoOwnerCheck")
         if "deps_.command_record_fn, command_id, plugin, std::nullopt" not in pb:
             errs.append(f"{HW_CPP}: poll_binds_ must bind the id-derived plugin and NO fixed action")
         if not re.search(r'if \(!verdict\.degrade_reason\.empty\(\) && deps_\.poll_record_degrade_fn\) '
@@ -427,28 +440,31 @@ def self_test(files: dict[str, str]) -> list[str]:
     expect_fail("the degrade fn not wired", SERVER,
                 "echo_tree_routes_->set_poll_record_degrade_fn(", "echo_tree_routes_->unused_degrade_fn(")
     # the decision site
-    expect_fail("the unwired-seam refusal removed", ECHO_CPP,
-                "if (!command_record_fn_ || !record_owner_admits_fn_)\n        return false;",
-                "if (!command_record_fn_)\n        return false;")
-    expect_fail("the malformed-id refusal removed", ECHO_CPP,
-                "if (!command_id_chars_ok(command_id))\n        return false;", "")
+    expect_fail("the unwired-closure guard removed", ECHO_CPP,
+                "if (record_owner_admits_fn_)\n        admits = ", "admits = ")
+    expect_fail("the tick short-circuit removed", ECHO_CPP,
+                "if (tick.lookup_degraded)\n        return false;", "")
     expect_fail("the owner closure dropped from the decision", ECHO_CPP,
-                "[this, &session](const CommandRecord& rec) { return record_owner_admits_fn_(session, rec); }",
-                "RecordOwnerAdmitsFn{}")
+                "return record_owner_admits_fn_(session, rec);", "return true;")
+    expect_fail("the owner policy weakened to NoOwnerCheck", ECHO_CPP,
+                "RequireOwner{std::move(admits)}", "NoOwnerCheck{}")
     expect_fail("the plugin not bound", ECHO_CPP, 'command_record_fn_, command_id, "echo", action,',
                 'command_record_fn_, command_id, "device", action,')
     expect_fail("a miss counted as a degrade", ECHO_CPP,
-                "if (!verdict.degrade_reason.empty() && poll_record_degrade_fn_)",
-                "if (poll_record_degrade_fn_)")
+                "if (!verdict.degrade_reason.empty()) {\n        tick.lookup_degraded = true;",
+                "if (true) {\n        tick.lookup_degraded = true;")
+    expect_fail("a degrade that does not stop the tick", ECHO_CPP,
+                "tick.lookup_degraded = true;", "")
+    expect_fail("a poll route without its own tick", ECHO_CPP, "        PollTickState tick;\n", "")
     expect_fail("the decision bypassed", ECHO_CPP, "return verdict.bound;", "return true;")
     # the polls
     expect_fail("poll_command reads when not bound", ECHO_CPP, "if (!bound || !responses_fn)",
                 "if (!responses_fn)")
-    expect_fail("a poll with the wrong action", ECHO_CPP, 'poll_binds_(*session, scmd, "status")',
-                'poll_binds_(*session, scmd, "sql")')
+    expect_fail("a poll with the wrong action", ECHO_CPP, 'poll_binds_(*session, scmd, "status", tick)',
+                'poll_binds_(*session, scmd, "sql", tick)')
     expect_fail("a poll bound to another id", ECHO_CPP, "poll_command(responses_fn_, hcmd, device, kMaxEchoHoursOutputBytes, hrs_bound)",
                 "poll_command(responses_fn_, hcmd, device, kMaxEchoHoursOutputBytes, tcp_bound)")
-    expect_fail("a poll verdict hard-coded true", ECHO_CPP, "const bool dns_bound = poll_binds_(*session, dcmd, \"sql\");",
+    expect_fail("a poll verdict hard-coded true", ECHO_CPP, "const bool dns_bound = poll_binds_(*session, dcmd, \"sql\", tick);",
                 "const bool dns_bound = true;")
     expect_fail("a dispatch action changed", ECHO_CPP, 'dispatch_fn_("echo", "status"',
                 'dispatch_fn_("echo", "sql"')
@@ -494,11 +510,10 @@ def self_test(files: dict[str, str]) -> list[str]:
                 ".poll_record_degrade_fn =\n                                 yuzu::server::live::make_poll_record_degrade_fn(&metrics_),",
                 "")
     # hardware: the decision site
-    expect_fail("hardware unwired-seam refusal removed", HW_CPP,
-                "if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;",
-                "if (!deps_.command_record_fn)\n        return false;")
-    expect_fail("hardware malformed-id refusal removed", HW_CPP,
-                "if (!command_id_chars_ok(command_id))\n        return false;", "")
+    expect_fail("hardware unwired-closure guard removed", HW_CPP,
+                "if (deps_.record_owner_admits_fn)\n        admits = ", "admits = ")
+    expect_fail("hardware owner policy weakened to NoOwnerCheck", HW_CPP,
+                "RequireOwner{std::move(admits)}", "NoOwnerCheck{}")
     expect_fail("hardware owner closure dropped from the decision", HW_CPP,
                 "return deps_.record_owner_admits_fn(session, rec);", "return true;")
     expect_fail("hardware plugin not bound", HW_CPP,
@@ -509,8 +524,8 @@ def self_test(files: dict[str, str]) -> list[str]:
                 "if (deps_.poll_record_degrade_fn)")
     expect_fail("hardware decision bypassed", HW_CPP, "return verdict.bound;", "return true;")
     expect_fail("hardware derives its own owner key", HW_CPP,
-                "if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;",
-                "auto leak = execution_owner_key(session);\n    if (!deps_.command_record_fn || !deps_.record_owner_admits_fn)\n        return false;")
+                "RecordOwnerAdmitsFn admits;\n    if (deps_.record_owner_admits_fn)",
+                "auto leak = execution_owner_key(session);\n    RecordOwnerAdmitsFn admits;\n    if (deps_.record_owner_admits_fn)")
     # hardware: the poll
     expect_fail("hardware poll reads without the verdict", HW_CPP,
                 "bound ? deps_.responses_fn(command_id, tier, id) : std::vector<DexAgentResponse>{}",

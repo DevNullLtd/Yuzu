@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace yuzu::server::auth {
@@ -75,17 +76,27 @@ using CommandRecordLookupFn =
 
 /// The owner-admits predicate of a poll bind: decides, over the FOUND record, whether the polling
 /// session owns it. The caller binds the session into it (`ExecutionOwnerKey::owns`), so this
-/// header names no session or owner type. An EMPTY function means "no owner check" (a surface that
-/// has not adopted owner binding yet); a present function that returns false refuses.
+/// header names no session or owner type. A present function that returns false refuses.
 using RecordOwnerAdmitsFn = std::function<bool(const CommandRecord&)>;
+
+/// The owner policy of a poll bind: a REQUIRED argument of `decide_poll_record_bind`, with no
+/// default, so every call site states whether it checks an owner and an omitted predicate can never
+/// be read as "do not check". `NoOwnerCheck` binds the plugin (and the action) only: it is for a
+/// surface that has not adopted owner binding yet, and a new surface must not pick it. `RequireOwner`
+/// carries the predicate; an UNWIRED (empty) predicate fails CLOSED in the helper.
+struct NoOwnerCheck {};
+struct RequireOwner {
+    RecordOwnerAdmitsFn fn;
+};
+using OwnerPolicy = std::variant<NoOwnerCheck, RequireOwner>;
 
 /// The owner-admits closure of a route that holds the polling SESSION: `(session, record)`. The
 /// server builds ONE of these (`execution_owner_key(session).owns(record)`) and injects the same
 /// object into every poll surface that binds an owner, so a route names no owner type and the
 /// route's translation unit pulls in neither `execution_tracker.hpp` nor
 /// `execution_scope_rules.hpp`. The route binds the session into a `RecordOwnerAdmitsFn` for
-/// `decide_poll_record_bind`. An UNWIRED (empty) closure must be refused by the route, never read
-/// as "no owner check": `decide_poll_record_bind` treats an empty predicate as "do not check".
+/// `decide_poll_record_bind` as a `RequireOwner`. An UNWIRED (empty) closure becomes an empty
+/// `RequireOwner::fn`, which the helper refuses (fail closed), never "no owner check".
 using SessionRecordOwnerAdmitsFn = std::function<bool(const auth::Session&, const CommandRecord&)>;
 
 /// True when every byte of a command id is in [A-Za-z0-9_-], the shape the server mints. A NUL or
@@ -113,23 +124,28 @@ struct PollBindVerdict {
 
 /// The ONE decision whether a result poll may read the stored rows of `command_id`: the server's
 /// own dispatch record must name the plugin (and the action, when one is expected) the poll is for
-/// and, when `owner_admits` is present, be owned by the polling session. Pure: no I/O of its own
-/// beyond the one `lookup`, no metrics, no logging, no surface name; the caller counts a returned
-/// `degrade_reason` on its own surface. FAILS CLOSED, with no stored row read, for: an empty id; an
-/// unwired lookup; no expected plugin (or an empty one: a bind needs something to bind to); an
-/// expected action that is empty; a lookup miss; a lookup that reported a degrade (even when it
-/// also returned a record); a plugin mismatch; an action mismatch (a legacy record with
-/// `action == ""` never equals a non-empty expectation); and an owner predicate that returns
-/// false (an empty or different owner included, because the predicate refuses them).
-/// `owner_admits` is called only after every earlier check passed. It has no default argument so
-/// every call site states whether it checks an owner.
+/// and, under `RequireOwner`, be owned by the polling session. Pure: no I/O of its own beyond the
+/// one `lookup`, no metrics, no logging, no surface name; the caller counts a returned
+/// `degrade_reason` on its own surface. The OWNER POLICY IS REQUIRED (no default argument): every
+/// call site states `NoOwnerCheck{}` or `RequireOwner{fn}`. FAILS CLOSED, with no lookup and no
+/// stored row read, for: an empty id; a malformed id (`command_id_chars_ok`: it would make the read
+/// fail inside PostgreSQL and count as a degraded store); an unwired lookup; a `RequireOwner` whose
+/// predicate is empty. Then, after the one lookup: no expected plugin (or an empty one: a bind needs
+/// something to bind to); an expected action that is empty; a lookup miss; a lookup that reported a
+/// degrade (even when it also returned a record); a plugin mismatch; an action mismatch (a legacy
+/// record with `action == ""` never equals a non-empty expectation); and a `RequireOwner` predicate
+/// that returns false (an empty or different owner included, because the predicate refuses them).
+/// The owner predicate is called only after every earlier check passed.
 [[nodiscard]] inline PollBindVerdict
 decide_poll_record_bind(const CommandRecordLookupFn& lookup, const std::string& command_id,
                         std::optional<std::string_view> expected_plugin,
                         std::optional<std::string_view> expected_action,
-                        const RecordOwnerAdmitsFn& owner_admits) {
+                        const OwnerPolicy& owner) {
     PollBindVerdict out;
-    if (command_id.empty() || !lookup)
+    if (command_id.empty() || !command_id_chars_ok(command_id) || !lookup)
+        return out;
+    const RequireOwner* const require = std::get_if<RequireOwner>(&owner);
+    if (require != nullptr && !require->fn)
         return out;
     if (!expected_plugin || expected_plugin->empty())
         return out;
@@ -147,7 +163,7 @@ decide_poll_record_bind(const CommandRecordLookupFn& lookup, const std::string& 
         return out;
     if (expected_action && rec->action != *expected_action)
         return out;
-    if (owner_admits && !owner_admits(*rec))
+    if (require != nullptr && !require->fn(*rec))
         return out;
     out.bound = true;
     return out;

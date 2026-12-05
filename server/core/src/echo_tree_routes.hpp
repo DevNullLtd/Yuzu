@@ -363,12 +363,19 @@ private:
     bool deny_fleet_wide_device_enumeration(const httplib::Request& req, httplib::Response& res,
                                             std::optional<auth::Session>* out_session = nullptr);
 
+    /// Per-poll-tick state of `poll_binds_`: set by the first lookup degrade of the tick.
+    struct PollTickState {
+        bool lookup_degraded{false};
+    };
+
     /// True iff the result poll for `command_id` may read stored rows: the dispatch record names
-    /// plugin `echo` and `action`, and the polling session owns it (`decide_poll_record_bind`).
-    /// False, with no lookup, for an unwired lookup or owner closure and for a command id that is
-    /// not `[A-Za-z0-9_-]`. Counts a lookup DEGRADE (only) on `echo_tree`.
+    /// plugin `echo` and `action`, and the polling session owns it (`decide_poll_record_bind` under
+    /// `RequireOwner`). False, with no lookup, for an unwired lookup or owner closure and for a
+    /// command id that is not `[A-Za-z0-9_-]` (all refused by the helper). Counts a lookup DEGRADE
+    /// (only) on `echo_tree`, and after the first degrade of a tick (`tick`) skips the tick's
+    /// remaining lookups, so a degrade is counted once per tick.
     [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
-                                   std::string_view action) const;
+                                   std::string_view action, PollTickState& tick) const;
 
     AuthFn auth_fn_;
     PermFn perm_fn_;

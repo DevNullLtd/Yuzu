@@ -15677,8 +15677,9 @@ private:
         // #9163: the record also carries the OWNER, the caller's `record_owner` (stamped only by
         // `derive_dispatch_caller`; empty for every other caller, which then owns nothing). This
         // is the one place it is read, and it is never an authorization input. A write refused
-        // because the id is already recorded for a different owner is logged by the tracker and
-        // counted here as a degrade like any other write that did not happen.
+        // because the id is already recorded for a different owner is logged by the tracker and is
+        // NOT counted as a degrade (it is not a store outage; see
+        // `AgentServiceImpl::record_command_dispatch`).
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
                                                finalized->wire().action(), execution_id,
                                                record_latch, caller.record_owner);

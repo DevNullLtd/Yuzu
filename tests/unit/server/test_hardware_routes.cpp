@@ -12,6 +12,7 @@
 
 #include "hardware_routes.hpp"
 #include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
+#include "execution_tracker.hpp"      // the REAL dispatch-record store (end-to-end owner tests)
 #include "hardware_section_integrity.hpp"
 #include "live_outcome.hpp"
 #include "offline_endpoint_types.hpp"
@@ -152,6 +153,9 @@ struct HwHarness {
     std::unordered_map<std::string, std::string> record_degrade;
     std::vector<std::string> record_lookup_log; ///< every id handed to the record lookup, in order
     int response_reads = 0;                     ///< every stored-row read (the responses seam)
+    /// When set, the record lookup is this function instead of the `records` map (the end-to-end
+    /// tests hand it the REAL `ExecutionTracker::lookup_command_record`, as server.cpp does).
+    CommandRecordLookupFn record_lookup_override;
     /// Record that `owner` dispatched `command_id` (`<plugin>-<hex>`): the plugin is the prefix, the
     /// action is operator-chosen so any value serves. Defaults to the polling session's operator.
     void dispatched(const std::string& command_id, const std::string& owner = "alice") {
@@ -372,6 +376,8 @@ struct HwHarness {
             deps.command_record_fn = [this](const std::string& id,
                                             std::string* degrade) -> std::optional<CommandRecord> {
                 record_lookup_log.push_back(id);
+                if (record_lookup_override)
+                    return record_lookup_override(id, degrade);
                 if (const auto d = record_degrade.find(id); d != record_degrade.end()) {
                     if (degrade)
                         *degrade = d->second;
@@ -1677,7 +1683,7 @@ TEST_CASE("result poll: a caller who lacks the Forensics read proof gets a permi
         CHECK(contains(res->body, "data-forensics-read-required"));
         CHECK(contains(res->body, "Forensics:Read"));
         // The poll ends here: not pending (no further hx-get), and never the timeout text.
-        CHECK_FALSE(contains(res->body, "Timed out"));
+        CHECK_FALSE(contains(res->body, "No result is shown for this command"));
         CHECK_FALSE(contains(res->body, "Waiting"));
         CHECK_FALSE(contains(res->body, "hx-get"));
     }
@@ -1689,7 +1695,7 @@ TEST_CASE("result poll: a caller who lacks the Forensics read proof gets a permi
     CHECK_FALSE(contains(ordinary->body, "data-forensics-read-required"));
     auto timeout = h.sink.Get(poll_url("agent-1", "hardware-abc123", "hardware") + "&n=40");
     REQUIRE(timeout);
-    CHECK(contains(timeout->body, "Timed out"));
+    CHECK(contains(timeout->body, "No result is shown for this command"));
 
     // A holder is polled normally (pending until a reply lands); a subset (unsupported, fails
     // closed) is refused for every device, its own included.
@@ -1714,7 +1720,8 @@ TEST_CASE("result poll: a grant withdrawn between two polls of the same command 
           "[hardware][route][security][forensics]") {
     // The route re-resolves the caller's Forensics visibility on EVERY poll, so a holder who is
     // still waiting (pending, polling on) and then loses the grant gets the notice on the very next
-    // poll, including at the attempt count where an ordinary poll would turn into "Timed out".
+    // poll, including at the attempt count where an ordinary poll would turn into the timeout
+    // note ("No result is shown for this command").
     HwHarness h;
     const auto url = poll_url("agent-1", "browser_inventory-aaaa1111", "browser_inventory");
 
@@ -1730,7 +1737,7 @@ TEST_CASE("result poll: a grant withdrawn between two polls of the same command 
         auto after = h.sink.Get(url + attempt);
         REQUIRE(after);
         CHECK(contains(after->body, "data-forensics-read-required"));
-        CHECK_FALSE(contains(after->body, "Timed out"));
+        CHECK_FALSE(contains(after->body, "No result is shown for this command"));
         CHECK_FALSE(contains(after->body, "hx-get")); // the poll ends: nothing re-arms it
     }
 }
@@ -1763,7 +1770,7 @@ TEST_CASE("result poll: an Unknown Forensics decision ends a Forensics poll with
         CHECK(contains(res->body, "execution results"));
         CHECK_FALSE(contains(res->body, "Try again"));
         CHECK_FALSE(contains(res->body, "try again"));
-        CHECK_FALSE(contains(res->body, "Timed out"));
+        CHECK_FALSE(contains(res->body, "No result is shown for this command"));
         CHECK_FALSE(contains(res->body, "Waiting"));
         CHECK_FALSE(contains(res->body, "hx-get"));
         CHECK_FALSE(contains(res->body, "TOKEN-HW-"));
@@ -2125,6 +2132,85 @@ TEST_CASE("hardware owner bind: a malformed command id does no record lookup",
         CHECK(h.record_lookup_log.empty());
         CHECK(h.response_reads == 0);
         CHECK(h.poll_degrades() == 0); // a malformed id never manufactures a degraded signal
+    }
+}
+
+// End to end through the REAL stores: the record is written by the real `ExecutionTracker` with the
+// owner string the production stamp site computes (`record_owner_of(execution_owner_key(session))`),
+// the poll reads it back through the real `lookup_command_record` (the closure server.cpp wires),
+// and the owner closure is the one server.cpp builds. WHAT THIS DOES NOT PROVE: that
+// `ServerImpl::derive_dispatch_caller` stamps that string and `build_classified_command` passes it
+// to the record call; that stays pinned lexically (tests/test_record_owner_read_site_lexical.py and
+// tests/test_poll_owner_binding_wiring_lexical.py).
+namespace {
+yuzu::test::PgTestTemplate hw_owner_e2e_tpl{"hw_owner_e2e", [](const std::string& dsn) {
+    yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    ResponseStore store{pool};
+    ExecutionTracker tracker{pool};
+    if (!store.is_open() || !tracker.is_open())
+        throw std::runtime_error("hardware owner e2e template: a store failed to migrate");
+}};
+
+/// A body with the command id masked, so the polls of two DIFFERENT ids can be compared byte for byte.
+std::string mask_id(std::string body, const std::string& id) {
+    for (std::size_t at = body.find(id); at != std::string::npos; at = body.find(id, at))
+        body.replace(at, id.size(), "<ID>");
+    return body;
+}
+} // namespace
+
+TEST_CASE("hardware owner bind end to end: alice's recorded command renders for alice only, and "
+          "another operator's poll cannot tell it from a command that does not exist",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_owner_e2e_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    ExecutionTracker tracker{pool};
+    REQUIRE(rs.is_open());
+    REQUIRE(tracker.is_open());
+    const std::string populated = "hardware-aaaa1111";
+    const std::string missing = "hardware-ffff9999"; // no record, no row
+    put_hw_response(rs, populated, "agent-1", "hardware", kHwOwnerToken);
+
+    auth::Session alice_session;
+    alice_session.username = "alice";
+    REQUIRE(tracker.record_command_dispatch(populated, "hardware", "list", "", std::nullopt,
+                                            record_owner_of(execution_owner_key(alice_session))));
+
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.record_lookup_override = [&tracker](const std::string& id, std::string* degrade) {
+        return tracker.lookup_command_record(id, degrade);
+    };
+
+    SECTION("alice, the dispatching operator, renders the stored reply") {
+        auto r = h.sink.Get(poll_url("agent-1", populated, "hardware"));
+        REQUIRE(r);
+        CHECK(contains(r->body, kHwOwnerToken));
+        CHECK(h.response_reads == 1);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("bob renders the pending card, reads no stored row, and the card equals a missing id's") {
+        h.session_user = "bob";
+        for (const char* attempt : {"", "&n=39", "&n=40"}) {
+            INFO(attempt);
+            auto real = h.sink.Get(poll_url("agent-1", populated, "hardware") + attempt);
+            auto none = h.sink.Get(poll_url("agent-1", missing, "hardware") + attempt);
+            REQUIRE(real);
+            REQUIRE(none);
+            CHECK_FALSE(contains(real->body, kHwOwnerToken));
+            CHECK(real->status == none->status);
+            CHECK(mask_id(real->body, populated) == mask_id(none->body, missing));
+        }
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a service-scoped session minted by alice owns nothing") {
+        h.service_scoped = true; // username stays alice, the minting account
+        auto r = h.sink.Get(poll_url("agent-1", populated, "hardware"));
+        REQUIRE(r);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
     }
 }
 

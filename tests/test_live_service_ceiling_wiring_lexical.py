@@ -217,9 +217,9 @@ def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
     # kind and NO owner predicate (the helper's own clauses are pinned by helper_problems); the lambda
     # returns its `bound` and counts a degrade only when the verdict carries one.
     if not re.search(r"decide_poll_record_bind\(\s*command_record_fn_\s*,\s*cid\s*,\s*plugin\s*,\s*"
-                     r"action\s*,\s*\{\s*\}\s*\)", t):
+                     r"action\s*,\s*yuzu::server::NoOwnerCheck\{\s*\}\s*\)", t):
         out.append("dashboard: record_binds must decide through decide_poll_record_bind("
-                   "command_record_fn_, cid, plugin, action, {}) (plugin and action, no owner)")
+                   "command_record_fn_, cid, plugin, action, NoOwnerCheck{}) (plugin and action, no owner)")
     if not re.search(r"if\s*\(\s*!\s*verdict\.degrade_reason\.empty\(\)\s*\)\s*count_live_signal\(", t):
         out.append("dashboard: record_binds must count only a verdict that carries a degrade_reason")
     if not re.search(r"return\s+verdict\.bound\s*;", t):
@@ -235,8 +235,11 @@ def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
 # The clauses of the shared verdict, each a (description, pattern) over the comment-stripped helper
 # body. Every one is a fail-closed refusal or the single place `bound` is set.
 HELPER_CLAUSES = (
-    ("an empty id or an unwired lookup refuses",
-     r"if\s*\(\s*command_id\.empty\(\)\s*\|\|\s*!lookup\s*\)\s*return\s+out\s*;"),
+    ("an empty id, a malformed id or an unwired lookup refuses",
+     r"if\s*\(\s*command_id\.empty\(\)\s*\|\|\s*!command_id_chars_ok\(\s*command_id\s*\)\s*\|\|"
+     r"\s*!lookup\s*\)\s*return\s+out\s*;"),
+    ("a RequireOwner policy with an unwired predicate refuses",
+     r"if\s*\(\s*require\s*!=\s*nullptr\s*&&\s*!require->fn\s*\)\s*return\s+out\s*;"),
     ("a missing or empty expected plugin refuses",
      r"if\s*\(\s*!expected_plugin\s*\|\|\s*expected_plugin->empty\(\)\s*\)\s*return\s+out\s*;"),
     ("an empty expected action refuses",
@@ -249,10 +252,10 @@ HELPER_CLAUSES = (
      r"if\s*\(\s*rec->plugin\s*!=\s*\*expected_plugin\s*\)\s*return\s+out\s*;"),
     ("an action mismatch refuses",
      r"if\s*\(\s*expected_action\s*&&\s*rec->action\s*!=\s*\*expected_action\s*\)\s*return\s+out\s*;"),
-    ("a present owner predicate that returns false refuses",
-     r"if\s*\(\s*owner_admits\s*&&\s*!owner_admits\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;"),
+    ("a RequireOwner predicate that returns false refuses",
+     r"if\s*\(\s*require\s*!=\s*nullptr\s*&&\s*!require->fn\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;"),
     ("bound is set only after the owner check",
-     r"owner_admits\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;\s*out\.bound\s*=\s*true\s*;\s*return\s+out\s*;"),
+     r"require->fn\(\s*\*rec\s*\)\s*\)\s*return\s+out\s*;\s*out\.bound\s*=\s*true\s*;\s*return\s+out\s*;"),
 )
 
 
@@ -263,7 +266,7 @@ def helper_problems(src: str) -> list[str]:
     start = t.find("decide_poll_record_bind(")
     if start < 0:
         return ["response_provenance.hpp must define decide_poll_record_bind("]
-    brace = t.find("{", t.find("owner_admits)", start))
+    brace = t.find("{", t.find("OwnerPolicy& owner)", start))
     if brace < 0:
         return ["response_provenance.hpp: cannot find the body of decide_poll_record_bind"]
     body = _brace_body(t, brace)
@@ -359,7 +362,7 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
     # #9219: the dispatch-record check on the result route.
     primary = "record_binds(command_id, lk->plugin, lk->action)"
     secondary = "record_binds(command_id2, lk->plugin2, lk->action2)"
-    for needle in (primary, secondary, "decide_poll_record_bind(\n                command_record_fn_, cid, plugin, action, /*owner_admits=*/{})",
+    for needle in (primary, secondary, "decide_poll_record_bind(\n                command_record_fn_, cid, plugin, action, yuzu::server::NoOwnerCheck{})",
                    "if (!verdict.degrade_reason.empty())", "return verdict.bound;"):
         if needle not in device:
             errs.append(f"self-test: {needle} is not in the dashboard source")
@@ -374,7 +377,7 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
                 device.replace("return verdict.bound;", "return true;", 1))
     expect_fail("a dashboard record bind that passes an owner predicate (PR 2 changes this pin)",
                 device_problems,
-                device.replace("action, /*owner_admits=*/{})", "action, owner_fn)", 1))
+                device.replace("action, yuzu::server::NoOwnerCheck{})", "action, owner_fn)", 1))
     expect_fail("a dashboard record bind that counts every verdict", device_problems,
                 device.replace("if (!verdict.degrade_reason.empty())", "if (true)", 1))
     # The shared verdict: each clause is mutated away (a refusal turned into a no-op), the real
@@ -396,6 +399,8 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
         mutated = clause.replace("return out;", "(void)0;", 1)
         expect_fail(f"a helper clause removed ({what})", helper_problems,
                     prov[:raw.start()] + mutated + prov[raw.end():])
+    expect_fail("a helper whose owner policy gained a default argument", helper_problems,
+                prov.replace("const OwnerPolicy& owner)", "const OwnerPolicy& owner = {})", 1))
     expect_fail("a helper that sets bound without the owner check", helper_problems,
                 prov.replace("out.bound = true;", "out.bound = true; out.bound = true;", 1))
     expect_fail("a helper that binds by default", helper_problems,

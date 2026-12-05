@@ -543,22 +543,28 @@ bool EchoTreeRoutes::deny_fleet_wide_device_enumeration(const httplib::Request& 
 }
 
 bool EchoTreeRoutes::poll_binds_(const auth::Session& session, const std::string& command_id,
-                                 std::string_view action) const {
-    // Unwired lookup or owner closure: fail CLOSED. `decide_poll_record_bind` reads an EMPTY owner
-    // predicate as "do not check an owner", so an unwired closure must be refused here.
-    if (!command_record_fn_ || !record_owner_admits_fn_)
+                                 std::string_view action, PollTickState& tick) const {
+    // One poll tick reads up to three ids in turn. After the FIRST lookup degrade of the tick the
+    // store is struggling: skip the rest of the tick's lookups (they read as unbound, so pending)
+    // and let the degrade be counted once, not once per id. A miss or a refusal never stops it.
+    if (tick.lookup_degraded)
         return false;
-    // A NUL or invalid UTF-8 byte would make the record read fail inside PostgreSQL and count as a
-    // degraded store: refuse a malformed id before any lookup (same check as the device card).
-    if (!command_id_chars_ok(command_id))
-        return false;
-    const auto verdict = decide_poll_record_bind(
-        command_record_fn_, command_id, "echo", action,
-        [this, &session](const CommandRecord& rec) { return record_owner_admits_fn_(session, rec); });
+    // The helper refuses an unwired lookup, an unwired owner closure (an EMPTY RequireOwner::fn
+    // fails closed) and a malformed id, all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (record_owner_admits_fn_)
+        admits = [this, &session](const CommandRecord& rec) {
+            return record_owner_admits_fn_(session, rec);
+        };
+    const auto verdict = decide_poll_record_bind(command_record_fn_, command_id, "echo", action,
+                                                 RequireOwner{std::move(admits)});
     // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
     // which command ids exist.
-    if (!verdict.degrade_reason.empty() && poll_record_degrade_fn_)
-        poll_record_degrade_fn_("echo_tree", verdict.degrade_reason);
+    if (!verdict.degrade_reason.empty()) {
+        tick.lookup_degraded = true;
+        if (poll_record_degrade_fn_)
+            poll_record_degrade_fn_("echo_tree", verdict.degrade_reason);
+    }
     return verdict.bound;
 }
 
@@ -887,9 +893,10 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         // All three ids are echo/sql commands this session dispatched at /run: each is bound to
         // that pair and to the polling session before its stored rows are read. An unbound id
         // reads no row and so renders the pending card below, like a command with no rows yet.
-        const bool proc_bound = poll_binds_(*session, pcmd, "sql");
-        const bool tcp_bound = poll_binds_(*session, tcmd, "sql");
-        const bool hrs_bound = poll_binds_(*session, hcmd, "sql");
+        PollTickState tick;
+        const bool proc_bound = poll_binds_(*session, pcmd, "sql", tick);
+        const bool tcp_bound = poll_binds_(*session, tcmd, "sql", tick);
+        const bool hrs_bound = poll_binds_(*session, hcmd, "sql", tick);
         const PollResult proc =
             poll_command(responses_fn_, pcmd, device, kMaxEchoProcOutputBytes, proc_bound);
         const PollResult tcp =
@@ -1147,8 +1154,9 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         }
         // Both ids are echo/sql commands this session dispatched above: bound to that pair and to
         // the polling session before any stored row is read (an unbound id renders pending).
-        const bool dns_bound = poll_binds_(*session, dcmd, "sql");
-        const bool arp_bound = poll_binds_(*session, acmd, "sql");
+        PollTickState tick;
+        const bool dns_bound = poll_binds_(*session, dcmd, "sql", tick);
+        const bool arp_bound = poll_binds_(*session, acmd, "sql", tick);
         const PollResult dns =
             poll_command(responses_fn_, dcmd, device, kMaxEchoDeviceNetOutputBytes, dns_bound);
         const PollResult arp =
@@ -1336,8 +1344,9 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         // The status id is the echo/status command and the compatibility id the echo/compatibility
         // command this session dispatched above: each bound to its own pair and to the polling
         // session before its stored rows are read (an unbound id renders pending).
-        const bool st_bound = poll_binds_(*session, scmd, "status");
-        const bool cp_bound = poll_binds_(*session, ccmd, "compatibility");
+        PollTickState tick;
+        const bool st_bound = poll_binds_(*session, scmd, "status", tick);
+        const bool cp_bound = poll_binds_(*session, ccmd, "compatibility", tick);
         const PollResult st =
             poll_command(responses_fn_, scmd, device, kMaxEchoStatusOutputBytes, st_bound);
         const PollResult cp =

@@ -444,8 +444,10 @@ public:
     /// owner. A write refused because the id is already recorded for a different non-empty owner
     /// (an owner conflict) is NOT a store degrade: it does not trip `latch`, is not counted in
     /// `yuzu_exec_correlation_write_degrade_total`, and is logged by the tracker at ERROR
-    /// (throttled, command id only). It is still an unrecorded dispatch for this execution id
-    /// (`mark_correlation_lost`, and the outbox horizon counts it).
+    /// (throttled, command id only). The FIRST record still exists unchanged, so replies to the id
+    /// are not stored `~unverified`: they attach to the first record's plugin and execution id.
+    /// Only this execution id's silent targets read `unknown` (`mark_correlation_lost`), and the
+    /// unrecorded count widens the outbox redelivery horizon.
     void record_command_dispatch(const std::string& command_id, const std::string& plugin,
                                  const std::string& action, const std::string& execution_id,
                                  DispatchRecordLatch* latch = nullptr,
