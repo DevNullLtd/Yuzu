@@ -112,6 +112,7 @@ struct SentPush {
     std::string agent_id;
     std::string command_id;
     std::string bytes;
+    std::string session;  // the 4th send_push argument: the session id the run started with
 };
 
 GuaranteedStateRuleRow rule(std::string id, std::string os = "", std::string scope = "",
@@ -272,12 +273,13 @@ public:
                 return false;
             },
             .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                const std::string& bytes) -> GuardianPushSend {
+                                const std::string& bytes, const std::string& session)
+                -> GuardianPushSend {
                 if (send_hook)
                     send_hook();
                 std::lock_guard lk(fx_mu);
                 note("send_push");
-                sent.push_back({agent_id, command_id, bytes});
+                sent.push_back({agent_id, command_id, bytes, session});
                 if (send_override)
                     return {*send_override, send_in_send};
                 return {send_result ? yuzu::server::GuardianPushOutcome::sent
@@ -705,6 +707,35 @@ TEST_CASE("GuardianReconcileFlow: an unchanged session still sends, and asks abo
     REQUIRE(steady.session_id_agents.size() == 2);
     for (const auto& id : steady.session_id_agents)
         CHECK(id == "agent-under-test");
+}
+
+TEST_CASE("GuardianReconcileFlow: the push carries the session id read at the start, for the right agent",
+          "[guardian][reconcile_flow]") {
+    // The 4th send_push argument is what the route resolver will compare against. Asserting the
+    // agent id beside it means a swapped argument order fails here.
+    Rig rig;
+    rig.run("agent-under-test", 3);
+    REQUIRE(rig.sent.size() == 1);
+    CHECK(rig.sent[0].agent_id == "agent-under-test");
+    CHECK(rig.sent[0].session == "sess-1");
+    CHECK(rig.sent[0].session == rig.current_session);
+    CHECK(rig.sent[0].command_id != rig.sent[0].session);
+}
+
+TEST_CASE("GuardianReconcileFlow: a re-registration after the pre-send check still sends, with the OLD session id",
+          "[guardian][reconcile_flow]") {
+    // Documents the residual: the flow's own session check runs before the command id is built
+    // (random_suffix) and the send_push call, so a change landing between them is not seen by the
+    // flow. The push goes out carrying the session id the run STARTED with, which is what lets
+    // the receiving side compare it against the session it holds now.
+    Rig rig;
+    rig.suffix_hook = [&] { rig.set_session("sess-2"); };
+    rig.run("agent-under-test", 3);
+    REQUIRE(rig.sent.size() == 1);
+    CHECK(rig.count("sent") == 1.0);
+    CHECK(rig.count("no_session") == 0.0);
+    CHECK(rig.sent[0].agent_id == "agent-under-test");
+    CHECK(rig.sent[0].session == "sess-1");
 }
 
 TEST_CASE("GuardianReconcileFlow: an unreadable fresh generation aborts before the bundle load",

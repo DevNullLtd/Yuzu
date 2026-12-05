@@ -152,14 +152,18 @@ Invariants over the WIRING (server.cpp):
      and returns `sess->os`; `random_suffix` is `bytes_to_hex(random_bytes(8))`; `eval_scope`
      passes its own `agent_id` and `expr` and the real `tag_store_.get()` /
      `custom_properties_store_.get()`; `send_push` builds the command from its own `command_id`
-     and `push_bytes` and sends to its own `agent_id`. `audit` is exactly
+     and `push_bytes`, sends to its own `agent_id` and passes its own 4th parameter (the session id
+     the run started with) through to `send_guardian_push` as the SECOND argument, never a re-read
+     of the registry, a literal, or the agent id (#8906). `audit` is exactly
      `if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev);` (a `log(` of
      anything but its own parameter, or an `is_open() || true`, is red), and `send_push`'s body is
      pinned whole: a command that is not classified returns
      `{.outcome = GuardianPushOutcome::undelivered}` before any send, and everything else is
-     `return send_guardian_push(agent_id, *classified);`. `ServerImpl::send_guardian_push` is
-     pinned with it (HA WS-5, #5685): it switches on `route.kind` right after
-     `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id)`, and in
+     `return send_guardian_push(agent_id, session_id, *classified);`. `ServerImpl::send_guardian_push`
+     is pinned with it (HA WS-5, #5685): its signature is `(agent_id, session_id, cmd)`, and it
+     switches on `route.kind` right after
+     `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id, session_id)`
+     (the session id the run started with is the resolver's 4th argument, #8906), and in
      each of its two sending arms (`send_system_reserved(agent_id, cmd, kPush)` for `not_needed`,
      `registry_.send_via_directory(agent_id, cmd, route.cluster_id)` for `routed`) the two
      `steady_clock::now()` reads are the statements immediately before and after the send
@@ -960,14 +964,14 @@ def problems(src):
                           r"(?:\{ ?)?\(void\) ?audit_store_ ?-> ?log\( ?" + esc(audit_p[0]) + r" ?\) ?; ?(?:\} ?)?\}$"))
         else:
             out.append("could not read the .audit lambda's parameter (u)")
-        if len(send_p) == 3:
-            agent_p, cmd_p, bytes_p = (esc(x) for x in send_p)
+        if len(send_p) == 4:
+            agent_p, cmd_p, bytes_p, session_p = (esc(x) for x in send_p)
             exact.append(("send_push",
                           r"^\{ ?(?:const )?auto classified = build_classified_command\( ?yuzu::server::DispatchCaller ?\{ ?"
                           r"\.system = true ?\} ?, ?\"__guard__\", ?\"push_rules\", ?" + cmd_p + r", ?\{ ?\} ?, ?" + bytes_p +
                           r" ?\) ?; ?if ?\( ?! ?classified ?\) ?(?:\{ ?)?"
                           r"return ?\{ ?\.outcome = GuardianPushOutcome::undelivered ?\} ?; ?(?:\} ?)?"
-                          r"return send_guardian_push\( ?" + agent_p + r", ?\* ?classified ?\) ?; ?\}$"))
+                          r"return send_guardian_push\( ?" + agent_p + r", ?" + session_p + r", ?\* ?classified ?\) ?; ?\}$"))
         else:
             out.append("could not read the .send_push lambda's parameters (u)")
         for name, pat in exact:
@@ -986,16 +990,23 @@ def problems(src):
         if sg is None:
             out.append("could not isolate ServerImpl::send_guardian_push (u)")
         else:
+            # #8906: the parameter order is pinned in the DEFINITION too. Both strings are
+            # `const std::string&`, so a swapped definition compiles and would hand the session
+            # id to the resolver as the agent id (and the lambda above would still read right).
+            if not re.search(r"\bGuardianPushSend send_guardian_push\( ?const std::string& agent_id, ?"
+                             r"const std::string& session_id, ?const detail::ClassifiedCommand& cmd ?\) ?\{", t):
+                out.append("send_guardian_push no longer has the signature (const std::string& agent_id, "
+                           "const std::string& session_id, const detail::ClassifiedCommand& cmd) (u)")
             if not re.search(r"\bconstexpr auto kPush ?= ?yuzu::server::SystemReservedPush::guardian_push_rules ?;", sg):
                 out.append("send_guardian_push no longer pushes as SystemReservedPush::guardian_push_rules (u)")
             if not re.search(r"\bconst auto route ?= ?yuzu::server::resolve_guardian_directory_route\( ?registry_, ?"
-                             r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id ?\) ?;", sg):
+                             r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id, ?session_id ?\) ?;", sg):
                 out.append("send_guardian_push no longer takes its route from resolve_guardian_directory_route"
-                           "(registry_, gateway_route_store_.get(), agent_id) (u)")
+                           "(registry_, gateway_route_store_.get(), agent_id, session_id) (u)")
             # The switch must be on the resolver's own `route.kind`, directly after the resolve (no
             # early return or reassignment between them), and the `count` lambda must be the
             # unlabelled-by-caller shape that increments the push counter under kPush's label.
-            if not re.search(r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id ?\) ?; ?switch \( ?route ?\. ?kind ?\) ?\{", sg):
+            if not re.search(r"gateway_route_store_ ?\. ?get\( ?\), ?agent_id, ?session_id ?\) ?; ?switch \( ?route ?\. ?kind ?\) ?\{", sg):
                 out.append("send_guardian_push must switch on route.kind immediately after resolving it (u)")
             if not re.search(r'auto count ?= ?\[&\]\( ?const char\* result ?\) ?\{ ?metrics_ ?\. ?counter\( ?'
                              r'"yuzu_server_system_reserved_push_total", ?\{ ?\{ ?"capability", ?std::string\( ?'
@@ -1830,7 +1841,7 @@ MUTATIONS += [
      _sub(SEND, "if (false) {"), "(s)"),
     ("a second send decides the outcome",
      _sub(OUTCOME, "const GuardianPushOutcome push_outcome =\n"
-                   "            send_push_(agent_id, command_id, push.SerializeAsString()).outcome;"), "(s)"),
+                   "            send_push_(agent_id, command_id, push.SerializeAsString(), session_id_at_start).outcome;"), "(s)"),
     ("an undelivered push no longer returns",
      _sub('{{"result", "undelivered"}})\n                .increment();\n            return;', '{{"result", "undelivered"}})\n                .increment();'), "(s)"),
     ("a degraded route read is no longer an aborted reconcile",
@@ -1983,7 +1994,15 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
     ("push dependency uses a CONSTANT command id (ignores its command_id parameter)",
      _wafter(FLOW_CTOR, '"push_rules", command_id,', '"push_rules", std::string("fixed-id"),'), "(u)"),
     ("push dependency sends to the wrong agent_id",
-     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, *classified);", "send_guardian_push(other_agent_id_, *classified);"), "(u)"),
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(other_agent_id_, session_id, *classified);"), "(u)"),
+    ("push dependency swaps the agent id and the session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(session_id, agent_id, *classified);"), "(u)"),
+    ("push dependency forwards a registry re-read instead of its session id parameter",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(agent_id, registry_.session_id_of(agent_id), *classified);"), "(u)"),
+    ("push dependency forwards an empty session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", 'send_guardian_push(agent_id, std::string{}, *classified);'), "(u)"),
+    ("push dependency forwards the agent id as the session id",
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(agent_id, agent_id, *classified);"), "(u)"),
     ("scope dependency passes null tag and property stores",
      _wafter(FLOW_CTOR, "evaluate_scope_for_agent(agent_id, expr, tag_store_.get(), custom_properties_store_.get())",
              "evaluate_scope_for_agent(agent_id, expr, nullptr, nullptr)"), "(u)"),
@@ -2024,8 +2043,8 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
      _wafter(FLOW_CTOR, "return {.outcome = GuardianPushOutcome::undelivered};",
              "return {.outcome = GuardianPushOutcome::sent};"), "(u)"),
     ("push dependency forwards the gateway queue itself",
-     _wafter(FLOW_CTOR, "return send_guardian_push(agent_id, *classified);",
-             "forward_gateway_pending(); return send_guardian_push(agent_id, *classified);"), "(u)"),
+     _wafter(FLOW_CTOR, "return send_guardian_push(agent_id, session_id, *classified);",
+             "forward_gateway_pending(); return send_guardian_push(agent_id, session_id, *classified);"), "(u)"),
     # HA WS-5 (#5685): the route-directory consult in ServerImpl::send_guardian_push.
     ("send_guardian_push reports success on its final fall-through",
      _after(SGP, 'count("undelivered");\n        return {.outcome = GuardianPushOutcome::undelivered,',
@@ -2056,8 +2075,21 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
     ("send_guardian_push count lambda increments another counter",
      _after(SGP, '"yuzu_server_system_reserved_push_total"', '"yuzu_server_other_total"'), "(u)"),
     ("send_guardian_push takes the route from another agent",
-     _after(SGP, "gateway_route_store_.get(),\n                                                           agent_id);",
-            "gateway_route_store_.get(),\n                                                           other_agent_id_);"), "(u)"),
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), other_agent_id_, session_id);"), "(u)"),
+    # #8906: the resolver's 4th argument is the session id the run STARTED with, the parameter.
+    ("send_guardian_push passes the agent id to the resolver as the session id",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, agent_id);"), "(u)"),
+    ("send_guardian_push passes a registry re-read to the resolver as the session id",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, registry_.session_id_of(agent_id));"), "(u)"),
+    ("send_guardian_push passes an empty session id to the resolver",
+     _wafter(SGP, "gateway_route_store_.get(), agent_id, session_id);",
+             "gateway_route_store_.get(), agent_id, std::string{});"), "(u)"),
+    ("send_guardian_push signature swaps agent_id and session_id",
+     _wsub("send_guardian_push(const std::string& agent_id, const std::string& session_id,",
+           "send_guardian_push(const std::string& session_id, const std::string& agent_id,"), "(u)"),
     # (u) only the send to the agent is timed, on both paths, and the time is reported.
     ("send_guardian_push starts its clock before the route-directory read",
      lambda s: _after(SGP, "const auto route =",
@@ -2150,7 +2182,7 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, 'build_classified_command( yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules", command_id, /*parameters=*/{}, push_bytes);',
              'build_classified_command(yuzu::server::DispatchCaller{.system = true}, /*caller*/ "__guard__", "push_rules", /*id*/ command_id, {}, /*bytes*/ push_bytes);')),
     ("send_guardian_push call re-wrapped",
-     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, *classified);", "send_guardian_push(\n agent_id,\n *classified);")),
+     _wafter(FLOW_CTOR, "send_guardian_push(agent_id, session_id, *classified);", "send_guardian_push(\n agent_id,\n session_id,\n *classified);")),
     ("send_guardian_push local send re-wrapped",
      _wafter(SGP, "send_system_reserved(agent_id, cmd, kPush)", "send_system_reserved(\n agent_id,\n cmd,\n kPush)")),
     ("a string literal that is exactly the word return, in send_guardian_push",
@@ -2174,8 +2206,8 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, "[this](const AuditEvent& ev) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev); }",
              "[this](const AuditEvent& event) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(event); }")),
     ("send_push parameters renamed",
-     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(agent_id, *classified);",
-             "[this](const std::string& target, const std::string& cid, const std::string& bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(target, *classified);")),
+     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes, const std::string& session_id) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(agent_id, session_id, *classified);",
+             "[this](const std::string& target, const std::string& cid, const std::string& bytes, const std::string& sid) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (!classified) return {.outcome = GuardianPushOutcome::undelivered}; return send_guardian_push(target, sid, *classified);")),
     ("rule-mutation hook calling the wrapper through this->",
      _wafter("set_on_rule_mutation(",
              "invalidate_guardian_reconcile_caches();", "this->invalidate_guardian_reconcile_caches();")),

@@ -42,7 +42,8 @@ struct GuardianDirectoryRoute {
 
 [[nodiscard]] inline GuardianDirectoryRoute
 resolve_guardian_directory_route(const detail::AgentRegistry& registry, GatewayRouteStore* store,
-                                 const std::string& agent_id) {
+                                 const std::string& agent_id,
+                                 [[maybe_unused]] const std::string& expected_session_id) {
     if (store == nullptr || !store->is_open() || !registry.needs_directory_consult(agent_id))
         return {GuardianDirectoryRoute::Kind::not_needed, {}};
     // The session this decision is about is read BEFORE the Postgres read and re-checked after

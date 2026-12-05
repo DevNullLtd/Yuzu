@@ -126,9 +126,11 @@ struct GuardianReconcileFlowDeps {
     /// `sent_remote` = queued through the route directory for the cluster that owns the agent's
     /// session (the local session has no delivery path of its own: HA WS-5, #5685).
     /// `route_unreadable` = the directory read degraded, nothing was sent.
-    /// `in_send` is the time inside the send to the agent only.
+    /// `in_send` is the time inside the send to the agent only. `session_id_at_start` is the
+    /// session id the flow read when the run started, the session the push was built for.
     std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
-                                   const std::string& push_bytes)>
+                                   const std::string& push_bytes,
+                                   const std::string& session_id_at_start)>
         send_push;
     /// Write one audit row. Empty = discard. The "store is open" check lives in the callable.
     std::function<void(const AuditEvent&)> audit;
@@ -605,7 +607,7 @@ public:
         // other post-admission store failure; an undelivered push is counted on its own series
         // (it was invisible here before).
         const GuardianPushSend push_send =
-            send_push_(agent_id, command_id, push.SerializeAsString());
+            send_push_(agent_id, command_id, push.SerializeAsString(), session_id_at_start);
         admitted.exclude(push_send.in_send);
         const GuardianPushOutcome push_outcome = push_send.outcome;
         if (push_outcome == GuardianPushOutcome::route_unreadable) {
@@ -724,7 +726,7 @@ private:
     const std::function<std::expected<bool, ScopeEvalError>(const std::string&,
                                                             const ::yuzu::scope::Expression&)>
         eval_scope_;
-    const std::function<GuardianPushSend(const std::string&, const std::string&,
+    const std::function<GuardianPushSend(const std::string&, const std::string&, const std::string&,
                                          const std::string&)>
         send_push_;
     const std::function<void(const AuditEvent&)> audit_;
