@@ -133,7 +133,7 @@ TEST_CASE("cert9: a WAL-mode header is partial, whatever SQLite then reads of th
     CHECK(read->wal_mode);
     const auto got = scan::parse_scan_file("cert9.db", bytes);
     CHECK(has_gap(got, "format_unsupported")); // never a clean answer: the log may hold what the image does not
-    CHECK(got.objects.size() <= 3);
+    CHECK(got.objects.size() == read->certs.size()); // what the reader delivered, no more and no fewer
 }
 
 TEST_CASE("cert9: a cut image is a gap, never a clean answer", "[certificates_keystore][cert9][bounds]") {
@@ -143,8 +143,7 @@ TEST_CASE("cert9: a cut image is a gap, never a clean answer", "[certificates_ke
     CHECK(whole_read->end == ks::NssEnd::complete); // the control
     for (const std::size_t cut : {whole.size() / 2, whole.size() * 3 / 4, whole.size() - 512}) {
         const auto got = ks::read_cert9(std::string_view(whole).substr(0, cut), cd::kMaxCertsPerContainer);
-        if (got)
-            CHECK(got->end != ks::NssEnd::complete);
+        CHECK((!got.has_value() || got->end != ks::NssEnd::complete)); // refused outright, or not complete: never clean
     }
 }
 

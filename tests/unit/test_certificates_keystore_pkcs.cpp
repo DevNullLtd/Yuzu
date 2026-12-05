@@ -409,11 +409,144 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     CHECK(mac_pbkdf2.derivations == 3);
 }
 
+TEST_CASE("pkcs12 budget: three MAC candidates at the per-call limit spend the file's total, so the first safe is refused",
+          "[certificates_keystore][kdf_budget]") {
+    // the MAC at 1,000,000 iterations: none, empty and the default are each one derivation of that size, which is the
+    // whole 3,000,000 of the file; the safe that follows then has nothing left to be derived with
+    const Read r = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations),
+                                      {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 2048}}));
+    CHECK(r.derivations == 3);
+    CHECK(has_gap(r.file, "partial", "kdf_over_bound"));
+    CHECK(r.file.objects.empty());
+    REQUIRE(r.refused.has_value());
+    CHECK(*r.refused == ks::KdfBudget::Verdict::over_bound);
+    // the control: a MAC at half that count leaves room (at most two derivations of 500,000), and the safe is decrypted
+    const Read fits = read_p12(build_p12("", static_cast<int>(ks::kKdfMaxIterations / 2),
+                                         {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 2048}}));
+    CHECK(fits.file.objects.size() == 1);
+    CHECK_FALSE(has_gap(fits.file, "partial", "kdf_over_bound"));
+}
+
+namespace {
+
+/// DER of one TLV with any length (the files below are hand-built, so every layer is spelled out).
+std::string der_tlv(unsigned char tag, const std::string& content) {
+    std::string out(1, static_cast<char>(tag));
+    if (content.size() < 128) {
+        out += static_cast<char>(content.size());
+    } else if (content.size() < 256) {
+        out += static_cast<char>(0x81);
+        out += static_cast<char>(content.size());
+    } else {
+        out += static_cast<char>(0x82);
+        out += static_cast<char>(content.size() >> 8);
+        out += static_cast<char>(content.size() & 0xff);
+    }
+    return out + content;
+}
+
+} // namespace
+
+TEST_CASE("pkcs12 key bags: a plain key bag is counted and never decoded, whatever its value holds",
+          "[certificates_keystore][pkcs12][key_answer]") {
+    // a PFX with one plain safe: a certificate bag and a keyBag whose value is not a PKCS#8 at all, both carrying the
+    // same localKeyID. Decoding the key would fail and show; matching by the id answers `present` and nothing fails.
+    const auto oid = [](const std::string& content) { return der_tlv(0x06, content); };
+    const auto seq = [](const std::string& content) { return der_tlv(0x30, content); };
+    const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
+    const std::string cert_bag_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x0C\x0A\x01\x03", 11));
+    const std::string key_bag_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x0C\x0A\x01\x01", 11));
+    const std::string x509_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x09\x16\x01", 10));
+    const std::string local_key_id = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x09\x15", 9));
+    const std::string attrs = der_tlv(0x31, seq(local_key_id + der_tlv(0x31, der_tlv(0x04, "\x01\x02"))));
+    const std::string cert_bag = seq(cert_bag_oid + der_tlv(0xA0, seq(x509_oid + der_tlv(0xA0, der_tlv(0x04, kLeaf)))) + attrs);
+    const std::string junk = der_tlv(0xA0, "not a pkcs8 private key info"); // never parsed by anyone
+    const std::string key_bag = seq(key_bag_oid + junk + attrs);
+    const std::string contents = seq(cert_bag + key_bag);
+    const std::string auth_safe = seq(seq(data_oid + der_tlv(0xA0, der_tlv(0x04, contents))));
+    const std::string pfx = seq(der_tlv(0x02, "\x03") + seq(data_oid + der_tlv(0xA0, der_tlv(0x04, auth_safe))));
+    const Read r = read_p12(pfx);
+    REQUIRE(r.file.objects.size() == 1);
+    CHECK(r.file.objects[0].key_association == "present"); // counted by its localKeyID, never decoded
+    CHECK(r.file.gaps.empty());
+    CHECK(r.derivations == 0); // no MAC, a plain safe: nothing was derived
+    // the control: with the key bag's id changed no key bag matches this certificate, and every safe was read: `none`
+    std::string other = pfx;
+    const std::size_t at = other.find(std::string("\x01\x02"), other.find(junk) + junk.size());
+    REQUIRE(at != std::string::npos);
+    other[at] = '\x09'; // the key bag's localKeyID no longer names the certificate
+    const Read unmatched = read_p12(other);
+    REQUIRE(unmatched.file.objects.size() == 1);
+    CHECK(unmatched.file.objects[0].key_association == "none"); // every safe was read and no key bag matches this certificate
+}
+
+TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh budget and drops the blocks already delivered",
+          "[certificates_keystore][kdf_budget]") {
+    // two encrypted safes, so a parse derives: the MAC (the default password is the third candidate) and each safe
+    const std::string bytes = build_p12("changeit", 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC},
+                                                            {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    // one file, one directory: just enough of a leg for the file source
+    cd::FileLeg leg;
+    leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        cd::fsw::DirEntry e;
+        e.name = "store.p12";
+        e.type = cd::fsw::DirEntry::Type::file;
+        r.entries.push_back(e);
+        return r;
+    };
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.read_chunk = [&](const std::string&, std::uint64_t offset, std::size_t max_bytes) {
+        cd::rd::Chunk c;
+        c.status = cd::rd::ReadStatus::ok;
+        const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, bytes.size()));
+        const std::size_t n = std::min(max_bytes, bytes.size() - at);
+        c.bytes = bytes.substr(at, n);
+        c.eof = n < max_bytes;
+        c.stamp.size = bytes.size();
+        c.stamp.mtime_s = 1;
+        return c;
+    };
+    leg.now = [] { return std::chrono::steady_clock::now(); };
+    leg.fs.now = leg.now;
+    std::size_t parses = 0, derivations = 0;
+    cd::FileRoot root;
+    root.id = "scan:/r";
+    root.kind = "file";
+    root.root = "/r";
+    root.store_id = "/r";
+    root.admit = yuzu::certificates_scan::candidate;
+    root.parse = [&](const std::string& name, std::string& file_bytes) {
+        ks::KdfBudget budget; // what scan_parser builds per call: a fresh one for each parse of a file
+        std::string scratch;
+        auto parsed = yuzu::certificates_scan::parse_scan_file(name, file_bytes, budget, scratch);
+        ++parses;
+        derivations += budget.derivations();
+        return parsed;
+    };
+    const cd::ReadFn read = cd::file_reader(root, leg);
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 2);
+    const std::size_t one_parse = derivations;
+    CHECK(parses == 1);
+    CHECK(one_parse == 3 + 2); // the MAC under three candidates, then one decrypt per safe
+    // resume inside the file: from the position that precedes its second block
+    const cd::Chunk resumed = read(first.items[1].position_before, 256, 1u << 24);
+    REQUIRE(resumed.ok);
+    CHECK(parses == 2); // the file was read and parsed again
+    CHECK(derivations == 2 * one_parse); // with a budget of its own: the same work again, not a refusal
+    REQUIRE(resumed.items.size() == 1);   // the block already delivered was dropped
+    CHECK(resumed.items[0].id == first.items[1].id);
+    CHECK(resumed.gaps.empty());
+}
+
 // ---- hardening ----
 
 TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a miss, never a crash", "[certificates_keystore][pkcs12]") {
     const std::string whole = fx::kP12ModernKey;
     int parsed = 0;
+    // sampled, not every prefix: a cut that still decodes runs the real key derivations, so each cut costs a MAC check
     for (std::size_t cut = 0; cut < whole.size(); cut += whole.size() / 24) {
         ks::KdfBudget budget;
         std::string scratch;
