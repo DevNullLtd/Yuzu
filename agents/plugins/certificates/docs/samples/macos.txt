@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash a634283e7deb
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-04 · euid 501 (user name redacted) · leg-hash 2763721c41d8
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
