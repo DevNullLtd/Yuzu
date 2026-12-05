@@ -29,13 +29,14 @@ the properties the threat model depends on:
   9. Both dispatch sites that audit a refused secret route make the call: `dispatch_confined` calls
      `audit_secret_route_refused(` with the command's tally, and `/api/command` calls the guarded
      `audit_secret_route_refused_fn(` (a refusal is audited as well as counted).
- 10. The two wipe-on-destruction bodies are intact: `~ClassifiedCommand` calls `wipe_secrets(cmd_)` and
-     `~CommandSecrets` calls `zero()`. Nothing else tests a destructor body, so either could be emptied
+ 10. The three wipe-on-destruction bodies are intact: `~ClassifiedCommand` calls `wipe_secrets(cmd_)`,
+     `~CommandSecrets` calls `zero()` and `~WipeCommandSecretsOnExit` calls `wipe()` on a non-null bag. Nothing else tests a destructor body, so either could be emptied
      with every test green.
- 11. The agent wipes the bag the moment the plugin call returns: in agent.cpp `secret_scope.reset();
-     if (secrets != nullptr) secrets->wipe(); ctx_impl.flush_output();` appears once, after
-     `target->execute(`. No unit test reaches `execute_command_task`, so deleting the wipe call would
-     leave every test green.
+ 11. The agent wipes the bag the moment the plugin call returns, on every way out: in agent.cpp one
+     `const WipeCommandSecretsOnExit wipe_secrets{secrets};` is declared before the
+     `std::optional<ScopedCommandSecrets> secret_scope;` and before `target->execute(`, the block it
+     guards closes before `ctx_impl.flush_output();`, and no hand `secrets->wipe()` remains. No unit
+     test reaches `execute_command_task`, so deleting the guard would leave every test green.
 
 Robustness: `//` comments are stripped and whitespace collapsed before matching, so wrapping and
 comment text cannot satisfy or break a check. Patterns anchor on distinctive tokens, never line
@@ -244,13 +245,22 @@ def problems(files):
         out.append("10: ~ClassifiedCommand must be `{ wipe_secrets(cmd_); }`")
     if not re.search(r"~CommandSecrets\(\) \{ zero\(\); \}", normalise(files["command_secrets.hpp"])):
         out.append("10: ~CommandSecrets must be `{ zero(); }`")
+    if not re.search(r"~WipeCommandSecretsOnExit\(\) \{ if \(secrets_ != nullptr\) secrets_->wipe\(\); \}",
+                     normalise(files["command_secrets.hpp"])):
+        out.append("10: ~WipeCommandSecretsOnExit must be `{ if (secrets_ != nullptr) secrets_->wipe(); }`")
 
-    # 11. the post-call wipe, once, after the plugin call (`agent` is normalised in check 5)
-    wipe = "secret_scope.reset(); if (secrets != nullptr) secrets->wipe(); ctx_impl.flush_output();"
+    # 11. the post-call wipe is a guard declared before the scope and the call, closed before the flush
+    #     (`agent` is normalised in check 5)
+    guard = "const WipeCommandSecretsOnExit wipe_secrets{secrets};"
+    scope = "std::optional<ScopedCommandSecrets> secret_scope;"
     execute = agent.find("target->execute(")
-    if agent.count(wipe) != 1 or execute < 0 or agent.find(wipe) < execute:
-        out.append("11: agent.cpp must call `secret_scope.reset(); if (secrets != nullptr) secrets->wipe(); "
-                   "ctx_impl.flush_output();` exactly once, after target->execute(")
+    closes = re.search(r"rc = 1; \} \} ctx_impl\.flush_output\(\);", agent)
+    if (agent.count(guard) != 1 or agent.count(scope) != 1 or execute < 0
+            or not agent.find(guard) < agent.find(scope) < execute
+            or not closes or closes.start() < execute or "secrets->wipe()" in agent):
+        out.append("11: agent.cpp must declare `const WipeCommandSecretsOnExit wipe_secrets{secrets};` once, "
+                   "before `std::optional<ScopedCommandSecrets> secret_scope;` and target->execute(, close "
+                   "its block before ctx_impl.flush_output(), and hold no hand `secrets->wipe()`")
     return out
 
 
@@ -391,9 +401,14 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("10:") for p in problems(files)))
         files = self.mutate("command_secrets.hpp", "~CommandSecrets() { zero(); }", "~CommandSecrets() {}")
         self.assertTrue(any(p.startswith("10:") for p in problems(files)))
+        files = self.mutate("command_secrets.hpp", "if (secrets_ != nullptr)\n            secrets_->wipe();", "")
+        self.assertTrue(any(p.startswith("10:") for p in problems(files)))
 
     def test_removed_post_call_wipe(self):
-        files = self.mutate("agent.cpp", "secrets->wipe();", "")
+        files = self.mutate("agent.cpp", "const WipeCommandSecretsOnExit wipe_secrets{secrets};", "")
+        self.assertTrue(any(p.startswith("11:") for p in problems(files)))
+        files = self.mutate("agent.cpp", "rc = 1;\n        }\n        }\n\n        // Flush any buffered output",
+                            "rc = 1;\n        }\n        secrets->wipe();\n        }\n\n        // Flush any buffered output")
         self.assertTrue(any(p.startswith("11:") for p in problems(files)))
 
     def test_gateway_proto_mirrors_the_field(self):
