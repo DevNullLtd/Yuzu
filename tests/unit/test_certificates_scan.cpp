@@ -1117,16 +1117,17 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
         "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // a `..` component
         "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
         "dbl:x:1007:1007::/home//dbl:/bin/sh\n"              // an empty component
-        "ok:x:1008:1008::/home/ok:/bin/sh\n");
+        "ok:x:1008:1008::/home/ok:/bin/sh\n"); // personal-data-ok: synthetic test path
     CHECK(dropped.dropped == 3);
     REQUIRE(dropped.users.size() == 1);
     CHECK(dropped.users[0].name == "ok");
     // one trailing slash is a home, not a refusal: it is stripped
+    // personal-data-ok: synthetic test path
     const auto slashed = scan::local_user_homes("sl:x:1009:1009::/home/sl/:/bin/sh\nnx:x:1010:1010::/nonexistent/:/bin/sh\n");
     REQUIRE(slashed.users.size() == 1);
-    CHECK(slashed.users[0].home == "/home/sl");
+    CHECK(slashed.users[0].home == "/home/sl"); // personal-data-ok: synthetic test path
     CHECK(slashed.dropped == 0);
-    CHECK(scan::local_user_homes("two:x:1011:1011::/home/two//:/bin/sh\n").dropped == 1); // a second slash is not
+    CHECK(scan::local_user_homes("two:x:1011:1011::/home/two//:/bin/sh\n").dropped == 1); // a second slash is not; personal-data-ok: synthetic test path
     // more than the cap: exactly the cap is kept and the rest is a gap
     std::string many;
     for (int i = 0; i < 70; ++i)
