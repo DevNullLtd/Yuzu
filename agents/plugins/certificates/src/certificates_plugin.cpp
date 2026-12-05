@@ -2466,11 +2466,13 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "link_not_followed and never read"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server), the bounded content read over IIS, WLAN and "
-         "dot3 profiles, sshd, OpenVPN and Java, and one bounded system-store find by thumbprint per binding; no "
+         "bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server in both registry views), the bounded content "
+         "read over IIS, WLAN and dot3 profiles, sshd and ssh, OpenVPN and Java and over the certificate files a "
+         "binding names, and one bounded find by thumbprint in the LocalMachine system store per binding; no "
          "subprocess",
-         "win.winrm, win.ipsec, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage rows); a link is "
-         "named link_not_followed and never read"},
+         "win.winrm, win.ipsec, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage "
+         "rows); a leaf link is named link_not_followed and never read, and a file or directory the reader refuses for "
+         "another cause (an access denial, a junction on the path) reads unreadable"},
     },
     {
         /* .action      = */ "delete",
