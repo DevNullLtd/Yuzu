@@ -343,10 +343,10 @@ responses from readers that exclude the Forensics set (the Hardware Actions-lens
 `docs/user-manual/upgrading.md`: a fresh database, no data imported from earlier builds, every server writer and serving
 replica on this build, earlier binaries excluded. That contract binds every build before the first production release.
 From that release onward, its 2026-12-05 amendment lets a deployment that began on a production release move to a
-later release, or back, only as the later release's upgrade notes state: server replicas of two releases share one
-database, at the same time or after a return, only where both apply the same Forensics plugin set, and notes for a
-release that changes the set or the failure-text reduction state how failure text an earlier release reduced at ingest
-is treated. The executable does not enforce it. Data written by builds before the first
+later release, or back, only as the later release's upgrade notes state. Server replicas of two releases may share one
+database, at the same time or after a return, only where both apply the same Forensics plugin set. Notes for a
+release that changes the set or the failure-text reduction must state how failure text an earlier release reduced at
+ingest is treated. The executable does not enforce it. Data written by builds before the first
 production release is outside the supported population; this document makes no claim about it, except that notification history is served as stored (no
 read-time scrub, no retention bound), so a carried-forward database would expose earlier failure text through the notification
 list to a holder of `Infrastructure:Read`, and nothing in the executable detects one. Within the contract, failure text is reduced at
