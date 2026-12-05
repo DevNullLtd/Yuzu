@@ -15,22 +15,33 @@
 // A key the table below does not list is classified STATE by default, so an
 // unlisted plugin fact degrades to "sent on change" instead of being dropped.
 // The default is a fallback, not a licence: tests/test_status_tag_classes_complete.py
-// fails when an agent-core key literal is neither listed exactly nor covered by
-// a declared dynamic prefix. A new key is added to this table in the same
-// change that emits it.
+// fails when a complete agent-core key literal is not listed exactly, or when a
+// literal that is a key PREFIX (it ends in `.` or `_` and is concatenated at
+// runtime) is not a declared prefix. A new key is added to this table in the
+// same change that emits it.
+//
+// The class of a key is part of the wire contract between agent and server
+// builds, not only within one build: a key whose class differs between the
+// agent's and the server's table makes the server reject the payload (ADR-0073
+// D3). So an existing key never changes class, and an addition to
+// kIntervalKeys ships in the server first. A new STATE key is safe in either
+// order (unlisted means state).
 //
 // The tag caps (D1) live here, next to the class table: at most 512 keys, at
 // most 64 KiB per key or value, at most 256 KiB of keys and values in total,
-// every key and value valid UTF-8. They are the gateway's caps today
-// (yuzu_gw_heartbeat_buffer.erl: MAX_STATUS_TAGS, MAX_TAG_ITEM_BYTES,
-// MAX_TAG_BYTES_TOTAL). The agent applies them with apply_tag_caps() BEFORE it
-// diffs against its base and computes the digest, so the digest covers exactly
-// the set that is sent. A value is dropped, never truncated: a truncated value
-// would be published as a real one.
+// every key and value valid UTF-8. The three numeric caps are the gateway's
+// today (yuzu_gw_heartbeat_buffer.erl: MAX_STATUS_TAGS, MAX_TAG_ITEM_BYTES,
+// MAX_TAG_BYTES_TOTAL); the gateway REPAIRS invalid UTF-8 where this header
+// DROPS it, which is safe because a dropped value never reaches the gateway.
+// The agent applies the caps with apply_tag_caps() BEFORE it diffs against its
+// base and computes the digest, so the digest covers exactly the set that is
+// sent. A value is dropped, never truncated: a truncated value would be
+// published as a real one.
 //
 // Pure: no I/O, no store or wire types, no clock. Allowed under the
 // common/include firewall (#2549); shared by the agent (emitter) and the server
-// (ADR-0073 D3 checks), so the two cannot disagree about a key's class.
+// (ADR-0073 D3 checks), so within one build the two cannot disagree about a
+// key's class (across builds, see the wire-contract note above).
 
 #include <array>
 #include <cstddef>
@@ -191,6 +202,22 @@ inline constexpr std::array<std::string_view, 3> kStatePrefixes = {
 // END kStatePrefixes
 // clang-format on
 
+namespace detail {
+template <std::size_t N> consteval bool all_non_empty(const std::array<std::string_view, N>& keys) {
+    for (const auto k : keys) {
+        if (k.empty())
+            return false;
+    }
+    return true;
+}
+} // namespace detail
+
+// The extents above are hand-counted: a removed key with an unchanged count would
+// leave an empty trailing entry, so refuse that at compile time.
+static_assert(detail::all_non_empty(kIntervalKeys), "kIntervalKeys extent is wrong");
+static_assert(detail::all_non_empty(kStateKeys), "kStateKeys extent is wrong");
+static_assert(detail::all_non_empty(kStatePrefixes), "kStatePrefixes extent is wrong");
+
 /// How a key was classified. `listed` is false only for the STATE default.
 struct Classification {
     TagClass cls;
@@ -213,6 +240,24 @@ struct Classification {
             return {TagClass::State, true};
     }
     return {TagClass::State, false};
+}
+
+/// The one declared prefix whose keys come from plugins, not the agent core;
+/// apply_tag_caps() admits its keys after every agent-core key.
+inline constexpr std::string_view kPluginFactPrefix = "yuzu.plugin.";
+static_assert(kStatePrefixes[0] == kPluginFactPrefix,
+              "kPluginFactPrefix must be a declared prefix");
+static_assert(kStatePrefixes.size() == 3,
+              "a new declared prefix must be given its admission tier in apply_tag_caps(), which "
+              "otherwise ranks it with the agent-core prefixes");
+
+/// True for a key listed exactly in kStateKeys (not merely under a prefix).
+[[nodiscard]] constexpr bool is_exact_state_key(std::string_view key) noexcept {
+    for (const auto k : kStateKeys) {
+        if (key == k)
+            return true;
+    }
+    return false;
 }
 
 [[nodiscard]] constexpr bool is_interval(std::string_view key) noexcept {
@@ -328,16 +373,32 @@ struct CappedTags {
 ///   1. a key or value over kMaxItemBytes, or a key or value that is not valid
 ///      UTF-8, is dropped (key_oversize, value_oversize, invalid_utf8, checked
 ///      in that order);
-///   2. the rest are admitted in key byte order, INTERVAL keys first, until the
-///      next one would pass kMaxTags keys or kMaxTotalBytes of keys and values;
-///      that key and every key after it are dropped with the reason that
-///      stopped admission (count_cap or total_cap).
+///   2. the rest are admitted in five tiers, each in key byte order: INTERVAL
+///      keys; exactly listed STATE keys; STATE keys under an agent-core prefix
+///      (`yuzu.spark_`, `yuzu.sync.`); plugin facts (`yuzu.plugin.`); unlisted
+///      STATE keys. Admission stops at the first key that would pass kMaxTags
+///      keys or kMaxTotalBytes of keys and values; that key and every key after
+///      it are dropped with the reason that stopped admission (count_cap or
+///      total_cap).
+/// The tiers keep every agent-core key the server reads (`yuzu.plugins_failed`,
+/// `yuzu.dedup_degraded`, the per-mechanism `yuzu.spark_<type>_*` keys, the
+/// `yuzu.sync.<source>.*` skip keys, ...) ahead of plugin facts, which sort
+/// before most of them in byte order: an overflow drops plugin facts and
+/// unlisted keys, never an agent-core key, while the core set (112 listed keys
+/// plus the core prefix families) stays far below the caps.
+/// The order is the agent's local choice; the server checks the caps but never
+/// re-runs this function, so it does not affect the digest contract.
 /// Deterministic: the same input gives the same output, so the digest the
 /// agent computes over `state` is reproducible.
 [[nodiscard]] inline CappedTags apply_tag_caps(const std::map<std::string, std::string>& tags) {
     CappedTags out;
-    std::vector<const std::pair<const std::string, std::string>*> interval;
-    std::vector<const std::pair<const std::string, std::string>*> state;
+    using Entry = const std::pair<const std::string, std::string>*;
+    // One vector per admission tier, admitted in this order.
+    std::vector<Entry> interval;    // kIntervalKeys
+    std::vector<Entry> listed;      // exact kStateKeys
+    std::vector<Entry> core_prefix; // under yuzu.spark_ or yuzu.sync.
+    std::vector<Entry> plugin;      // under yuzu.plugin.
+    std::vector<Entry> unlisted;    // the STATE default
     for (const auto& kv : tags) {
         if (kv.first.size() > kMaxItemBytes) {
             out.dropped.push_back({kv.first, DropReason::KeyOversize});
@@ -345,42 +406,50 @@ struct CappedTags {
             out.dropped.push_back({kv.first, DropReason::ValueOversize});
         } else if (!is_valid_utf8(kv.first) || !is_valid_utf8(kv.second)) {
             out.dropped.push_back({kv.first, DropReason::InvalidUtf8});
-        } else if (is_interval(kv.first)) {
+        } else if (const auto c = classify(kv.first); c.cls == TagClass::Interval) {
             interval.push_back(&kv);
+        } else if (!c.listed) {
+            unlisted.push_back(&kv);
+        } else if (is_exact_state_key(kv.first)) {
+            listed.push_back(&kv);
+        } else if (kv.first.starts_with(kPluginFactPrefix)) {
+            plugin.push_back(&kv);
         } else {
-            state.push_back(&kv);
+            core_prefix.push_back(&kv);
         }
     }
     // std::map iterates in std::string order, which compares as unsigned char
-    // (byte order), so both vectors are already in key byte order.
+    // (byte order), so every tier is already in key byte order.
     std::size_t count = 0;
     std::size_t total = 0;
     bool stopped = false;
     DropReason stop_reason = DropReason::CountCap;
-    const auto admit =
-        [&](const std::vector<const std::pair<const std::string, std::string>*>& from,
-            std::map<std::string, std::string>& into) {
-            for (const auto* kv : from) {
-                if (!stopped) {
-                    const std::size_t bytes = kv->first.size() + kv->second.size();
-                    if (count + 1 > kMaxTags) {
-                        stopped = true;
-                        stop_reason = DropReason::CountCap;
-                    } else if (total + bytes > kMaxTotalBytes) {
-                        stopped = true;
-                        stop_reason = DropReason::TotalCap;
-                    } else {
-                        ++count;
-                        total += bytes;
-                        into.emplace(kv->first, kv->second);
-                        continue;
-                    }
+    const auto admit = [&](const std::vector<Entry>& from,
+                           std::map<std::string, std::string>& into) {
+        for (const auto* kv : from) {
+            if (!stopped) {
+                const std::size_t bytes = kv->first.size() + kv->second.size();
+                if (count + 1 > kMaxTags) {
+                    stopped = true;
+                    stop_reason = DropReason::CountCap;
+                } else if (total + bytes > kMaxTotalBytes) {
+                    stopped = true;
+                    stop_reason = DropReason::TotalCap;
+                } else {
+                    ++count;
+                    total += bytes;
+                    into.emplace(kv->first, kv->second);
+                    continue;
                 }
-                out.dropped.push_back({kv->first, stop_reason});
             }
-        };
+            out.dropped.push_back({kv->first, stop_reason});
+        }
+    };
     admit(interval, out.interval);
-    admit(state, out.state);
+    admit(listed, out.state);
+    admit(core_prefix, out.state);
+    admit(plugin, out.state);
+    admit(unlisted, out.state);
     return out;
 }
 

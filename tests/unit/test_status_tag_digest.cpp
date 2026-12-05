@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <fstream>
 #include <map>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <string>
@@ -105,7 +106,7 @@ TEST_CASE("state_digest_v1 matches every golden vector, whatever the input order
     for (const auto& v : vectors)
         names.insert(v.name);
     for (const auto* required : {"empty_set", "one_pair", "key_order_bytes", "multibyte_utf8_value",
-                                 "length_prefix_ab_c", "length_prefix_a_bc"})
+                                 "length_prefix_ab_c", "length_prefix_a_bc", "lengths_over_255"})
         CHECK(names.count(required) == 1);
 
     for (const auto& v : vectors) {
@@ -313,4 +314,226 @@ TEST_CASE("apply_tag_caps: the total cap stops admission; every later key is dro
     const auto again = st::apply_tag_caps(tags);
     CHECK(again.state == out.state);
     CHECK(st::state_digest_v1(again.state) == st::state_digest_v1(out.state));
+}
+
+// ── Governance round 1 (2026-12-05): boundaries, precedence, admission tiers, pins ──
+
+// The caps and the six interval keys are wire contract (ADR-0073 D1): pin the literals, so a
+// changed constant fails here rather than passing every symbolic test.
+static_assert(st::kMaxTags == 512);
+static_assert(st::kMaxItemBytes == 65536);
+static_assert(st::kMaxTotalBytes == 262144);
+static_assert(st::kIntervalKeys ==
+              std::array<std::string_view, 6>{"yuzu.perf_cpu_pct", "yuzu.perf_commit_pct",
+                                              "yuzu.perf_disk_lat_ms", "yuzu.net_rtt_p50_ms",
+                                              "yuzu.net_retrans_pct", "yuzu.net_throughput_bps"});
+
+namespace {
+std::map<std::string, st::DropReason> drops_of(const st::CappedTags& out) {
+    std::map<std::string, st::DropReason> m;
+    for (const auto& d : out.dropped)
+        m.emplace(d.key, d.reason);
+    return m;
+}
+std::map<std::string, std::string> n_plugin_keys(int n) {
+    std::map<std::string, std::string> tags;
+    for (int i = 0; i < n; ++i) {
+        std::ostringstream k;
+        k << "yuzu.plugin.p.k" << (10000 + i);
+        tags.emplace(k.str(), "1");
+    }
+    return tags;
+}
+} // namespace
+
+TEST_CASE("apply_tag_caps: count cap boundary, exactly 512 then 513", "[status_tags][caps]") {
+    const auto at = st::apply_tag_caps(n_plugin_keys(512));
+    CHECK(at.state.size() == 512);
+    CHECK(at.dropped.empty());
+    const auto over = st::apply_tag_caps(n_plugin_keys(513));
+    CHECK(over.state.size() == 512);
+    REQUIRE(over.dropped.size() == 1);
+    CHECK(over.dropped[0].key == "yuzu.plugin.p.k10512");
+    CHECK(over.dropped[0].reason == st::DropReason::CountCap);
+}
+
+TEST_CASE("apply_tag_caps: total cap boundary, exactly 262144 then 262145 bytes",
+          "[status_tags][caps]") {
+    // Four keys of 16 bytes; values sized so keys + values total exactly 262144.
+    const std::string k1 = "yuzu.plugin.p.a1", k2 = "yuzu.plugin.p.a2", k3 = "yuzu.plugin.p.a3",
+                      k4 = "yuzu.plugin.p.a4";
+    const std::size_t v = (262144 - 4 * 16) / 4; // 65520, under the 65536 item cap
+    std::map<std::string, std::string> exact{{k1, std::string(v, 'v')},
+                                             {k2, std::string(v, 'v')},
+                                             {k3, std::string(v, 'v')},
+                                             {k4, std::string(v, 'v')}};
+    const auto at = st::apply_tag_caps(exact);
+    CHECK(at.state.size() == 4);
+    CHECK(at.dropped.empty());
+
+    auto over_in = exact;
+    over_in[k4] += "v"; // one byte past the total
+    const auto over = st::apply_tag_caps(over_in);
+    CHECK(over.state.size() == 3);
+    REQUIRE(over.dropped.size() == 1);
+    CHECK(over.dropped[0].key == k4);
+    CHECK(over.dropped[0].reason == st::DropReason::TotalCap);
+}
+
+TEST_CASE("apply_tag_caps: item cap is in bytes, keys at exactly 65536 are kept",
+          "[status_tags][caps]") {
+    // A 3-byte UTF-8 character: 21845 characters is 65535 bytes, plus one ASCII byte = 65536.
+    std::string multibyte_at;
+    for (int i = 0; i < 21845; ++i)
+        multibyte_at += "\xe6\x97\xa5";
+    multibyte_at += "x";
+    REQUIRE(multibyte_at.size() == 65536);
+    const std::string multibyte_over = multibyte_at + "x";
+    std::map<std::string, std::string> tags{{std::string(65536, 'k'), "v"},
+                                            {std::string(65537, 'j'), "v"},
+                                            {"yuzu.mb_at", multibyte_at},
+                                            {"yuzu.mb_over", multibyte_over}};
+    const auto out = st::apply_tag_caps(tags);
+    const auto d = drops_of(out);
+    CHECK(out.state.count(std::string(65536, 'k')) == 1);
+    CHECK(out.state.count("yuzu.mb_at") == 1);
+    CHECK(d.at(std::string(65537, 'j')) == st::DropReason::KeyOversize);
+    CHECK(d.at("yuzu.mb_over") == st::DropReason::ValueOversize);
+}
+
+TEST_CASE("apply_tag_caps: drop-reason precedence is key_oversize, value_oversize, invalid_utf8",
+          "[status_tags][caps]") {
+    const std::string big_bad_key = std::string(65537, 'k') + "\xff";
+    std::map<std::string, std::string> tags{
+        {big_bad_key, std::string(65537, 'v')},            // key over, value over, invalid key
+        {"yuzu.v_over_bad\xff", std::string(65537, 'v')},  // value over, invalid key
+        {"yuzu.perf_cpu_pct", "\xc3"},                     // an interval key with a bad value
+        {"yuzu.net_rtt_p50_ms", std::string(65537, '1')}}; // an interval key with an oversize value
+    const auto d = drops_of(st::apply_tag_caps(tags));
+    CHECK(d.at(big_bad_key) == st::DropReason::KeyOversize);
+    CHECK(d.at("yuzu.v_over_bad\xff") == st::DropReason::ValueOversize);
+    CHECK(d.at("yuzu.perf_cpu_pct") == st::DropReason::InvalidUtf8);
+    CHECK(d.at("yuzu.net_rtt_p50_ms") == st::DropReason::ValueOversize);
+}
+
+TEST_CASE("apply_tag_caps: interval keys are admitted before state under the total cap",
+          "[status_tags][caps]") {
+    // Four LISTED state keys that sort BEFORE every interval key ("yuzu.a..." / "yuzu.c..." <
+    // "yuzu.net_..."), sized so the four alone fill the total to within 3 bytes. A single
+    // byte-order pass (or any order that is not interval-first) would admit all four and drop the
+    // interval keys.
+    const std::vector<std::string> early{"yuzu.agent_version", "yuzu.arch",
+                                         "yuzu.command_pool_busy", "yuzu.command_pool_queued"};
+    std::map<std::string, std::string> tags;
+    std::size_t key_bytes = 0;
+    for (const auto& k : early) {
+        REQUIRE(st::is_exact_state_key(k));
+        REQUIRE(k < std::string{"yuzu.net_"});
+        key_bytes += k.size();
+    }
+    const std::size_t each = (st::kMaxTotalBytes - key_bytes) / 4;
+    for (const auto& k : early)
+        tags.emplace(k, std::string(each, 'v'));
+    for (const auto k : st::kIntervalKeys)
+        tags.emplace(std::string{k}, "1");
+    const auto out = st::apply_tag_caps(tags);
+    CHECK(out.interval.size() == 6);
+    CHECK(out.state.size() == 3);
+    const auto d = drops_of(out);
+    CHECK(d.at("yuzu.command_pool_queued") == st::DropReason::TotalCap);
+}
+
+TEST_CASE("apply_tag_caps: the stop reason is sticky", "[status_tags][caps]") {
+    // Total cap stops admission first; later keys that would also pass the count cap keep
+    // total_cap, the reason that stopped admission.
+    auto tags = n_plugin_keys(600);
+    // Five 60000-byte values sort first: four fit (about 240 KiB), the fifth would pass 256 KiB.
+    for (char c = '1'; c <= '5'; ++c)
+        tags.emplace(std::string("yuzu.plugin.a.huge") + c, std::string(60000, 'v'));
+    const auto out = st::apply_tag_caps(tags);
+    CHECK(out.state.size() == 4);
+    CHECK(out.dropped.size() == 601);
+    REQUIRE_FALSE(out.dropped.empty());
+    for (const auto& d : out.dropped)
+        CHECK(d.reason == st::DropReason::TotalCap);
+}
+
+TEST_CASE("apply_tag_caps: core keys outrank plugin facts on overflow (admission tiers)",
+          "[status_tags][caps]") {
+    // 600 plugin facts sort BEFORE yuzu.plugins_failed, yuzu.spark_* and yuzu.uptime_s in byte
+    // order. The tiers (interval, listed state, prefixed state, unlisted state) keep the listed
+    // core keys; the overflow drops plugin facts and the unlisted key.
+    auto tags = n_plugin_keys(600);
+    tags.emplace("yuzu.plugins_failed", "");
+    tags.emplace("yuzu.spark_armed_faulted", "1");
+    tags.emplace("yuzu.uptime_s", "10");
+    tags.emplace("yuzu.perf_cpu_pct", "3.5");
+    tags.emplace("yuzu.zz_unlisted", "1");
+    REQUIRE_FALSE(st::classify("yuzu.zz_unlisted").listed);
+    const auto out = st::apply_tag_caps(tags);
+    CHECK(out.interval.count("yuzu.perf_cpu_pct") == 1);
+    CHECK(out.state.count("yuzu.plugins_failed") == 1);
+    CHECK(out.state.count("yuzu.spark_armed_faulted") == 1);
+    CHECK(out.state.count("yuzu.uptime_s") == 1);
+    CHECK(out.interval.size() + out.state.size() == st::kMaxTags);
+    const auto d = drops_of(out);
+    CHECK(d.at("yuzu.zz_unlisted") == st::DropReason::CountCap);
+    CHECK(d.count("yuzu.plugin.p.k10599") == 1);
+}
+
+TEST_CASE("apply_tag_caps: agent-core prefix families outrank plugin facts",
+          "[status_tags][caps]") {
+    // yuzu.plugin. sorts before yuzu.spark_ and yuzu.sync.; the server reads the per-mechanism
+    // Spark keys and the daily-sync skip keys, so they must survive a plugin-fact overflow.
+    auto tags = n_plugin_keys(600);
+    tags.emplace("yuzu.spark_file_watch_rejected", "2");
+    tags.emplace("yuzu.sync.installed_software.skip_streak", "3");
+    const auto out = st::apply_tag_caps(tags);
+    CHECK(out.state.count("yuzu.spark_file_watch_rejected") == 1);
+    CHECK(out.state.count("yuzu.sync.installed_software.skip_streak") == 1);
+    CHECK(out.state.size() == st::kMaxTags);
+    for (const auto& d : out.dropped) {
+        CHECK(d.key.starts_with(st::kPluginFactPrefix));
+        CHECK(d.reason == st::DropReason::CountCap);
+    }
+}
+
+namespace {
+/// A non-conforming input iterator that keeps the current element INSIDE itself and overwrites
+/// it on every increment (cs-CS3): a function that kept views into elements would read freed or
+/// overwritten data. The digest copies each key and value, so the result must equal a map's.
+struct StashingRange {
+    std::vector<std::pair<std::string, std::string>> src;
+    struct It {
+        const std::vector<std::pair<std::string, std::string>>* v;
+        std::size_t i;
+        std::pair<std::string, std::string> cur;
+        const std::pair<std::string, std::string>& operator*() {
+            cur = (*v)[i];
+            return cur;
+        }
+        It& operator++() {
+            ++i;
+            cur = {std::string(64, '#'), std::string(64, '#')};
+            return *this;
+        }
+        bool operator!=(const It& o) const { return i != o.i; }
+    };
+    It begin() const { return {&src, 0, {}}; }
+    It end() const { return {&src, src.size(), {}}; }
+};
+} // namespace
+
+TEST_CASE("state_digest_v1: owns every key and value, whatever the range yields",
+          "[status_tags][digest]") {
+    const std::map<std::string, std::string> m{
+        {"yuzu.os", "linux"}, {"yuzu.arch", std::string(100, 'x')}, {"yuzu.healthy", "1"}};
+    const auto want = st::state_digest_v1(m);
+    const std::vector<std::pair<std::string, std::string>> src(m.begin(), m.end());
+    // A view that yields pairs BY VALUE (a temporary per element).
+    const auto transformed = src | std::views::transform([](const auto& kv) {
+                                 return std::pair<std::string, std::string>{kv.first, kv.second};
+                             });
+    CHECK(st::state_digest_v1(transformed) == want);
+    CHECK(st::state_digest_v1(StashingRange{src}) == want);
 }
