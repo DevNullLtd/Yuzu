@@ -4190,7 +4190,8 @@ not a decision, is to send four deltas and then the full set on the fifth.
   gateway snapshot items and D13's retirement of the two snapshot drop reasons land in slice 8.
 - D13, the peer-guard RPC set: it grows from five to six in slice 7b (`proxy_reattach`) and to
   seven in slice 8 (`proxy_topology`), and its `static_assert` changes in each, not once; the
-  pre-seeded denied series go from 40 to 48 in slice 7b and to 56 in slice 8.
+  pre-seeded denied series go from 40 to 48 in slice 7b and to 56 in slice 8. *Docs to update*'s
+  "40 to 56" and "five to seven" are the end state: slice 7b's docs give 48 and six.
 - D15's list of fields 3 and 4 deprecated together: as for D10.
 - *Consequences*, the changelog: slice 3's fragment names the tag protos and the field-3
   deprecation, with no new RPCs; slice 8's names the topology protos, the field-4 deprecation and
@@ -4207,5 +4208,15 @@ not a decision, is to send four deltas and then the full set on the fifth.
   topology until slice 9)": from slice 3 only the tags are inert (until slice 6); topology is
   unaffected until slice 8 and treated as broken from slice 8 until slice 10.
 - Slice 7, "Keep-newest whole-heartbeat coalescing": moves to slice 8; slice 7 removes the per-tag
-  checks and the tag-strip path only.
+  checks, the tag-strip path and the gateway's other field-3 reads (the status-tags term of
+  `estimate_bytes/1` among them), and nothing of field 4.
+  Field 3 stays in the proto (D15), so gpb still decodes it from any agent, and once the per-tag
+  checks are gone nothing else bounds it. Slice 7 must therefore replace the status-tags term of
+  `estimate_bytes/1` rather than delete it: either the estimate counts the encoded heartbeat
+  envelope generically, so an unknown or deprecated field is still counted, or the gateway drops
+  field 3 at ingress under a declared exemption from the lexical test. Slice 7 names the mechanism
+  it chose and adds an eunit case in which a heartbeat carrying a large field 3 is still counted
+  or dropped, never buffered uncounted. The lexical test covers production source; a test that
+  sends field 3 on purpose, as that case does, is exempt, and the other test sites that write
+  `status_tags` move to `status_tags_pb` in the slice that removes their reader.
 - Slice 9, "the peer-guard override": moves to slice 8.
