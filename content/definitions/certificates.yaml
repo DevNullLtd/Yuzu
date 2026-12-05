@@ -698,7 +698,9 @@ metadata:
     certificate file over 4 MiB is reported over_object_bound; each slice carries a coverage row for every
     source it read or continued, so across the slices of one report every selected source has one, and an
     empty result is never confusable with an unread one; coverage=complete is evidence only of what
-    each coverage row states, and a link met while reading a source keeps the answer partial. A source that cannot
+    each coverage row states, and a link met while reading a source keeps the answer partial: a host that keeps
+    its configuration behind links (a Debian or Ubuntu host with nginx or Apache installed, Red Hat crypto-policies,
+    a packaged JDK, stock macOS ssh) meets one on every call and reads partial every time. A source that cannot
     be read on this OS is a coverage row with the state unsupported and a closed reason; it does
     not make the answer partial. One call is one slice of the report: repeat the call with the token
     of the cursor row of the previous slice until a slice answers without one; the report is read
