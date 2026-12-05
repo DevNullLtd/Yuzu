@@ -2298,7 +2298,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
 std::string GuardianRoutes::render_guard_page_fragment(
     const std::string& guard_id, bool can_write, bool can_delete,
     const std::optional<std::vector<std::string>>& scope, std::size_t* visible_agents) const {
-    // S3 (#4041): an ENGAGED scope (empty included -- deny-all, never the fleet) selects the reduced
+    // #4041: an ENGAGED scope (empty included -- deny-all, never the fleet) selects the reduced
     // page. `nullopt` is the unfiltered caller and leaves every byte below as it was.
     const bool confined = scope.has_value();
     std::unordered_set<std::string> in_scope;
@@ -2467,7 +2467,7 @@ std::string GuardianRoutes::render_guard_page_fragment(
         // rollups) already fire it for the identical (agent, rule) pair whenever
         // those views are rendered.
         //
-        // S3 (#4041, governance SEC-2/AR-2): never on the REDUCED page. A fold row exists only
+        // #4041: never on the REDUCED page. A fold row exists only
         // for a DEPLOYED Guard whose OS target matches the device, so even an in-scope row tells
         // a confined caller the Guard sits in a deployed Baseline and which OS it targets: facts
         // the reduced page otherwise withholds and its REST and MCP twins never give.
@@ -2510,7 +2510,7 @@ std::string GuardianRoutes::render_guard_page_fragment(
 
     std::string h = "<a class=\"gp-back\" href=\"/guardian\">&larr; All guards</a>";
     if (confined) {
-        // The reduced page (S3, ruling 4): the id as title; none of the Guard's definition (name,
+        // The reduced page (#4041): the id as title; none of the Guard's definition (name,
         // severity, mode, enabled state, spec, yaml, the Baselines delivering it), no Edit/Delete
         // or enable control -- mutations stay global-only -- and a one-line note on the limit.
         h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(guard_id) +
@@ -2901,10 +2901,10 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // of this file's read fragments): a transient audit hiccup must not blank this
     // operator's lens, and a denial is not a leak. The confined row goes through
     // `emit_behavioral_audit`, so its failure sets `Sec-Audit-Failed: true`; the
-    // global row is a direct call whose result is dropped (unchanged by #4041). Mutations differ: they fail
-    // closed (update/delete/enable) per ADR-0033 §9.
+    // global row is a direct call whose result is dropped (unchanged by #4041). Mutations
+    // differ: they fail closed (update/delete/enable) per ADR-0033 §9.
     //
-    // S3 (#4041): read admission is the ADR-0017 list-read gate (`list_read_fn_`), the SAME closure
+    // #4041: read admission is the ADR-0017 list-read gate (`list_read_fn_`), the SAME closure
     // the REST and MCP twins of this read use, and it is the SOLE read gate (never stacked with
     // `perm_fn_`). A group-only caller is admitted to its own devices and gets the REDUCED page
     // (see render_guard_page_fragment); a global holder gets the unchanged full page. An unwired

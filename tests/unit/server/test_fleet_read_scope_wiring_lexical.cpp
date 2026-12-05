@@ -1,5 +1,5 @@
 /**
- * test_fleet_read_scope_wiring_lexical.cpp -- S3 (#4041): a LEXICAL pin of which gate two routes
+ * test_fleet_read_scope_wiring_lexical.cpp -- #4041: a LEXICAL pin of which gate two routes
  * sit on, and of the one server.cpp statement that supplies the guard page's gate.
  *
  * WHAT THIS IS, AND IS NOT. A source-text scan (the test_hw_ci_detail_wiring_lexical.cpp style),

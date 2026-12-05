@@ -226,19 +226,7 @@ Recommended order for a fresh install:
 > management-group-scoped-only operator, refused before, is now admitted as a confined view;
 > with RBAC off the rollup is unfiltered for every authenticated non-service, non-engine
 > caller); the `/definitions` and fleet-summary
-> statistics carry no agent identity and keep the plain `Execution:Read` gate.)
-> **Also confined (#4041):** the legacy `GET /api/compliance/{policy_id}` now gates on the
-> fleet-read chokepoint, and the Guardian guard page (`GET /fragments/guardian/guard/{id}/page`)
-> on the list-read gate. A management-group-scoped-only operator, refused before, is admitted to
-> its own devices: the compliance route's `agents` and `summary` count only those devices, and the
-> guard page is a reduced page with no Guard definition, Baselines or fleet-wide tiles. A degraded
-> `rbac_store`/`mgmt_group_store` answers `503`, for a global or RBAC-off caller too. Every other
-> Guardian panel and the compliance summary routes keep the global-only gate (#3238). **Group
-> membership differs between surfaces:** these two routes, like every ADR-0017 read, count an agent
-> in a CHILD of a group that carries the grant as visible. The legacy dispatch sites
-> (`get_visible_agents`) count only DIRECT members of that group, so until the management group work
-> converges them, an operator can see a child-group device's compliance and Guard status here but
-> cannot reach the same device from those dispatch sites. So
+> statistics carry no agent identity and keep the plain `Execution:Read` gate.) So
 > a degraded store looks like "no agents in scope" / "no responses" / `503`
 > across every reader on this page now — check the server startup log for
 > `RbacStore` errors, the `/health` store status, and
@@ -246,6 +234,20 @@ Recommended order for a fresh install:
 > availability immediately. (If Grafana panels or scripted aggregate consumers
 > show zero rows after an upgrade or restart, check for `RbacStore` open/migrate
 > errors first.)
+>
+> **Also confined (#4041):** the legacy `GET /api/compliance/{policy_id}` gates on the
+> fleet-read chokepoint, and the Guardian guard page (`GET /fragments/guardian/guard/{id}/page`)
+> on the list-read gate. A management-group-scoped-only operator, refused before, is admitted to
+> its own devices: the compliance route's `agents` and `summary` count only those devices, and the
+> guard page is a reduced page with no Guard definition, Baselines or fleet-wide tiles. The
+> compliance route answers `503` when `rbac_store` or `mgmt_group_store` is not open or
+> `rbac_store` cannot be read, for a global or RBAC-off caller too; the guard page answers `503`
+> to such a caller only when `rbac_store` cannot be read. Every other Guardian panel and the
+> compliance summary routes keep the global-only gate (#3238). **Group membership differs
+> between surfaces:** these two routes, like every ADR-0017 read, count an agent in a CHILD of a
+> group that carries the grant as visible. The legacy dispatch sites (`get_visible_agents`) count
+> only DIRECT members of that group, so an operator can see a child-group device's compliance and
+> Guard status here but cannot reach the same device from those dispatch sites.
 >
 > **Service-scoped tokens and `ITServiceOwner` (the fleet-read authority ceiling; found while working #3526).**
 > Every fleet-read route applies the `ITServiceOwner` authority ceiling to a service-scoped token, the check

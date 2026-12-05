@@ -1,7 +1,7 @@
 /**
  * test_compliance_legacy_real_gate_authz.cpp -- GET /api/compliance/{policy_id} (the LEGACY
  * per-policy route) over the REAL AuthRoutes gates, a real Postgres RbacStore,
- * ManagementGroupStore, ApiTokenStore, TagStore, PolicyStore and AuditStore (S3, #4041).
+ * ManagementGroupStore, ApiTokenStore, TagStore, PolicyStore and AuditStore (#4041).
  *
  * Why a new file and not the ComplianceHarness in test_compliance_routes.cpp: that harness wires a
  * FAKE fleet-read gate and a fake perm_fn, so it cannot show which gate a route is on, what a
@@ -371,7 +371,7 @@ TEST_CASE("legacy /api/compliance/{id}: an engaged-empty scope serves zero rows 
     CHECK(has_none_of(res.body, {kBobMarker, kAliceMarker, kCarlMarker, "bob-agent", "alice-agent"}));
 }
 
-// C3a. PIN (holds today): for an unfiltered caller the body is the store aggregate, including the
+// C3a. PIN (holds before and after #4041): for an unfiltered caller the body is the store aggregate, including the
 // `blocked` bucket and a status the model has no bucket for (counted in `total` only).
 TEST_CASE("legacy /api/compliance/{id}: PIN - a global caller's summary equals the store aggregate, "
           "unknown-status row included",
@@ -466,7 +466,7 @@ TEST_CASE("legacy /api/compliance/{id}: a caller with no grant is refused with t
     CHECK(r.view_calls() == 0); // a refusal is not a served read
 }
 
-// C6. PIN (holds today): a service-scoped token stays refused (`deny_service_scoped_`
+// C6. PIN (holds before and after #4041): a service-scoped token stays refused (`deny_service_scoped_`
 // stays in front), even though bob's scope would admit it through the fleet-read gate.
 TEST_CASE("legacy /api/compliance/{id}: PIN - a service-scoped token is refused and sees no rows",
           "[compliance][rest][authz][pg]") {
@@ -494,7 +494,7 @@ TEST_CASE("legacy /api/compliance/{id}: RBAC off serves the fleet and still audi
     CHECK(rows[0].detail.find("agents=7") != std::string::npos);
 }
 
-// C8. PIN (holds today): the aggregate siblings stay global-only, so a group-only caller is
+// C8. PIN (holds before and after #4041): the aggregate siblings stay global-only, so a group-only caller is
 // refused there. A change that widens them has to be a deliberate one.
 TEST_CASE("compliance siblings: PIN - a group-only caller is refused on the fleet summary routes",
           "[compliance][rest][authz][pg]") {
@@ -535,7 +535,7 @@ TEST_CASE("legacy /api/compliance/{id}: a control byte in the policy id never re
     CHECK(res.body.find('\x01') == std::string::npos);
 }
 
-// SEC-1 (governance). The floor runs BEFORE every row the route can write, the
+// The audit-safe id floor runs BEFORE every row the route can write, the
 // service-scoped denial row included: a service-scoped token used to reach `deny_service_scoped_`
 // first, whose denial detail carries the decoded path, so a CR/LF in the id reached the audit
 // store. Every caller class is driven, because each one reaches a different first row.
@@ -566,7 +566,7 @@ TEST_CASE("legacy /api/compliance/{id}: an unsafe id is refused before ANY audit
     }
 }
 
-// SEC-1: a safe id from a service-scoped token is still refused with the fragment denial row.
+// A safe id from a service-scoped token is still refused with the fragment denial row.
 TEST_CASE("legacy /api/compliance/{id}: PIN - a safe id from a service-scoped token keeps its denial row",
           "[compliance][rest][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -579,7 +579,7 @@ TEST_CASE("legacy /api/compliance/{id}: PIN - a safe id from a service-scoped to
     CHECK(denied[0].result == "denied");
 }
 
-// QE-3: the length floor is 256 bytes, inclusive.
+// The length floor is 256 bytes, inclusive.
 TEST_CASE("legacy /api/compliance/{id}: a 256-byte id is served, a 257-byte id is refused",
           "[compliance][rest][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -597,7 +597,7 @@ TEST_CASE("legacy /api/compliance/{id}: a 256-byte id is served, a 257-byte id i
     CHECK(r.audit_calls.empty());
 }
 
-// QE-3 + AR-3: an unwired read gate is a 503 in the standard error envelope, never an ungated read.
+// An unwired read gate is a 503 in the standard error envelope, never an ungated read.
 TEST_CASE("legacy /api/compliance/{id}: an unwired fleet-read gate is an A4 503 with no row data",
           "[compliance][rest][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -612,7 +612,7 @@ TEST_CASE("legacy /api/compliance/{id}: an unwired fleet-read gate is an A4 503 
     CHECK(r.view_calls() == 0);
 }
 
-// QE-3 + AR-3: a policy store that cannot answer is a retryable A4 503, with no view row (nothing
+// A policy store that cannot answer is a retryable A4 503, with no view row (nothing
 // was read) and no row data.
 TEST_CASE("legacy /api/compliance/{id}: a degraded policy store is an A4 503 with no view row",
           "[compliance][rest][authz][audit][pg]") {
@@ -637,7 +637,7 @@ TEST_CASE("legacy /api/compliance/{id}: a degraded policy store is an A4 503 wit
     CHECK(r.view_calls() == 0);
 }
 
-// PIN (holds today, no database): a status the model has no bucket for is counted in `total` and
+// PIN (no database): a status the model has no bucket for is counted in `total` and
 // in no bucket. Decision for the unknown-status tally: pin today's behaviour, which
 // is also the store aggregate's, so a global caller's body stays byte-identical to the aggregate;
 // whether such a status should surface somewhere is a follow-up, not part of this change.

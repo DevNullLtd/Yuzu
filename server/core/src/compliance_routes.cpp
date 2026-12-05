@@ -642,7 +642,7 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
 
     // GET /api/compliance/:policy_id -- per-policy compliance detail
     //
-    // S3 (#4041/#4333): this legacy route used to serve `check_result` fleet-wide on the bare
+    // #4041/#4333: this legacy route used to serve `check_result` fleet-wide on the bare
     // global `perm_fn_` with no confinement and no audit. It now takes the same contract as its
     // v1 twin below, keeping only the LEGACY BODY SHAPE (`policy_id`, `summary{..,blocked,total}`,
     // `agents[]`, no `{data,meta}` envelope):
@@ -652,7 +652,7 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
     //     path reaches the service-scoped denial row's detail (`refuse_unsafe_policy_id_a4`);
     //   * `deny_service_scoped_` comes next: a service-scoped token is refused with the
     //     `compliance.fragment.access_denied` row (`require_fleet_read` would otherwise admit one
-    //     with a tag-derived scope, a separate decision S3 does not make);
+    //     with a tag-derived scope, a separate decision #4041 does not make);
     //   * `fleet_read_fn_` is the SOLE read gate, never stacked with `perm_fn_` -- a group-only
     //     caller is admitted to its own devices (an admission widening; the bare gate over-denied
     //     it, it never disclosed to it);

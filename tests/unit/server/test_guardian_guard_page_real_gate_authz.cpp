@@ -1,7 +1,7 @@
 /**
  * test_guardian_guard_page_real_gate_authz.cpp -- GET /fragments/guardian/guard/{id}/page over the
  * REAL AuthRoutes gates, a real Postgres RbacStore, ManagementGroupStore, ApiTokenStore,
- * TagStore, GuaranteedStateStore, BaselineStore and AuditStore (S3, #4041).
+ * TagStore, GuaranteedStateStore, BaselineStore and AuditStore (#4041).
  *
  * Why a new file and not the Harness in test_guardian_routes.cpp: that harness injects a fake
  * `perm_fn` ("mirror production") that grants everything except a denied list, so it cannot show a
@@ -242,7 +242,7 @@ struct Rig {
     // plus 2 not-implemented folds (bob-mac and zed-mac, darwin: the registry-change Guard is
     // Windows-only) = 8 device(s), 4 compliant = 50%. Bob's scope (his group, its child group and
     // bob-mac): bob (drifted), bob-child (compliant) = 2 device(s), 1 compliant = 50%. bob-mac is
-    // in his scope but is never shown: the reduced page carries no not-implemented row (SEC-2).
+    // in bob's scope but is never shown: the reduced page carries no not-implemented row.
     void seed() {
         GuaranteedStateRuleRow r;
         r.rule_id = kGuardId;
@@ -357,7 +357,7 @@ void check_golden(const std::string& cell, const std::string& html) {
     std::ifstream in(path, std::ios::binary);
     if (!in.good()) {
         FAIL_CHECK("golden file missing: " << path.string()
-                   << " -- run with YUZU_UPDATE_GOLDEN=1 at the RED commit to create it, then re-run.");
+                   << " -- run with YUZU_UPDATE_GOLDEN=1 to create it, then re-run.");
         return;
     }
     std::string expected((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -379,7 +379,7 @@ TEST_CASE("guard page: a group-only caller sees exactly its own devices",
     CHECK(has_none_of(res.body, kOutsideBob));
 }
 
-// G2 (SEC-2/AR-2). The not-implemented fold derives rows from the REGISTRY and only for a DEPLOYED
+// G2. The not-implemented fold derives rows from the REGISTRY and only for a DEPLOYED
 // Guard, filtered by the Guard's OS target, so a row there tells a confined caller the Guard sits
 // in a deployed Baseline and which OS it targets: facts the reduced page otherwise withholds and
 // that the REST and MCP twins never give. The reduced page carries no such row, in scope or not.
@@ -482,7 +482,7 @@ TEST_CASE("guard page: PIN - a global caller's page is byte-identical to the pre
     check_golden("s3_guard_page__global", res.body);
 }
 
-// G6a. PIN (holds today): no grant is a 403 with the `auth.permission_required` denial row. The
+// G6a. PIN (holds before and after #4041): no grant is a 403 with the `auth.permission_required` denial row. The
 // action name does not change with the new gate (only the detail text does).
 TEST_CASE("guard page: PIN - no grant is refused with an auth.permission_required row",
           "[guardian][guard_page][authz][audit][pg]") {
@@ -499,7 +499,7 @@ TEST_CASE("guard page: PIN - no grant is refused with an auth.permission_require
     CHECK(r.audit_rows("guaranteed_state.rule.view").empty()); // a refusal is not a served view
 }
 
-// G6b. PIN (holds today): a service-scoped token is refused before the gate, with the fragment
+// G6b. PIN (holds before and after #4041): a service-scoped token is refused before the gate, with the fragment
 // denial row.
 TEST_CASE("guard page: PIN - a service-scoped token is refused with the fragment denial row",
           "[guardian][guard_page][authz][audit][pg]") {
@@ -539,7 +539,7 @@ TEST_CASE("guard page: guaranteed_state.rule.view is audited for both shapes, th
     }
 }
 
-// SEC-3 (confined page only). A view row that cannot persist still renders the confined
+// Confined page only: a view row that cannot persist still renders the confined
 // page (set-and-proceed) but says so in `Sec-Audit-Failed: true`. The global page is unchanged:
 // it renders and sets no header.
 TEST_CASE("guard page: a failed view audit sets Sec-Audit-Failed on the confined page only",
@@ -562,7 +562,7 @@ TEST_CASE("guard page: a failed view audit sets Sec-Audit-Failed on the confined
     }
 }
 
-// QE-2. RBAC off is the default configuration: the list-read gate answers unfiltered for a
+// RBAC off is the default configuration: the list-read gate answers unfiltered for a
 // legacy administrator, so the page is the full (global) page and the view row is not marked.
 TEST_CASE("guard page: with RBAC off a legacy administrator gets the full page",
           "[guardian][guard_page][authz][audit][pg]") {
@@ -608,7 +608,7 @@ TEST_CASE("guard page: an unwired list-read gate is a 503, never an ungated page
     CHECK(has_none_of(res.body, {kNameMarker, "alice-host", "bob-host", "zed-macbook"}));
 }
 
-// G9. PIN (holds today): every other Guardian read fragment stays global-only, so a group-only
+// G9. PIN (holds before and after #4041): every other Guardian read fragment stays global-only, so a group-only
 // caller is refused there. #3238 flips each one knowingly, not by accident.
 TEST_CASE("guardian fragments: PIN - a group-only caller is refused on every other read fragment",
           "[guardian][guard_page][authz][pg]") {

@@ -6318,7 +6318,7 @@ Per-policy compliance detail with per-agent statuses.
 
 **Permission:** `Policy:Read`, decided by the fleet-read gate (the same gate as `GET /api/v1/compliance/{id}`). A caller whose grant arrives only through a management group is admitted to its own devices: `agents` lists only those devices, and `summary` counts only those devices (never the fleet total). Its devices are the members of the groups that carry its grant and of every group beneath them. A caller with a global grant, or with RBAC off, gets every device. A service-scoped API token is refused with `403` and leaves a `compliance.fragment.access_denied` row.
 
-**Policy id check:** a policy id with a byte below `0x20` (a control character), or longer than 256 bytes, is refused with `400` before any other check, read or audit row. A request without a session gets the same `400` for such an id.
+**Policy id check:** a policy id with a byte below `0x20` (a control character), or longer than 256 bytes, is refused with `400` before any other check in this route, read or audit row. A request without a session is answered `401` by authentication before the route runs.
 
 **Audit:** a served read writes a `compliance.agent_statuses.view` row (`detail` `agents=<n> surface=rest-legacy`). If the row cannot be stored the route answers `503` with `retry_after_ms` `5000`, the `Sec-Audit-Failed: true` header and no device data. A caller with no grant is refused with `403` and leaves an `auth.fleet_read_required` row.
 
@@ -6354,10 +6354,10 @@ Per-policy compliance detail with per-agent statuses.
 
 **Response (503):** every `503` carries the standard error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`):
 
-- `authorization store unavailable` (`retry_after_ms` `5000`) when the fleet-read gate cannot read the RBAC or management group store. A caller with a global grant, or with RBAC off, gets this too: the gate reads the management group store before it decides.
+- `authorization store unavailable` (`retry_after_ms` `5000`) when the RBAC store or the management group store is not open, or the RBAC store cannot be read. A caller with a global grant, or with RBAC off, gets this too; a JIT-elevated session does not.
 - `policy store degraded` (`retry_after_ms` `5000`) when the per-agent status read fails. No audit row is written.
 - the audit refusal described above (`retry_after_ms` `5000`).
-- `service unavailable` (`retry_after_ms` `null`) when the server was started without the read gate wired. This is a server fault; retrying does not help.
+- `service unavailable` (`retry_after_ms` `null`) when the server was started without the read gate or the compliance API wired. This is a server fault; retrying does not help.
 
 ---
 
