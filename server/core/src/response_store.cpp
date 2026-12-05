@@ -447,6 +447,16 @@ const std::vector<pg::PgMigration>& migrations() {
             CREATE INDEX IF NOT EXISTS idx_resp_execution_agent_frame
                 ON responses(execution_id, agent_id, id) WHERE execution_id != '';
         )"},
+        {6, R"(
+            ALTER TABLE responses
+                ADD COLUMN IF NOT EXISTS response_attempt_id UUID,
+                ADD COLUMN IF NOT EXISTS response_frame_position BIGINT NOT NULL DEFAULT 0 CHECK (response_frame_position >= 0),
+                ADD COLUMN IF NOT EXISTS response_frame_count BIGINT CHECK (response_frame_count >= 0),
+                ADD COLUMN IF NOT EXISTS response_completeness SMALLINT NOT NULL DEFAULT 0 CHECK (response_completeness BETWEEN 0 AND 2);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_resp_attempt_terminal_marker
+                ON responses (instruction_id, agent_id, execution_id, response_attempt_id)
+                WHERE response_attempt_id IS NOT NULL AND response_frame_position = 0;
+        )"},
     };
     return kMigrations;
 }
@@ -504,9 +514,45 @@ void seed_response_facet_metrics(yuzu::MetricsRegistry& m) {
 
 // ── Ingest (fail-soft) ────────────────────────────────────────────────────────
 
+namespace {
+bool valid_attempt_id(std::string_view id) {
+    if (id.size() != 36)
+        return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        const char c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-')
+                return false;
+        } else if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool valid_frame_provenance(const std::string& attempt, uint64_t position,
+                            std::optional<uint64_t> count, int completeness) {
+    if (attempt.empty())
+        return position == 0 && !count && completeness == 0;
+    constexpr auto max = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    return valid_attempt_id(attempt) && position <= max &&
+           (!count || *count <= max) && completeness >= 0 && completeness <= 2 &&
+           (count.has_value() || (position != 0 && completeness == 0));
+}
+} // namespace
+
 StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     if (!open_) {
         note_ingest_dropped(metrics_, kReasonStoreNotOpen);
+        return StoreOutcome::Failed;
+    }
+
+    if (!valid_frame_provenance(resp.response_attempt_id, resp.response_frame_position,
+                                resp.response_frame_count, resp.response_completeness) ||
+        (!resp.response_attempt_id.empty() &&
+         ((resp.status == 0) == resp.response_frame_count.has_value() ||
+          (resp.response_frame_position == 0 && !resp.output.empty())))) {
+        note_ingest_dropped(metrics_, kReasonMalformedIdentity);
         return StoreOutcome::Failed;
     }
 
@@ -556,6 +602,10 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     // same way before its own PG bind; `sanitize_utf8_strict` is the shared
     // implementation (utf8_sanitize.hpp).
     const std::string sanitized_output = sanitize_pg_text(bounded_output);
+    // The ordinary response remains readable if its wire bytes needed repair. Its
+    // projection cannot prove complete evidence when the persisted bytes differ.
+    const int stored_completeness = !resp.response_attempt_id.empty() && sanitized_output != resp.output
+                                        ? 2 : resp.response_completeness;
     const std::string sanitized_error = sanitize_pg_text(bounded_error);
 
     // `with_txn_for` (not a manual BEGIN/PgTxn pair, #2691 Doomgoose finding
@@ -619,7 +669,9 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
             // that cannot be written rolls back (query_error).
             pg::PgResult mark = pg::exec_params(
                 conn,
-                "UPDATE response_store.responses SET output = output || $3::text "
+                "UPDATE response_store.responses SET output = output || $3::text, "
+                "response_completeness = CASE WHEN response_attempt_id IS NULL "
+                "THEN response_completeness ELSE 2 END "
                 "WHERE id = (SELECT id FROM response_store.responses "
                 "WHERE instruction_id=$1 AND agent_id=$2 "
                 "ORDER BY timestamp + 0 DESC, id DESC LIMIT 1) "
@@ -644,14 +696,27 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
         conn,
         "INSERT INTO response_store.responses (instruction_id, agent_id, timestamp, status, "
         "output, error_detail, ttl_expires_at, plugin, execution_id, received_at_ms, "
-        "plugin_result_status) "
-        "VALUES ($1,$2,$3::bigint,$4::integer,$5,$6,$7::bigint,$8,$9,$10::bigint,$11::integer) "
+        "plugin_result_status, response_attempt_id, response_frame_position, response_frame_count, "
+        "response_completeness) "
+        "VALUES ($1,$2,$3::bigint,$4::integer,$5,$6,$7::bigint,$8,$9,$10::bigint,$11::integer, "
+        "NULLIF($12,'')::uuid,$13::bigint,NULLIF($14,'')::bigint,$15::smallint) "
+        "ON CONFLICT (instruction_id,agent_id,execution_id,response_attempt_id) "
+        "WHERE response_attempt_id IS NOT NULL AND response_frame_position = 0 DO UPDATE "
+        "SET response_completeness = CASE WHEN responses.response_completeness = 2 "
+        "OR EXCLUDED.response_completeness = 2 THEN 2 WHEN responses.status = EXCLUDED.status "
+        "AND responses.plugin_result_status = EXCLUDED.plugin_result_status "
+        "AND responses.response_frame_count = EXCLUDED.response_frame_count "
+        "AND responses.response_completeness = EXCLUDED.response_completeness "
+        "THEN responses.response_completeness ELSE 0 END "
         "RETURNING id",
         std::vector<std::string>{resp.instruction_id, resp.agent_id, std::to_string(ts),
                                  std::to_string(resp.status), sanitized_output, sanitized_error,
                                  std::to_string(ttl), resp.plugin, resp.execution_id,
                                  std::to_string(received_ms),
-                                 std::to_string(resp.plugin_result_status)});
+                                 std::to_string(resp.plugin_result_status), resp.response_attempt_id,
+                                 std::to_string(resp.response_frame_position),
+                                 resp.response_frame_count ? std::to_string(*resp.response_frame_count) : "",
+                                 std::to_string(stored_completeness)});
         if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) != 1) {
             spdlog::warn("ResponseStore: insert failed for instruction={} agent={}: {}",
                          ::yuzu::log_id_token(resp.instruction_id),
@@ -830,9 +895,12 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
                          "agent={}; frame dropped",
                          max_rows_per_agent_, ::yuzu::log_id_token(resp.instruction_id),
                          ::yuzu::log_id_token(resp.agent_id));
-        // A refused TERMINAL frame means the pair already holds a terminal row (response_cap_rules),
-        // so its answer is durable; a refused non-terminal frame's output is lost.
-        return resp.status != 0 ? StoreOutcome::CappedTerminal : StoreOutcome::CappedRunning;
+        // A refused legacy terminal already has a terminal row for its pair. An
+        // attempt-stamped terminal needs a terminal row for that specific attempt.
+        if (resp.status == 0)
+            return StoreOutcome::CappedRunning;
+        // The terminal already in the per-device cap can belong to another attempt.
+        return resp.response_attempt_id.empty() ? StoreOutcome::CappedTerminal : StoreOutcome::Failed;
     }
     note_facets_dropped(metrics_, kFacetDropValueTooLong, facets_too_long);
     note_facets_dropped(metrics_, kFacetDropCap, facets_capped);
@@ -843,7 +911,12 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
 ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
     const std::string& instruction_id, const std::string& agent_id, int terminal_status,
     const std::string& error_detail, const std::string& execution_id,
-    int plugin_result_status) {
+    int plugin_result_status, const std::string& response_attempt_id,
+    std::optional<uint64_t> response_frame_count, int response_completeness) {
+    if (has_embedded_nul(instruction_id) || has_embedded_nul(agent_id) || has_embedded_nul(execution_id) ||
+        (!response_attempt_id.empty() && !response_frame_count) ||
+        !valid_frame_provenance(response_attempt_id, 0, response_frame_count, response_completeness))
+        return FinalizeResult::Error;
     if (!open_)
         return FinalizeResult::Error;
     auto lease = pool_.try_acquire_for(kIngestTimeout);
@@ -870,12 +943,25 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
         sanitize_pg_text(truncate_ingest(error_detail, kMaxIngestBytes));
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "UPDATE response_store.responses SET status = $1::integer, error_detail = $2, "
-        "plugin_result_status = $3::integer "
-        "WHERE instruction_id = $4 AND agent_id = $5 AND status = 0 AND execution_id = $6",
+        "UPDATE response_store.responses SET "
+        "status = CASE WHEN response_frame_count IS NULL THEN $1::integer ELSE status END, "
+        "error_detail = CASE WHEN response_frame_count IS NULL THEN $2 ELSE error_detail END, "
+        "plugin_result_status = CASE WHEN response_frame_count IS NULL THEN $3::integer "
+        "ELSE plugin_result_status END, "
+        "response_completeness = CASE WHEN response_completeness = 2 OR $9::smallint = 2 THEN 2 "
+        "WHEN response_frame_count IS NULL THEN $9::smallint "
+        "WHEN response_frame_count = NULLIF($8,'')::bigint AND status = $1::integer "
+        "AND plugin_result_status = $3::integer AND response_completeness = $9::smallint "
+        "THEN response_completeness ELSE 0 END, "
+        "response_frame_count = COALESCE(response_frame_count, NULLIF($8,'')::bigint) "
+        "WHERE instruction_id = $4 AND agent_id = $5 AND execution_id = $6 "
+        "AND response_attempt_id IS NOT DISTINCT FROM NULLIF($7,'')::uuid "
+        "AND (status = 0 OR (response_attempt_id IS NOT NULL AND response_frame_count IS NOT NULL))",
         std::vector<std::string>{std::to_string(terminal_status), sanitized_error,
                                  std::to_string(plugin_result_status), instruction_id, agent_id,
-                                 execution_id});
+                                 execution_id, response_attempt_id,
+                                 response_frame_count ? std::to_string(*response_frame_count) : "",
+                                 std::to_string(response_completeness)});
     if (res.status() != PGRES_COMMAND_OK) {
         spdlog::error("ResponseStore::finalize_terminal_status: update failed: {}",
                       PQerrorMessage(lease.get()));
@@ -924,12 +1010,18 @@ StoredResponse parse_response_row(PGresult* res, int row) {
     r.execution_id = text_col(res, row, 9);
     r.received_at_ms = to_i64(PQgetvalue(res, row, 10));
     r.plugin_result_status = static_cast<int>(to_i64(PQgetvalue(res, row, 11)));
+    r.response_attempt_id = text_col(res, row, 12);
+    r.response_frame_position = static_cast<uint64_t>(to_i64(PQgetvalue(res, row, 13)));
+    if (!PQgetisnull(res, row, 14))
+        r.response_frame_count = static_cast<uint64_t>(to_i64(PQgetvalue(res, row, 14)));
+    r.response_completeness = static_cast<int>(to_i64(PQgetvalue(res, row, 15)));
     return r;
 }
 
 constexpr const char* kResponseCols =
     "id, instruction_id, agent_id, timestamp, status, output, error_detail, ttl_expires_at, "
-    "plugin, execution_id, received_at_ms, COALESCE(plugin_result_status, 0)";
+    "plugin, execution_id, received_at_ms, COALESCE(plugin_result_status, 0), "
+    "response_attempt_id, response_frame_position, response_frame_count, response_completeness";
 
 // A non-positive `limit` (e.g. a client-supplied -1) bound raw into `LIMIT
 // $N` is not a benign empty query — Postgres rejects a negative LIMIT
@@ -1163,7 +1255,8 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
                 "))" + facts_cte +
                 " SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
                 "r.error_detail, r.ttl_expires_at, r.plugin, r.execution_id, r.received_at_ms, "
-                "COALESCE(r.plugin_result_status, 0), meta.total, meta.cut_bytes" +
+                "COALESCE(r.plugin_result_status, 0), r.response_attempt_id, r.response_frame_position, "
+                "r.response_frame_count, r.response_completeness, meta.total, meta.cut_bytes" +
                 facts_cols +
                 " FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta" +
                 facts_join + " ORDER BY " + std::string(out_rank);
@@ -1181,13 +1274,13 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
                 // A zero-row result still carries its column descriptors, so the memory
                 // size is only reported when rows came back (0 otherwise, as documented).
                 out.result_bytes = PQresultMemorySize(res.get());
-                out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 12)) > limit;
-                out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 13)) > 0;
+                out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 16)) > limit;
+                out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 17)) > 0;
                 if (want_facts) {
-                    out.facts->any_failed = PQgetvalue(res.get(), 0, 14)[0] == 't';
-                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 15)[0] == 't';
-                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 16);
-                    out.facts->head_output = PQgetvalue(res.get(), 0, 17);
+                    out.facts->any_failed = PQgetvalue(res.get(), 0, 18)[0] == 't';
+                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 19)[0] == 't';
+                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 20);
+                    out.facts->head_output = PQgetvalue(res.get(), 0, 21);
                 }
             }
             return out;

@@ -817,3 +817,37 @@ TEST_CASE("provenance ingest: failure to record fails safe, and a reaped record 
         CHECK(unverified == 1); // the frame after it
     }
 }
+
+TEST_CASE("numbered plugin output matching control text survives both ingest paths",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    INFO((direct ? "direct Subscribe path" : "gateway path"));
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70003";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    uint64_t position = 0;
+    for (const auto* output : {"__keepalive__", "__timing__|10"}) {
+        auto data = running(id, output);
+        data.set_response_attempt_id(attempt);
+        data.set_response_frame_position(++position);
+        h.ingest(data);
+    }
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_response_attempt_id(attempt);
+    terminal.set_response_frame_position(position);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    terminal.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    h.ingest(terminal);
+    h.ingest(terminal);
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_attempt_id == attempt);
+        CHECK(row.response_frame_count == 2);
+        CHECK(row.response_completeness == 1);
+        CHECK(row.response_frame_position == (row.output == "__keepalive__" ? 1 : 2));
+        CHECK((row.output == "__keepalive__" || row.output == "__timing__|10"));
+    }
+}

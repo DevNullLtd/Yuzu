@@ -127,10 +127,9 @@ inline constexpr const char* kFacetDropBatchFailed = "batch_failed";
 /// server exports the series. Called once at startup from `ServerImpl`.
 void seed_response_facet_metrics(yuzu::MetricsRegistry& m);
 
-/// What `ResponseStore::store` did with a frame. A refusal of a TERMINAL frame by the per-pair cap
-/// is separate from a refusal of a non-terminal one: the first leaves the pair's terminal answer
-/// durable (the cap admits only while no terminal row exists), the second drops a frame whose
-/// output may carry membership.
+/// A cap-refused legacy terminal can rely on the existing terminal for its pair. A
+/// cap-refused attempt-stamped terminal returns Failed because the existing row might
+/// belong to another attempt; its evidence was not persisted.
 enum class StoreOutcome {
     Stored,         ///< the frame is persisted
     CappedTerminal, ///< a terminal frame the cap refused: the pair already holds a terminal row
@@ -138,7 +137,7 @@ enum class StoreOutcome {
     Failed          ///< not persisted (store closed, a NUL in an identity field, or the transaction)
 };
 
-/// True when nothing the frame carried is lost: it is stored, or it is a refused terminal frame.
+/// Durable for a persisted frame or a cap-refused legacy terminal whose pair already has a terminal.
 [[nodiscard]] constexpr bool store_outcome_durable(StoreOutcome o) noexcept {
     return o == StoreOutcome::Stored || o == StoreOutcome::CappedTerminal;
 }
@@ -174,6 +173,11 @@ struct StoredResponse {
     /// rows written before this column existed and for any response whose
     /// plugin never reported a typed status.
     int plugin_result_status{0};
+    /// The output ordinal survives terminal backfill. Only terminal evidence supplies a total.
+    std::string response_attempt_id;
+    uint64_t response_frame_position{0};
+    std::optional<uint64_t> response_frame_count;
+    int response_completeness{0};
 };
 
 /// A facet value from the response_facets index.
@@ -409,7 +413,9 @@ public:
     /// CommandResponse frame (SUCCESS / FAILURE / TIMEOUT / REJECTED)
     /// arrives carrying no output — the data already lives in the prior
     /// RUNNING row(s). Fail-hard (RETURNING, no `sqlite3_changes()`).
-    /// Scope is (instruction_id, agent_id, execution_id, status=0). The
+    /// Scope is (instruction_id, agent_id, execution_id, attempt). Legacy terminals only
+    /// backfill unstamped RUNNING rows. A modern terminal also checks finalized rows
+    /// of its own attempt on replay. The frame ordinal is never overwritten. The
     /// execution_id match preserves the PR-2 invariant that re-mapped
     /// command_ids (retry under a new execution row) don't fold a
     /// terminal frame back onto rows tagged with the old execution_id.
@@ -425,7 +431,10 @@ public:
                                             const std::string& agent_id, int terminal_status,
                                             const std::string& error_detail,
                                             const std::string& execution_id,
-                                            int plugin_result_status);
+                                            int plugin_result_status,
+                                            const std::string& response_attempt_id = {},
+                                            std::optional<uint64_t> response_frame_count = std::nullopt,
+                                            int response_completeness = 0);
 
     /// Shortens the lifetime of the rows stored for `instruction_id` from `agent_id` so they expire
     /// `keep` from now: one UPDATE of `ttl_expires_at` to the store's own clock (the source

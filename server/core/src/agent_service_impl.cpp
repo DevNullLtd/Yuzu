@@ -71,6 +71,28 @@ namespace yuzu::server::detail {
 using yuzu::server::html_escape;
 
 namespace {
+// Side-channel sentinels are emitted without an attempt or an output ordinal.
+bool unnumbered_control_frame(const pb::CommandResponse& resp) {
+    return resp.response_attempt_id().empty() && resp.response_frame_position() == 0 &&
+           resp.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
+}
+
+std::optional<uint64_t> terminal_frame_count(const pb::CommandResponse& resp) {
+    if (unnumbered_control_frame(resp))
+        return std::nullopt;
+    return resp.response_frame_position();
+}
+
+void set_stored_provenance(StoredResponse& row, const pb::CommandResponse& resp) {
+    // Keep one excess byte to reject an overlong identity without copying the whole field.
+    row.response_attempt_id = resp.response_attempt_id().substr(0, 37);
+    row.response_completeness = static_cast<int>(resp.response_completeness());
+    if (resp.status() == pb::CommandResponse::RUNNING)
+        row.response_frame_position = resp.response_frame_position();
+    else
+        row.response_frame_count = terminal_frame_count(resp);
+}
+
 // The `__timing__|` intercept runs before the Forensics tier and the provenance label, and the
 // agent core emits the sentinel itself with a millisecond count. The stat bar is shared by every
 // dashboard session, so only a plain count (1 to 12 ASCII digits) is relayed; any other text a
@@ -1717,7 +1739,7 @@ grpc::Status AgentServiceImpl::Subscribe(
 
         if (resp.status() == pb::CommandResponse::RUNNING) {
             // Intercept __timing__ metadata
-            if (resp.output().starts_with("__timing__|")) {
+            if (unnumbered_control_frame(resp) && resp.output().starts_with("__timing__|")) {
                 auto payload = resp.output().substr(11);
                 auto eq = payload.find('=');
                 auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
@@ -1739,8 +1761,8 @@ grpc::Status AgentServiceImpl::Subscribe(
             // record. It is resolved before the keepalive branch because the keepalive needs
             // the recorded execution id to renew its claim.
             const ResponseProvenance prov =
-                resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
-            if (resp.output() == "__keepalive__") {
+                resolve_response_provenance(resp.command_id(), unnumbered_control_frame(resp) && resp.output() == "__keepalive__");
+            if (unnumbered_control_frame(resp) && resp.output() == "__keepalive__") {
                 notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
                                     /*response_dropped=*/false);
                 continue;
@@ -1786,6 +1808,7 @@ grpc::Status AgentServiceImpl::Subscribe(
                 sr.agent_id = agent_id;
                 sr.status = static_cast<int>(resp.status());
                 sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                set_stored_provenance(sr, resp);
                 sr.output = resp.output();
                 sr.plugin = plugin;
                 // PR 2 / HA WS-1(1b): stamp execution_id from the PG-backed
@@ -1862,7 +1885,8 @@ grpc::Status AgentServiceImpl::Subscribe(
                 if (resp.output().empty()) {
                     finalize_result = response_store_->finalize_terminal_status(
                         resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
-                        current_exec, static_cast<int>(resp.plugin_result_status()));
+                        current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),
+                        terminal_frame_count(resp), static_cast<int>(resp.response_completeness()));
                 }
                 if (finalize_result == FR::NoRow) {
                     // No prior RUNNING row (terminal-only command) or the
@@ -1872,6 +1896,7 @@ grpc::Status AgentServiceImpl::Subscribe(
                     sr.agent_id = agent_id;
                     sr.status = static_cast<int>(resp.status());
                     sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                    set_stored_provenance(sr, resp);
                     sr.output = resp.output();
                     sr.plugin = plugin_name;
                     sr.error_detail = err_detail;
@@ -2180,7 +2205,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
     const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
-        if (resp.output().starts_with("__timing__|")) {
+        if (unnumbered_control_frame(resp) && resp.output().starts_with("__timing__|")) {
             auto payload = resp.output().substr(11);
             auto eq = payload.find('=');
             auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
@@ -2194,8 +2219,8 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         // RUNNING" path); same sentinel, same reasoning.
         // #4990: provenance is decided ONCE for this frame (see the direct-Subscribe twin).
         const ResponseProvenance prov =
-            resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
-        if (resp.output() == "__keepalive__") {
+            resolve_response_provenance(resp.command_id(), unnumbered_control_frame(resp) && resp.output() == "__keepalive__");
+        if (unnumbered_control_frame(resp) && resp.output() == "__keepalive__") {
             notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
                                 /*response_dropped=*/false);
             return;
@@ -2229,6 +2254,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             sr.agent_id = agent_id;
             sr.status = static_cast<int>(resp.status());
             sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+            set_stored_provenance(sr, resp);
             sr.output = resp.output();
             sr.plugin = plugin;
             // PR 2 / HA WS-1(1b): streaming response — keep the mapping
@@ -2285,7 +2311,8 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             if (resp.output().empty()) {
                 finalize_result = response_store_->finalize_terminal_status(
                     resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
-                    current_exec, static_cast<int>(resp.plugin_result_status()));
+                    current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),
+                        terminal_frame_count(resp), static_cast<int>(resp.response_completeness()));
             }
             if (finalize_result == FR::NoRow) {
                 StoredResponse sr;
@@ -2293,6 +2320,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                 sr.agent_id = agent_id;
                 sr.status = static_cast<int>(resp.status());
                 sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                set_stored_provenance(sr, resp);
                 sr.output = resp.output();
                 sr.plugin = gw_plugin;
                 sr.error_detail = err_detail;

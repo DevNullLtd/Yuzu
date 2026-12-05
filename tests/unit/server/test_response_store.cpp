@@ -4241,3 +4241,121 @@ TEST_CASE("ResponseStore: migration v4 creates the per-pair index", "[pg][respon
                        "AND i.indisvalid AND i.indpred IS NULL") ==
           "instruction_id,agent_id,status");
 }
+
+TEST_CASE("ResponseStore keeps terminal evidence scoped to one response attempt",
+          "[pg][response_store][response_provenance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResponseStore store{pool};
+    const std::string attempt = "12345678-1234-4123-8123-123456789000";
+    const std::string retry = "12345678-1234-4123-8123-123456789001";
+    using FR = ResponseStore::FinalizeResult;
+    using yuzu::server::StoreOutcome;
+    StoredResponse frame;
+    frame.instruction_id = "cmd";
+    frame.execution_id = "exec";
+    frame.agent_id = "device";
+    frame.output = "value";
+
+    SECTION("overlapping attempts and a legacy row retain independent evidence") {
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_attempt_id = retry;
+        frame.response_frame_position = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_attempt_id = attempt;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_position = 2;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        for (int i = 0; i < 2; ++i)
+            REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                                   attempt, 2, 1) == FR::Updated);
+        auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 4);
+        std::set<uint64_t> positions;
+        for (const auto& row : *rows) {
+            if (row.response_attempt_id == attempt) {
+                CHECK(row.status == 1);
+                CHECK(row.response_frame_count == 2);
+                CHECK(row.response_completeness == 1);
+                positions.insert(row.response_frame_position);
+            } else {
+                CHECK(row.status == 0);
+                CHECK_FALSE(row.response_frame_count);
+            }
+        }
+        CHECK(positions == std::set<uint64_t>{1, 2});
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 2, 2) == FR::Updated);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 2, 1) == FR::Updated);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1) == FR::Updated);
+        rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        for (const auto& row : *rows) {
+            if (row.response_attempt_id == attempt)
+                CHECK(row.response_completeness == 2);
+            else if (row.response_attempt_id == retry)
+                CHECK(row.status == 0);
+            else
+                CHECK(row.status == 1);
+        }
+    }
+    SECTION("zero-output terminal and its replay occupy one ordinary terminal row") {
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               0, 1) == FR::NoRow);
+        frame.response_attempt_id = attempt;
+        frame.status = 1;
+        frame.plugin_result_status = 1;
+        frame.output.clear();
+        frame.response_frame_count = 0;
+        frame.response_completeness = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               0, 1) == FR::Updated);
+        auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_frame_count == 0);
+        CHECK(rows->front().response_frame_position == 0);
+        CHECK(rows->front().response_completeness == 1);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               2, 1) == FR::Updated);
+        rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_completeness == 0);
+    }
+    SECTION("sanitizing a stamped frame keeps its visible row and prevents a Full claim") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        frame.output = std::string("a\0b", 3);
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 1, 1) == FR::Updated);
+        const auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().output != frame.output);
+        CHECK(rows->front().response_completeness == 2);
+    }
+    SECTION("malformed UUIDs, zero data positions, and unrepresentable wire counters fail closed") {
+        frame.response_attempt_id = std::string(256, 'a');
+        frame.response_frame_position = 1;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 0;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_frame_position = std::numeric_limits<uint64_t>::max();
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_frame_position = 1;
+        frame.response_completeness = 1;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        CHECK(store.finalize_terminal_status(std::string("cmd\0x", 5), "device", 1, "", "exec", 1,
+                                             attempt, 1, 1) == FR::Error);
+        CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, "", 0, 1) == FR::Error);
+        CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                             0, 42) == FR::Error);
+    }
+}
