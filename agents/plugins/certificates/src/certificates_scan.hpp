@@ -9,15 +9,16 @@
 // full only on a hit: a file with no extension or one of kTier2Extensions. A format that is recognised by name and
 // never parsed is reported without a read (`unsupported|format_unsupported`). Every other name is not a candidate and
 // is never opened: a file with the extension `.key` and anything unlisted included. A private key file with no
-// extension is a tier 2 candidate: it is sniffed and never parsed, and read whole only if its first bytes also hold a
-// certificate or PKCS#7 block.
+// extension is a tier 2 candidate: its first 64 KiB are sniffed and never parsed, and it is read whole only if its
+// first bytes also hold a certificate or PKCS#7 block.
 //
 // SNIFF. A tier 2 file is a hit when its first bytes hold, at the start of a line, the BEGIN marker of a certificate or
 // PKCS#7 PEM block, or one of the binary magics (a JKS or JCEKS header, a SQLite header, a DER SEQUENCE with a valid
 // long-form length). A private key block, or a marker inside a line of configuration, is no hit: a file whose only PEM
-// is a key is never read whole. A hit is read again from offset 0 through the tier 1 path; the sniff bytes are wiped
-// and never reach a parser, so every parse rests on the one read whose integrity the file source checks. A tier 2 hit
-// that no reader claims reports nothing: only a tier 1 name, or a keystore name, is `unsupported` when unread.
+// is a key is read no further than the sniff (at most its first 64 KiB). A hit is read again from offset 0 through the
+// tier 1 path; the sniff bytes are wiped and never reach a parser, so every parse rests on the one read whose integrity
+// the file source checks. A tier 2 hit that no reader claims reports nothing: only a tier 1 name, or a keystore name,
+// is `unsupported` when unread.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (KdfBudget): the driver checks its deadline between two
 // reads and then runs the parser synchronously, so a planted file holding many derivations, each within a per-call
@@ -138,7 +139,7 @@ enum class Magic { none, pem, der, jks, jceks, sqlite };
 
 /// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic or
 /// a certificate or PKCS#7 PEM block at the start of a line. A PEM marker of any other label (a private key above
-/// all) is no hit, so such a file is never read whole.
+/// all) is no hit, so such a file gets no read beyond the sniff.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) noexcept {
     const Magic m = sniff_magic(first_bytes);
     return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;

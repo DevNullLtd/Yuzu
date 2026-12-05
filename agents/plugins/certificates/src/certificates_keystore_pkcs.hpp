@@ -5,7 +5,8 @@
 // that owns libcrypto for keystores, and tests/test_certificates_no_key_material.py names what it may call.
 //
 // CERTIFICATES ONLY, NO KEY. A certificate is taken as the exact encoding the file holds; a private key is never
-// opened, decoded, decrypted or exported. In a PKCS#12 a key bag (plain or shrouded) is skipped unparsed: its
+// parsed, decrypted, decoded into a key object or exported (its bytes sit in the buffer the file was read into, which
+// is wiped after the read returns). In a PKCS#12 a key bag (plain or shrouded) is skipped unparsed: its
 // localKeyID attribute is read so the matching certificate can answer `key.association`, and its value is never
 // touched. No EVP_PKEY is ever built. A PKCS#7 of any type but SignedData is not a certificate carrier.
 //
