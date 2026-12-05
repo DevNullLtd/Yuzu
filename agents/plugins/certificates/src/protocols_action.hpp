@@ -11,7 +11,8 @@
 // with discover's own parse_cert_file (the same block labels, the same cut of the trust record from a
 // TRUSTED CERTIFICATE block, objects in block order) and then discover's own decoder, whose walked_as_certificate
 // is the one recognition rule: an object counts only when it walked as a certificate, so a body a label framed
-// but no reader reads as one (a PKCS#8 key under CERTIFICATE) is never counted, hashed or delivered.
+// but no reader reads as one (a PKCS#8 key under CERTIFICATE) is handed to the decoder and rejected: never counted,
+// its digest discarded, nothing of it delivered.
 //
 //   - A path goes through path_refused (a `..`, a secret-store spelling, a data stream) and the macOS alias
 //     before ONE bounded read of at most kMaxObjectBytes into a buffer the caller owns. The bytes can hold a
@@ -326,7 +327,8 @@ namespace detail {
             for (auto& object : parsed.objects) {
                 // discover's own recognition rule, by its own production decoder: an object counts as a
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
-                // CERTIFICATE) is never counted or hashed, and discover never lists what is not counted here
+                // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
+                // nothing of it in a row, and discover never lists what is not counted here
                 if (yuzu::certificates_x509::decode_x509(object.der, std::nullopt).walked_as_certificate) {
                     if (facts.certificates++ == 0)
                         facts.first_id = yuzu::shared::cert::object_id(object.der);

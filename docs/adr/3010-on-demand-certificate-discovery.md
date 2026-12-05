@@ -238,14 +238,15 @@ that is wiped, and the key block is never decoded), spawns nothing and follows n
   link-target read in the agent-core reader is an ADR-3008 clause 6 change and its own pull request (#9495 stays
   open for it).
 - **Binding identity.** The resolver frames a referenced file with discover's own `parse_cert_file`, counts an
-  object only when discover's own decoder reads it as a certificate (D9: a body a label frames that no reader
-  reads as one is never counted or hashed, and a file with such a block is `not_a_certificate`), and takes the
-  SHA-256 of the DER, so `cert_id` is the `id` of discover's `cert` row by shared code, not by a copied recipe. A
-  thumbprint is one bounded system-store find (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the
-  identity, in a store whose name passed `valid_cert_store_name`. A `presented` binding that names a file with
-  several certificates takes the first, in block order, so a chain file names its leaf. A certificate file can
-  hold a private key block: it is read into a buffer zeroed on every exit (its capacity, though not the heap blocks
-  a growing read freed: #9493) and a key block is never decoded.
+  object only when discover's own decoder reads it as a certificate (D9: a body a label frames that no reader reads
+  as one is handed to the decoder and rejected, never counted, its digest discarded and nothing of it in a row, and
+  a file with such a block is `not_a_certificate`), and takes the SHA-256 of the DER, so `cert_id` is the `id` of
+  discover's `cert` row by shared code, not by a copied recipe. A thumbprint is one bounded system-store find
+  (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the identity, in a store whose name passed
+  `valid_cert_store_name`. A `presented` binding that names a file with several certificates takes the first, in
+  block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
+  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and a key block
+  is never decoded.
 - **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
   source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
   gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
@@ -262,10 +263,10 @@ that is wiped, and the key block is never decoded), spawns nothing and follows n
 - **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
   a closed reason because no capture proves their format; a source is added with the capture that proves it.
 - **Invariants.** Only the allow-listed keys of a source reach a row: a value that names a PIN is withheld, a
-  private key directive is never followed and no key block is decoded. The report is read one source at a time. The
-  cursor's mac and then the query it names are checked before any boundary call, so a forged or foreign cursor
-  reads nothing. A certificate a binding names is read only through the bounded content reader (at most 4 MiB, into
-  a buffer zeroed on every exit) or the bounded store find, never by another open or a process.
+  private key directive is never followed and no block labelled as a key is decoded. The report is read one source
+  at a time. The cursor's mac and then the query it names are checked before any boundary call, so a forged or
+  foreign cursor reads nothing. A certificate a binding names is read only through the bounded content reader (at
+  most 4 MiB, into a buffer zeroed on every exit) or the bounded store find, never by another open or a process.
 
 ## Consequences
 
