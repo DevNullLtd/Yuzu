@@ -15548,6 +15548,19 @@ bool reads_healthy_8985f(const ISparkMechanism& mech) {
     return !s.stalled && !s.inert;
 }
 
+/// A control set whose hook never parks: it only counts the passes that run it, so a test can
+/// tell that a pass ran without parking the worker. `passes` must outlive the worker (the hook
+/// captures it by reference and runs on the worker thread), so the caller declares it BEFORE the
+/// mechanism. Like every control set it REPLACES every hook, and the call that applies it nudges
+/// the worker into one pass.
+FileMechanismTestControls counting_controls_8985f(std::atomic<int>& passes,
+                                                  std::chrono::milliseconds deadline) {
+    FileMechanismTestControls c;
+    c.stall_deadline = deadline;
+    c.pass_fail_hook = [&passes] { passes.fetch_add(1, std::memory_order_acq_rel); };
+    return c;
+}
+
 /// Installs a born-armed park hook (a control call, which also nudges the worker): the next
 /// pass parks in the hook under mu_. Returns once the worker is parked; from then until the
 /// gate is released the test thread may call only mech.stats(). The mechanism must already be
@@ -15562,27 +15575,47 @@ void park_worker_8985f(ISparkMechanism& mech, HookGate8985f& gate,
 } // namespace
 
 // Case 1. DISCRIMINATES: the stat fold (inert includes stalled), pulse_.begin() after the wait
-// (a parked pass reads parked otherwise), the control apply, and the recovery warn. CANNOT
+// (a parked pass reads parked otherwise), the control apply, the recovery warn, and a warn
+// written for a pass that stayed inside the deadline (the unconditional-warn mutant). CANNOT
 // DISCRIMINATE: where exactly begin()/end() sit relative to the lock (the park is under mu_ but
 // the interval is the same either side of the relock), or the off-lock tail (cases 2 and 8).
 TEST_CASE("File worker (direct): a worker parked inside a pass reads stalled and inert, never "
           "boot_inert, and logs when the pass ends (#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
-    // Declaration order matters: the gate and the log capture outlive the mechanism; the
-    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    // Declaration order matters: the gate, the log capture and the pass counter outlive the
+    // mechanism (the hooks run on its worker and capture them by reference); the releaser is
+    // destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
     HookGate8985f gate;
     FileLogCapture8985f log;
+    std::atomic<int> passes{0};
     auto mech = make_file_mechanism();
     REQUIRE(mech);
     GateReleaser8985f releaser{gate};
-    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 50ms)));
+    // A LARGE deadline for everything before the park, so no pass can be over the deadline here
+    // and a slow start-up can never write the recovery line. park_worker_8985f below sets 50 ms
+    // in its own control call, so the later assertions are unaffected.
+    REQUIRE(set_file_test_controls_for_test(*mech, stall_controls_8985f(gate, 10s)));
     start_file_8985f(*mech);
     REQUIRE_FALSE(mech->stats().boot_inert);
     REQUIRE(eventually([&] { return reads_healthy_8985f(*mech); }));
-    // A short pass must not write the recovery line (kills an unconditional warn). This asserts
-    // the ABSENCE of that one line, so hits() may legitimately be zero here. It assumes the
-    // start-up passes finished inside the 50 ms deadline; a pass longer than that on a starved
-    // runner would be a genuine over-deadline pass and would write the line.
+    // A short pass must not write the recovery line (kills an unconditional warn, for example
+    // `if (ran > deadline)` replaced by `if (true)`). No pass runs at start-up: the worker reaches
+    // its first loop boundary before its first wait, with no pass behind it, and its first pass
+    // is its first wake. So two control calls whose hook only counts (each replaces the hook
+    // and nudges the worker into one pass) are made, and the check waits until the counting hook
+    // has run twice. The loop is sequential: the warn site sits at the boundary BETWEEN one
+    // pass and the next wait, so when the second counted pass has begun, the boundary after the
+    // first counted pass has already run, and `hits()` is compared only after that. WHAT THIS
+    // PROVES: no "spark_file:" line was written at any boundary up to the first counted pass's,
+    // with a 10 s deadline no short pass can exceed. WHAT IT CANNOT PROVE: that the boundary
+    // after the second counted pass (or any later one) wrote nothing, and, if the default-logger
+    // swap did not reach the library (#3355), anything at all: `hits() > 0` after the real warn
+    // below guards that same swap.
+    const auto hits_before = log.hits();
+    REQUIRE(set_file_test_controls_for_test(*mech, counting_controls_8985f(passes, 10s)));
+    REQUIRE(set_file_test_controls_for_test(*mech, counting_controls_8985f(passes, 10s)));
+    REQUIRE(eventually([&] { return passes.load(std::memory_order_acquire) >= 2; }));
+    CHECK(log.hits() == hits_before);
     CHECK(log.find("read inert").empty());
 
     park_worker_8985f(*mech, gate, 50ms);
@@ -15853,14 +15886,14 @@ TEST_CASE("File worker (direct, path verification off): a worker parked inside a
 // caller thread while it holds mu_. The worker's next wake blocks on the lock. With begin()
 // after the relock (the mutant) the worker is not in a pass while it waits for the lock and reads
 // healthy, so this case goes red. Evidence: it ran green 3 of 3 on the weecolin Windows rig
-// (manual run, 2026-12-04, build 26100, debug) and killed the begin-after-relock mutant (one
-// run). CANNOT DISCRIMINATE, and is a probable, not a certain, killer of that mutant: (a) that
-// the worker is blocked on mu_ rather than still inside an earlier pass when the second thread
-// takes the lock (this assumes a pass is short against the 50 ms wake, which was not measured, so
-// the mutant should read healthy in most interleavings while the correct code reads stalled in
-// every one); (b) that the Pending first watch really keeps the wake at sweep_cadence (it is
-// read from wait_timeout_locked's ProbeState::Pending arm, not measured). Every park is released
-// by a gate, never by a timer.
+// (manual run, 2026-12-04, build 26100, debug; see the PR record for the run) and killed the
+// begin-after-relock mutant (one run). CANNOT DISCRIMINATE, and is a probable, not a certain,
+// killer of that mutant: (a) that the worker is blocked on mu_ rather than still inside an
+// earlier pass when the second thread takes the lock (this assumes a pass is short against the
+// 50 ms wake, which was not measured, so the mutant should read healthy in most interleavings
+// while the correct code reads stalled in every one); (b) that the Pending first watch really
+// keeps the wake at sweep_cadence (it is read from wait_timeout_locked's ProbeState::Pending
+// arm, not measured). Every park is released by a gate, never by a timer.
 TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by a caller thread "
           "reads stalled, then healthy (#8985)",
           "[spark][mechanism][windows][8985][stall][filestall]") {
@@ -15923,8 +15956,12 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
     // set). The hook is the first thing an ordinary probe job runs (the probe operator() in
     // spark_file.cpp), and `seen` is its first effect, so seen >= 2 means both workers have
     // entered the hook and the destructor's `inside` wait now covers each. Read from the code,
-    // not measured: no later probe is launched, because a stays Pending until the destructor
-    // releases it and b's directory exists.
+    // not measured: up to the gate's release no third probe is launched (the only launches are
+    // a's and b's: the other staging paths need a failed read, a failed probe or an absent
+    // target, and none of those occurs on these quiet scratch directories). After
+    // ~FileProbeGate releases a's worker the mechanism stays alive until `mech` is destroyed, so
+    // a re-probe at that point would reach a hook whose gate is gone; that needs a probe failure
+    // that does not occur here, and every other FileProbeGate case relies on the same idiom.
     REQUIRE(eventually([&] { return probe_gate.seen.load(std::memory_order_acquire) >= 2; },
                        5000ms * yuzu::test::kSpinScale));
 }
