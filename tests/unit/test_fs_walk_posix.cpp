@@ -1284,6 +1284,34 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(asked == 2);
 }
 
+TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked once, one more name is asked again, "
+          "and an empty directory is never asked",
+          "[fs_walk][fs_posix][interrupted]") {
+    Tree t;
+    make_files(t.root / "empty", 0);
+    make_files(t.root / "d", kStopPollNames);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    int asked = 0;
+    const auto never = [&asked] {
+        ++asked;
+        return false;
+    };
+
+    CHECK(ops.list_page((t.root / "empty").string(), {}, 10, never).entries.empty());
+    CHECK(asked == 0); // `.` and `..` are not names the hook is asked about
+
+    // Names 0 to 1,023: the hook is asked on name 0 only.
+    const std::string dir = (t.root / "d").string();
+    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 1);
+
+    // Name 1,024 is the next one asked: one more file, one more ask.
+    write_file(t.root / "d" / "zzz", "");
+    asked = 0;
+    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(asked == 2);
+}
+
 TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
           "[fs_walk][fs_posix]") {
     // file_search stays off the paged mode (its limits leave paged_dirs false); a leg that never offers list_page
