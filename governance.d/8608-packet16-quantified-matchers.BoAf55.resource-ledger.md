@@ -77,3 +77,10 @@ External evidence files referenced by fill-pass-validation.md, hashed by this ru
     2a1c05ca5daf6bb4977432cc1b642aacd932faad1c0c34f43559b14a19ac952d  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.cpp
     05e6d28b6d07ff8c245eb9ebdef97ac5b6b379905d3e384f3ac34861b7055b8a  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.log
     c2bc57b83e9acaabd086a4eee4e2726fa564c3ef5079b90720482b734f381dce  /Users/nathan/Yuzu/.cache/instructions-ladder/evidence/8608/fill-pass-c204258208.xml
+
+## D73 response provenance, through 2abb3f0390
+
+- `CommandContextImpl::response_frames` owns the execution UUID and ordinal. The plugin run creates the UUID with the same platform RNG as the agent identity store. Output flushes increment the ordinal under the output buffer mutex. The plugin command thread reads the final count after execute and flush complete. The encoded terminal stored for replay owns its own copy.
+- Each `StoredResponse` owns its attempt string and value-typed evidence. Ingest holds the existing bounded PostgreSQL lease for store or finalize. The terminal marker index is scoped to instruction, device, execution and attempt. Response TTL removes the marker or data row together with its provenance. Resource ownership of the gRPC streams is unchanged.
+- The quantified reader holds one bounded PostgreSQL page and one device's attempts. It groups by instruction and attempt inside the device, then by ordinal. Unique output bytes and assembly separators share the 2 MiB device budget. Identical ordinal retransmissions incur no extra retained output. Container entries are bounded by the existing maximum stored frames read per set. The temporary reconstructed answer lives for one evaluation. Device boundaries release the preceding attempt maps.
+- The gateway normalizer copies three scalar fields through its existing response envelope. Its wire codecs own the decoded values. The change adds no gateway process, listener, session, queue or retained remote capability.
