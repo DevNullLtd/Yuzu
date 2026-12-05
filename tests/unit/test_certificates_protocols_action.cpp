@@ -776,6 +776,10 @@ struct World {
     std::size_t slice_bytes = sc::kSliceBytes, tail_reserve = sc::kTailReserve;
     Fake cert; ///< the certificate boundaries (resolver)
     std::string family, implementation;
+    bool throw_boundaries = false; ///< make_boundaries throws
+    std::chrono::steady_clock::time_point clock_now{};     ///< what the driver's clock reads
+    std::chrono::steady_clock::duration work = kProtocolsSliceWork;
+    std::chrono::steady_clock::time_point deadline_seen{}; ///< the work deadline make_boundaries was given
 
     World() { key.fill(7); }
 
@@ -805,13 +809,17 @@ struct World {
             return busy;
         };
         asks = 0;
-        env.make_boundaries = [this](std::chrono::steady_clock::time_point) {
+        env.make_boundaries = [this](std::chrono::steady_clock::time_point deadline) {
             ++boundary_builds;
+            deadline_seen = deadline;
+            if (throw_boundaries)
+                throw std::runtime_error("the boundaries could not be built");
             Boundaries b = cert.boundaries();
             b.out_of_time = [this] { return ++asks > out_of_time_after; };
             return b;
         };
-        env.clock = [] { return std::chrono::steady_clock::time_point{}; };
+        env.clock = [this] { return clock_now; };
+        env.work = work;
         env.slice_bytes = slice_bytes;
         env.tail_reserve = tail_reserve;
         Answer a;
@@ -1591,3 +1599,88 @@ TEST_CASE("protocols cursor: a body that passes the mac but is malformed is bad_
     CHECK(answer(body_with(kProtocolsCursorVersion, 1, 0, 16)).exit_code == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Driver exits the slice can reach over fakes
+// ---------------------------------------------------------------------------
+
+TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fresh slice the clock ended at once closes its source",
+          "[protocols][action]") {
+    // the clock is asked twice per row by the scripted source and its sink: 5 asks let two rows through
+    World w;
+    auto script = rows_script(6);
+    w.plan = {scripted("t.a", Family::tls, "a", script), scripted("t.b", Family::tls, "b", rows_script(1, "b"))};
+    w.out_of_time_after = 5;
+    const auto first = w.run();
+    CHECK(first.with("proto|").size() == 2);
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(first.first("coverage|").find("|t.a|file|partial|slice_continues|rows=2") != std::string::npos);
+    CHECK(first.trailer.starts_with("protocols|ok|-|seq=1|"));
+    w.out_of_time_after = static_cast<std::size_t>(-1); // then the rest completes across slices
+    std::string cursor = first.cursor;
+    std::vector<Answer> all{first};
+    while (!cursor.empty()) {
+        all.push_back(w.run(cursor));
+        cursor = all.back().cursor;
+    }
+    CHECK(data_rows(all).size() == 7);
+    CHECK(all.back().trailer.ends_with("|coverage=complete"));
+
+    // a clock that is out before the first row of a fresh slice: nothing is written and the source is closed
+    // source_work_budget (no cursor may repeat), with the next source named
+    World f;
+    f.plan = {scripted("t.a", Family::tls, "a", rows_script(3)), scripted("t.b", Family::tls, "b", rows_script(1, "b"))};
+    f.out_of_time_after = 0;
+    const auto fresh = f.run();
+    CHECK(fresh.with("proto|").empty());
+    CHECK(fresh.first("coverage|").find("|t.a|file|partial|source_work_budget|") != std::string::npos);
+    REQUIRE_FALSE(fresh.cursor.empty());
+    f.out_of_time_after = static_cast<std::size_t>(-1);
+    const auto next = f.run(fresh.cursor);
+    CHECK(next.with("proto|").size() == 1);
+    CHECK(next.cursor.empty());
+    CHECK(next.trailer.ends_with("|coverage=partial")); // the closed source was a gap
+}
+
+TEST_CASE("protocols driver: the work deadline is the clock plus the slice's work, and a busy answer without a cursor writes none",
+          "[protocols][action]") {
+    World w;
+    w.plan = {scripted("t.a", Family::tls, "a", rows_script(1))};
+    w.clock_now = std::chrono::steady_clock::time_point{} + std::chrono::seconds(1000);
+    w.work = std::chrono::seconds(17);
+    (void)w.run();
+    CHECK(w.deadline_seen == w.clock_now + std::chrono::seconds(17));
+
+    World b; // busy on a first call: no cursor was given, so none is echoed, and the sequence stays 0
+    b.plan = {scripted("t.a", Family::tls, "a", rows_script(1))};
+    b.busy = true;
+    const auto busy = b.run();
+    CHECK(busy.cursor.empty());
+    CHECK(busy.with("cursor|").empty());
+    CHECK(busy.trailer.starts_with("protocols|busy|device_busy|seq=0|q="));
+    CHECK(busy.trailer.ends_with("|coverage=partial"));
+    CHECK(b.boundary_builds == 0);
+}
+
+TEST_CASE("protocols driver: no key and boundaries that cannot be built are internal errors, never a read or a row",
+          "[protocols][action]") {
+    World nokey;
+    auto script = rows_script(2);
+    nokey.plan = {scripted("t.a", Family::tls, "a", script)};
+    nokey.key.fill(0); // a draw that failed
+    const auto a = nokey.run();
+    CHECK(a.trailer.starts_with("protocols|internal_error|key_unavailable|"));
+    CHECK(a.exit_code == 0);
+    CHECK(a.lines.size() == 1);
+    CHECK(nokey.boundary_builds == 0);
+    CHECK(script->reads == 0);
+
+    World boom;
+    auto read = rows_script(2);
+    boom.plan = {scripted("t.a", Family::tls, "a", read)};
+    boom.throw_boundaries = true;
+    const auto b = boom.run();
+    CHECK(b.trailer.starts_with("protocols|internal_error|boundaries_failed|"));
+    CHECK(b.trailer.ends_with("|coverage=partial"));
+    CHECK(b.with("proto|").empty());
+    CHECK(read->reads == 0);
+}
