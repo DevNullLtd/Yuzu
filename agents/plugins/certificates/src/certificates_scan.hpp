@@ -182,6 +182,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
 /// opened, and the container's own key answer (the first certificate of a key entry is the one the key belongs to).
 [[nodiscard]] inline cd::ParsedFile java_objects(const std::vector<keystore::StoreEntry>& entries, keystore::OpenedWith opened) {
     cd::ParsedFile out;
+    std::size_t position = 0; // among the certificates of the whole keystore, in file order
     for (const keystore::StoreEntry& e : entries) {
         // the row writes an alias at most this long: bound it before it is copied once per certificate of the entry
         const std::string_view alias = std::string_view(e.alias).substr(0, ::yuzu::shared::cert::kMaxIdentityFieldBytes);
@@ -189,6 +190,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
             cd::FileObject o;
             o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
             o.offset = e.certs[i].offset;
+            o.index = position++;
             o.alias = alias;
             o.key_association = e.key_entry && i == 0 ? "present" : "none";
             o.props.push_back(keystore::text_prop("java.entry_type", e.key_entry ? "key_entry_chain" : "trusted_certificate"));
@@ -279,9 +281,12 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         }
         if (tier2 && nss->end == keystore::NssEnd::unreadable && nss->certs.empty())
             return out; // a SQLite file with no nssPublic table: some other program's database
+        std::size_t row = 0; // the certificate rows of the database, in the order they were read
         for (const keystore::NssCert& c : nss->certs) {
             cd::FileObject o;
             o.der.assign(c.der.begin(), c.der.end());
+            o.offset.reset(); // a row of a database image has no offset in the file
+            o.index = row++;
             o.alias = c.nickname;
             if (!c.trust.empty())
                 o.props.push_back(keystore::text_prop("nss.trust", c.trust));

@@ -111,6 +111,7 @@ struct SafeSpec {
     int copies = 1;        ///< the same encrypted safe repeated: one real encryption, many reads
     int bags = 1;          ///< certificate bags in the safe (the same certificate each time)
     bool key_bag = false;  ///< also a shrouded key bag with no localKeyID (an EC key made for the test, never read)
+    const char* friendly = nullptr; ///< this safe's certificate friendly name (build_p12's own name applies to every safe)
 };
 
 /// `pbmac1_iterations` > 0 makes the MAC a PBMAC1 (PBKDF2) one with that nested count instead of the PKCS#12 MAC of
@@ -122,8 +123,8 @@ std::string build_p12(const char* password, int mac_iterations, const std::vecto
         const unsigned char* p = reinterpret_cast<const unsigned char*>(spec.der.data());
         X509* x = d2i_X509(nullptr, &p, static_cast<long>(spec.der.size()));
         REQUIRE(x != nullptr);
-        if (friendly_name)
-            X509_alias_set1(x, reinterpret_cast<const unsigned char*>(friendly_name), -1);
+        if (const char* name = spec.friendly ? spec.friendly : friendly_name)
+            X509_alias_set1(x, reinterpret_cast<const unsigned char*>(name), -1);
         STACK_OF(PKCS12_SAFEBAG)* bags = nullptr;
         for (int b = 0; b < spec.bags; ++b)
             REQUIRE(PKCS12_add_cert(&bags, x) != nullptr);
@@ -534,6 +535,31 @@ TEST_CASE("pkcs12 wipe: the scratch buffer is zero after a normal exit and after
     }
     CHECK(thrown.size() == secret.size());
     CHECK(all_zero(thrown));
+}
+
+TEST_CASE("pkcs12 occurrences: one certificate in two bags is two places, told apart by position and not by name",
+          "[certificates_keystore][pkcs12]") {
+    SafeSpec first{kLeaf, -1};
+    first.friendly = "first";
+    SafeSpec second{kLeaf, -1};
+    second.friendly = "second";
+    const Read r = read_p12(build_p12("changeit", 2048, {first, second}));
+    REQUIRE(r.file.objects.size() == 2);
+    const cd::FileObject& a = r.file.objects[0];
+    const cd::FileObject& b = r.file.objects[1];
+    CHECK(a.der == b.der); // the same certificate twice
+    CHECK(prop_of(a, "p12.friendly_name")->value == "first");
+    CHECK(prop_of(b, "p12.friendly_name")->value == "second");
+    CHECK_FALSE(a.offset.has_value()); // a decrypted safe has no offset in the file: the row shows `-`
+    CHECK_FALSE(b.offset.has_value());
+    REQUIRE(a.index.has_value());
+    REQUIRE(b.index.has_value());
+    CHECK(*a.index != *b.index);
+    CHECK(cd::occurrence_discriminator(a) != cd::occurrence_discriminator(b)); // so their occ_ids differ and so do their props
+    // the control: a plain file object keeps the discriminator `discover` has always made, its offset alone
+    cd::FileObject plain;
+    plain.offset = 11;
+    CHECK(cd::occurrence_discriminator(plain) == "11");
 }
 
 TEST_CASE("pkcs12 wipe: the safes stack cleanses every plaintext safe's octets whatever ended the walk",

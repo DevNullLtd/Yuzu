@@ -218,6 +218,7 @@ struct Pkcs7Deleter {
             continue;
         }
         o.offset = offset;
+        o.index = static_cast<std::size_t>(i);
         out.objects.push_back(std::move(o));
     }
     return out;
@@ -811,9 +812,12 @@ struct PbeInfo {
     }
 
     const OpenedWith opened_with = password ? *password : OpenedWith::not_verified;
+    std::size_t bag = 0; // the position of each certificate among the bags of the file, in file order
     for (detail::SafeCert& c : walk.certs) {
         cd::FileObject o;
         o.der.assign(c.der.begin(), c.der.end());
+        o.offset.reset(); // a decrypted safe has no offset in the file
+        o.index = bag++;
         o.props.push_back(text_prop("ks.opened_with", opened_token(opened_with)));
         if (c.friendly_name)
             o.props.push_back(text_prop("p12.friendly_name", *c.friendly_name));

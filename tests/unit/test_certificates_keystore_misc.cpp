@@ -247,6 +247,21 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     CHECK(fine->certs.size() == 8);
 }
 
+TEST_CASE("cert9: the same certificate in two rows is two places, with no file offset", "[certificates_keystore][cert9]") {
+    std::string two = image_of((std::string(kNssPublic) +
+                                "INSERT INTO nssPublic VALUES (1, x'00000001', x'6f6e65', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL), "
+                                "(2, x'00000001', x'74776f', x'3003020100', x'aa', x'bc', NULL, NULL, NULL, NULL);")
+                                   .c_str());
+    const auto got = scan::parse_scan_file("cert9.db", two);
+    REQUIRE(got.objects.size() == 2);
+    CHECK(got.objects[0].der == got.objects[1].der);
+    CHECK(got.objects[0].alias == "one");
+    CHECK(got.objects[1].alias == "two");
+    for (const cd::FileObject& o : got.objects)
+        CHECK_FALSE(o.offset.has_value()); // a row of an image has no file offset
+    CHECK(cd::occurrence_discriminator(got.objects[0]) != cd::occurrence_discriminator(got.objects[1]));
+}
+
 TEST_CASE("cert9: certificates and trust rows past the cap end the read over_cap through the scan parser",
           "[certificates_keystore][cert9][bounds]") {
     const int cap = static_cast<int>(cd::kMaxCertsPerContainer);

@@ -932,6 +932,49 @@ TEST_CASE("scan parser: PKCS#7 yields the exact certificates, and none when it h
     CHECK(from_pem.objects[0].offset == 11); // the block's offset in the file
 }
 
+TEST_CASE("scan occurrences: equal bytes held twice in a container are two occurrences, and discover's ids do not move",
+          "[certificates_scan][parser][occ]") {
+    // a PKCS#7 holding the leaf, the CA and the leaf again, through the real file source
+    FakeTree tree;
+    tree.files["/r/chain.p7b"] = pkcs7_of(3);
+    const Walked walked = walk_all(scan::scan_source({"/r", 2}, tree.leg()).read);
+    REQUIRE(walked.items.size() == 3);
+    const auto id_of = [&](std::size_t i) { return sc::occ_id(walked.items[i].id, walked.items[i].occ); };
+    CHECK(walked.items[0].id == walked.items[2].id);    // the same certificate twice
+    CHECK(id_of(0) != id_of(2));                         // two places, so two occurrence ids
+    CHECK(walked.items[0].occ.discriminator != walked.items[2].occ.discriminator);
+    // a container object with no file offset leaves the offset empty (`-`), and its discriminator says so
+    cd::FileRoot root = scan_root("/r");
+    root.parse = [&](const std::string&, std::string&) {
+        cd::ParsedFile p;
+        for (int i = 0; i < 2; ++i) {
+            cd::FileObject o;
+            o.der = {0x30, 0x03, 0x02, 0x01, 0x00};
+            o.offset.reset();
+            o.index = static_cast<std::size_t>(i);
+            p.objects.push_back(std::move(o));
+        }
+        return p;
+    };
+    FakeTree synthetic;
+    synthetic.files["/r/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    const Walked two = walk_all(cd::file_reader(root, synthetic.leg()));
+    REQUIRE(two.items.size() == 2);
+    for (const auto& item : two.items)
+        CHECK_FALSE(item.occ.offset.has_value());
+    CHECK(two.items[0].occ.discriminator == "-#0");
+    CHECK(two.items[1].occ.discriminator == "-#1");
+    CHECK(sc::occ_id(two.items[0].id, two.items[0].occ) != sc::occ_id(two.items[1].id, two.items[1].occ));
+    // the control: discover's file objects set no index and keep their offset, so the discriminator is the offset alone
+    FakeTree plain;
+    plain.files["/r/c.pem"] = "# preface\n" + pem_of(raw_of(corpus::kRsaLeafHex));
+    const Walked pem = walk_all(cd::file_reader(root_over("/r"), plain.leg()));
+    REQUIRE(pem.items.size() == 1);
+    REQUIRE(pem.items[0].occ.offset.has_value());
+    CHECK(pem.items[0].occ.discriminator == std::to_string(*pem.items[0].occ.offset));
+    CHECK(*pem.items[0].occ.offset == 10); // the block's offset after the preface line, as before
+}
+
 TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
           "[certificates_scan][parser]") {
     std::string big = pkcs7_of(cd::kMaxCertsPerContainer + 1);

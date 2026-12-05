@@ -545,7 +545,13 @@ inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
     std::vector<unsigned char> der;
-    std::uint64_t offset = 0;
+    /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
+    /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
+    std::optional<std::uint64_t> offset{0};
+    /// The object's position among the entries of the container that holds it (a PKCS#12 bag, a cert9 row, a
+    /// PKCS#7 certificate, a keystore certificate). Set only by the readers of a container: equal bytes held twice
+    /// are two places, told apart by this and never by what the entries are called. Empty for a plain file.
+    std::optional<std::size_t> index{};
     std::vector<sc::Prop> props;
     std::string alias{};                      ///< the container's own name for it (a keystore alias); empty for a file
     std::string key_association = "unknown";  ///< `present`, `none` or `unknown`: the container's own answer, no key is opened
@@ -555,6 +561,16 @@ struct ParsedFile {
     std::vector<FileObject> objects;
     std::vector<SourceStatus> gaps;
 };
+
+/// The discriminator of a file object's occurrence (the one thing besides its place that makes two occurrences of the
+/// same bytes two): its offset, `-` when it has none, and for a container's entry its index. A plain file object has
+/// no index, so its discriminator is its offset alone, exactly as `discover` has always made it.
+[[nodiscard]] inline std::string occurrence_discriminator(const FileObject& o) {
+    std::string d = o.offset ? std::to_string(*o.offset) : std::string("-");
+    if (o.index)
+        d += "#" + std::to_string(*o.index);
+    return d;
+}
 
 /// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
@@ -882,7 +898,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             item.occ.store_or_path = found->path;
             item.occ.ordinal = k;
             item.occ.offset = o.offset;
-            item.occ.discriminator = std::to_string(o.offset);
+            item.occ.discriminator = occurrence_discriminator(o);
             item.occ.props = std::move(o.props);
             item.occ.alias = std::move(o.alias);
             if (found->stamp) {
