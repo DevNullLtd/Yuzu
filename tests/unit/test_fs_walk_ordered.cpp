@@ -1903,7 +1903,8 @@ TEST_CASE("walk_ordered paged: a page cut by the row cap is a section_rows stop;
     CHECK(whole.visits == paths_of("/r", whole.fs.dirs["/r"]));
 }
 
-// ---- the deadline, the entry budget and the row cap are checked before every page, restarts included (#9314) ----
+// ---- the entry budget is checked before every page, the deadline and the row cap before every page after the
+// first (walk_dir checks those two for the first), a restart included (#9314) ----
 
 TEST_CASE("walk_ordered paged: the clock and row-hook reads of a whole multi-page walk are what they were before "
           "the per-page checks",
@@ -2000,4 +2001,55 @@ TEST_CASE("walk_ordered paged: a spent entry budget starts no further page and t
     CHECK(rest.stop == Stop::complete);
     all.insert(all.end(), r.visits.begin(), r.visits.end());
     CHECK(all == paths_of("/r", r.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: a directory entered with the entry budget spent reads no page, and the next slice "
+          "walks it",
+          "[fs_walk][paged][budgets]") {
+    const auto build = [](Rig& r) {
+        r.dir("/r", {D("a"), F("b")});
+        r.dir("/r/a", numbered_files(5));
+        r.ids["/r"] = {1, 5};
+        r.ids["/r/a"] = {1, 6};
+    };
+    const auto pages_of = [](const Rig& r, const std::string& dir) {
+        return std::ranges::count(r.fs.page_calls, dir, &MemTree::PageCall::dir);
+    };
+    WalkLimits lim = paged(10);
+
+    // The entry of /r/a took the whole budget: the slice ends inside /r/a at its start, with no page of it read.
+    Rig r;
+    build(r);
+    lim.max_entries = 1;
+    const auto cut = slice(r, {}, lim);
+    CHECK(cut.stop == Stop::budget_entries);
+    CHECK(cut.advanced);
+    CHECK_FALSE(cut.restarted);
+    CHECK(cut.position == (fsr::Position{1, 5, {{"a", 0, 0}}, ""}));
+    CHECK(r.visits == Strs{"/r/a"});
+    CHECK(pages_of(r, "/r") == 1);
+    CHECK(pages_of(r, "/r/a") == 0);
+
+    // Positive control: one more entry of budget lists /r/a, and its first file is visited.
+    Rig more;
+    build(more);
+    lim.max_entries = 2;
+    const auto next = slice(more, {}, lim);
+    CHECK(next.stop == Stop::budget_entries);
+    CHECK(more.visits == Strs{"/r/a", "/r/a/f000000"});
+    CHECK(pages_of(more, "/r/a") == 1);
+
+    // The cut slice resumes at the start of /r/a: every entry is visited once across the two slices.
+    Strs all = r.visits;
+    r.visits.clear();
+    lim.max_entries = 1000;
+    const auto rest = slice(r, cut.position, lim);
+    CHECK(rest.stop == Stop::complete);
+    CHECK_FALSE(rest.restarted);
+    all.insert(all.end(), r.visits.begin(), r.visits.end());
+    Strs want{"/r/a"};
+    const Strs inner = paths_of("/r/a", r.fs.dirs["/r/a"]);
+    want.insert(want.end(), inner.begin(), inner.end());
+    want.push_back("/r/b");
+    CHECK(all == want);
 }

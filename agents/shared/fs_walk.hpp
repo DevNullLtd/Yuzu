@@ -499,9 +499,9 @@ private:
 
     /// walk_dir over FsOps::list_page (WalkLimits::paged_dirs): the same checks, over sorted pages of at most
     /// max_dir_entries names above a floor, one page held at a time. Every page is a fresh listing; the Position
-    /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. A page
-    /// ends the slice between two pages or, when the leg's stop hook fires while it reads the page, in the middle of
-    /// one (the page is dropped unused); either way at the position of the last completed entry.
+    /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. The slice
+    /// ends before a page (a budget is spent) or, when the leg's stop hook fires while it reads the page, in the
+    /// middle of one (the page is dropped unused); either way at the position of the last completed entry.
     bool walk_dir_paged(const std::string& path, std::size_t depth, const fsr::Frame* recorded) {
         ListFloor floor = resume_floor(depth, recorded);
         bool first = true;           // the page to fetch is the first of this directory (or of its restart)
@@ -510,18 +510,18 @@ private:
         std::uint64_t id0 = 0;
         bool listed = false;         // a page has been asked for: every pass after that is a further page
         for (;;) {
-            // Before every page but the first (walk_dir asked for that one): the deadline, the entry budget and the
-            // row cap. This is the one place a restart (a directory replaced between pages) and the move to the next
-            // page both pass, so a directory that is replaced on every page ends at the deadline instead of being
-            // listed again for ever. The position already names the last completed entry (or the directory's start).
-            if (listed) {
-                if (time_up())
-                    return stop(Stop::budget_time);
-                if (out_.stats.entries >= limits_.max_entries)
-                    return stop(Stop::budget_entries);
-                if (rows_capped())
-                    return stop(Stop::section_rows);
-            }
+            // Before every page: the entry budget, so a directory entered with the budget already spent (its own
+            // entry took the last of it) reads no page. Before every page but the first (walk_dir checked the
+            // deadline and the row cap for that one, and never the entry budget): the deadline and the row cap too.
+            // This is the one place a restart (a directory replaced between pages) and the move to the next page
+            // both pass, so a directory replaced on every page ends at the deadline instead of being listed again
+            // for ever. The position already names the last completed entry (or the directory's start).
+            if (listed && time_up())
+                return stop(Stop::budget_time);
+            if (out_.stats.entries >= limits_.max_entries)
+                return stop(Stop::budget_entries);
+            if (listed && rows_capped())
+                return stop(Stop::section_rows);
             listed = true;
             ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
                                           [this] { return time_up() || rows_capped(); });
@@ -756,11 +756,11 @@ private:
  * BUDGETS. fs.now() >= deadline is checked before every listing AND before every entry's visit (one
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice
  * past its deadline): Stop::budget_time. stats.entries >= limits.max_entries is checked before each new
- * entry: Stop::budget_entries. In the paged mode all three (the deadline, the entry budget and the row cap
- * below) are also checked before every page after the first, a restart included, so no further page is asked
- * for once one is spent; and the leg is handed a stop hook (the deadline or the row cap) that it asks while it
- * reads a page (see PAGED DIRECTORIES for how often). rows reaching limits.max_rows ends the slice immediately after the visit
- * that produced the last row: Stop::section_rows. `rows_full`, when set, is a second row cap the caller
+ * entry: Stop::budget_entries. In the paged mode the entry budget is also checked before every page, the first
+ * included, and the deadline and the row cap before every page after the first, a restart included; the leg
+ * checks them again while it reads a page (see PAGED DIRECTORIES). rows reaching limits.max_rows ends the slice
+ * immediately after the visit that produced the last row: Stop::section_rows.
+ * `rows_full`, when set, is a second row cap the caller
  * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
  * before every listing, before every new entry and after every visit; once true the slice ends with that
  * stop at the position it has reached (while a resume path is being re-read: `resume` itself, advanced
@@ -774,9 +774,10 @@ private:
  * completed by their own step; an entered directory is completed only when its whole subtree is. So a
  * slice that ends after a directory's own visit and before its entries are consumed (the row cap on the
  * directory's own row, the deadline before its listing, the deadline or the entry budget before its
- * first entry) returns a position INSIDE that directory at its start: a Frame with its name, `after`
- * empty, and identity 0/0 when it has not been listed yet (unknown, so a resume can never report a false
- * restart). A slice that ends before any step completed returns `resume` itself.
+ * first entry, and in the paged mode the entry budget before its first page) returns a position INSIDE that
+ * directory at its start: a Frame with its name, `after` empty, and identity 0/0 when it has not been listed
+ * yet (unknown, so a resume can never report a false restart). A slice that ends before any step completed
+ * returns `resume` itself.
  *
  * RESUME. (In the paged mode the first page of a resumed directory starts at the frame name, or above `after`,
  * rather than at the start; the rest is unchanged.) Frames are matched by name against the sorted real
