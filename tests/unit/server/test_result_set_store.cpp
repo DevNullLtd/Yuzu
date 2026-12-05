@@ -23,17 +23,21 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <format>
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -115,7 +119,7 @@ std::unordered_set<std::string> member_set_owned_ok(ResultSetStore& s, const std
                                                     const std::string& owner) {
     auto r = s.member_set_owned(id, owner);
     REQUIRE(r.has_value());
-    return *r;
+    return *r->ids;
 }
 
 } // namespace
@@ -486,8 +490,13 @@ TEST_CASE("ResultSetStore: async create -> materialize", "[pg][result_set][async
     CHECK(rs->status == ResultSetStatus::Pending);
     CHECK(rs->device_count == 0);
 
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at = "
+                       "floor(extract(epoch FROM statement_timestamp()))::bigint - 600 "
+                       "WHERE id='" + rs->id + "'");
     auto pending = store.list_pending();
     REQUIRE(pending.size() == 1);
+    CHECK(pending[0].age_seconds >= 600);
+    CHECK(pending[0].age_seconds < 900);
     CHECK(pending[0].source_execution_id == "exec-123");
     CHECK(pending[0].source_kind == source_kind::kEchoQuery);
 
@@ -692,7 +701,13 @@ TEST_CASE("ResultSetStore: migration v4 applies on a v3 database and is a no-op 
         REQUIRE(rs.has_value());
         old_id = rs->id;
     }
-    exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_failed");
+    exec_sql(db.dsn(), "DROP FUNCTION result_set_store.result_sets_mint_generation() CASCADE");
+    exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_failed, "
+                       "DROP COLUMN membership_generation");
+    // A v3 database has no member triggers either: v7 must create them from nothing.
+    exec_sql(db.dsn(), "DROP FUNCTION result_set_store.result_set_members_restamp() CASCADE");
+    exec_sql(db.dsn(),
+             "DROP FUNCTION result_set_store.result_set_members_restamp_deleted() CASCADE");
     exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 3 WHERE store = 'result_set_store'");
     REQUIRE(query_scalar(db.dsn(),
                          "SELECT count(*) FROM information_schema.columns WHERE table_schema = "
@@ -710,7 +725,13 @@ TEST_CASE("ResultSetStore: migration v4 applies on a v3 database and is a no-op 
         CHECK(got->device_count == 2);
         CHECK(got->agents_failed == 0);
         CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                                     "'result_set_store'") == "5");
+                                     "'result_set_store'") == "8");
+        CHECK(query_scalar(db.dsn(),
+                           "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = "
+                           "t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
+                           "n.nspname = 'result_set_store' AND c.relname = 'result_set_members' "
+                           "AND t.tgname LIKE 'result_set_members_restamp_%' AND "
+                           "t.tgenabled = 'A'") == "4");
     }
 }
 
@@ -732,7 +753,9 @@ TEST_CASE("ResultSetStore: migration v5 applies on a v4 database and old rows re
         REQUIRE(rs.has_value());
         old_id = rs->id;
     }
-    exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_unanswered");
+    exec_sql(db.dsn(), "DROP FUNCTION result_set_store.result_sets_mint_generation() CASCADE");
+    exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_unanswered, "
+                       "DROP COLUMN membership_generation");
     exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 4 WHERE store = 'result_set_store'");
     const std::string column_count_sql =
         "SELECT count(*) FROM information_schema.columns WHERE table_schema = "
@@ -751,10 +774,22 @@ TEST_CASE("ResultSetStore: migration v5 applies on a v4 database and old rows re
         REQUIRE(got.has_value());
         CHECK(got->agents_unanswered == 0);
         CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                                     "'result_set_store'") == "5");
+                                     "'result_set_store'") == "8");
+        // v7 re-ran over its own objects (this test keeps them): still four, all ALWAYS.
+        CHECK(query_scalar(db.dsn(),
+                           "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = "
+                           "t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
+                           "n.nspname = 'result_set_store' AND c.relname = 'result_set_members' "
+                           "AND t.tgname LIKE 'result_set_members_restamp_%' AND "
+                           "t.tgenabled = 'A'") == "4");
         auto owned = store.member_set_owned(old_id, "alice");
         REQUIRE(owned.has_value());
         CHECK(owned->complete);
+        CHECK(owned->ids->contains("dev-1"));
+        auto reread = store.member_set_owned(old_id, "alice");
+        REQUIRE(reread.has_value());
+        CHECK(reread->ids != owned->ids); // a membership with no generation is never cached
+        CHECK(*reread->ids == *owned->ids);
     }
 }
 
@@ -1021,6 +1056,766 @@ TEST_CASE("ResultSetStore: member_set_owned is owner-scoped", "[pg][result_set][
     CHECK(bob_result.error() == ResultSetError::NotOwner);
 }
 
+TEST_CASE("ResultSetStore: cached membership is bounded by bytes and held snapshots survive eviction",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool, 8192};
+    REQUIRE(store.is_open());
+
+    // Five long IDs fit comfortably; ten exceed the budget even before node overhead.
+    std::vector<std::string> ids;
+    for (char c = 'a'; c <= 'j'; ++c)
+        ids.emplace_back(1000, c);
+    const std::vector<std::string> first_ids(ids.begin(), ids.begin() + 5);
+    const std::vector<std::string> second_ids(ids.begin() + 5, ids.end());
+    auto first = store.create_materialized(req("alice"), first_ids);
+    auto second = store.create_materialized(req("alice"), second_ids);
+    auto large = store.create_materialized(req("alice"), ids);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    REQUIRE(large.has_value());
+
+    auto read = [&](const std::string& id) {
+        auto result = store.member_set_owned(id, "alice");
+        REQUIRE(result.has_value());
+        return result->ids;
+    };
+    auto initial = read(first->id);
+    REQUIRE(read(first->id) == initial);
+    auto next = read(second->id);
+    REQUIRE(read(second->id) == next);
+    auto reloaded = read(first->id);
+    CHECK(reloaded != initial);
+    CHECK(*initial == *reloaded);
+    CHECK(initial->size() == first_ids.size());
+    CHECK(initial->contains(first_ids.front()));
+
+    auto oversized = read(large->id);
+    CHECK(oversized->size() == ids.size());
+    CHECK(read(large->id) != oversized);
+}
+
+TEST_CASE("ResultSetStore: a promoted primary can materialize the same pending ID differently",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    auto rs = store.create_pending(req("alice"), "exec-1");
+    REQUIRE(rs.has_value());
+    REQUIRE(store.materialize(rs->id, {"previous-device"}).has_value());
+    auto old = store.member_set_owned(rs->id, "alice");
+    REQUIRE(old.has_value());
+    REQUIRE(old->ids->contains("previous-device"));
+
+    // Stand in for the standby's state immediately before promotion: it received the
+    // pending row but not the first materialization. Core still holds its warm cache.
+    const auto id = "'" + rs->id + "'";
+    exec_sql(db.dsn(),
+             "BEGIN; DELETE FROM result_set_store.result_set_members WHERE result_set_id = " +
+                 id + "; UPDATE result_set_store.result_sets SET status = 'pending', "
+                      "device_count = 0, membership_generation = NULL WHERE id = " +
+                 id + "; COMMIT");
+    SECTION("a current writer commits a new membership generation") {
+        REQUIRE(store.materialize(rs->id, {"replacement-device"}).has_value());
+        auto fresh = store.member_set_owned(rs->id, "alice");
+        REQUIRE(fresh.has_value());
+        REQUIRE(fresh->ids->size() == 1);
+        CHECK(fresh->ids->contains("replacement-device"));
+        auto reread = store.member_set_owned(rs->id, "alice");
+        REQUIRE(reread.has_value());
+        CHECK(reread->ids == fresh->ids);
+    }
+    SECTION("an out-of-band fill that stamps no generation is read uncached") {
+        exec_sql(db.dsn(),
+                 "BEGIN; INSERT INTO result_set_store.result_set_members (result_set_id, device_id) "
+                 "VALUES (" + id + ", 'unstamped-device'); UPDATE result_set_store.result_sets "
+                 "SET status = 'materialized', device_count = 1 WHERE id = " + id + "; COMMIT");
+        auto fresh = store.member_set_owned(rs->id, "alice");
+        REQUIRE(fresh.has_value());
+        REQUIRE(fresh->ids->size() == 1);
+        CHECK(fresh->ids->contains("unstamped-device"));
+        auto reread = store.member_set_owned(rs->id, "alice");
+        REQUIRE(reread.has_value());
+        CHECK(reread->ids != fresh->ids);
+        CHECK(*reread->ids == *fresh->ids);
+    }
+}
+
+TEST_CASE("ResultSetStore: a warmed membership rechecks owner and unswept expiry",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    auto rs = store.create_materialized(req("alice"), {"device-1"});
+    REQUIRE(rs.has_value());
+    REQUIRE(store.member_set_owned(rs->id, "alice").has_value());
+
+    auto foreign = store.member_set_owned(rs->id, "bob");
+    REQUIRE_FALSE(foreign.has_value());
+    CHECK(foreign.error() == ResultSetError::NotOwner);
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at = 1, ttl_at = 2 "
+                       "WHERE id = '" + rs->id + "'");
+    auto expired = store.member_set_owned(rs->id, "alice");
+    REQUIRE_FALSE(expired.has_value());
+    CHECK(expired.error() == ResultSetError::NotFound);
+}
+
+namespace {
+std::string generation_of(const std::string& dsn, const std::string& id) {
+    return query_scalar(dsn, "SELECT coalesce(membership_generation::text, '') FROM "
+                             "result_set_store.result_sets WHERE id = '" + id + "'");
+}
+} // namespace
+
+TEST_CASE("ResultSetStore: an out-of-band member write re-stamps the generation and is seen "
+          "by a warm replica",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore warm{pool};
+    REQUIRE(warm.is_open());
+    auto rs = warm.create_materialized(req("alice"), {"dev-1", "dev-2"});
+    REQUIRE(rs.has_value());
+    const auto first = warm.member_set_owned(rs->id, "alice");
+    REQUIRE(first.has_value());
+    REQUIRE(warm.member_set_owned(rs->id, "alice")->ids == first->ids); // cached
+    const auto before = generation_of(db.dsn(), rs->id);
+    REQUIRE_FALSE(before.empty());
+    const std::string id = "'" + rs->id + "'";
+
+    std::unordered_set<std::string> expected;
+    SECTION("INSERT") {
+        exec_sql(db.dsn(), "INSERT INTO result_set_store.result_set_members VALUES (" + id +
+                               ", 'dev-3')");
+        expected = {"dev-1", "dev-2", "dev-3"};
+    }
+    SECTION("UPDATE") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_set_members SET device_id = 'dev-9' "
+                           "WHERE result_set_id = " + id + " AND device_id = 'dev-1'");
+        expected = {"dev-9", "dev-2"};
+    }
+    SECTION("DELETE") {
+        exec_sql(db.dsn(), "DELETE FROM result_set_store.result_set_members WHERE "
+                           "result_set_id = " + id + " AND device_id = 'dev-1'");
+        expected = {"dev-2"};
+    }
+    SECTION("a DELETE issued from inside another trigger") {
+        exec_sql(db.dsn(),
+                 "CREATE TABLE public.yuzu_test_nested (x int); "
+                 "CREATE FUNCTION public.yuzu_test_nested_f() RETURNS trigger LANGUAGE plpgsql "
+                 "AS $$ BEGIN DELETE FROM result_set_store.result_set_members WHERE "
+                 "result_set_id = " + id + " AND device_id = 'dev-1'; RETURN NULL; END $$; "
+                 "CREATE TRIGGER yuzu_test_nested_t AFTER INSERT ON public.yuzu_test_nested "
+                 "FOR EACH ROW EXECUTE FUNCTION public.yuzu_test_nested_f(); "
+                 "INSERT INTO public.yuzu_test_nested VALUES (1)");
+        expected = {"dev-2"};
+    }
+    SECTION("a DELETE after a deleting savepoint was rolled back, in one transaction") {
+        // The once-per-transaction marker rolls back with the savepoint, so the later DELETE
+        // still re-stamps.
+        exec_sql(db.dsn(), "BEGIN; SAVEPOINT s; DELETE FROM result_set_store.result_set_members "
+                           "WHERE result_set_id = " + id + " AND device_id = 'dev-2'; "
+                           "ROLLBACK TO SAVEPOINT s; DELETE FROM "
+                           "result_set_store.result_set_members WHERE result_set_id = " + id +
+                               " AND device_id = 'dev-1'; COMMIT");
+        expected = {"dev-2"};
+    }
+    SECTION("TRUNCATE") {
+        exec_sql(db.dsn(), "TRUNCATE result_set_store.result_set_members");
+        expected = {};
+    }
+    SECTION("a bulk multi-row INSERT in one transaction") {
+        exec_sql(db.dsn(), "BEGIN; INSERT INTO result_set_store.result_set_members "
+                           "SELECT " + id + ", 'bulk-' || g FROM generate_series(1, 5000) g; "
+                           "COMMIT");
+        expected = {"dev-1", "dev-2"};
+        for (int i = 1; i <= 5000; ++i)
+            expected.insert(std::format("bulk-{}", i));
+    }
+    CHECK(generation_of(db.dsn(), rs->id) != before);
+    auto after = warm.member_set_owned(rs->id, "alice");
+    REQUIRE(after.has_value());
+    CHECK(after->ids != first->ids);
+    CHECK(*after->ids == expected);
+    ResultSetStore cold{pool};
+    auto cold_read = cold.member_set_owned(rs->id, "alice");
+    REQUIRE(cold_read.has_value());
+    CHECK(*cold_read->ids == *after->ids); // warm and cold replicas agree
+}
+
+TEST_CASE("ResultSetStore: the product writers' cascades do not re-stamp other sets",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    auto doomed = store.create_materialized(req("alice"), {"dev-1"});
+    auto kept = store.create_materialized(req("alice"), {"dev-2"});
+    auto other = store.create_materialized(req("alice"), {"dev-3"});
+    REQUIRE(doomed.has_value());
+    REQUIRE(kept.has_value());
+    REQUIRE(other.has_value());
+    REQUIRE(store.member_set_owned(doomed->id, "alice").has_value());
+    const auto kept_generation = generation_of(db.dsn(), kept->id);
+    const auto other_generation = generation_of(db.dsn(), other->id);
+
+    SECTION("delete_set cascades") {
+        REQUIRE(store.delete_set(doomed->id).has_value());
+    }
+    SECTION("an out-of-band header delete cascades") {
+        exec_sql(db.dsn(), "DELETE FROM result_set_store.result_sets WHERE id = '" + doomed->id +
+                               "'");
+    }
+    CHECK(generation_of(db.dsn(), kept->id) == kept_generation);
+    auto gone = store.member_set_owned(doomed->id, "alice");
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error() == ResultSetError::NotFound);
+    CHECK(member_set_owned_ok(store, kept->id, "alice") ==
+          std::unordered_set<std::string>{"dev-2"});
+
+    // An out-of-band member delete re-stamps only the sets it touched.
+    exec_sql(db.dsn(), "DELETE FROM result_set_store.result_set_members WHERE device_id = "
+                       "'no-such-device'");
+    CHECK(generation_of(db.dsn(), kept->id) == kept_generation);
+    exec_sql(db.dsn(), "DELETE FROM result_set_store.result_set_members WHERE device_id = "
+                       "'dev-2'");
+    CHECK(generation_of(db.dsn(), kept->id) != kept_generation);
+    CHECK(generation_of(db.dsn(), other->id) == other_generation); // an independent set
+}
+
+bool role_is_superuser(const std::string& dsn) {
+    return query_scalar(dsn, "SELECT rolsuper::text FROM pg_roles WHERE rolname = current_user") ==
+           "true";
+}
+
+// The cascade from gc_sweep's header delete must not depend on temporary-file space: a DELETE
+// transition table would capture every cascaded member row and fail the sweep, every pass, under
+// a temp_file_limit (and an AFTER row trigger would queue an in-memory event per row).
+// Setting temp_file_limit needs a superuser, so the case skips otherwise.
+TEST_CASE("ResultSetStore: a GC sweep cascading many member rows succeeds under a small "
+          "temp_file_limit",
+          "[pg][result_set][gc][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    if (!role_is_superuser(db.dsn()))
+        SKIP("temp_file_limit needs a superuser test role");
+    // Seed without the limits (the bulk INSERT's own re-stamp needs temp space), then apply session limits to both connections in
+    // the pool used for the sweep. Closing the pool releases those settings.
+    std::string live_id;
+    {
+        PgPool seed_pool{{.conninfo = db.dsn(), .size = 1}};
+        ResultSetStore seed{seed_pool};
+        REQUIRE(seed.is_open());
+        auto live = seed.create_materialized(req("alice", "fresh-tfl"), {"y"});
+        REQUIRE(live.has_value());
+        live_id = live->id;
+    }
+    exec_sql(db.dsn(), "INSERT INTO result_set_store.result_sets "
+                       "(id, owner_principal, created_at, ttl_at, last_used_at, source_kind, "
+                       "source_payload, membership_generation) "
+                       "SELECT 'rs_tflbulk' || g, 'alice', 1, 2, 1, 'manual_curate', '{}', "
+                       "gen_random_uuid() FROM generate_series(1, 4) AS g; "
+                       "INSERT INTO result_set_store.result_set_members "
+                       "SELECT 'rs_tflbulk' || g, 'dev-' || d FROM generate_series(1, 4) AS g, "
+                       "generate_series(1, 10000) AS d");
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        // Hold both leases at once so each of the pool's two connections is checked.
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        REQUIRE(a);
+        REQUIRE(b);
+        for (PGconn* conn : {a.get(), b.get()}) {
+            REQUIRE(PgResult{PQexec(conn, "SET temp_file_limit = '64kB'")}.ok());
+            REQUIRE(PgResult{PQexec(conn, "SET work_mem = '64kB'")}.ok());
+            PgResult r{PQexec(conn, "SELECT current_setting('temp_file_limit'), "
+                                    "current_setting('work_mem')")};
+            REQUIRE(PQresultStatus(r.get()) == PGRES_TUPLES_OK);
+            CHECK(std::string{PQgetvalue(r.get(), 0, 0)} == "64kB");
+            CHECK(std::string{PQgetvalue(r.get(), 0, 1)} == "64kB");
+        }
+    }
+    ResultSetStore store{pool};
+    REQUIRE(store.is_open());
+    CHECK(store.gc_sweep() == 4);
+    CHECK(query_scalar(db.dsn(), "SELECT count(*) FROM result_set_store.result_set_members "
+                                 "WHERE result_set_id LIKE 'rs_tflbulk%'") == "0");
+    CHECK(member_set_owned_ok(store, live_id, "alice") == std::unordered_set<std::string>{"y"});
+}
+
+TEST_CASE("ResultSetStore: a header restore receives a fresh membership generation",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store(pool);
+    REQUIRE(store.membership_cache_enabled());
+    const auto set = store.create_materialized(req("alice"), {"dev-1"});
+    REQUIRE(set.has_value());
+    const std::string by_id = " WHERE id='" + set->id + "'";
+    const std::string read =
+        "SELECT membership_generation::text FROM result_set_store.result_sets" + by_id;
+    const auto original = query_scalar(db.dsn(), read);
+    REQUIRE_FALSE(original.empty());
+
+    SECTION("a header update with the saved generation") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation='" +
+                               original + "'" + by_id);
+        CHECK(query_scalar(db.dsn(), read) != original);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation=NULL" + by_id);
+        CHECK(query_scalar(db.dsn(), "SELECT membership_generation IS NULL "
+                                     "FROM result_set_store.result_sets" + by_id) == "t");
+    }
+
+    SECTION("restoring only the saved header invalidates warmed membership") {
+        REQUIRE(member_set_owned_ok(store, set->id, "alice") ==
+                std::unordered_set<std::string>{"dev-1"});
+        exec_sql(db.dsn(), "BEGIN; CREATE TEMP TABLE saved_header ON COMMIT DROP AS "
+                           "SELECT * FROM result_set_store.result_sets" + by_id +
+                           "; DELETE FROM result_set_store.result_sets" + by_id +
+                           "; INSERT INTO result_set_store.result_sets SELECT * FROM saved_header; COMMIT");
+        CHECK(query_scalar(db.dsn(), read) != original);
+        CHECK(member_set_owned_ok(store, set->id, "alice").empty());
+    }
+}
+
+// The constructor verifies the member and header triggers. A store opened while one is disabled, or demoted to
+// ENABLE ORIGIN (what pg_restore's DISABLE/ENABLE TRIGGER ALL leaves), or missing, or bound to an
+// altered function, retains nothing; restoring the trigger definitions lets the next opened store cache again.
+TEST_CASE("ResultSetStore: a store opened without the re-stamp triggers in force serves "
+          "membership uncached",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    std::string id;
+    {
+        ResultSetStore setup{pool};
+        auto rs = setup.create_materialized(req("alice"), {"dev-1", "dev-2"});
+        REQUIRE(rs.has_value());
+        id = rs->id;
+    }
+    const auto cached = [&](ResultSetStore& s) {
+        auto a = s.member_set_owned(id, "alice");
+        auto b = s.member_set_owned(id, "alice");
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        CHECK(*a->ids == *b->ids);
+        return a->ids == b->ids;
+    };
+    const std::string always =
+        "ALTER TABLE result_set_store.result_set_members ENABLE ALWAYS TRIGGER ";
+    std::string repair;
+    SECTION("the header generation UPDATE trigger is disabled") {
+        exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DISABLE TRIGGER "
+                           "result_sets_generation_upd");
+        repair = "ALTER TABLE result_set_store.result_sets ENABLE ALWAYS TRIGGER result_sets_generation_upd";
+    }
+    SECTION("a disabled DELETE trigger") {
+        exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_set_members DISABLE TRIGGER "
+                           "result_set_members_restamp_del");
+        repair = always + "result_set_members_restamp_del";
+    }
+    SECTION("all triggers left ENABLE ORIGIN") {
+        exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_set_members DISABLE TRIGGER ALL; "
+                           "ALTER TABLE result_set_store.result_set_members ENABLE TRIGGER ALL");
+        repair = always + "result_set_members_restamp_ins; " + always +
+                 "result_set_members_restamp_upd; " + always + "result_set_members_restamp_del; " +
+                 always + "result_set_members_restamp_trunc";
+    }
+    SECTION("a dropped TRUNCATE trigger") {
+        exec_sql(db.dsn(), "DROP TRIGGER result_set_members_restamp_trunc ON "
+                           "result_set_store.result_set_members");
+        repair = "CREATE TRIGGER result_set_members_restamp_trunc AFTER TRUNCATE ON "
+                 "result_set_store.result_set_members FOR EACH STATEMENT EXECUTE FUNCTION "
+                 "result_set_store.result_set_members_restamp(); " +
+                 always + "result_set_members_restamp_trunc";
+    }
+    SECTION("a conditional INSERT trigger") {
+        exec_sql(db.dsn(), "DROP TRIGGER result_set_members_restamp_ins ON "
+                           "result_set_store.result_set_members; "
+                           "CREATE TRIGGER result_set_members_restamp_ins AFTER INSERT ON "
+                           "result_set_store.result_set_members REFERENCING NEW TABLE AS added "
+                           "FOR EACH STATEMENT WHEN (false) EXECUTE FUNCTION "
+                           "result_set_store.result_set_members_restamp(); " +
+                               always + "result_set_members_restamp_ins");
+        repair = "UPDATE public.schema_meta SET version = 6 WHERE store = 'result_set_store'";
+    }
+    SECTION("an UPDATE trigger with different transition names") {
+        exec_sql(db.dsn(), "DROP TRIGGER result_set_members_restamp_upd ON "
+                           "result_set_store.result_set_members; "
+                           "CREATE TRIGGER result_set_members_restamp_upd AFTER UPDATE ON "
+                           "result_set_store.result_set_members "
+                           "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows "
+                           "FOR EACH STATEMENT EXECUTE FUNCTION "
+                           "result_set_store.result_set_members_restamp(); " +
+                               always + "result_set_members_restamp_upd");
+        repair = "UPDATE public.schema_meta SET version = 6 WHERE store = 'result_set_store'";
+    }
+    SECTION("a DELETE trigger recreated with a WHEN clause that never fires") {
+        exec_sql(db.dsn(), "DROP TRIGGER result_set_members_restamp_del ON "
+                           "result_set_store.result_set_members; "
+                           "CREATE TRIGGER result_set_members_restamp_del BEFORE DELETE ON "
+                           "result_set_store.result_set_members FOR EACH ROW WHEN (false) "
+                           "EXECUTE FUNCTION "
+                           "result_set_store.result_set_members_restamp_deleted(); " +
+                               always + "result_set_members_restamp_del");
+        // Re-running v7 at the next open recreates the trigger.
+        repair = "UPDATE public.schema_meta SET version = 6 WHERE store = 'result_set_store'";
+    }
+    SECTION("a DELETE function without its pinned search_path") {
+        exec_sql(db.dsn(), "ALTER FUNCTION result_set_store.result_set_members_restamp_deleted() "
+                           "RESET search_path");
+        repair = "ALTER FUNCTION result_set_store.result_set_members_restamp_deleted() "
+                 "SET search_path = pg_catalog, pg_temp";
+    }
+    SECTION("a SECURITY DEFINER DELETE function") {
+        exec_sql(db.dsn(), "ALTER FUNCTION result_set_store.result_set_members_restamp_deleted() "
+                           "SECURITY DEFINER");
+        repair = "ALTER FUNCTION result_set_store.result_set_members_restamp_deleted() "
+                 "SECURITY INVOKER";
+    }
+    SECTION("an altered DELETE function") {
+        exec_sql(db.dsn(), "CREATE OR REPLACE FUNCTION "
+                           "result_set_store.result_set_members_restamp_deleted() RETURNS trigger "
+                           "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS "
+                           "$$ BEGIN RETURN NULL; END $$");
+        // Re-running v7 at the next open restores the body.
+        repair = "UPDATE public.schema_meta SET version = 6 WHERE store = 'result_set_store'";
+    }
+    {
+        ResultSetStore degraded{pool};
+        REQUIRE(degraded.is_open());
+        CHECK_FALSE(degraded.membership_cache_enabled());
+        CHECK_FALSE(cached(degraded));
+    }
+    exec_sql(db.dsn(), repair);
+    ResultSetStore repaired{pool};
+    REQUIRE(repaired.is_open());
+    CHECK(repaired.membership_cache_enabled());
+    CHECK(cached(repaired));
+}
+
+// SG8-1: a member write the trigger sees on a PENDING set (no generation yet) must be ordered
+// against the materialize fill. The re-stamp locks the header whatever its generation, so the
+// fill's stamping UPDATE waits for the out-of-band transaction to commit and its generation
+// covers that write. Without the lock the fill commits first, a reader caches its generation
+// without the write, and a warm replica then disagrees with a cold one.
+TEST_CASE("ResultSetStore: an out-of-band member write on a pending set is ordered against the "
+          "fill",
+          "[pg][result_set][member_cache][concurrency]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResultSetStore warm{pool};
+    REQUIRE(warm.is_open());
+    auto rs = warm.create_pending(req("alice"), "exec-race");
+    REQUIRE(rs.has_value());
+    const std::string id = "'" + rs->id + "'";
+
+    std::string write;
+    std::unordered_set<std::string> expected;
+    SECTION("INSERT") {
+        write = "INSERT INTO result_set_store.result_set_members VALUES (" + id + ", 'oob-dev')";
+        expected = {"dev-1", "oob-dev"};
+    }
+    SECTION("UPDATE") {
+        exec_sql(db.dsn(), "INSERT INTO result_set_store.result_set_members VALUES (" + id +
+                               ", 'oob-dev')");
+        write = "UPDATE result_set_store.result_set_members SET device_id = 'oob-dev-2' "
+                "WHERE result_set_id = " + id + " AND device_id = 'oob-dev'";
+        expected = {"dev-1", "oob-dev-2"};
+    }
+    SECTION("DELETE") {
+        exec_sql(db.dsn(), "INSERT INTO result_set_store.result_set_members VALUES (" + id +
+                               ", 'oob-dev')");
+        write = "DELETE FROM result_set_store.result_set_members WHERE result_set_id = " + id +
+                " AND device_id = 'oob-dev'";
+        expected = {"dev-1"};
+    }
+
+    PgConn oob{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(oob.get()) == CONNECTION_OK);
+    // Opened before the fill starts, so nothing between the thread's start and its join can
+    // throw (a REQUIRE there would destroy a joinable thread). jthread joins on unwind anyway; a
+    // blocked fill is bounded by the pool's lock_timeout.
+    PgConn probe{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(probe.get()) == CONNECTION_OK);
+    {
+        PgResult r{PQexec(oob.get(), ("BEGIN; " + write).c_str())};
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.ok());
+    }
+    std::atomic<bool> filled{false};
+    bool fill_ok = false;
+    std::jthread fill([&] {
+        fill_ok = warm.materialize(rs->id, {"dev-1"}).has_value();
+        filled = true;
+    });
+    // Wait until the fill is blocked on a lock (the fix) or has finished (the defect).
+    bool fill_waited = false;
+    for (int i = 0; i < 500 && !filled; ++i) {
+        PgResult waiting{PQexec(probe.get(),
+                                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                                "current_database() AND wait_event_type = 'Lock'")};
+        if (waiting.status() == PGRES_TUPLES_OK && PQntuples(waiting.get()) == 1 &&
+            std::string_view(PQgetvalue(waiting.get(), 0, 0)) != "0") {
+            fill_waited = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // A reader between the fill and the out-of-band commit.
+    auto mid = warm.member_set_owned(rs->id, "alice");
+    {
+        PgResult r{PQexec(oob.get(), "COMMIT")};
+        INFO(PQresultErrorMessage(r.get()));
+        CHECK(r.ok());
+    }
+    fill.join();
+    REQUIRE(fill_ok);
+    CHECK(fill_waited);
+    if (!mid.has_value())
+        CHECK(mid.error() == ResultSetError::NotReady); // the fill had not committed yet
+    auto after = warm.member_set_owned(rs->id, "alice");
+    REQUIRE(after.has_value());
+    CHECK(*after->ids == expected);
+    ResultSetStore cold{pool};
+    auto cold_read = cold.member_set_owned(rs->id, "alice");
+    REQUIRE(cold_read.has_value());
+    CHECK(*cold_read->ids == *after->ids); // warm and cold replicas agree
+}
+
+TEST_CASE("ResultSetStore: a materialize fill and a pending set stamp as the writer decides",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    auto rs = store.create_pending(req("alice"), "exec-1");
+    REQUIRE(rs.has_value());
+    CHECK(generation_of(db.dsn(), rs->id).empty()); // a pending set carries none
+    REQUIRE(store.materialize(rs->id, {"dev-1"}).has_value());
+    CHECK_FALSE(generation_of(db.dsn(), rs->id).empty());
+    auto empty = store.create_materialized(req("alice"), {});
+    REQUIRE(empty.has_value());
+    CHECK_FALSE(generation_of(db.dsn(), empty->id).empty()); // stamped with no member rows
+    auto first = store.member_set_owned(empty->id, "alice");
+    REQUIRE(first.has_value());
+    CHECK(first->ids->empty());
+    CHECK(store.member_set_owned(empty->id, "alice")->ids == first->ids);
+}
+
+TEST_CASE("ResultSetStore: PostgreSQL authors TTLs and alternating sweepers recover a skewed anchor",
+          "[pg][result_set][member_cache][clock_skew]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore first{pool};
+    ResultSetStore second{pool};
+    const auto db_now = [&] {
+        return std::stoll(query_scalar(db.dsn(),
+            "SELECT floor(extract(epoch FROM statement_timestamp()))::bigint"));
+    };
+    const auto before = db_now();
+    auto old = first.create_materialized(req("alice"), {"dev-1"});
+    auto live = second.create_materialized(req("alice"), {"dev-2"});
+    REQUIRE(old.has_value());
+    REQUIRE(live.has_value());
+    CHECK(old->created_at >= before);
+    CHECK(old->created_at <= db_now());
+    CHECK(old->ttl_at == old->created_at + ResultSetStore::kDefaultTtlSeconds);
+    REQUIRE(first.member_set_owned(old->id, "alice").has_value());
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, last_used_at=1, ttl_at=2 "
+                       "WHERE id='" + old->id + "'");
+    for (auto* replica : {&first, &second}) {
+        replica->touch(old->id);
+        const auto expired = replica->member_set_owned(old->id, "alice");
+        REQUIRE_FALSE(expired.has_value());
+        CHECK(expired.error() == ResultSetError::NotFound);
+        REQUIRE(replica->count_for_owner_checked("alice").value() == 1);
+    }
+    // A persisted reading from a fast former leader is an anomaly on the first pass.
+    exec_sql(db.dsn(), "INSERT INTO result_set_store.gc_meta(key,value) "
+                       "VALUES ('last_pass_now','" + std::to_string(db_now() + 172800) +
+                       "') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value");
+    REQUIRE(first.gc_sweep() == 0);
+    REQUIRE(second.gc_sweep() == 1);
+    REQUIRE(first.gc_sweep() == 0);
+    CHECK_FALSE(get_ok(first, old->id).has_value());
+    REQUIRE(get_ok(second, live->id).has_value());
+    second.touch(live->id);
+    const auto touched = get_ok(first, live->id);
+    REQUIRE(touched.has_value());
+    CHECK(touched->last_used_at >= before);
+    CHECK(touched->last_used_at <= db_now());
+    CHECK(touched->ttl_at == touched->last_used_at + ResultSetStore::kDefaultTtlSeconds);
+    REQUIRE(first.pin(live->id).has_value());
+    const auto unpinned = second.unpin(live->id);
+    REQUIRE(unpinned.has_value());
+    CHECK(unpinned->ttl_at >= before + ResultSetStore::kDefaultTtlSeconds);
+    CHECK(unpinned->ttl_at <= db_now() + ResultSetStore::kDefaultTtlSeconds);
+}
+
+TEST_CASE("ResultSetStore: GC drains past an older locked row and revisits it after release",
+          "[pg][result_set][gc][concurrent_keep]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ResultSetStore store{pool};
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(PgResult{PQexec(lease.get(), "SET lock_timeout = '2s'")}.ok());
+    }
+    auto candidate = store.create_materialized(req("alice"), {"a"});
+    auto other = store.create_materialized(req("alice"), {"b"});
+    REQUIRE(candidate.has_value());
+    REQUIRE(other.has_value());
+    REQUIRE(store.create_materialized(req("alice"), {"live"}).has_value());
+    const std::string where = " WHERE id='" + candidate->id + "'";
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2" + where);
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=3 WHERE id='" +
+                       other->id + "'");
+    PgConn writer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    bool rollback = false;
+    std::string update;
+    SECTION("pin commits") { update = "pinned=true, ttl_at=9223372036854775807"; }
+    SECTION("TTL extension commits") {
+        update = "ttl_at=floor(extract(epoch FROM statement_timestamp()))::bigint+3600";
+    }
+    SECTION("pin rolls back") {
+        update = "pinned=true, ttl_at=9223372036854775807";
+        rollback = true;
+    }
+    PgResult locked{PQexec(writer.get(), ("BEGIN; UPDATE result_set_store.result_sets SET " +
+                                          update + where).c_str())};
+    REQUIRE(locked.ok());
+    CHECK(store.gc_sweep() == 1);
+    CHECK_FALSE(get_ok(store, other->id).has_value());
+    CHECK(get_ok(store, candidate->id).has_value());
+    REQUIRE(PgResult{PQexec(writer.get(), rollback ? "ROLLBACK" : "COMMIT")}.ok());
+    CHECK(store.gc_sweep() == (rollback ? 1 : 0));
+    CHECK(store.member_set_owned(candidate->id, "alice").has_value() == !rollback);
+}
+
+TEST_CASE("ResultSetStore: quota preflight and admission both use PostgreSQL expiry",
+          "[pg][result_set][clock_skew]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    exec_sql(db.dsn(), "INSERT INTO result_set_store.result_sets "
+                       "(id, owner_principal, created_at, ttl_at, last_used_at, source_kind, "
+                       "source_payload) SELECT 'rs_quota_' || g, 'alice', 1, "
+                       "floor(extract(epoch FROM statement_timestamp()))::bigint+3600, "
+                       "1, 'manual_curate', '{}' FROM generate_series(1, " +
+                           std::to_string(ResultSetStore::kMaxPerOwner) + ") AS g");
+    REQUIRE(store.count_for_owner_checked("alice").value() == ResultSetStore::kMaxPerOwner);
+    auto full = store.create_materialized(req("alice"), {});
+    REQUIRE_FALSE(full.has_value());
+    CHECK(full.error() == ResultSetError::QuotaExceeded);
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET ttl_at=1 WHERE owner_principal='alice'");
+    REQUIRE(store.count_for_owner_checked("alice").value() == 0);
+    REQUIRE(store.create_materialized(req("alice"), {}).has_value());
+}
+
+TEST_CASE("ResultSetStore: expiry, pinning and readiness are judged on the live header, "
+          "warm or cold",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool};
+    auto rs = store.create_materialized(req("alice"), {"dev-1"});
+    REQUIRE(rs.has_value());
+    const std::string where = " WHERE id = '" + rs->id + "'";
+    const bool warm = GENERATE(false, true);
+    INFO("warm cache: " << warm);
+    if (warm)
+        REQUIRE(store.member_set_owned(rs->id, "alice").has_value());
+    ResultSetStore cold{pool};
+    ResultSetStore& reader = warm ? store : cold;
+
+    SECTION("a pinned set past its ttl_at resolves") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET pinned = true, "
+                           "created_at = 1, ttl_at = 2" + where);
+        CHECK(member_set_owned_ok(reader, rs->id, "alice") ==
+              std::unordered_set<std::string>{"dev-1"});
+    }
+    SECTION("an unpinned set past its ttl_at is NotFound") {
+        exec_sql(db.dsn(),
+                 "UPDATE result_set_store.result_sets SET created_at = 1, ttl_at = 2" + where);
+        auto r = reader.member_set_owned(rs->id, "alice");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ResultSetError::NotFound);
+    }
+    SECTION("a header moved back to pending is NotReady, never the cached members") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status = 'pending'" + where);
+        auto r = reader.member_set_owned(rs->id, "alice");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ResultSetError::NotReady);
+    }
+    SECTION("a header marked failed is Failed, never the cached members") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status = 'failed'" + where);
+        auto r = reader.member_set_owned(rs->id, "alice");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ResultSetError::Failed);
+    }
+}
+
+TEST_CASE("ResultSetStore: a zero member-cache budget retains nothing",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store{pool, 0};
+    auto rs = store.create_materialized(req("alice"), {"dev-1"});
+    REQUIRE(rs.has_value());
+    auto a = store.member_set_owned(rs->id, "alice");
+    auto b = store.member_set_owned(rs->id, "alice");
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->ids != b->ids);
+    CHECK(*a->ids == *b->ids);
+}
+
+TEST_CASE("ResultSetStore: concurrent readers share the member cache under eviction",
+          "[pg][result_set][member_cache][concurrency]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    // Small enough that the sets below evict each other continuously.
+    ResultSetStore store{pool, 2048};
+    REQUIRE(store.is_open());
+    std::vector<std::string> ids;
+    std::vector<std::unordered_set<std::string>> expected;
+    for (int s = 0; s < 4; ++s) {
+        std::vector<std::string> members;
+        for (int m = 0; m < 8; ++m)
+            members.push_back(std::format("set{}-dev{:02}", s, m));
+        auto rs = store.create_materialized(req("alice"), members);
+        REQUIRE(rs.has_value());
+        ids.push_back(rs->id);
+        expected.emplace_back(members.begin(), members.end());
+    }
+    std::atomic<int> wrong{0};
+    std::atomic<int> failed{0};
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 6; ++t)
+        readers.emplace_back([&, t] {
+            for (int i = 0; i < 40; ++i) {
+                const auto k = static_cast<std::size_t>((t + i) % 4);
+                auto r = store.member_set_owned(ids[k], "alice");
+                if (!r.has_value())
+                    failed.fetch_add(1);
+                else if (*r->ids != expected[k])
+                    wrong.fetch_add(1);
+            }
+        });
+    for (auto& r : readers)
+        r.join();
+    CHECK(failed.load() == 0);
+    CHECK(wrong.load() == 0);
+    // The cache was really in use: two consecutive reads of one set share one snapshot.
+    auto a = store.member_set_owned(ids[0], "alice");
+    auto b = store.member_set_owned(ids[0], "alice");
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->ids == b->ids);
+}
+
 TEST_CASE("ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)",
           "[pg][result_set][owner]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
@@ -1040,16 +1835,16 @@ TEST_CASE("ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewri
         REQUIRE(rs.has_value());
         auto r = store.member_set_owned(rs->id, "alice");
         REQUIRE(r.has_value());
-        CHECK(r->empty());
+        CHECK(r->ids->empty());
     }
     SECTION("owned, non-empty membership -> the correct set") {
         auto rs = store.create_materialized(req("alice", "full-set"), {"x", "y"});
         REQUIRE(rs.has_value());
         auto r = store.member_set_owned(rs->id, "alice");
         REQUIRE(r.has_value());
-        CHECK(r->size() == 2);
-        CHECK(r->contains("x"));
-        CHECK(r->contains("y"));
+        CHECK(r->ids->size() == 2);
+        CHECK(r->ids->contains("x"));
+        CHECK(r->ids->contains("y"));
     }
     SECTION("exists but not owned -> NotOwner, indistinguishable from NotFound by design "
             "(the caller-facing collapse is at ScopeEvalError::Kind::OwnerCheckFailed, not "
@@ -1106,7 +1901,7 @@ TEST_CASE("ResultSetStore: member_set_owned refuses a set that is not materializ
         REQUIRE(store.materialize(rs->id, {"dev-1", "dev-2"}).has_value());
         auto r = store.member_set_owned(rs->id, "alice");
         REQUIRE(r.has_value());
-        CHECK(r->size() == 2);
+        CHECK(r->ids->size() == 2);
         CHECK(r->complete);
     }
     SECTION("a synchronous set is complete") {
@@ -1122,7 +1917,7 @@ TEST_CASE("ResultSetStore: member_set_owned refuses a set that is not materializ
         REQUIRE(store.materialize(rs->id, {"dev-1"}, 2, 0).has_value());
         auto r = store.member_set_owned(rs->id, "alice");
         REQUIRE(r.has_value());
-        CHECK(r->size() == 1);
+        CHECK(r->ids->size() == 1);
         CHECK_FALSE(r->complete);
     }
     SECTION("materialized with an unanswered agent is incomplete and the count is stored") {
@@ -1286,6 +2081,13 @@ TEST_CASE("ResultSetStore: member_set_owned reports DbError on a genuine store f
     ResultSetStore degraded_store{short_lock_pool};
     REQUIRE(degraded_store.is_open());
 
+    // Cold: the joined read fails. Warm: the header-only revalidation fails. Neither may
+    // serve the members, cached or not.
+    const bool warm = GENERATE(false, true);
+    INFO("warm cache: " << warm);
+    if (warm)
+        REQUIRE(degraded_store.member_set_owned(rs->id, "alice").has_value());
+
     PgConn locker{PQconnectdb(db.dsn().c_str())};
     REQUIRE(PQstatus(locker.get()) == CONNECTION_OK);
     REQUIRE(pg::exec_params(locker.get(), "BEGIN", std::vector<std::string>{}).status() ==
@@ -1304,7 +2106,7 @@ TEST_CASE("ResultSetStore: member_set_owned reports DbError on a genuine store f
 
     auto recovered = degraded_store.member_set_owned(rs->id, "alice");
     REQUIRE(recovered.has_value());
-    CHECK(recovered->size() == 1);
+    CHECK(recovered->ids->size() == 1);
 }
 
 TEST_CASE("ResultSetStore: lineage stops at a cross-owner ancestor", "[pg][result_set][lineage]") {
@@ -1457,10 +2259,18 @@ TEST_CASE("ResultSetStore: get/contains/resolve_alias report DbError on a genuin
 TEST_CASE("ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPerPass",
           "[pg][result_set][gc]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
     REQUIRE(pool.valid());
     ResultSetStore store(pool);
     REQUIRE(store.is_open());
+
+    // Exercise a nested-loop delete so the cap cannot depend on a hash or merge join.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(PgResult{PQexec(lease.get(), "SET enable_hashjoin = off")}.ok());
+        REQUIRE(PgResult{PQexec(lease.get(), "SET enable_mergejoin = off")}.ok());
+    }
 
     auto pinned = store.create_materialized(req("alice", "kept-cap"), {"z"});
     REQUIRE(pinned.has_value());
@@ -1488,6 +2298,56 @@ TEST_CASE("ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPer
     CHECK(store.gc_sweep() == 5000); // capped exactly at kGcSweepCapPerPass
     CHECK(store.gc_sweep() == 1);    // second pass drains the single remainder
     CHECK(get_ok(store, pinned->id).has_value());
+    CHECK(get_ok(store, live->id).has_value());
+}
+
+// gc_sweep row budget: a pass stops at kGcSweepRowBudgetPerPass (5,000,000) summed device_count,
+// oldest first, but always takes the first set. The headers are seeded directly with large
+// device_count values and no member rows: the budget reads the stored count, so the test needs
+// no millions of rows. A live row keeps would_wipe from tripping, as in the cap test above.
+TEST_CASE("ResultSetStore: GC sweep stops a pass at the member-row budget",
+          "[pg][result_set][gc]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    auto live = store.create_materialized(req("alice", "fresh-budget"), {"y"});
+    REQUIRE(live.has_value());
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(
+            conn.get(),
+            "INSERT INTO result_set_store.result_sets "
+            "(id, owner_principal, created_at, ttl_at, last_used_at, source_kind, "
+            "source_payload, device_count) VALUES "
+            "('rs_budget0', 'alice', 1, 2, 1, 'manual_curate', '{}', -1000000), "
+            "('rs_budget2', 'alice', 1, 2, 1, 'manual_curate', '{}', 3000000), "
+            "('rs_budget1', 'alice', 1, 2, 1, 'manual_curate', '{}', 3000000), "
+            "('rs_budget3', 'alice', 1, 4, 1, 'manual_curate', '{}', 2000000), "
+            "('rs_budget4', 'alice', 1, 5, 1, 'manual_curate', '{}', 9000000), "
+            "('rs_budget5', 'alice', 1, 6, 1, 'manual_curate', '{}', 0)")};
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.ok());
+    }
+
+    // A malformed out-of-band negative count gives no extra budget. On equal TTL the
+    // smaller ID wins, even though budget2 was inserted before budget1.
+    CHECK(store.gc_sweep() == 2);
+    CHECK_FALSE(get_ok(store, "rs_budget0").has_value());
+    CHECK_FALSE(get_ok(store, "rs_budget1").has_value());
+    CHECK(get_ok(store, "rs_budget2").has_value());
+    CHECK(store.gc_sweep() == 2); // 3M + 2M is exactly the budget (inclusive); adding 9M is not
+    CHECK_FALSE(get_ok(store, "rs_budget1").has_value());
+    CHECK_FALSE(get_ok(store, "rs_budget2").has_value());
+    CHECK_FALSE(get_ok(store, "rs_budget3").has_value());
+    CHECK(get_ok(store, "rs_budget4").has_value()); // the newer sets survive, oldest go first
+    CHECK(get_ok(store, "rs_budget5").has_value());
+    CHECK(store.gc_sweep() == 1); // 9M alone is over budget but the first set always goes
+    CHECK(store.gc_sweep() == 1); // the empty set
+    CHECK(store.gc_sweep() == 0);
     CHECK(get_ok(store, live->id).has_value());
 }
 
@@ -1537,6 +2397,50 @@ TEST_CASE("ResultSetStore: GC sweep declines once on an all-expired (would_wipe)
     CHECK(store.gc_sweep() == 0); // clean pass: nothing expired
     CHECK(query_scalar(db.dsn(), "SELECT COUNT(*) FROM result_set_store.gc_meta WHERE "
                                  "key = 'last_anomaly_facts'") == "0"); // consumed/cleared
+}
+
+TEST_CASE("ResultSetStore: an expired locked header does not suppress a later clock step",
+          "[pg][result_set][gc][clock_step_locked]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+    auto locked = store.create_materialized(req("alice"), {"a"});
+    REQUIRE(locked.has_value());
+    const auto expire = [&](const std::string& id) {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2 "
+                           "WHERE id='" + id + "'");
+    };
+    const auto facts = [&] {
+        return query_scalar(db.dsn(), "SELECT value FROM result_set_store.gc_meta "
+                                      "WHERE key='last_anomaly_facts'");
+    };
+    expire(locked->id);
+    PgConn writer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    REQUIRE(PgResult{PQexec(writer.get(), "BEGIN")}.ok());
+    const auto lock_sql = "SELECT id FROM result_set_store.result_sets WHERE id='" +
+                          locked->id + "' FOR UPDATE";
+    REQUIRE(PgResult{PQexec(writer.get(), lock_sql.c_str())}.ok());
+
+    REQUIRE(store.gc_sweep() == 0); // all datable rows would be removed
+    REQUIRE(facts() == "ew--");
+    REQUIRE(store.gc_sweep() == 0); // repeated facts, but the only row is locked
+    REQUIRE(facts() == "ew--");
+
+    auto eligible = store.create_materialized(req("alice"), {"b"});
+    REQUIRE(eligible.has_value());
+    expire(eligible->id);
+    exec_sql(db.dsn(), "UPDATE result_set_store.gc_meta SET value="
+                       "(floor(extract(epoch FROM statement_timestamp()))::bigint-172800)::text "
+                       "WHERE key='last_pass_now'");
+    CHECK(store.gc_sweep() == 0);
+    CHECK(facts() == "ews-"); // a distinct report even while the old header remains locked
+    CHECK(get_ok(store, eligible->id).has_value());
+    REQUIRE(PgResult{PQexec(writer.get(), "ROLLBACK")}.ok());
+    CHECK(store.gc_sweep() == 0); // clock stable again, wipe-only facts reported
+    CHECK(facts() == "ew--");
+    CHECK(store.gc_sweep() == 2);
 }
 
 // gc_sweep clock anomaly / prev_unusable (2026-07-29 hardening round): a

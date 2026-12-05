@@ -722,6 +722,8 @@ public:
                                                  .rate_per_second = cfg_.principal_rate_limit,
                                                  .burst = 2.0 * cfg_.principal_rate_limit}) {
         // Register metric descriptions
+        metrics_.describe("yuzu_result_set_membership_cache_enabled",
+                          "Whether the result-set store enabled the member cache at startup", "gauge");
         metrics_.describe("yuzu_agents_connected", "Number of currently connected agents", "gauge");
         metrics_.describe("yuzu_server_software_lifecycle_store_read_degrade_total",
                           "Software lifecycle store reads that could not be answered, by reason "
@@ -8422,6 +8424,8 @@ public:
                 legacy_sqlite_probe::warn_if_legacy_rows(cfg_.db_dir() / "result_sets.db",
                                                          "ResultSetStore",
                                                          {"result_sets", "result_set_members"});
+                metrics_.gauge("yuzu_result_set_membership_cache_enabled")
+                    .set(result_set_store_->membership_cache_enabled() ? 1.0 : 0.0);
                 spdlog::info("ResultSetStore initialized (schema result_set_store)");
             }
         }
@@ -21121,7 +21125,7 @@ private:
                                 responded = sum.agents_responded;
                                 terminal = targeted > 0 && responded >= targeted;
                             }
-                            const bool timed_out = now - p.created_at > kPendingTimeoutSeconds;
+                            const bool timed_out = p.age_seconds > kPendingTimeoutSeconds;
                             if (!terminal && !timed_out)
                                 continue;
                             // Only a set about to be filled pays for the dropped-answer count. A
@@ -21132,7 +21136,7 @@ private:
                                 const auto lost =
                                     execution_tracker_->count_response_dropped(p.source_execution_id);
                                 const auto use = rs_matcher::fill_count_decision(
-                                    lost, now - p.created_at, kPendingTimeoutSeconds * 3);
+                                    lost, p.age_seconds, kPendingTimeoutSeconds * 3);
                                 if (!lost) {
                                     static RefusalLogThrottle unreadable_log(
                                         std::chrono::seconds(30));

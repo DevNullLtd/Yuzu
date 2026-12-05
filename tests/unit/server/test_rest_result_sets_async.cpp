@@ -4838,8 +4838,11 @@ TEST_CASE("REST result-set producers store distinct members across insert batche
     }
     const auto stored = h.store->member_set_owned(set_id, "operator-1");
     REQUIRE(stored.has_value());
-    CHECK(*stored == std::unordered_set<std::string>(h.all_agent_ids_override.begin(),
-                                                      h.all_agent_ids_override.end()));
+    REQUIRE(stored->ids);
+    CHECK(stored->complete);
+    const std::unordered_set<std::string> expected(h.all_agent_ids_override.begin(),
+                                                   h.all_agent_ids_override.end());
+    CHECK(*stored->ids == expected);
 }
 
 TEST_CASE("materialise: one agent that answers error|refused is counted and the set is partial",
@@ -5153,11 +5156,11 @@ TEST_CASE("materialise: the maintenance tick passes agents_failed and fails a tr
     // after both, and the whole materialize call carries both counters.
     const auto src = normalised_source("server.cpp");
     const std::string skip_then_count =
-        "const bool timed_out = now - p.created_at > kPendingTimeoutSeconds; "
+        "const bool timed_out = p.age_seconds > kPendingTimeoutSeconds; "
         "if (!terminal && !timed_out) continue; "
         "if (execution_tracker_) { const auto lost = "
         "execution_tracker_->count_response_dropped(p.source_execution_id); "
-        "const auto use = rs_matcher::fill_count_decision(lost, now - p.created_at, "
+        "const auto use = rs_matcher::fill_count_decision(lost, p.age_seconds, "
         "kPendingTimeoutSeconds * 3); "
         "if (!lost) { static RefusalLogThrottle unreadable_log(std::chrono::seconds(30)); "
         "if (unreadable_log.should_warn(p.id)) spdlog::warn(";

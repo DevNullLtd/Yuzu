@@ -227,10 +227,11 @@ inline ScopeLadderResult resolve_scope_targets(
         !matched.error().detail.empty() && audit.resolution_failed)
         audit.resolution_failed(matched.error().detail);
     result.abort_reason = to_abort_reason(matched.error().kind);
-    if (matched.error().kind == ScopeEvalError::Kind::ResultSetUnusable ||
-        matched.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent) {
-        // An expected state of the caller's own set, not a degrade (the registry logged it).
+    const bool unusable = matched.error().kind == ScopeEvalError::Kind::ResultSetUnusable ||
+                          matched.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent;
+    if (unusable)
         result.abort_detail = matched.error().detail;
+    if (unusable || matched.error().kind == ScopeEvalError::Kind::OwnerCheckFailed) {
         spdlog::warn("scope dispatch: evaluate_scope aborted (reason={})",
                      to_string(*result.abort_reason));
     } else {
