@@ -4182,8 +4182,10 @@ not a decision, is to send four deltas and then the full set on the fifth.
 - D3 and *Tests*, the lexical test that no source reads or writes heartbeat fields 3 or 4: it is
   split. Field 3 is covered for the C++ sources from slice 3 and for the gateway's Erlang from
   slice 7, when the gateway's per-tag checks go and its other field-3 reads (the status-tags term
-  of `estimate_bytes/1` among them) go, replaced by the ingress drop below, which is the one
-  declared exemption; field 4 is covered everywhere from slice 8. The test scans
+  of `estimate_bytes/1` among them) go, replaced by the ingress drop below; field 4 is covered
+  everywhere from slice 8 except that same drop, which slice 8 extends to field 4. The test's
+  declared gateway exemption is that one drop site in `yuzu_gw_agent_service:heartbeat/2`, for
+  field 3 from slice 7 and for field 4 from slice 8. The test scans
   production source only; test trees are out of its scope, so a test may send field 3 or 4 on
   purpose (the bound cases below do), and the other test sites that write `status_tags` move to
   `status_tags_pb` in the slice that removes their reader.
@@ -4224,14 +4226,14 @@ not a decision, is to send four deltas and then the full set on the fifth.
   `screen_tags` gives today (the estimate, the one-chunk check, the in-memory size of the tag map,
   and the encoder's UTF-8 safety), because the field is gone rather than counted, and it agrees
   with D4's "no longer decodes, counts, size-checks or UTF-8-repairs individual tags". The drop
-  is the lexical test's one declared gateway exemption. Tags sent in field 3 are then always
+  site is the lexical test's declared gateway exemption (field 3 here; slice 8 adds field 4). Tags sent in field 3 are then always
   discarded, where today they are kept unless over a bound: from slice 3 no current agent writes
   field 3, so only a pre-slice-3 or hostile agent is affected, and slice 7's changelog fragment
   says so. Slice 7 adds eunit cases in which a heartbeat carrying a large field 3, and one whose
   field 3 alone would push it past one chunk, reach the buffer without field 3. Another mechanism
   would need a further dated update of this ADR.
   Slice 8 does the same for field 4 (`fleet_snapshot_json`, a `bytes` field) when it removes the
-  snapshot handling: it drops field 4 at ingress at the same place, as the field-4 exemption, so
+  snapshot handling: it drops field 4 at ingress at the same site, under the same exemption, so
   the snapshot index, `snapshot_oversize` and `snapshot_evicted` go with nothing replacing them,
   and the byte cap evicts whole sessions only (`buffer_full`). Its eunit case is a heartbeat
   carrying a field 4 large enough to pass one chunk, which reaches the buffer without it. Slice 8's
