@@ -251,15 +251,17 @@ def problems(files):
 
     # 11. the post-call wipe is a guard declared before the scope and the call, closed before the flush
     #     (`agent` is normalised in check 5)
-    guard = "const WipeCommandSecretsOnExit wipe_secrets{secrets};"
+    # the guard OPENS the block that the closing braces below end: a hoist above the brace would let the wipe
+    # run after the flush and the response writes
+    guard = "{ const WipeCommandSecretsOnExit wipe_secrets{secrets};"
     scope = "std::optional<ScopedCommandSecrets> secret_scope;"
     execute = agent.find("target->execute(")
     closes = re.search(r"rc = 1; \} \} ctx_impl\.flush_output\(\);", agent)
     if (agent.count(guard) != 1 or agent.count(scope) != 1 or execute < 0
             or not agent.find(guard) < agent.find(scope) < execute
             or not closes or closes.start() < execute or "secrets->wipe()" in agent):
-        out.append("11: agent.cpp must declare `const WipeCommandSecretsOnExit wipe_secrets{secrets};` once, "
-                   "before `std::optional<ScopedCommandSecrets> secret_scope;` and target->execute(, close "
+        out.append("11: agent.cpp must open the plugin-call block with `{ const WipeCommandSecretsOnExit wipe_secrets{secrets};` "
+                   "once, before `std::optional<ScopedCommandSecrets> secret_scope;` and target->execute(, close "
                    "its block before ctx_impl.flush_output(), and hold no hand `secrets->wipe()`")
     return out
 
@@ -406,6 +408,10 @@ class SelfTest(unittest.TestCase):
 
     def test_removed_post_call_wipe(self):
         files = self.mutate("agent.cpp", "const WipeCommandSecretsOnExit wipe_secrets{secrets};", "")
+        self.assertTrue(any(p.startswith("11:") for p in problems(files)))
+        # the hoist: the guard moves above the block's opening brace, so it would wipe after the flush
+        files = self.mutate("agent.cpp", "{\n        const WipeCommandSecretsOnExit wipe_secrets{secrets};",
+                            "const WipeCommandSecretsOnExit wipe_secrets{secrets};\n        {")
         self.assertTrue(any(p.startswith("11:") for p in problems(files)))
         files = self.mutate("agent.cpp", "rc = 1;\n        }\n        }\n\n        // Flush any buffered output",
                             "rc = 1;\n        }\n        secrets->wipe();\n        }\n\n        // Flush any buffered output")
