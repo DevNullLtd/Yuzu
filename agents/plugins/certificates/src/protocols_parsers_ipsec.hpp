@@ -173,12 +173,12 @@ inline void finish_swanctl_conf(const SwanctlState& st, ParseEnd& end) {
 
 inline constexpr std::array<std::string_view, 6> kIpsecConfKeys = {"ike", "esp", "phase2alg", "keyexchange", "ikev2", "rightca"};
 
-/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
-/// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
-/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
-/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut.
-inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
-    std::string scope = "config";
+namespace detail {
+
+/// The lines of one ipsec.conf text. `scope` is the section the lines belong to and is SHARED with every include:
+/// an ipsec.conf `include` is lexical, so a `conn` continued in an included file keeps its lines, and a `conn`
+/// opened in an included file scopes the lines after it in the including file.
+inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc, std::string& scope) {
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
@@ -194,13 +194,13 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
                 out.end().partial(reason::include_unsupported);
                 return true;
             }
-            return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
+            return inc(unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
                 child.path = std::string(path);
-                return parse_ipsec_conf(sub, child, out, inc);
+                return ipsec_conf_lines(sub, child, out, inc, scope);
             });
         }
-        const auto kv = detail::split_kv(line);
+        const auto kv = split_kv(line);
         if (!kv || !scope.starts_with("conn:"))
             return true;
         if (allow_listed(kIpsecConfKeys, kv->key))
@@ -217,6 +217,18 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
         }
         return true;
     });
+}
+
+} // namespace detail
+
+/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
+/// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
+/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
+/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut. The section
+/// in force is shared across an `include` (detail::ipsec_conf_lines).
+inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
+    std::string scope = "config";
+    return detail::ipsec_conf_lines(text, f, out, inc, scope);
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +405,7 @@ inline constexpr std::array<std::string_view, 4> kWpaKeys = {"key_mgmt", "eap", 
 inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitter& out) {
     std::size_t index = 0;
     bool in_net = false;
-    return for_each_line(text, [&](std::size_t no, std::string_view raw) {
+    const bool ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
             return true;
@@ -417,6 +429,9 @@ inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitte
                                                  kv->key == "client_cert" ? Use::presented : Use::trust_anchor));
         return true;
     });
+    if (ok && in_net) // a network block still open at the end of the file was cut: never a complete source
+        out.end().partial(reason::malformed_config);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------

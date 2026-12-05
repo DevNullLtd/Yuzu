@@ -817,3 +817,57 @@ TEST_CASE("protocols ipsec: a sink that returns false stops these parsers", "[pr
     CHECK_FALSE(parse_openvpn_conf("tls-version-min 1.2\ncipher AES\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
     CHECK(seen == 1);
 }
+
+TEST_CASE("protocols ipsec: an ipsec.conf include is lexical, so the conn in force crosses it in both directions",
+          "[protocols][ipsec]") {
+    const auto f = ctx("linux.ipsec_conf", "ipsec.conf", Family::ipsec, "/etc/ipsec.conf");
+    const std::map<std::string, std::string> files = {
+        {"/etc/ipsec.d/more.conf", "    ike=aes256-sha256-modp2048\n    leftcert=host.pem\n"}, // continues `conn a`
+        {"/etc/ipsec.d/open.conf", "conn b\n    esp=aes256gcm16\n"},                             // opens `conn b`
+    };
+    const IncludeFn inc = [&files](std::string_view pattern, const IncludeParse& one) {
+        const auto it = files.find(std::string(pattern));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+    // A conn continued in an included file keeps its lines under that conn; a conn opened in an included file
+    // scopes the lines after it in the including file.
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("conn a\ninclude /etc/ipsec.d/more.conf\ninclude /etc/ipsec.d/open.conf\n    ike=aes128-sha1\n",
+                                 f, out, inc));
+    });
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(r.rows.size() == 4);
+    CHECK(S(r.rows[0]).scope == "conn:a");
+    CHECK(S(r.rows[0]).key == "ike");
+    CHECK(S(r.rows[0]).locator == "/etc/ipsec.d/more.conf:1"); // read from the included file
+    CHECK(B(r.rows[1]).scope == "conn:a");
+    CHECK(B(r.rows[1]).ref == "/etc/ipsec.d/certs/host.pem");
+    CHECK(S(r.rows[2]).scope == "conn:b");
+    CHECK(S(r.rows[2]).key == "esp");
+    CHECK(S(r.rows[3]).scope == "conn:b"); // the including file's own line, after the include that opened conn b
+    CHECK(S(r.rows[3]).value == "aes128-sha1");
+
+    // the control: the same included file under no conn at all gives no row (the lines are not in any conn)
+    const auto none = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("include /etc/ipsec.d/more.conf\n", f, out, inc));
+    });
+    CHECK(none.rows.empty());
+}
+
+TEST_CASE("protocols ipsec: a wpa_supplicant network block left open at the end of the file ends the source partial",
+          "[protocols][ipsec]") {
+    const auto f = ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/wpa_supplicant/wpa_supplicant.conf");
+    const auto open = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n", f, out)); // no closing brace
+    });
+    CHECK(open.rows.size() == 2); // what was read is kept
+    CHECK(open.end.state == CoverageState::partial);
+    CHECK(open.end.reason == reason::malformed_config);
+
+    // the control: the same block closed ends complete
+    const auto closed = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n}\n", f, out));
+    });
+    CHECK(closed.rows.size() == 2);
+    CHECK(closed.end.state == CoverageState::complete);
+}
