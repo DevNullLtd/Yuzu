@@ -470,8 +470,6 @@ The **+ New Guard** button (top of `/guardian`) opens a structured create form f
 
 ### 8. Edit or delete a Guard from the dashboard
 
-A caller whose `GuaranteedState:Read` grant arrives only through a management group can open the Guard page for a known Guard id and gets a **reduced page**: the Guard id as the title, and only the devices in the caller's scope (the census, the not-implemented rows, the percentage and the device counts are all over those devices alone). It has no name, severity, mode, definition, delivering Baselines, seven-day activity tile, or Edit, Delete and enable controls, and says so in a one-line note. The Guards list and the other panels stay global-only, so the page is reached by a known id. A caller with a global grant, or with RBAC off, sees the full page, unchanged.
-
 The Guard page (`/guardian/guard/<id>`) shows **Edit** and **Delete** buttons to a user who holds `GuaranteedState:Write` and `GuaranteedState:Delete` respectively (checked once when the page loads; the mutators re-check).
 
 - **Edit** changes name, severity and enabled state. **Mode is shown as read-only text** — it is fixed at creation, and a request carrying a different mode is a `400`. Saving bumps the Guard's version; the last write wins, there is no check for a concurrent edit. Audited under `guaranteed_state.rule.update`. A Guard's trigger and assertion are not editable here; use `PUT /api/v1/guaranteed-state/rules/<id>` or the MCP `update_guardian_rule` for a re-authored spec.
@@ -480,6 +478,17 @@ The Guard page (`/guardian/guard/<id>`) shows **Edit** and **Delete** buttons to
 Both actions need a fresh MFA step-up for a signed-in user with MFA enrolled (the dialog opens a nested "Confirm it is you" modal for the authenticator or recovery code and replays the request on a valid code; a `403` or `503` refusal, such as a SAML session or an unavailable authentication store, appears inside the dialog as the server's message, with no prompt and no toast), are refused for a service-scoped API token, and are refused when the request is not same-site (audited as a denied row with detail `csrf_denied`). Their routes are `POST /fragments/guardian/guard/<id>/update` and `/delete`, twinned to the REST `PUT` / `DELETE /api/v1/guaranteed-state/rules/<id>` and the MCP `update_guardian_rule` / `delete_guardian_rule`.
 
 The dashboard edit, delete and Enable/Disable write the audit row **before** the change and fail closed: if the row cannot be written the request is refused (`503` with `Sec-Audit-Failed: true` for edit and delete; the toggle re-renders the list with a banner and the same header) and nothing changes. A change that is then rejected by the store (a name conflict, for example) adds a `result=failure` row for the same verb after the `success` row, so one request can leave a `success` and a `failure` row; read the pair together. The REST and MCP twins still audit after the change (tracked in #5797).
+
+### The reduced Guard page for a management-group caller
+
+A caller whose `GuaranteedState:Read` grant comes only through a management group can open the Guard page (`/guardian/guard/<id>`, content `GET /fragments/guardian/guard/<id>/page`) and gets a **reduced page**. Its devices are the members of the groups that carry the grant and of every group beneath them. The page has:
+
+- the Guard id as the title, the note "Limited to the devices you are permitted to see." and a **Refresh** button;
+- the status rows of the caller's own devices, with the compliance percentage, the device count and the filter chips counted over those rows alone.
+
+It has no name, severity, mode or enabled state, no "What it checks" definition, no delivering Baselines, no Drift detected or Last activity tiles (they count the whole fleet), no observe-mode note, no Edit, Delete or enable control, and no not-implemented rows (those rows exist only for a Guard in a deployed Baseline and are filtered by the Guard's OS target, so they would say more about the Guard than the page otherwise shows). An id that names no Guard shows `Guard not found`, as the REST read does. Each open writes a `guaranteed_state.rule.view` row whose `detail` ends `scope=confined agents=<n>`; when that row cannot be stored the page still renders and the response carries `Sec-Audit-Failed: true`.
+
+**How such a caller reaches it.** Not from the dashboard: every link to a Guard page sits in a panel that needs a global `GuaranteedState:Read` grant (the status cards, the Guards list, the Baseline page), and those panels, like the `/guardian` page's event poll, answer such a caller with `403`. The caller opens the page by its URL with a Guard id it already knows. The same per-device statuses, under the same scope, come from `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and the MCP tool `get_guardian_rule_status`. A caller with a global grant, or with RBAC off, sees the full page, unchanged.
 
 ## Baselines — how Guards reach agents
 

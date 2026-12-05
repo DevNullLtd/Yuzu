@@ -6316,9 +6316,11 @@ with `200`, never a 503).
 
 Per-policy compliance detail with per-agent statuses.
 
-**Permission:** `Policy:Read`, decided by the fleet-read gate (the same gate as `GET /api/v1/compliance/{id}`). A caller whose grant arrives only through a management group is admitted to its own devices: `agents` lists only those devices, and `summary` counts only those devices (never the fleet total). A caller with a global grant, or with RBAC off, gets every device. A service-scoped API token is refused with `403`.
+**Permission:** `Policy:Read`, decided by the fleet-read gate (the same gate as `GET /api/v1/compliance/{id}`). A caller whose grant arrives only through a management group is admitted to its own devices: `agents` lists only those devices, and `summary` counts only those devices (never the fleet total). Its devices are the members of the groups that carry its grant and of every group beneath them. A caller with a global grant, or with RBAC off, gets every device. A service-scoped API token is refused with `403` and leaves a `compliance.fragment.access_denied` row.
 
-The read writes a `compliance.agent_statuses.view` audit row (`detail` carries `agents=<n> surface=rest-legacy`). If the row cannot be persisted the route answers `503` with `retry_after_ms` `5000` and no device data. A policy id that carries a control character, or that is longer than the audit-trail limit, is refused with `400` before anything is read or written. A caller with no grant leaves an `auth.fleet_read_required` denial row (this route's denial row was `auth.permission_required` before).
+**Policy id check:** a policy id with a byte below `0x20` (a control character), or longer than 256 bytes, is refused with `400` before any other check, read or audit row. A request without a session gets the same `400` for such an id.
+
+**Audit:** a served read writes a `compliance.agent_statuses.view` row (`detail` `agents=<n> surface=rest-legacy`). If the row cannot be stored the route answers `503` with `retry_after_ms` `5000`, the `Sec-Audit-Failed: true` header and no device data. A caller with no grant is refused with `403` and leaves an `auth.fleet_read_required` row.
 
 **Response (200):**
 
@@ -6348,8 +6350,14 @@ The read writes a `compliance.agent_statuses.view` audit row (`detail` carries `
 
 `blocked` counts devices whose check or fix policy evaluation refused to dispatch, because the instruction names an action with an execute gate, a destructive or reserved action, or one the server cannot classify, or has an approval mode other than `auto` (see "Action approval and the `blocked` status" in the policy engine manual). It counts as failing, nothing was sent, and the other routes in this section carry the same field. For a `blocked` device `check_result` is not agent output but a JSON string the server wrote: `{"action":"execute_staged","phase":"check","plugin":"content_dist","reason":"gated","result":"blocked"}` (keys in this order; `result` is always `blocked`). `phase` is `check`, `fix` or `verify`; `reason` is one of `unclassified`, `ambiguous`, `gated`, `destructive`, `reserved`, `unwired`, `approval_required` and `dispatch_identifier_invalid`; `plugin` and `action` are `null` when the refused pair was not a well formed identifier (the reason is then `dispatch_identifier_invalid`).
 
-**Response (503):** `policy store degraded` when the per-agent-status read fails, or
-the audit-persist refusal described above.
+**Response (400):** `Invalid policy id.` (the policy id check above). The message never repeats the id.
+
+**Response (503):** every `503` carries the standard error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`):
+
+- `authorization store unavailable` (`retry_after_ms` `5000`) when the fleet-read gate cannot read the RBAC or management group store. A caller with a global grant, or with RBAC off, gets this too: the gate reads the management group store before it decides.
+- `policy store degraded` (`retry_after_ms` `5000`) when the per-agent status read fails. No audit row is written.
+- the audit refusal described above (`retry_after_ms` `5000`).
+- `service unavailable` (`retry_after_ms` `null`) when the server was started without the read gate wired. This is a server fault; retrying does not help.
 
 ---
 

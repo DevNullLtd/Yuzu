@@ -576,10 +576,23 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **How it clears.** Deleting the policy removes its `blocked` rows at once. Changing what the policy runs, so that its instruction names an action policy evaluation dispatches and has approval mode `auto`, replaces `blocked` with the device's own result at the next check. There is no route that edits a fragment or a policy: change the instruction definition the fragment names (`PUT /api/instructions/{id}`), or delete the policy and create a new one on a fragment that names an allowed instruction. Disabling the policy does not clear the rows: they leave the failing figure only when the 24 hour freshness rule ages them out. `POST /api/policies/{id}/invalidate` resets them to `unknown`, and the next check records the refusal again if it still applies.
 
-## Behaviour change: `GET /api/compliance/{policy_id}` audits each read, and its denial row has a new action (#4041)
+## ⚠️ Breaking: the legacy per-policy compliance read and the Guardian guard page admit management-group callers, and their refusals and audit rows change (#4041)
 
-- A read is answered `503` with `retry_after_ms` `5000` and no device data when its `compliance.agent_statuses.view` audit row (`detail` `agents=<n> surface=rest-legacy`) cannot be stored, as `GET /api/v1/compliance/{id}` does. A read that is served writes that row.
-- A caller without the `Policy:Read` grant leaves an `auth.fleet_read_required` denial row on this route, where it was `auth.permission_required`. No other route changes its denial action, so a rule keyed on the old name needs updating for this route only.
+**In short.** Affected: integrations that call `GET /api/compliance/{policy_id}`, and SIEM rules or dashboards that match the audit rows of that route or of the Guardian guard page (`GET /fragments/guardian/guard/{id}/page`). To do: update rules keyed on the old denial rows (below), and treat a `503` with `retry_after_ms` from either surface as retryable. No configuration change is needed.
+
+**Who is served.** Both surfaces decide admission with the same gates as their REST and MCP twins: the fleet-read gate for the compliance route, the list-read gate for the guard page. A caller whose `Policy:Read` or `GuaranteedState:Read` grant comes only through a management group is served its own devices (the members of the groups carrying the grant and of every group beneath them), where it was refused with `403`. On the compliance route `agents` and `summary` count only those devices. The guard page for such a caller is a reduced page: the Guard id as its title, the status rows of its own devices with their tallies, and no definition, Baselines, seven-day activity, not-implemented rows or Edit, Delete and enable controls. A caller with a global grant, or with RBAC off, gets the full body and page.
+
+**What changes on `GET /api/compliance/{policy_id}`.**
+
+- A policy id with a byte below `0x20` or longer than 256 bytes is refused with `400` (`Invalid policy id.`) before any other check, read or audit row.
+- A served read writes a `compliance.agent_statuses.view` row (`detail` `agents=<n> surface=rest-legacy`). When that row cannot be stored the route answers `503` with `retry_after_ms` `5000`, `Sec-Audit-Failed: true` and no device data, as `GET /api/v1/compliance/{id}` does.
+- A caller with no grant leaves an `auth.fleet_read_required` row, where it left `auth.permission_required`.
+- A service-scoped API token is still refused with `403`, and leaves a `compliance.fragment.access_denied` row whose `detail` reads `fleet-wide compliance dashboard fragment denied to a service-scoped token (path=<path>)`, where it left an `auth.permission_required` row with `detail` `service-scoped token blocked: default-deny (...)`.
+- Every `503` body is the standard error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`).
+
+**What changes on the guard page.** A caller with no grant still leaves an `auth.permission_required` row, but its `detail` reads `RBAC denied list read GuaranteedState:Read`, where it read `RBAC denied GuaranteedState:Read`: a rule anchored on `^RBAC denied [A-Za-z]+:[A-Za-z]+$` no longer matches it (see the `auth.permission_required` row of the [audit log](audit-log.md)). The view row for a reduced page has its own `detail`, ending `scope=confined agents=<n>`.
+
+**When an authorization store cannot be read.** Both gates consult the RBAC and management group stores for every caller, RBAC off included. When that read fails the caller gets a retryable `503` (`retry_after_ms` `5000`) and an `auth.fleet_read_required` (compliance route) or `auth.permission_required` (guard page) row with `result=failure` or `denied`. This includes a caller with a global grant and a caller with RBAC off, who got `200`, or a `403` from the permission gate, during the same outage before this change.
 
 ## ⚠️ Breaking: removing a user's Administrator grant ends that user's JIT elevation window, the unassign audit detail and failure modes change, and `POST /api/v1/elevate` can refuse a call that races an eligibility revoke
 
