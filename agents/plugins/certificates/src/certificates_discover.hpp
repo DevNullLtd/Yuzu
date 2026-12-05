@@ -61,6 +61,7 @@
 #include "certificates_p11kit.hpp"
 
 #include <openssl/crypto.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -88,11 +89,16 @@ namespace st = ::yuzu::shared::sealed_token;
 inline constexpr std::array<std::string_view, 6> kSourceKinds = {"machine", "user",       "service",
                                                                  "policy",  "enterprise", "trust"};
 
+/// The one source kind of `scan` (certificates_scan.hpp): a root holds files of mixed formats, the format is the
+/// property `container.format`. `source_kinds` is a closed vocabulary per action: `discover` refuses `file` and
+/// `scan` refuses the six above (both answer `bad_source_kinds`), so neither silently reads nothing.
+inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
+
 /// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 25> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -118,6 +124,11 @@ inline constexpr std::array<std::string_view, 25> kCoverageReasons = {
     "no_progress",
     "slice_continues",
     "refused_mount",
+    "keystore_locked",
+    "format_unsupported",
+    "kdf_over_bound",
+    "user_dir_unmeasured",
+    "legacy_cipher_unavailable",
 };
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
@@ -218,7 +229,8 @@ namespace detail {
 } // namespace detail
 
 /// Reads and validates the parameters. `get(name)` returns the parameter's text, empty when it is absent.
-[[nodiscard]] inline Request parse_request(const ParamFn& get) {
+/// `vocabulary` is the action's `source_kinds` vocabulary (discover's six by default, `kScanSourceKinds` for scan).
+[[nodiscard]] inline Request parse_request(const ParamFn& get, std::span<const std::string_view> vocabulary = kSourceKinds) {
     Request r;
     r.cursor = get("cursor");
     if (const std::string kinds = get("source_kinds"); !kinds.empty()) {
@@ -231,7 +243,7 @@ namespace detail {
                 k.erase(k.begin());
             while (!k.empty() && k.back() == ' ')
                 k.pop_back();
-            if (std::ranges::find(kSourceKinds, k) == kSourceKinds.end()) {
+            if (std::ranges::find(vocabulary, k) == vocabulary.end()) {
                 r.error = "bad_source_kinds";
                 return r;
             }
@@ -522,13 +534,27 @@ namespace rd = ::yuzu::shared::fs_read;
 
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
+/// The time one file's sniff or whole read may take before the read itself stops.
+inline constexpr std::chrono::seconds kFileReadDeadline{30};
 inline constexpr std::size_t kWalkDepth = 2;
+/// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
+inline constexpr std::size_t kSniffBytes = 64 * 1024;
+/// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
+inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
     std::vector<unsigned char> der;
-    std::uint64_t offset = 0;
+    /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
+    /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
+    std::optional<std::uint64_t> offset{0};
+    /// The object's position among the entries of the container that holds it (a PKCS#12 bag, a cert9 row, a
+    /// PKCS#7 certificate, a keystore certificate). Set only by the readers of a container: equal bytes held twice
+    /// are two places, told apart by this and never by what the entries are called. Empty for a plain file.
+    std::optional<std::size_t> index{};
     std::vector<sc::Prop> props;
+    std::string alias{};                      ///< the container's own name for it (a keystore alias); empty for a file
+    std::string key_association = "unknown";  ///< `present`, `none` or `unknown`: the container's own answer, no key is opened
 };
 
 struct ParsedFile {
@@ -536,18 +562,34 @@ struct ParsedFile {
     std::vector<SourceStatus> gaps;
 };
 
+/// The discriminator of a file object's occurrence (the one thing besides its place that makes two occurrences of the
+/// same bytes two): its offset, `-` when it has none, and for a container's entry its index. A plain file object has
+/// no index, so its discriminator is its offset alone, exactly as `discover` has always made it.
+[[nodiscard]] inline std::string occurrence_discriminator(const FileObject& o) {
+    std::string d = o.offset ? std::to_string(*o.offset) : std::string("-");
+    if (o.index)
+        d += "#" + std::to_string(*o.index);
+    return d;
+}
+
 /// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
 
-/// Parses `bytes` and wipes them, whatever the file held and however the parser ends: a buffer that held a key
-/// file, or a key block among certificates, never lingers, and neither does one that held only certificates, or
-/// one whose parse threw. The wipe covers the one buffer the reader assembled; the chunk copies made while the
-/// file was read (fs_read.hpp) are freed, not wiped.
+/// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
+/// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
+/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe. It cannot reach what
+/// the shared reader held before it returned: see parse_and_wipe.
+struct WipeOnExit {
+    std::string& buffer;
+    ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
+};
+
+/// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
+/// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
+/// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when
+/// a read failed or a chunk call threw (fs_read.hpp, where a root fix is its own change).
 [[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
-    struct Wipe {
-        std::string& buffer;
-        ~Wipe() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
-    } wipe{bytes};
+    const WipeOnExit wipe{bytes};
     return parse(name, bytes);
 }
 
@@ -559,12 +601,30 @@ struct FileLeg {
     std::function<bool()> stop; ///< empty: never
 };
 
+/// What a root makes of one file from its name alone (FileRoot::admit).
+enum class Admit {
+    skip,        ///< not a candidate: never opened
+    read,        ///< read in full and parsed
+    sniff,       ///< its first kSniffBytes decide (FileRoot::sniff_hit); a hit is read in full from offset 0
+    unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
+};
+
 struct FileRoot {
     std::string id;
     std::string kind;
     std::string root; ///< absolute, no `..`
     std::string store_id;
     FileParser parse;
+    std::string user{};                                  ///< the local account a per-user root belongs to; empty: none
+    std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
+    std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
+    /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
+    /// hit is read again from offset 0 through the same path as Admit::read, so every parse rests on one read.
+    std::function<bool(std::string_view)> sniff_hit{};
+    /// Bytes assembled from more than one chunk call are read a second time and their digests compared (#9364):
+    /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
+    /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
+    bool verify_multi_chunk = false;
 };
 
 namespace detail {
@@ -699,30 +759,86 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         };
         std::optional<Found> found;
         fsw::WalkLimits limits;
-        limits.max_depth = kWalkDepth; // a directory is listed whole: paged_dirs waits for #9314
-        const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
-            if (entry.type != fsw::DirEntry::Type::file)
-                return false;
-            const std::string path = fsw::walk_detail::join(dir, entry.name);
-            rd::ReadBudget budget;
-            budget.max_bytes = kFileWindowBytes;
-            budget.chunk_bytes = kFileChunkBytes;
-            budget.deadline = leg.now() + std::chrono::seconds(30);
-            rd::ReadResult read = rd::read_bounded(
-                [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0, budget, leg.now,
-                leg.stop);
+        limits.max_depth = root.depth; // a directory is listed whole: paged_dirs waits for #9314
+        const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
+            rd::ReadBudget b;
+            b.max_bytes = max_bytes;
+            b.chunk_bytes = chunk_bytes;
+            b.deadline = leg.now() + kFileReadDeadline;
+            return b;
+        };
+        // a file that yields a coverage gap and nothing else: the walk stops on it, the cursor passes it
+        const auto emit_gap = [&](const std::string& path, SourceStatus gap) {
+            Found g;
+            g.path = path;
+            g.parsed.gaps.push_back(std::move(gap));
+            found = std::move(g);
+            return true;
+        };
+        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
+        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
+        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
+        // objects or a gap).
+        const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
+            if (admit == Admit::sniff) {
+                rd::ReadResult sniff = rd::read_bounded(
+                    [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
+                    budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
+                const WipeOnExit wipe_sniff{sniff.bytes};
+                if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
+                    if (const auto gap = detail::read_gap(sniff.status))
+                        return emit_gap(path, *gap);
+                    return false;
+                }
+                // out of time or stopped before the window was read: the file is neither read nor skipped for good
+                if (sniff.stop == rd::ReadStop::budget_time || sniff.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
+                    return false;
+            }
+            std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
+            const auto read_whole = [&] {
+                return rd::read_bounded(
+                    [&](std::uint64_t off, std::size_t n) {
+                        rd::Chunk c = leg.read_chunk(path, off, n);
+                        if (c.status == rd::ReadStatus::ok && !c.bytes.empty())
+                            ++chunk_calls;
+                        return c;
+                    },
+                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
+            };
+            rd::ReadResult read = read_whole();
+            const WipeOnExit wipe_read{read.bytes};
             Found f;
             f.path = path;
+            if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
+                // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
+                if (read.stop == rd::ReadStop::budget_time || read.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                chunk_calls = 0;
+                rd::ReadResult again = read_whole();
+                const WipeOnExit wipe_again{again.bytes};
+                // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
+                // never a content change. In every case nothing from the file is parsed or emitted.
+                if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
+                    if (const auto gap = detail::read_gap(again.status))
+                        return emit_gap(path, *gap);
+                    return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
+                }
+                if (again.stop == rd::ReadStop::budget_time || again.stop == rd::ReadStop::stopped)
+                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                if (again.stop != read.stop || again.bytes != read.bytes) // both buffers are in memory: compared as they are
+                    return emit_gap(path, {"partial", "store_changed_during_read"});
+            }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
                 if (const auto gap = detail::read_gap(read.status))
-                    f.parsed.gaps.push_back(*gap);
-                OPENSSL_cleanse(read.bytes.data(), read.bytes.size()); // what a failed read left is not parsed
+                    f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
-                    ParsedFile parsed = parse_and_wipe(root.parse, entry.name, read.bytes);
+                    ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
                     for (auto& g : f.parsed.gaps)
                         parsed.gaps.push_back(std::move(g));
                     return parsed;
@@ -732,6 +848,26 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 return false; // not a certificate file: nothing to report
             found = std::move(f);
             return true;
+        };
+        const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
+            if (entry.type != fsw::DirEntry::Type::file)
+                return false;
+            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
+            if (admit == Admit::skip)
+                return false;
+            const std::string path = fsw::walk_detail::join(dir, entry.name);
+            if (admit == Admit::unsupported) // recognised by name, never read
+                return emit_gap(path, {"unsupported", "format_unsupported"});
+            // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
+            // the cursor it was given (every retry would fail the same way and spend an approval)
+            try {
+                return process(entry.name, path, admit);
+            } catch (const std::exception& e) {
+                spdlog::warn("certificates: a file's read or parse threw: {}", e.what()); // no path, no file name
+            } catch (...) {
+                spdlog::warn("certificates: a file's read or parse threw a non-standard exception");
+            }
+            return emit_gap(path, {"partial", "unreadable_file"});
         };
         const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + std::chrono::seconds(20),
                                            visit, fsw::kMaxOrderedRetainedBytes,
@@ -766,10 +902,12 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             item.occ.source_id = root.id;
             item.occ.store_id = root.store_id;
             item.occ.store_or_path = found->path;
+            item.occ.user = root.user;
             item.occ.ordinal = k;
             item.occ.offset = o.offset;
-            item.occ.discriminator = std::to_string(o.offset);
+            item.occ.discriminator = occurrence_discriminator(o);
             item.occ.props = std::move(o.props);
+            item.occ.alias = std::move(o.alias);
             if (found->stamp) {
                 const auto time_prop = [&](const char* key, std::int64_t secs) {
                     const std::string t = sc::der::rfc3339_from_epoch(secs);
@@ -780,7 +918,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 if (found->stamp->birth_s) // only where the OS reported one, never a stand-in
                     time_prop("file.birth", *found->stamp->birth_s);
             }
-            for (auto& p : key_answer("unknown")) // a file says nothing about a key
+            for (auto& p : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                 item.occ.props.push_back(std::move(p));
             item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
                                           : detail::encode_file_pos({resume->pos, k, found->stamp});
@@ -808,7 +946,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                 continue;
             }
-            out.objects.push_back({{o.der.begin(), o.der.end()}, o.offset, std::move(o.props)});
+            FileObject object;
+            object.der.assign(o.der.begin(), o.der.end());
+            object.offset = o.offset;
+            object.props = std::move(o.props);
+            out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
             detail::push_unique(out.gaps, {"partial", "walk_budget"});
