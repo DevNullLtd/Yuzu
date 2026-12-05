@@ -157,7 +157,8 @@ operating system.
   the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
   profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
-  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `protocols` also lists
+  directories of configuration files on the action thread, under its own 30 second slice clock; `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
   bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
@@ -300,7 +301,9 @@ build the secret-plane parameter.
 certificate each service is configured to present (a `binding` row), read from the fixed configuration of TLS,
 SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
 carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
-approval and ships on; it decodes no private key (a certificate file that also holds one is read into a buffer
+approval and ships on. It is not gated as `scan` is (D10): `scan` searches places nobody named, while `protocols`
+reads only the fixed configuration paths of the supported software and the certificate files those files name, and
+no content of such a file reaches a row, only the identity of the certificate it holds; it decodes no private key (a certificate file that also holds one is read into a buffer
 that is wiped, and no block labelled as a key is decoded), spawns nothing and follows no link.
 
 - **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
@@ -352,6 +355,9 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
 - **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
   a closed reason because no capture proves their format; a source is added with the capture that proves it.
+  `win.ldaps` ends unsupported with `implicit_certificate_selection` (the service picks its certificate itself, so
+  no configuration names one) and `win.nginx` and `win.apache` with `no_fixed_location` (Windows gives them no
+  fixed configuration path).
 - **Invariants.** Only the allow-listed keys of a source reach a row: a value that names a PIN is withheld, a
   private key directive is never followed and no block labelled as a key is decoded. The report is read one source
   at a time. The cursor's mac and then the query it names are checked before any boundary call, so a forged or
