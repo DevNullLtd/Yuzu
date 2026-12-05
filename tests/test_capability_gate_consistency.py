@@ -165,6 +165,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp",
 ]
 # 4 + 5 + 45 + 55 + 34 + 42 + 2 + 3 + 4 — see command_capability.hpp's fragment
 # doc comments and the #1398 design doc's verified row-count audit. The 2 is
@@ -265,7 +266,9 @@ FRAGMENT_FILES = [
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # component_inventory.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (component_inventory.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 260
+# certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+EXPECTED_TOTAL_ROWS = 262
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

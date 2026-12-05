@@ -13,8 +13,13 @@ document holds the hard invariants every successor PR in the ladder must check.
 not resolve a response landing on a different server instance than the one
 that dispatched it). Since #4990 the table is the server's record of EVERY
 dispatch: one row per command id, carrying the `plugin` the command was
-dispatched as and the `execution_id` (the empty string for an untracked
-dispatch). `ExecutionTracker::record_command_dispatch` /
+dispatched as, the `action` it was dispatched as (#9219, migration 12) and the
+`execution_id` (the empty string for an untracked dispatch). The plugin and the
+action are first-writer-wins: a repeated write for the same command id never
+changes either, and an empty action is stored as `''` (unknown; also what a row
+written before migration 12 reads back as), which can never satisfy a binding to
+a named action. `resolve_response_provenance` still decides the stored label
+from the plugin alone. `ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;
 `AgentServiceImpl::record_command_dispatch` / `::resolve_response_provenance`
 are the corresponding `AgentServiceImpl`-side wrappers, with
@@ -30,8 +35,8 @@ callers): the dispatch is still recorded, with an empty execution id.
 
 ### Known coverage gap (every PR in this ladder must check this)
 
-Provenance is not part of this gap: since #4990 every dispatch writes its `command_execution` row (plugin
-and, when tracked, execution id) at the shared dispatch builder, so a response normally has a server
+Provenance is not part of this gap: since #4990 every dispatch writes its `command_execution` row (plugin,
+action and, when tracked, execution id) at the shared dispatch builder, so a response normally has a server
 record to be labelled from. A failed record write, a record reaped after its 24 hour window or a degraded
 read yields `~unverified` instead (below). What follows concerns only the EXECUTION ID the record carries.
 
@@ -288,7 +293,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `file_search` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -299,8 +304,8 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers that used to read the store unfiltered now apply the tier
-through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of these plugins has an
-execute gate; the policy shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of seven of these
+plugins has an execute gate and the policy shows `blocked`; a `certificates` check is dispatched and shows `unknown`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the

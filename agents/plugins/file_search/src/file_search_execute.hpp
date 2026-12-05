@@ -36,7 +36,7 @@
 #include "file_search_request.hpp"
 
 #if !defined(_WIN32)
-#include "component_legs.hpp" // ci::AroundLookup
+#include <fs_walk_posix.hpp> // fsw::AroundLookup
 #endif
 
 #include <algorithm>
@@ -135,6 +135,13 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
 /// for an allocation failure, which the execute seam contains.
 [[nodiscard]] SliceResult run_live_slice(const Request& req);
 
+struct PackageRequest; // file_search_package.hpp
+
+/// One package_files call over the live databases and filesystem, behind the SAME slot, in-memory state,
+/// worker runner, load reader, clock and stop flag as run_live_slice. Never throws except for an
+/// allocation failure, which the execute seam contains.
+[[nodiscard]] SliceResult run_live_package_slice(const PackageRequest& req);
+
 /// The load reader of one slice: agent core's device load reading over its own rate baseline, which lives as
 /// long as the reader; each reading is one bounded agent-core call. The live slice makes one on its worker.
 /// Exported so its test makes the one the plugin runs.
@@ -166,7 +173,7 @@ void clear_stop() noexcept;
 /// The hook the search leg wraps around every lookup that may need a capability. Linux: raises
 /// CAP_DAC_READ_SEARCH on the calling thread for the lookup and drops it after; macOS: empty. Exported so
 /// the shell test runs the hook the plugin runs.
-[[nodiscard]] ci::AroundLookup around_lookup_hook();
+[[nodiscard]] fsw::AroundLookup around_lookup_hook();
 
 #if defined(__APPLE__)
 /// The canonical form macOS names are compared in: ASCII folded inline; any other well-formed UTF-8
