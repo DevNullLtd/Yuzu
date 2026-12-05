@@ -1,5 +1,6 @@
 #include "oidc_provider.hpp"
 #include "oidc_vetted_host.hpp"
+#include "outbound_http_client.hpp"
 
 #include "bounded_resolver.hpp"
 #include "evp_raii.hpp"
@@ -598,6 +599,8 @@ namespace {
 // The most bytes read from any IdP response: a discovery document, a JWKS (GET) and a token
 // endpoint reply (POST on every platform) are a few KiB. The one definition for all of them.
 constexpr std::size_t kHttpMaxBody = 256 * 1024;
+// The outbound client bound (outbound_http_client.hpp) is the same figure; the WinHTTP readers use kHttpMaxBody.
+static_assert(kHttpMaxBody == static_cast<std::size_t>(OutboundBodyCap::Token));
 } // namespace
 
 // ── WinHTTP helper (Windows only) ────────────────────────────────────────────
@@ -1728,6 +1731,7 @@ OidcProvider::exchange_code(const std::string& code, const std::string& code_ver
         const std::size_t attempts = std::max<std::size_t>(1, pins->size());
         for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
             auto client = std::make_unique<httplib::Client>(target->origin);
+            harden_outbound_client(*client, OutboundBodyCap::Token);
             if (client->host() != target->host)
                 return std::unexpected(std::string("token endpoint request failed: ") +
                                        kEgressRefusedReason);
@@ -1736,7 +1740,6 @@ OidcProvider::exchange_code(const std::string& code, const std::string& code_ver
             client->set_connection_timeout(10);
             client->set_read_timeout(15);
             client->set_write_timeout(15);
-            client->set_payload_max_length(kHttpMaxBody);
             client->enable_server_certificate_verification(!config_.skip_tls_verify);
             httplib::Headers headers;
             if (!auth_header.empty())
@@ -1744,10 +1747,13 @@ OidcProvider::exchange_code(const std::string& code, const std::string& code_ver
                                                                           config_.client_secret));
             auto result =
                 client->Post(target->path, headers, form_body, "application/x-www-form-urlencoded");
-            // Copy result data before destroying the client
-            status_code = result ? result->status : 0;
-            body_copy = result ? result->body : "";
-            err_str = result ? "" : httplib::to_string(result.error());
+            // Copy result data before destroying the client. A response that is not
+            // identity-encoded is refused before its body is used, on every status.
+            const bool encoded = result && !response_is_identity_encoded(*result);
+            status_code = result && !encoded ? result->status : 0;
+            body_copy = result && !encoded ? result->body : "";
+            err_str = encoded ? "unsupported Content-Encoding"
+                              : (result ? "" : httplib::to_string(result.error()));
             const bool connect_failed = !result && result.error() == httplib::Error::Connection;
             client.reset(); // Explicit destroy before any return
             if (!connect_failed)
@@ -2608,6 +2614,7 @@ OidcProvider::http_get_bounded(const std::string& url, bool skip_tls_verify,
             // crash after a failed connection to a non-routable host (0.59.0 rewrote that
             // destructor; not re-tested against it, the reset is kept because it is harmless).
             auto client = std::make_unique<httplib::Client>(target->origin);
+            harden_outbound_client(*client, OutboundBodyCap::Token);
             // Fail closed if httplib would connect to a host other than the one just vetted.
             if (client->host() != target->host)
                 return std::unexpected("request failed: " + std::string(kEgressRefusedReason));
@@ -2632,14 +2639,16 @@ OidcProvider::http_get_bounded(const std::string& url, bool skip_tls_verify,
                              std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - started)));
             client->set_socket_options([&watchdog](socket_t sock) { watchdog.adopt(sock); });
-            client->set_payload_max_length(kHttpMaxBody);
             client->set_follow_location(false);
             client->enable_server_certificate_verification(!skip_tls_verify);
 
             auto result = client->Get(target->path);
-            status = result ? result->status : 0;
-            body = result ? std::move(result->body) : std::string{};
-            err = result ? std::string{} : httplib::to_string(result.error());
+            // A response that is not identity-encoded is refused before its body is used.
+            const bool encoded = result && !response_is_identity_encoded(*result);
+            status = result && !encoded ? result->status : 0;
+            body = result && !encoded ? std::move(result->body) : std::string{};
+            err = encoded ? std::string{"unsupported Content-Encoding"}
+                          : (result ? std::string{} : httplib::to_string(result.error()));
             const bool connect_failed = !result && result.error() == httplib::Error::Connection;
             client.reset();
             if (!connect_failed)
