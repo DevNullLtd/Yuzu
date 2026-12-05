@@ -3821,7 +3821,7 @@ TEST_CASE("MCP assign_rbac_role/unassign_rbac_role: an over-length principal id 
         auto body = nlohmann::json::parse(res->body, nullptr, false);
         REQUIRE_FALSE(body.is_discarded());
         REQUIRE(body.contains("error"));
-        CHECK(body["error"]["code"] != yuzu::server::mcp::kApprovalRequired);
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
         CHECK(res->body.find(id) == std::string::npos);
         CHECK(h.rbac->get_principal_roles("user", id).empty());
         for (const auto& a : h.audit_log)
@@ -3829,7 +3829,8 @@ TEST_CASE("MCP assign_rbac_role/unassign_rbac_role: an over-length principal id 
     }
 
     // The invalid_role_name row runs after the id validator, so its id is one the validator
-    // admitted; it is pinned so that row keeps the shared target helper.
+    // admitted. This pins that the row exists and carries the neutralised target; it does not
+    // distinguish the shared helper from a plain neutralisation for an id this short.
     h.audit_log.clear();
     auto badrole = h.mcp_call_tool_approved("unassign_rbac_role",
                                             {{"principal_id", "jane"}, {"role", "Op\x01"}});

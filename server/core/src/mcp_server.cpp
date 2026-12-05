@@ -33073,7 +33073,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!is_rbac_assignable_principal(principal_id)) {
                     // rbac_audit_target: the refused value is caller text (CWE-117) and
-                    // may be long; it is neutralised and bounded.
+                    // may be long; it is neutralised and bounded. At the supervised
+                    // tier the input-schema gate refuses an over-length plain id
+                    // before this handler runs, so the bound is defence in depth here.
                     (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
                                    rbac_audit_target(principal_id), "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
