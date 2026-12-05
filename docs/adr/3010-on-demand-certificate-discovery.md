@@ -268,8 +268,9 @@ answer on all three. Widening it is one decision once it is measured on all thre
 
 **Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
 one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
-time and the SHA-256 of the two reads compared; a mismatch is `partial` with `store_changed_during_read` and
-nothing from that file is reported. The rule is keyed on how the bytes were assembled, never on file size, and a
+time and the two reads compared byte for byte; a mismatch is `partial` with `store_changed_during_read` and
+nothing from that file is reported (a second read that fails, or is cut by the deadline, is reported as that, never as a
+change). The rule is keyed on how the bytes were assembled, never on file size, and a
 tier 2 file that hits the sniff is read from offset 0 again through the same path. It cannot see a rewrite that
 lands identically twice. `paged_dirs` stays off (#9314): a directory over the entry cap is `partial` with
 `walk_budget`.
