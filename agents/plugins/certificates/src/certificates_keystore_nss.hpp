@@ -167,12 +167,12 @@ struct Budget {
     // declared before the connection so the handler's context outlives it
     nss_detail::Budget budget{&stop, std::chrono::steady_clock::now() + kNssReadBudget};
     sqlite3* raw = nullptr;
-    if (sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr) !=
-        SQLITE_OK) {
-        sqlite3_close_v2(raw);
-        return std::nullopt;
-    }
+    const int open_rc =
+        sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr);
+    // owned from the call on: sqlite3_open_v2 hands back a handle to close even when it fails
     const std::unique_ptr<sqlite3, nss_detail::DbCloser> db(raw);
+    if (open_rc != SQLITE_OK)
+        return std::nullopt;
     // The image is read-only and not copied: `bytes` outlives the connection, which closes first.
     if (sqlite3_deserialize(db.get(), "main", reinterpret_cast<unsigned char*>(const_cast<char*>(bytes.data())),
                             static_cast<sqlite3_int64>(bytes.size()), static_cast<sqlite3_int64>(bytes.size()),
@@ -208,13 +208,13 @@ struct Budget {
     }
 
     sqlite3_stmt* raw_stmt = nullptr;
-    if (sqlite3_prepare_v2(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()), &raw_stmt,
-                           nullptr) != SQLITE_OK) {
-        sqlite3_finalize(raw_stmt);
+    const int prepare_rc = sqlite3_prepare_v2(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()),
+                                              &raw_stmt, nullptr);
+    const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> stmt(raw_stmt); // owned from the call on
+    if (prepare_rc != SQLITE_OK) {
         out.end = NssEnd::unreadable; // not an NSS certificate database, or one SQLite will not plan
         return out;
     }
-    const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> stmt(raw_stmt);
     std::vector<std::pair<std::string, std::size_t>> keys; // issuer+serial of each certificate, by index in out.certs
     std::unordered_map<std::string, std::string> trust;    // issuer+serial -> flags
     std::size_t retained_left = bytes.size(); // charged before every copy: no honest image holds more than its own size
