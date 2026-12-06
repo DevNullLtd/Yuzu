@@ -204,8 +204,10 @@ TEST_CASE("an answer the server cut is unknown", "[file_search_job]") {
         const std::vector<StoredChunk> before_trailer{{1, 0, cut}, {2, 1, tail}};
         check_unknown(read_slice_answer(assemble_answer(before_trailer, true, false), 0),
                       "answer_too_large");
-        // On the trailer's own chunk the marker is the last row.
-        check_unknown(judge({trailer("ok"), std::string(marker)}), "no_search_row");
+        // The server's cut is judged before the trailer, so the marker as the last row, or as the
+        // only row, is still the server's cut and not a missing trailer (#9240).
+        check_unknown(judge({trailer("ok"), std::string(marker)}), "answer_too_large");
+        check_unknown(judge({std::string(marker)}), "answer_too_large");
     }
     // A file merely named like a marker sits mid-row and changes nothing.
     const std::string named = "match|/tmp/" + std::string(kServerRowCapMarker) + "|file|-|1|2|user";

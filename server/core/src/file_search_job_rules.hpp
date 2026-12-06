@@ -237,8 +237,10 @@ struct SliceAnswer {
 
 /// Judge one slice's answer. `waited_ms` is the time since its dispatch. The order of the checks is
 /// the rule: an answer still streaming is not judged, and nothing is read out of an answer that is
-/// unfinished, saturated, without a LAST-row `search|<status>|<reason>|...` trailer, or cut by the
-/// server.
+/// unfinished, saturated, cut by the server, or without a LAST-row `search|<status>|<reason>|...`
+/// trailer. The server's cut is looked for before the trailer, so an answer it cut is told apart
+/// (`answer_too_large`) from one that never carried a trailer (`no_search_row`), whichever row the
+/// marker sits on.
 [[nodiscard]] inline SliceAnswer read_slice_answer(const SliceRead& read, std::int64_t waited_ms) {
     const auto unknown = [](std::string_view why) {
         SliceAnswer a;
@@ -253,6 +255,12 @@ struct SliceAnswer {
         return a;
     }
     if (read.saturated)
+        return unknown(kReasonAnswerTooLarge);
+    // ends_with: the marker is a line of its own, and no plugin row ends in its text (a file name
+    // that holds it sits mid-row).
+    if (std::ranges::any_of(read.rows, [](const std::string& row) {
+            return row.ends_with(kServerTruncationMarker) || row.ends_with(kServerRowCapMarker);
+        }))
         return unknown(kReasonAnswerTooLarge);
 
     constexpr std::string_view kTrailer = "search|";
@@ -283,10 +291,6 @@ struct SliceAnswer {
 
     constexpr std::string_view kCursor = "cursor|";
     for (const std::string& row : read.rows) {
-        // ends_with: the marker is a line of its own, and no plugin row ends in its text (a file
-        // name that holds it sits mid-row).
-        if (row.ends_with(kServerTruncationMarker) || row.ends_with(kServerRowCapMarker))
-            return unknown(kReasonAnswerTooLarge);
         if (row.starts_with("match|"))
             a.matches.push_back(row);
         else if (row.starts_with(kCursor))
