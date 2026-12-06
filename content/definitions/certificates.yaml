@@ -1006,7 +1006,9 @@ metadata:
     behind_network_mount or firmlinks_only, so a walk from the root of a system is partial wherever a mount
     is refused. A drive that is not fixed is not walked on Windows. The per-user profile directories of
     Windows and macOS are not read and are named in one coverage row, not_attempted with the reason
-    user_dir_unmeasured; the home directories of Linux are read. On Windows a reparse point is skipped and
+    user_dir_unmeasured; on macOS that is a path rule (/Users/<name> except /Users/Shared, /private/var/root
+    and the same paths below a volume mounted at /Volumes/<name>), so a macOS home kept anywhere else is
+    read; the home directories of Linux are read. On Windows a reparse point is skipped and
     reported partial with reparse_point_not_read. Which files are read: a file named like a certificate or
     keystore (the extensions pem, crt, cer, der, p7b, p7c, spc, p12, pfx, jks, jceks, keystore, truststore,
     bks and ks, and the names cacerts, jssecacerts and cert9.db) is read in full, at most 16 MiB; a file
