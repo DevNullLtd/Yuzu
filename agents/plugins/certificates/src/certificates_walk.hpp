@@ -131,7 +131,7 @@ struct WalkVolumes {
 };
 
 /// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
-/// `/Volumes/X/Users/alice` is `/Users/alice`. The path itself when it is not below such a volume, or is the volume's
+/// `/Volumes/X/Users/jsmith` is `/Users/jsmith`. The path itself when it is not below such a volume, or is the volume's
 /// own root.
 [[nodiscard]] constexpr std::string_view without_volume(std::string_view path) noexcept {
     constexpr std::string_view kVolumes = "/Volumes/";
@@ -169,7 +169,7 @@ struct WalkVolumes {
 }
 
 /// The units and notes of a POSIX mount table, read through the shared plan. A unit whose root is in a user directory
-/// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/alice/Documents
+/// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/jsmith/Documents
 /// a unit of its own, and pruning entries cannot stop a root): the one `walk:user_directories` note covers both.
 /// nullopt, or a table that describes no root: one note and no unit.
 [[nodiscard]] inline WalkVolumes volumes_of(const std::optional<fsr::VolumePlan>& plan, fsr::Os os) {
@@ -241,9 +241,9 @@ struct ProfileListFacts {
     std::vector<ProfileFact> records;
 };
 
-/// `C:\Users\alice` as the label `/C:/Users/alice`, the spelling the walker gives the same directory. nullopt for a path
-/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\alice`,
-/// `C:\Users\.\alice`): such a label is not the walker's, so the profile it names would be walked while a note says it is
+/// `C:\Users\jsmith` as the label `/C:/Users/jsmith`, the spelling the walker gives the same directory. nullopt for a path
+/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\jsmith`,
+/// `C:\Users\.\jsmith`): such a label is not the walker's, so the profile it names would be walked while a note says it is
 /// not. A trailing separator is trimmed.
 [[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
     std::string label = "/";

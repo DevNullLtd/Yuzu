@@ -620,7 +620,7 @@ TEST_CASE("walk windows: a profile path that is not the walker's spelling (an em
     }
     // a record on a drive no unit reaches is still judged: the list is judged whole
     auto elsewhere = good_list();
-    elsewhere.records.push_back(profile("S-1-5-21-1-1007", "Z:\\Users\\\\erin"));
+    elsewhere.records.push_back(profile("S-1-5-21-1-1007", "Z:\\Users\\\\grace"));
     CHECK(walks_no_drive(cw::windows_volumes(drives(), elsewhere)));
     // the control: the plain path with a trailing separator is one label and the drive is walked
     auto plain = good_list();
@@ -670,7 +670,7 @@ TEST_CASE("walk windows: a linked profile directory stops the disk stage, an abs
     // a profile on a drive that is not fixed is dropped, whatever its root state; the control keeps the drive's units
     auto elsewhere = good_list();
     elsewhere.records.push_back(profile("S-1-5-21-1-1004", "E:\\Users\\dave", cw::ProfileRoot::unknown));
-    elsewhere.records.push_back(profile("S-1-5-21-1-1005", "Z:\\Users\\erin", cw::ProfileRoot::link));
+    elsewhere.records.push_back(profile("S-1-5-21-1-1005", "Z:\\Users\\grace", cw::ProfileRoot::link));
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), elsewhere)));
 
     // a `.bak` entry is a root; the three service SIDs are not
