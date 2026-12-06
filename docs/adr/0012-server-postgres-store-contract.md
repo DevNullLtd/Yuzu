@@ -598,3 +598,30 @@ the pool, issues schema-qualified SQL, and no per-store class gained a cross-sch
 only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the
 statement closed with an undefined-table error, never a half population. It applies no authorization: the
 caller's `AccessReview:Read` gate is the surface's duty.
+
+## Update (2026-12-06) -- a tenth query owner: CollectionSettingsOrphanOwner
+
+A tenth query owner: `CollectionSettingsOrphanOwner` (`collection_settings_orphan_owner.{hpp,cpp}`, #7274),
+the pass that removes the collection settings (`settings`) and the settings history (`settings_history`)
+of a management group that no longer exists. The settings store has no foreign key to the group (a
+cross-schema key is banned, ADR-0024 D4), so a deleted group left its document and up to 200 history rows,
+which carry the writing user's name. The owner READS
+`management_group_store.management_groups` and DELETES from `software_collection_settings_store`, in one
+transaction of one statement on one lease (`try_acquire_for`, 1 second), after a transaction-local
+`lock_timeout` of 1 second and `statement_timeout` of 5 seconds. It reads no `auth` or `rbac_store` table.
+No per-store class gained a cross-schema method, and it applies no authorization (nothing is read for a
+caller). It is correct only because `ManagementGroupStore` and `SoftwareCollectionSettingsStore` share ONE
+pool/database (ADR-0006); a split fails the statement with an undefined-table error and reaps nothing.
+
+It takes no lock in `management_group_store`, so it cannot join a cycle with a group delete, update or
+membership delete; it locks the settings rows of the groups it picked ascending with `SKIP LOCKED`, so a
+row another transaction holds is skipped and kept with its history. A would-wipe guard runs first (the root
+group row must exist, and at boot at least one non-root group too), and ONE cap of 200 groups covers
+settings orphans and history-only orphans together. Callers: after a confirmed group delete (the REST route
+and the Settings page, after their audit rows), once at boot, and for one group after a settings write that
+may have landed. There is no background thread and no `background_jobs.hpp` row. Each pass counts
+`yuzu_server_collection_settings_orphan_sweep_total{trigger,result}` after the commit is acknowledged. The
+owner's banner records the lock order, the two guard variants and their residual, the single cap, the
+history arm (boot only), the id-reuse residual and the rejected alternatives. A restart reaps anything a
+crash left.
+

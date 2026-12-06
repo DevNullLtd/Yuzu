@@ -15,12 +15,15 @@
 
 #include "settings_routes.hpp"
 
+#include "collection_settings_orphan_owner.hpp"
 #include "management_group_store.hpp"
+#include "software_collection_settings_store.hpp"
 #include "mgmt_group_cascade_rows.hpp"
 #include "pg/pg_pool.hpp"
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auto_approve.hpp>
 #include <yuzu/server/server.hpp>
@@ -1590,4 +1593,99 @@ TEST_CASE("Settings group delete: a cascade row lost part way stops the writer, 
     CHECK(log.find("3 grant(s) not recorded") != std::string::npos);
     CHECK(log.find(gid + ":u3:Viewer") != std::string::npos);
     CHECK(log.find(gid + ":u1:Viewer") == std::string::npos);
+}
+
+// -- #7274: a confirmed Settings group delete reaps the group's collection settings --------------
+
+namespace {
+
+std::string settings_rows_of(const std::string& dsn, const std::string& gid) {
+    std::unique_ptr<PGconn, decltype(&PQfinish)> conn{PQconnectdb(dsn.c_str()), &PQfinish};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    const std::string sql =
+        "SELECT (SELECT count(*) FROM software_collection_settings_store.settings WHERE group_id = '" +
+        gid + "') || '/' || (SELECT count(*) FROM software_collection_settings_store.settings_history "
+              "WHERE group_id = '" + gid + "')";
+    std::unique_ptr<PGresult, decltype(&PQclear)> r{PQexec(conn.get(), sql.c_str()), &PQclear};
+    REQUIRE(PQresultStatus(r.get()) == PGRES_TUPLES_OK);
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+void seed_settings_rows(const std::string& dsn, const std::string& gid) {
+    exec_sql(dsn, ("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+                   "plugins_json, version, updated_at) VALUES ('" + gid +
+                   "', 86400, '{}', repeat('a', 64), 1)").c_str());
+    exec_sql(dsn, ("INSERT INTO software_collection_settings_store.settings_history (group_id, "
+                   "after_json, actor, at) VALUES ('" + gid + "', '{}', 'someone', 1)").c_str());
+}
+
+void make_root(MgmtGroupsHarness& h) {
+    ManagementGroup g;
+    g.id = ManagementGroupStore::kRootGroupId;
+    g.name = "All Devices";
+    g.membership_type = "dynamic";
+    g.scope_expression = "*";
+    g.created_by = "system";
+    REQUIRE(h.mgmt_group_store.create_group(g).has_value());
+}
+
+} // namespace
+
+TEST_CASE("Settings group delete: the group's collection settings and history are reaped after the "
+          "audit rows, and a group that is not deleted keeps its own (#7274)",
+          "[pg][settings][management-groups][mgmt-audit-first][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    SoftwareCollectionSettingsStore settings{h.pool}; // migrates the settings schema
+    REQUIRE(settings.is_open());
+    CollectionSettingsOrphanOwner owner{h.pool};
+    h.routes.set_collection_settings_orphan_owner(&owner);
+    make_root(h);
+    const auto parent = make_group(h, "Reap Parent");
+    const auto child = make_group(h, "Reap Child", parent);
+    const auto keeper = make_group(h, "Reap Keeper");
+    for (const auto& g : {parent, child, keeper})
+        seed_settings_rows(db.dsn(), g);
+
+    auto res = h.del(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(settings_rows_of(db.dsn(), parent) == "0/0");
+    CHECK(settings_rows_of(db.dsn(), child) == "0/0");
+    CHECK(settings_rows_of(db.dsn(), keeper) == "1/1");
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "success");
+}
+
+TEST_CASE("Settings group delete: an owner pass that fails leaves the 200, the fragment and the "
+          "audit rows as they are (#7274)",
+          "[pg][settings][management-groups][mgmt-audit-first][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    SoftwareCollectionSettingsStore settings{h.pool};
+    REQUIRE(settings.is_open());
+    yuzu::MetricsRegistry metrics;
+    CollectionSettingsOrphanOwner owner{h.pool, &metrics};
+    h.routes.set_collection_settings_orphan_owner(&owner);
+    make_root(h);
+    const auto gid = make_group(h, "Reap Fails");
+    seed_settings_rows(db.dsn(), gid);
+    exec_sql(db.dsn(),
+             "ALTER TABLE software_collection_settings_store.settings RENAME TO settings_gone");
+
+    auto res = h.del(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK_FALSE(h.group_id_exists(gid));
+    const auto rows = h.delete_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].result == "success");
+    CHECK(metrics
+              .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                       {{"trigger", "group_delete"}, {"result", "failed"}})
+              .value() == 1.0);
 }

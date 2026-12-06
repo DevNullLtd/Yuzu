@@ -63,6 +63,50 @@ def check_order(problems: list) -> None:
         problems.append("R5: a settings store that fails to open must set startup_failed_")
 
 
+def check_orphan_owner(problems: list) -> None:
+    """#7274: the owner that reaps a deleted group's collection settings is wired at every site.
+
+    Each is a silent failure at run time (a null owner reaps nothing and nothing says so), and
+    the Stores constructor makes the omission a compile error only at the two construction sites,
+    not at the Deps block or the two handler setters.
+    """
+    server = read("server.cpp")
+    for needle, rid in (
+        (".orphan_owner = collection_settings_orphan_owner_.get()", "R10: routes Deps.orphan_owner"),
+        ("rest_api_v1_->set_collection_settings_orphan_owner(", "R10: the REST delete handler's owner setter"),
+        ("settings_routes_->set_collection_settings_orphan_owner(", "R10: the Settings delete handler's owner setter"),
+        ("kTriggers", "R12: the sweep metric's trigger label set is pre-seeded from the owner"),
+        ("kResults", "R12: the sweep metric's result label set is pre-seeded from the owner"),
+        ("yuzu_server_collection_settings_orphan_groups_reaped_total", "R12: the reaped-groups counter is pre-seeded"),
+    ):
+        if needle not in server:
+            problems.append(f"{rid} is not wired in server.cpp")
+    if not re.search(
+        r"software_collection_settings_api::Stores\{[^}]*collection_settings_orphan_owner_\.get\(\)\s*\}", server
+    ):
+        problems.append("R10: the MCP software_collection_settings_api::Stores bundle in server.cpp lacks the owner")
+    if server.count("->sweep_at_boot()") != 1:
+        problems.append("R11: server.cpp must run the orphan boot pass exactly once (found "
+                        f"{server.count('->sweep_at_boot()')})")
+    reset = server.find("collection_settings_orphan_owner_.reset()")
+    store_reset = server.find("software_collection_settings_store_.reset()")
+    if reset < 0 or store_reset < 0 or reset > store_reset:
+        problems.append("R4: stop() must reset the orphan owner before the settings store and the pool")
+    for name in ("rest_api_v1.cpp", "settings_routes.cpp"):
+        text = read(name)
+        if text.count("sweep_after_group_delete()") != 1:
+            problems.append(f"R10: {name} must call the post-delete orphan pass exactly once, at the "
+                            "success tail of the group delete")
+    api = read("software_collection_settings_api.cpp")
+    if api.count("cleanup_after_put();") != 2:
+        problems.append("R10: the settings PUT must run the targeted cleanup after a success and "
+                        "after an unconfirmed COMMIT (two call sites)")
+    routes = read("software_collection_settings_routes.cpp")
+    if "deps.orphan_owner" not in routes:
+        problems.append("R10: software_collection_settings_routes.cpp does not pass deps.orphan_owner "
+                        "into api::Stores")
+
+
 def check_policies(problems: list) -> None:
     step = read("step_up_policy.hpp")
     if not re.search(r'exempt\("PUT",\s*R"\(' + re.escape(PUT_PATTERN) + r'\)"', step):
@@ -85,6 +129,7 @@ def check_openapi_and_health(problems: list) -> None:
 def main() -> int:
     problems: list = []
     check_order(problems)
+    check_orphan_owner(problems)
     check_policies(problems)
     check_openapi_and_health(problems)
     for p in problems:

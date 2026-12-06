@@ -297,6 +297,7 @@
 #include "vuln_finding_store.hpp"
 #include "access_review_store.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — campaign persistence
 #include "access_review_grant_owner.hpp" // #6969: fleet + management-group grant spine, one statement
+#include "collection_settings_orphan_owner.hpp" // #7274: reaps a deleted group's collection settings
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
@@ -2751,6 +2752,28 @@ public:
                 metrics_.counter("yuzu_server_mgmt_group_member_write_fault_total",
                                  {{"method", std::string(method)},
                                   {"reason", std::string(reason)}});
+        // Collection-settings orphan sweep (#7274): one count per pass by the caller that asked
+        // and how the pass ended, plus the groups whose rows were removed. Both label sets are
+        // closed and owned by the owner (`kTriggers`, `kResults`); all 3 x 4 series and the
+        // unlabelled counter are pre-seeded so the family and its HELP/TYPE exist before the
+        // first pass.
+        metrics_.describe("yuzu_server_collection_settings_orphan_sweep_total",
+                          "Passes that reap the collection settings and history of a deleted "
+                          "management group, by trigger (boot, group_delete, put_recheck) and "
+                          "result (ok; capped: more groups remain than the per-pass cap; "
+                          "guard_declined: the root group was not found, or at boot no non-root "
+                          "group exists, so nothing was reaped; failed: the pass did not complete)",
+                          "counter");
+        for (const auto trigger : CollectionSettingsOrphanOwner::kTriggers)
+            for (const auto result : CollectionSettingsOrphanOwner::kResults)
+                metrics_.counter("yuzu_server_collection_settings_orphan_sweep_total",
+                                 {{"trigger", std::string(trigger)},
+                                  {"result", std::string(result)}});
+        metrics_.describe("yuzu_server_collection_settings_orphan_groups_reaped_total",
+                          "Management groups whose orphaned collection settings or history rows "
+                          "were removed, summed over every pass and trigger",
+                          "counter");
+        metrics_.counter("yuzu_server_collection_settings_orphan_groups_reaped_total");
         // Fleet file search job store (ADR-0006). Every read or write that could not answer,
         // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
         // the series exist before the first fault.
@@ -9546,6 +9569,20 @@ public:
             }
         }
 
+        // #7274: the owner that reaps a deleted management group's collection settings and
+        // history. It borrows the pool and reads management_group_store, so both stores must be
+        // open on this one pool. The boot pass runs once, synchronously, here: the root group is
+        // already ensured (above), and a failure logs and counts but never refuses the boot. A
+        // restart reaps anything a crash left. The two delete handlers and the settings PUT are
+        // wired to it below; a null owner means no reap on that surface.
+        if (pg_pool_ && software_collection_settings_store_ &&
+            software_collection_settings_store_->is_open() && mgmt_group_store_ &&
+            mgmt_group_store_->is_open() && !startup_failed_) {
+            collection_settings_orphan_owner_ =
+                std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
+            (void)collection_settings_orphan_owner_->sweep_at_boot();
+        }
+
         // SAM-39: heartbeat-driven delivery of the effective software collection settings. Built
         // here because it borrows three stores constructed above; installed on the heartbeat path
         // before any listener opens, cleared (and reset) in stop() ahead of those stores. There is
@@ -13088,6 +13125,10 @@ public:
         // SAM-29 curation tools, which the same drains quiesce before this reset (the writer of
         // the registry rows is the UCE module's evaluator, out-of-server).
         product_registry_store_.reset();
+        // #7274: the orphan owner borrows only the pool, and the delete handlers, the settings PUT
+        // and the MCP bundle hold a raw pointer to it, all quiesced by the drains above; drop it
+        // ahead of the settings store and the pool.
+        collection_settings_orphan_owner_.reset();
         // SAM-34 collection settings store: its routes capture it and are served only until
         // web_server_->stop(); drop it ahead of the pool with the other born-on-PG stores.
         software_collection_settings_store_.reset();
@@ -19952,6 +19993,9 @@ private:
         }
         // #6969: the Access Reviews grants fragment reads through the owner; null = "unavailable".
         settings_routes_->set_access_review_grant_owner(access_review_grant_owner_.get());
+        // #7274: the group delete reaps the group's collection settings; null = no reap here.
+        settings_routes_->set_collection_settings_orphan_owner(
+            collection_settings_orphan_owner_.get());
         // Access-review (CC6.2) Settings fragment deps — nullable, same
         // deferred-wiring posture as set_engine_principal_store above: an
         // unwired store leaves the fragment rendering an "unavailable" notice
@@ -23236,6 +23280,7 @@ private:
                     .store = software_collection_settings_store_.get(),
                     .mgmt_store = mgmt_group_store_.get(),
                     .plugin_config_store = plugin_config_store_.get(),
+                    .orphan_owner = collection_settings_orphan_owner_.get(),
                 });
         }
 
@@ -25285,6 +25330,9 @@ private:
         // #6969: the access-review export and open read through the owner (captured at
         // registration, so before register_routes); null = both answer 503.
         rest_api_v1_->set_access_review_grant_owner(access_review_grant_owner_.get());
+        // #7274: the group delete reaps the group's collection settings (captured at
+        // registration, so before register_routes); null = no reap on this surface.
+        rest_api_v1_->set_collection_settings_orphan_owner(collection_settings_orphan_owner_.get());
         // #4981 PR-2 — see scope_evaluate_fn's own comment above. MUST run
         // BEFORE register_routes(), same timing contract as the two setters
         // immediately above.
@@ -26320,7 +26368,8 @@ private:
             mcp_server_->set_collection_settings_deps(
                 software_collection_settings_api::Stores{software_collection_settings_store_.get(),
                                                          mgmt_group_store_.get(),
-                                                         plugin_config_store_.get()},
+                                                         plugin_config_store_.get(),
+                                                         collection_settings_orphan_owner_.get()},
                 collection_settings_probe_fn);
             // SAM-29 twins: the SAME stores SoftwareLifecycleRoutes and SoftwareCurationRoutes borrow.
             mcp_server_->set_software_lifecycle_store(software_lifecycle_store_.get());
@@ -27896,6 +27945,9 @@ private:
     // module's evaluator writes it, out-of-server).
     std::unique_ptr<ProductRegistryStore> product_registry_store_;
     std::unique_ptr<SoftwareCollectionSettingsStore> software_collection_settings_store_;
+    // #7274: borrows pg_pool_ only; declared after the settings store so it destructs before it
+    // (stop() also resets it first). The delete handlers and the settings PUT hold raw pointers.
+    std::unique_ptr<CollectionSettingsOrphanOwner> collection_settings_orphan_owner_;
     // SAM-39: borrows software_collection_settings_store_, mgmt_group_store_ and plugin_config_store_
     // (declared above, so it destructs first); stop() clears its heartbeat hook and resets it first.
     std::unique_ptr<yuzu::server::collection_settings::CollectionSettingsPusher>

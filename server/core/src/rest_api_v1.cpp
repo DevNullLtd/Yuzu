@@ -4,6 +4,7 @@
 #include "content_etag.hpp" // content_etag: strong ETag of the OpenAPI document forms
 #include "dispatch_target_shape.hpp" // kBroadcastScope (#2500)
 #include "access_review_grant_owner.hpp" // kPopulationBusyMessage (the budget refusal)
+#include "collection_settings_orphan_owner.hpp" // #7274: reap a deleted group's collection settings
 #include "mgmt_group_cascade_rows.hpp" // the rows that record the grants a group delete removed
 #include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows
 #include "access_review_model.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — pure read-model
@@ -4136,6 +4137,8 @@ void RestApiV1::register_routes(
     // #6969 - the grant owner both access-review population builders read through (null =
     // unwired: the export and the campaign open answer 503, never a fleet-only list).
     const AccessReviewGrantOwner* access_review_grants = access_review_grant_owner_;
+    // #7274 - reaps a deleted management group's collection settings (null = unwired: no reap).
+    CollectionSettingsOrphanOwner* settings_orphan_owner = collection_settings_orphan_owner_;
     UserExistsFn user_exists_fn = user_exists_fn_;
     // #4990 - the Forensics plugin set feeding every ResponseStore read's tier filter (null =
     // unwired, e.g. a test harness); snapshotted like the members above.
@@ -5395,7 +5398,7 @@ void RestApiV1::register_routes(
     // target_id, and the store's database text is never returned or audited.
     sink.Delete(
         R"(/api/v1/management-groups/([a-f0-9]+))",
-        [auth_fn, perm_fn, audit_fn, mgmt_store, mgmt_write_failed,
+        [auth_fn, perm_fn, audit_fn, mgmt_store, mgmt_write_failed, settings_orphan_owner,
          audit_as_session = audit_as_session_fn_](const httplib::Request& req,
                                                   httplib::Response& res) {
             if (!perm_fn(req, res, "ManagementGroup", "Delete"))
@@ -5542,6 +5545,11 @@ void RestApiV1::register_routes(
                     return detail::emit_behavioral_audit(bound_audit, req, res, action, outcome,
                                                          target_type, target_id, row_detail);
                 });
+            // #7274: the group is gone and every audit row is written; reap its collection
+            // settings and history. Best effort and silent to the caller: the owner never throws,
+            // logs and counts its own failure, and a restart reaps what this pass leaves.
+            if (settings_orphan_owner != nullptr)
+                (void)settings_orphan_owner->sweep_after_group_delete();
             res.set_content(ok_json(JObj().add("deleted", true).str()), "application/json");
         });
 

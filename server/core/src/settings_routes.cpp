@@ -3,6 +3,7 @@
 /// Extracted from server.cpp — Phase 1 of the god-object decomposition.
 
 #include "settings_routes.hpp"
+#include "collection_settings_orphan_owner.hpp" // #7274: reap a deleted group's collection settings
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "cert_upload_files.hpp"
@@ -7469,6 +7470,11 @@ void SettingsRoutes::register_routes(
                                                              row_detail);
                     }))
                 audit_lost = true;
+            // #7274: the group is gone and every audit row is written; reap its collection
+            // settings and history. Best effort and silent to the caller: the owner never throws,
+            // logs and counts its own failure, and a restart reaps what this pass leaves.
+            if (collection_settings_orphan_owner_ != nullptr)
+                (void)collection_settings_orphan_owner_->sweep_after_group_delete();
             if (audit_lost)
                 set_toast("Group deleted, but its audit record could not be stored", "warning");
             res.set_content(render_management_groups_fragment(), "text/html; charset=utf-8");

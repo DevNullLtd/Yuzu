@@ -2430,6 +2430,7 @@ if build_server
       'unit/server/test_collection_settings_resolve.cpp',
       # per-group collection settings store (born-on-PG, [pg][store])
       'unit/server/test_software_collection_settings_store.cpp',
+      'unit/server/test_collection_settings_orphan_owner.cpp', # #7274: CollectionSettingsOrphanOwner sweep, guard variants, cap, targeted cleanup, wiring
       # collection-settings REST routes: null-dep shapes (no PG) + [pg][routes] real AuthRoutes gate over ManagementGroupStorePg/RbacStorePg
       'unit/server/test_software_collection_settings_routes.cpp',
       # heartbeat-driven settings push: decide_push table, snapshot and memo rules, golden vectors (fake reads, clock and send)
