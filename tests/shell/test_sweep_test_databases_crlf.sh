@@ -4,7 +4,7 @@
 # name but the last in a multi-row pass kept a trailing \r, the bash charset
 # guard refused it with a warning, and the run still exited 0: Wee Tam would
 # have dropped one database per pass. Also checks that a name the bash guard
-# refuses, or a failed superuser check, turns the run red.
+# refuses, a failed superuser check, or a failed FORCE drop turns the run red.
 #
 # Hermetic: no Postgres, no docker. A fake docker on PATH keeps the script's
 # container branch off (so a developer's real yuzu-ci-postgres containers are
@@ -40,6 +40,8 @@ cat > "$work/bin/psql" <<'EOF'
 sql="${!#}"
 rows() { while IFS= read -r line; do printf '%s\r\n' "$line"; done < "$1"; }
 case "$sql" in
+  *WITH\ \(FORCE\)) [[ -f "$FAKE_DIR/fail_force" ]] && { echo "fake psql: ERROR: must be owner" >&2; exit 1; }
+                    printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
   DROP\ DATABASE*) printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
   *rolsuper*) [[ -f "$FAKE_DIR/fail_super" ]] && { echo "fake psql: timeout" >&2; exit 124; }
               printf 't\r\n' ;;
@@ -107,6 +109,15 @@ printf '%s\n' yuzu_test_old_x > "$work/pass_b"
 touch "$work/fail_super"
 run_case "a failed superuser check turns the run red" 1 2
 rm -f "$work/fail_super"
+
+# 4. Pass A's FORCE drops fail (privileges, server error, timeout): pass B's
+#    drop still runs, and the run is red. (Pass B failing without FORCE is the
+#    designed veto of a racing connection and stays green.)
+printf '%s\n' yuzu_test_1700000000_a yuzu_test_1700000000_b > "$work/pass_a"
+printf '%s\n' yuzu_test_old_x > "$work/pass_b"
+touch "$work/fail_force"
+run_case "a failed FORCE drop turns the run red" 1 1
+rm -f "$work/fail_force"
 
 if (( failures )); then
   echo "$failures failure(s)"

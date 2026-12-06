@@ -5069,8 +5069,9 @@ legs. The janitor self-discovers the per-agent topology from #2094/#2114 —
 every running `yuzu-ci-postgres(-<n>)` container on the docker boxes, and in
 DSN mode the machine DSN's base port plus the next three per-agent ports
 (dark higher ports are the normal pre-cutover state and skip silently); a
-degraded sweep (psql missing, cluster dark, a pass query failing, or a
-listed name the bash charset guard refuses) exits nonzero so the weekly run
+degraded sweep (psql missing, cluster dark, a pass query failing, a
+listed name the bash charset guard refuses, or a failed pass-A FORCE drop)
+exits nonzero so the weekly run
 goes red rather than rotting silently, as does a failed superuser check
 (it would otherwise skip pass B on a green run). In DSN and native mode
 psql is taken from PATH,

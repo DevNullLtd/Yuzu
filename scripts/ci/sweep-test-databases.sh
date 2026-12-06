@@ -35,8 +35,9 @@
 #
 # Failure contract (SRE gate 6): per-instance failures never stop the loop —
 # every remaining instance is still swept — but the script exits 1 at the end
-# when any instance failed, a pass query errored, a listed name failed the
-# bash charset guard, or a precondition was degraded (psql missing with a DB
+# when any instance failed, a pass query or the superuser check errored, a
+# listed name failed the bash charset guard, a FORCE (pass A) drop failed,
+# or a precondition was degraded (psql missing with a DB
 # present), so the weekly run goes red as
 # the alert channel instead of degradation hiding in an unread cron log.
 # A box with genuinely nothing to sweep stays green. Usage errors exit 2.
@@ -188,8 +189,8 @@ note_summary() { # line — job log always, step summary when under Actions
 
 # ── the sweep itself ──────────────────────────────────────────────────────
 drop_listed() { # runner conn label force names... -> echoes dropped count;
-                # returns 1 if the bash guard refused any name
-  local runner="$1" conn="$2" label="$3" force="$4" dropped=0 refused=0 db stmt
+                # returns 1 if the bash guard refused a name or a FORCE drop failed
+  local runner="$1" conn="$2" label="$3" force="$4" dropped=0 failed=0 db stmt
   shift 4
   for db in "$@"; do
     # Defense in depth: re-guard in bash what SQL already filtered — these
@@ -198,7 +199,7 @@ drop_listed() { # runner conn label force names... -> echoes dropped count;
     # is a sweep defect and turns the run red, not a warning on a green run.
     if [[ "$db" != yuzu_test_* || ! "$db" =~ ^[a-z0-9_]+$ ]]; then
       echo "::warning::sweep: refusing suspicious name on ${label}: $(printf '%q' "$db")" >&2
-      refused=1
+      failed=1
       continue
     fi
     if [[ "$force" == force ]]; then
@@ -210,17 +211,24 @@ drop_listed() { # runner conn label force names... -> echoes dropped count;
       echo "sweep[dry-run] ${label}: would run: ${stmt}" >&2
       continue
     fi
-    local err=""
-    if err=$("$runner" "$conn" "$stmt" 2>&1 >/dev/null); then
+    local err="" rc=0 why
+    err=$("$runner" "$conn" "$stmt" 2>&1 >/dev/null) || rc=$?
+    if (( rc == 0 )); then
       dropped=$((dropped + 1))
       echo "sweep ${label}: dropped ${db}" >&2
+    elif [[ "$force" == force ]]; then
+      # Nothing should stop a FORCE drop of a stale name: privileges, a
+      # server error or a 60 s timeout is a sweep failure, so the run is red.
+      why="rc=${rc}"; (( rc == 124 )) && why="timed out after 60 s"
+      echo "::warning::sweep: ${label}: FORCE drop of ${db} failed (${why}) — left in place: ${err}" >&2
+      failed=1
     else
       # Pass B lands here when a connection raced in (no FORCE): correct veto.
       echo "sweep ${label}: drop of ${db} failed — left in place (${err})" >&2
     fi
   done
   echo "$dropped"
-  return "$refused"
+  return "$failed"
 }
 
 sweep_instance() { # label runner conn
