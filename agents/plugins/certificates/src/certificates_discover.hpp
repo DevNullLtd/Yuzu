@@ -98,7 +98,7 @@ inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 31> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -129,6 +129,7 @@ inline constexpr std::array<std::string_view, 30> kCoverageReasons = {
     "kdf_over_bound",
     "user_dir_unmeasured",
     "legacy_cipher_unavailable",
+    "reparse_point_not_read",
 };
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
@@ -651,6 +652,9 @@ struct FileRoot {
     /// A directory over the walker's entry cap is read in pages instead of skipped whole (fs_walk.hpp, PAGED
     /// DIRECTORIES). Off: such a directory is `partial` with `walk_budget`.
     bool paged_dirs = false;
+    /// A link the walk skipped is reported `partial` with `reparse_point_not_read`, once per read, after the walker's
+    /// own gaps. Off: a link is skipped and nothing is said (a trust directory's links are not certificates).
+    bool links_are_gaps = false;
 };
 
 namespace detail {
@@ -922,6 +926,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
+            // a path the identity fields of a row cannot hold whole is never read, so no row carries a cut path
+            if (path.size() > sc::kMaxIdentityFieldBytes)
+                return emit_gap(path, {"partial", "name_too_long"});
             if (admit == Admit::unsupported) // recognised by name, never read
                 return emit_gap(path, {"unsupported", "format_unsupported"});
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
@@ -974,6 +981,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             detail::push_unique(chunk.gaps, {"partial", std::string(detail::gap_reason(g.cause))});
         if (res.gaps_dropped != 0)
             detail::push_unique(chunk.gaps, {"partial", "walk_budget"});
+        if (root.links_are_gaps && res.stats.links_skipped != 0)
+            detail::push_unique(chunk.gaps, {"partial", "reparse_point_not_read"});
         chunk.restarted = res.restarted;
         chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
         if (!found) {

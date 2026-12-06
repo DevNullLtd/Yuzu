@@ -1759,6 +1759,7 @@ struct StallRig {
     yuzu::shared::fs_walk::fixture::MemTree mem;
     FakeTree tree;
     std::function<bool(const std::string& dir)> cut; ///< true: this page read is cut
+    std::set<std::string> denied;                    ///< directories whose page read is refused
     bool fresh_ids = false;
     std::uint64_t ids = 10;
 
@@ -1770,6 +1771,12 @@ struct StallRig {
                                        const std::function<bool()>& stop) {
             if (cut && cut(d))
                 return cd::fsw::interrupted_page();
+            if (denied.contains(d)) {
+                cd::fsw::ListResult refused;
+                refused.error = true;
+                refused.cause = cd::fsw::ListError::permission_denied;
+                return refused;
+            }
             auto r = inner(d, floor, cap, stop);
             r.dev = 1;
             r.file_id = fresh_ids ? ++ids : 2;
@@ -1891,4 +1898,93 @@ TEST_CASE("scan stall: a directory replaced on every page restarts and never cou
         CHECK(tries_of(c) == 0);
         position = c.end_position;
     }
+}
+
+// ---- links and over-long paths are reported, never silent ----
+
+TEST_CASE("scan links: with links_are_gaps a skipped link is partial|reparse_point_not_read, without it nothing is said",
+          "[certificates_scan][gaps]") {
+    const auto walk = [](bool links_are_gaps) {
+        StallRig rig;
+        rig.mem.add_link("/r/l");
+        rig.mem.add_file("/r/z.pem", "");
+        rig.tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileRoot root = pem_only_root(false);
+        root.links_are_gaps = links_are_gaps;
+        return walk_all(cd::file_reader(root, rig.leg()));
+    };
+    const Walked on = walk(true);
+    CHECK(on.items.size() == 1);
+    REQUIRE(on.gaps.size() == 1);
+    CHECK(on.gaps[0].state == "partial");
+    CHECK(on.gaps[0].reason == "reparse_point_not_read");
+    const Walked off = walk(false); // the control
+    CHECK(off.items.size() == 1);
+    CHECK(off.gaps.empty());
+    CHECK(cd::known_reason("reparse_point_not_read"));
+}
+
+TEST_CASE("scan names: a path of 4,096 bytes is read whole and one of 4,097 is partial|name_too_long with no row",
+          "[certificates_scan][gaps]") {
+    // "/r" and 19 directories of 200 bytes put the file's directory at 3,821 bytes
+    const auto walk_with_name = [](std::size_t name_length) {
+        FakeTree tree;
+        std::string dir = "/r";
+        for (int i = 0; i < 19; ++i)
+            dir += "/" + std::string(200, 'd');
+        const std::string path = dir + "/" + std::string(name_length - 4, 'f') + ".pem";
+        tree.files[path] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileRoot root = root_over("/r");
+        root.depth = 30;
+        return std::pair{walk_all(cd::file_reader(root, tree.leg())), path.size()};
+    };
+    const auto [whole, whole_size] = walk_with_name(274);
+    REQUIRE(whole_size == 4096);
+    REQUIRE(whole.items.size() == 1);
+    CHECK(whole.items[0].occ.store_or_path.size() == 4096);
+    CHECK(whole.gaps.empty());
+    const auto [long_one, long_size] = walk_with_name(275);
+    REQUIRE(long_size == 4097);
+    CHECK(long_one.items.empty());
+    REQUIRE(long_one.gaps.size() == 1);
+    CHECK(long_one.gaps[0].state == "partial");
+    CHECK(long_one.gaps[0].reason == "name_too_long");
+}
+
+TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are three gaps on one row with one reason",
+          "[certificates_scan][gaps]") {
+    StallRig rig;
+    rig.mem.add_link("/r/l");
+    rig.mem.add_dir("/r/p");
+    rig.mem.add_dir("/r/s");
+    rig.mem.add_file("/r/z.pem", "");
+    rig.tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    rig.denied.insert("/r/p");
+    rig.cut = [](const std::string& dir) { return dir == "/r/s"; };
+    cd::FileRoot root = pem_only_root(true);
+    root.links_are_gaps = true;
+
+    const Walked walked = walk_all(cd::file_reader(root, rig.leg()));
+    CHECK(walked.items.size() == 1); // the certificate after the three gaps is read
+    std::vector<std::string> reasons;
+    for (const auto& g : walked.gaps)
+        reasons.push_back(g.reason);
+    std::ranges::sort(reasons);
+    CHECK(reasons == std::vector<std::string>{"no_progress", "permission_denied", "reparse_point_not_read"});
+
+    // through the driver: one coverage row, partial, carrying the first reason only
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "walk:/r";
+    plan[0].kind = "file";
+    plan[0].read = cd::file_reader(root, rig.leg());
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const Slice slice = run_slice_rows(std::move(plan), req);
+    std::size_t coverage_rows = 0;
+    for (const auto& row : slice.rows)
+        if (row.starts_with("coverage|")) {
+            ++coverage_rows;
+            CHECK(row.starts_with("coverage|walk:/r|file|partial|"));
+        }
+    CHECK(coverage_rows == 1);
+    CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
 }
