@@ -1037,6 +1037,57 @@ TEST_CASE("FileSearchJobRunner: a device read the store cannot answer holds the 
         runner.tick();
         CHECK(fx.job(job).status == "running");
     }
+
+    // The next two lose the device table after the in-flight list has answered, which is the
+    // first thing a turn reads: the stored-answer read of a device runs in between.
+    bool lost = false;
+    fx.on_read = [&](const std::string&) {
+        if (!lost)
+            device_table(false);
+        lost = true;
+    };
+
+    SECTION("the trial rows: the job stays on trial, and nothing is judged or sent") {
+        const auto job = fx.create(runner, agents(8));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 5);
+
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 5);            // every in-flight device was read
+        CHECK(degraded("read") == 1.0);  // the trial rows, and no admission read after them
+        CHECK(degraded("write") == 0.0); // no finish was attempted on rows it could not read
+        CHECK(fx.job(job).status == "canary");
+        CHECK(fx.sent.size() == 5);
+
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+    }
+
+    SECTION("the completion probe: the job stays running, and nothing is finished") {
+        const auto job = fx.create(runner, agents(3));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 3);
+
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 3);
+        CHECK(degraded("read") == 1.0);  // the probe, and no admission read after it
+        CHECK(degraded("write") == 0.0); // no finish was attempted on a probe it could not read
+        CHECK(fx.job(job).status == "running");
+
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.count_state(job, "done") == 3);
+        CHECK(fx.job(job).status == "complete");
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {

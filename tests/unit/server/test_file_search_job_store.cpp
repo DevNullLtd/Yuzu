@@ -610,6 +610,39 @@ TEST_CASE("FileSearchJobStore all_devices_terminal is true only when every devic
     fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
 }
 
+TEST_CASE("FileSearchJobStore: a device read that cannot run is nullopt and counted, never an "
+          "empty list",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    create(fx, "j1", {"a", "b"});
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+
+    fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    CHECK_FALSE(fx.store().list_devices("j1", "", 10).has_value());
+    CHECK(query_errors() == 1.0);
+    CHECK_FALSE(fx.store().list_ready("j1", 10).has_value());
+    CHECK(query_errors() == 2.0);
+    CHECK_FALSE(fx.store().list_trial_devices("j1").has_value());
+    CHECK(query_errors() == 3.0);
+    CHECK_FALSE(fx.store().count_in_flight().has_value());
+    CHECK(query_errors() == 4.0);
+    fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
+
+    // With the table back the same reads answer, and nothing more was counted.
+    const auto all = fx.store().list_devices("j1", "", 10);
+    REQUIRE(all.has_value());
+    CHECK(all->size() == 2);
+    CHECK(fx.store().count_in_flight() == 0);
+    CHECK(query_errors() == 4.0);
+}
+
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
           "[pg][store][file_search_job]") {
     JobPg fx;
