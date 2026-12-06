@@ -1,0 +1,121 @@
+#pragma once
+
+/// @file guardian_rule_body_shape.hpp
+/// ONE definition of the JSON types and the value sets a Guardian rule body may carry, shared by the
+/// REST routes (`POST /api/v1/guaranteed-state/rules`, `PUT .../rules/{id}`), the two MCP tools
+/// (`create_guaranteed_state_rule`, `update_guaranteed_state_rule`) and the dashboard form, so the
+/// transports cannot disagree about what a well-formed body is. Pure: no store, no I/O, no logging.
+///
+/// EXTEND this, never fork it: a second copy of the type table or of a value set is the defect this
+/// header exists to prevent (a rule body read with `body.value(...)` THROWS on a wrong-typed member on
+/// REST and silently falls back to the default on MCP; an empty `scope_expr` offers a rule to every
+/// agent of its OS target).
+///
+/// What this header decides, and what it does not:
+///   - `first_wrong_typed_rule_field` answers "is every PRESENT top-level member of the JSON type its
+///     reader assumes?" (`null` is a wrong type). After it passes, the `body.value(...)` / `param_str`
+///     reads that follow are well-typed and stay as written. `version` is not in the table: both
+///     transports already read it strictly.
+///   - The value predicates are checked on a PRESENT field, at the route and tool, never in a store,
+///     so a stored rule holding a legacy value stays editable when the edit omits that field.
+///   - Nested fields (`spark.*`, `assertion.params.*`, `remediation.*`) are NOT decided here: they
+///     are validated by `derive_rule_spec` and the resilience validator.
+///   - Messages are compile-time literals: no caller byte reaches a refusal, an audit detail or a log.
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <cstddef>
+#include <string_view>
+
+namespace yuzu::server::guardian {
+
+enum class RuleFieldKind { String, Boolean, Object };
+
+struct RuleBodyField {
+    std::string_view name;
+    RuleFieldKind kind;
+    /// The refusal text for a wrong-typed value, e.g. "scope_expr must be a JSON string".
+    std::string_view message;
+};
+
+/// The top-level members of a rule body that a reader assumes the type of, in the order they are
+/// checked (the first wrong one wins).
+inline constexpr std::array<RuleBodyField, 12> kRuleBodyFields{{
+    {"rule_id", RuleFieldKind::String, "rule_id must be a JSON string"},
+    {"name", RuleFieldKind::String, "name must be a JSON string"},
+    {"enforcement_mode", RuleFieldKind::String, "enforcement_mode must be a JSON string"},
+    {"severity", RuleFieldKind::String, "severity must be a JSON string"},
+    {"os_target", RuleFieldKind::String, "os_target must be a JSON string"},
+    {"scope_expr", RuleFieldKind::String, "scope_expr must be a JSON string"},
+    {"scope", RuleFieldKind::String, "scope must be a JSON string"},
+    {"yaml_source", RuleFieldKind::String, "yaml_source must be a JSON string"},
+    {"enabled", RuleFieldKind::Boolean, "enabled must be a JSON boolean"},
+    {"spark", RuleFieldKind::Object, "spark must be a JSON object"},
+    {"assertion", RuleFieldKind::Object, "assertion must be a JSON object"},
+    {"remediation", RuleFieldKind::Object, "remediation must be a JSON object"},
+}};
+
+[[nodiscard]] inline bool json_matches_kind(const nlohmann::json& v, RuleFieldKind k) noexcept {
+    switch (k) {
+    case RuleFieldKind::String:
+        return v.is_string();
+    case RuleFieldKind::Boolean:
+        return v.is_boolean();
+    case RuleFieldKind::Object:
+        return v.is_object();
+    }
+    return false;
+}
+
+/// The first row of `kRuleBodyFields`, in table order, whose member is PRESENT in `body` with the
+/// wrong JSON type, or nullptr when every present member is well-typed (or `body` is not an object,
+/// which the callers refuse separately). Never throws.
+[[nodiscard]] inline const RuleBodyField* first_wrong_typed_rule_field(const nlohmann::json& body) noexcept {
+    if (!body.is_object())
+        return nullptr;
+    for (const auto& f : kRuleBodyFields) {
+        const auto it = body.find(f.name);
+        if (it != body.end() && !json_matches_kind(*it, f.kind))
+            return &f;
+    }
+    return nullptr;
+}
+
+// ── Value sets and bounds ────────────────────────────────────────────────────────────────────────
+
+inline constexpr std::array<std::string_view, 4> kRuleSeverities{"critical", "high", "medium", "low"};
+inline constexpr std::array<std::string_view, 3> kRuleOsTargetNames{"windows", "linux", "macos"};
+
+/// Longest `scope_expr` (bytes, not characters). Equals the published schema's `maxLength`.
+inline constexpr std::size_t kRuleScopeExprMaxBytes = 2048;
+
+inline constexpr std::string_view kRuleSeverityText = "severity must be one of critical, high, medium, low";
+inline constexpr std::string_view kRuleOsTargetText = "os_target must be windows, linux, macos or empty";
+inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at most 2048 bytes";
+
+/// Exact lower-case tokens only: `Critical` is refused (the dashboard renders severity into a CSS
+/// class, so the closed set is also an XSS bound).
+[[nodiscard]] constexpr bool rule_severity_ok(std::string_view v) noexcept {
+    for (const auto s : kRuleSeverities)
+        if (v == s)
+            return true;
+    return false;
+}
+
+/// `windows`, `linux`, `macos` or empty (all OSes). `Windows` and `darwin` still MATCH on a stored
+/// rule (the push builder lower-cases and maps darwin to macos) but are refused on NEW input.
+[[nodiscard]] constexpr bool rule_os_target_ok(std::string_view v) noexcept {
+    if (v.empty())
+        return true;
+    for (const auto s : kRuleOsTargetNames)
+        if (v == s)
+            return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool rule_scope_expr_ok(std::string_view v) noexcept {
+    return v.size() <= kRuleScopeExprMaxBytes;
+}
+
+} // namespace yuzu::server::guardian

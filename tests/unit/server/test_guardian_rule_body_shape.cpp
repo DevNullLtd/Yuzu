@@ -1,0 +1,104 @@
+/**
+ * test_guardian_rule_body_shape.cpp — the shared Guardian rule type table and value sets
+ * (guardian_rule_body_shape.hpp). Pure: no store, no PostgreSQL.
+ */
+
+#include "guardian_rule_body_shape.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <string>
+
+using namespace yuzu::server::guardian;
+using nlohmann::json;
+
+namespace {
+
+json wrong_value_for(RuleFieldKind k, int variant) {
+    // Every JSON kind that is NOT the field's own.
+    const json all[] = {json("s"), json(true), json::object(), json(5), json(nullptr), json::array()};
+    int seen = 0;
+    for (const auto& v : all) {
+        if (json_matches_kind(v, k))
+            continue;
+        if (seen++ == variant)
+            return v;
+    }
+    return json();
+}
+
+json right_value_for(RuleFieldKind k) {
+    switch (k) {
+    case RuleFieldKind::String:
+        return "x";
+    case RuleFieldKind::Boolean:
+        return true;
+    case RuleFieldKind::Object:
+        return json::object();
+    }
+    return json();
+}
+
+} // namespace
+
+TEST_CASE("Guardian rule body shape: the type table has twelve rows and each wrong kind is named",
+          "[guardian][sg5][body_shape]") {
+    REQUIRE(kRuleBodyFields.size() == 12);
+    for (const auto& f : kRuleBodyFields) {
+        INFO(f.name);
+        // A right-typed member passes.
+        json ok = {{std::string(f.name), right_value_for(f.kind)}};
+        CHECK(first_wrong_typed_rule_field(ok) == nullptr);
+        // Every wrong kind (null included) is refused with that row's own message.
+        for (int variant = 0; variant < 5; ++variant) {
+            json bad = {{std::string(f.name), wrong_value_for(f.kind, variant)}};
+            INFO(bad.dump());
+            const auto* hit = first_wrong_typed_rule_field(bad);
+            REQUIRE(hit != nullptr);
+            CHECK(hit->name == f.name);
+            CHECK(hit->message.find(f.name) == 0); // "<field> must be a JSON ..."
+        }
+    }
+}
+
+TEST_CASE("Guardian rule body shape: the earlier row wins, an absent or unknown key is ignored, a "
+          "non-object body is left to the caller",
+          "[guardian][sg5][body_shape]") {
+    const json two = {{"enabled", "yes"}, {"rule_id", 7}}; // enabled sits LATER in the table
+    const auto* hit = first_wrong_typed_rule_field(two);
+    REQUIRE(hit != nullptr);
+    CHECK(hit->name == "rule_id");
+
+    CHECK(first_wrong_typed_rule_field(json::object()) == nullptr);
+    CHECK(first_wrong_typed_rule_field(json{{"unknown_key", 5}}) == nullptr);
+    CHECK(first_wrong_typed_rule_field(json{{"version", "not-a-number"}}) == nullptr); // read strictly elsewhere
+    CHECK(first_wrong_typed_rule_field(json::array()) == nullptr);
+    CHECK(first_wrong_typed_rule_field(json(nullptr)) == nullptr);
+}
+
+TEST_CASE("Guardian rule value sets: exact tokens, boundaries in bytes, near-misses refused",
+          "[guardian][sg5][body_shape]") {
+    for (const char* ok : {"critical", "high", "medium", "low"})
+        CHECK(rule_severity_ok(ok));
+    for (const char* bad : {"", "Critical", "HIGH", "all", " low", "low ", "info"})
+        CHECK_FALSE(rule_severity_ok(bad));
+
+    for (const char* ok : {"", "windows", "linux", "macos"})
+        CHECK(rule_os_target_ok(ok));
+    for (const char* bad : {"Windows", "darwin", "all", "macOS", "linux ", "win"})
+        CHECK_FALSE(rule_os_target_ok(bad));
+
+    CHECK(rule_scope_expr_ok(std::string(2048, 'a')));
+    CHECK_FALSE(rule_scope_expr_ok(std::string(2049, 'a')));
+    // 1025 two-byte characters = 2050 bytes: over the bound although only 1025 characters.
+    std::string two_byte;
+    for (int i = 0; i < 1025; ++i)
+        two_byte += "\xC3\xA9";
+    CHECK_FALSE(rule_scope_expr_ok(two_byte));
+    CHECK(rule_scope_expr_ok(""));
+
+    CHECK(kRuleScopeExprText == "scope_expr must be at most 2048 bytes");
+    static_assert(kRuleScopeExprMaxBytes == 2048);
+}

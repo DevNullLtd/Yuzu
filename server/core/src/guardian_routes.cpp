@@ -4,6 +4,8 @@
 
 #include "guardian_routes.hpp"
 
+#include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
+
 #include "guaranteed_state_store.hpp"
 #include "guardian_runbook_pointer.hpp"
 #include "baseline_store.hpp"
@@ -1266,7 +1268,7 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (req.has_param("severity")) {
         const std::string sv = get("severity");
         // Closed enum: severity renders into a CSS class (same as create).
-        if (sv != "critical" && sv != "high" && sv != "medium" && sv != "low")
+        if (!guardian::rule_severity_ok(sv))
             return fail(400, "Severity must be critical, high, medium or low.");
         updated.severity = sv;
     }
@@ -1431,10 +1433,10 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     row.enforcement_mode = enforcement_mode;
     // Validate severity against the closed enum — the dashboard renders it into a
     // CSS class attribute, so an unconstrained value is an XSS vector (gov sec-H1).
-    // Anything not in {critical,high,low} (incl. empty/garbage) falls back to medium.
+    // Anything not in the closed set (incl. empty/garbage) falls back to medium.
     {
         const std::string sv = get("severity");
-        row.severity = (sv == "critical" || sv == "high" || sv == "low") ? sv : "medium";
+        row.severity = guardian::rule_severity_ok(sv) ? sv : "medium";
     }
     // The dashboard create-form doesn't expose an os_target choice, so it always
     // stamps Windows — this predates #4252 and is still correct for two of the
