@@ -798,7 +798,7 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 6);
+    REQUIRE(rows.size() == 7);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
                               ExecuteGate gate, std::string_view continuation = {}) {
