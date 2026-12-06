@@ -21,13 +21,14 @@
 /// before each turn, before each stored-answer read, after a job's collection and before each
 /// claim, and the tick yields when it is spent. It never interrupts work in progress, so a tick
 /// ends within one page read (made before the budget starts), the budget, and the one stretch in
-/// progress when it ran out. The stretches are: one stored-answer read, up to
-/// ceil(kMaxAnswerChunks / kAnswerPageRows) = 21 page reads of the response store; one job's
-/// verdict and admission calls, at most six store calls (for a job on trial that passes: its
-/// trial rows, the window write, the advance, the completion probe, the in-flight count and the
-/// ready read); and one claim with its dispatch and its revert. Each store call is a pool wait (2
-/// s for a read, 3 s for a write) and then statements the pool's `statement_timeout` bounds (30 s
-/// by default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
+/// progress when it ran out. The stretches are: a turn's authority reads and its in-flight list;
+/// one stored-answer read, up to ceil(kMaxAnswerChunks / kAnswerPageRows) = 21 page reads of the
+/// response store, with the record that follows it; one job's verdict and admission calls, at most
+/// six store calls (for a job on trial that passes: its trial rows, the window write, the
+/// advance, the completion probe, the in-flight count and the ready read); and one claim with its
+/// dispatch, its trial-window write and its revert. Each store call is a pool wait (2 s for a
+/// read, 3 s for a write) and then statements the pool's `statement_timeout` bounds (30 s by
+/// default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
 /// schedule thread well past the budget: only failures, not slowness, trip the failure bound.
 ///
 /// The active jobs are read a page at a time (`FileSearchJobStore::kActivePageRows`), oldest
