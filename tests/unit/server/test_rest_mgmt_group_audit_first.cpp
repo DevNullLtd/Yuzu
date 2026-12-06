@@ -3037,3 +3037,111 @@ TEST_CASE("PUT /management-groups/{id}: a lost failure row still answers the ref
     CHECK(h2.auth_calls == 1);
     CHECK(h2.rows_of(kUpdate).empty());
 }
+
+// ── wrong-typed body on group create and add-member (SG-5, commit 3) ─────────────────────────────
+//
+// Before this change a non-object body or a wrong-typed string field threw out of the handler
+// (`nlohmann::json::value` throws on a type mismatch) after the permission gate. The routes now
+// answer 400 before any accessor, with no audit row and nothing written. TestRouteSink calls the
+// handler directly and does NOT catch an exception, so a red run shows as an uncaught exception
+// here, not as an HTTP status: the 400 and the zero-row assertions are what pin the fix.
+
+TEST_CASE("POST /management-groups: a wrong-typed body is a 400, no audit row, nothing created",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+
+    const std::vector<std::string> bodies = {
+        R"([])",                                            // an array is not an object
+        R"("name")",                                        // nor is a string
+        R"(5)",                                             // nor a number
+        R"(null)",                                          // nor null
+        R"({"name":5})",                                    // numeric name
+        R"({"name":null})",                                 // null name
+        R"({"name":"wt","description":7})",                 // numeric description
+        R"({"name":"wt","parent_id":null})",                // null parent_id
+        R"({"name":"wt","membership_type":true})",          // boolean membership_type
+        R"({"name":"wt","scope_expression":["x"]})",        // array scope_expression
+        R"({"name":"wt","scope_expression":{"a":1}})",      // object scope_expression
+    };
+    for (const auto& body : bodies) {
+        INFO("body: " << body);
+        auto res = h.create(body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must be a JSON object whose name, description, parent_id, "
+                             "membership_type and scope_expression are strings") !=
+              std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    CHECK_FALSE(h.group_exists("wt"));
+    CHECK(h.audits.empty()); // no row of any verb or result
+}
+
+TEST_CASE("POST /management-groups: a caller without ManagementGroup:Write sees 403 for a "
+          "wrong-typed body (the gate runs first)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    for (const char* body : {R"([])", R"({"name":5})", R"(null)"}) {
+        INFO("body: " << body);
+        auto res = h.create(body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("POST /management-groups: a well-formed body still creates (the shape check does not "
+          "refuse a good one)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    auto res = h.create(R"({"name":"shape-ok","description":"d","membership_type":"static"})");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(h.group_exists("shape-ok"));
+}
+
+TEST_CASE("POST /management-groups/{id}/members: a wrong-typed agent_id is a 400, no audit row, "
+          "nothing added",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "add-wrong-type");
+
+    for (const char* body : {R"({"agent_id":5})", R"({"agent_id":null})", R"({"agent_id":true})",
+                             R"({"agent_id":["a"]})", R"({"agent_id":{"a":1}})"}) {
+        INFO("body: " << body);
+        auto res = h.add_member(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must be a JSON object whose agent_id is a string") !=
+              std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    // A non-object body keeps its existing text and status.
+    for (const char* body : {R"([])", R"("a")", R"(null)"}) {
+        INFO("body: " << body);
+        auto res = h.add_member(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("invalid JSON: body must be a JSON object") != std::string::npos);
+    }
+    CHECK(h.member_count(gid) == 0);
+    CHECK(h.rows_of(kAdd).empty());
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("POST /management-groups/{id}/members: a caller without ManagementGroup:Write sees 403 "
+          "for a wrong-typed agent_id (the gate runs first)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "add-wrong-type-403");
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    auto res = h.add_member(gid, R"({"agent_id":5})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.audits.empty());
+}
