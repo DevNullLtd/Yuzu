@@ -20,6 +20,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/metrics.hpp>
+
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -992,6 +994,49 @@ TEST_CASE("FileSearchJobRunner: a turn the failure bound cuts is ended by its jo
     CHECK(fx.job(job).reason == "job_window");
     CHECK(fx.count_state(job, "unknown") == 5);
     CHECK(fx.in_flight() == 0);
+}
+
+TEST_CASE("FileSearchJobRunner: a device read the store cannot answer holds the job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store->set_metrics(&metrics);
+    auto runner = fx.make_runner();
+    const auto degraded = [&](const char* direction) {
+        return metrics
+            .counter(std::string("yuzu_server_file_search_job_store_") + direction +
+                         "_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    const auto device_table = [&](bool present) {
+        fx.exec(present ? "ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device"
+                        : "ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    };
+
+    SECTION("the in-flight list: nothing is read, judged or sent, and no later read follows") {
+        const auto job = fx.create(runner, agents(8));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 5); // the trial
+        fx.reads = 0;
+
+        device_table(false);
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 0);
+        CHECK(degraded("read") == 1.0); // the trial rows were not asked for after it
+        CHECK(degraded("write") == 0.0); // and nothing was finished or claimed
+        CHECK(fx.job(job).status == "canary");
+        CHECK(fx.sent.size() == 5);
+
+        // With the table back the next tick goes on.
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {

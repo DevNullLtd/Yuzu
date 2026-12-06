@@ -263,10 +263,13 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
             ended = true;
             return;
         }
-        if (!collect(job, authority.visible, pass) || spent(pass)) {
+        const bool collected = collect(job, authority.visible, pass);
+        if (spent(pass)) {
             cut = true; // a part-collected job gets no verdict
             return;
         }
+        if (!collected)
+            return; // held: its in-flight devices could not be listed, and that was counted
         // The rows the verdict and the admission need: a job on trial reads its few trial rows,
         // a running job none. The count of devices a job has never decides how much is read.
         std::vector<FileSearchJobStore::DeviceRow> trial;
@@ -314,7 +317,7 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
                                static_cast<int>(fsj::kMaxInFlightSlices));
     if (!in_flight) {
         store_failed(pass);
-        return true; // nothing was read; the caller sees a halt through `spent`
+        return false; // nothing was read: the caller holds the job, or stops at the third failure
     }
     for (const FileSearchJobStore::DeviceRow& device : *in_flight) {
         if (spent(pass))

@@ -192,7 +192,8 @@ private:
     /// One job's turn. False when the turn was cut (the pass is spent) and the job's window did
     /// not end it, and the pass must stop.
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
-    /// Reads and records the answers of the job's in-flight devices. False when it was cut.
+    /// Reads and records the answers of the job's in-flight devices. False when the in-flight
+    /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
     [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
                                const authz::VisibleSet& visible, Pass& pass);
     /// The trial verdict, then completion. True when the job is to end; nullopt when a read
