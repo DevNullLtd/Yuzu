@@ -11,6 +11,34 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: stricter inputs on management groups and Guardian rules
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**What changed.**
+
+- REST group create: a body that is not an object, or a `name`, `description`, `parent_id`, `membership_type` or `scope_expression` that is not a JSON string (including `null`), is `400`. REST add-member: a non-string `agent_id` is `400`.
+- REST create and update, the MCP create and update tools and the Settings form: `membership_type` must be `static` or `dynamic` (on REST and MCP the empty string is refused too; an omitted one still means `static`). `description` over 1024 bytes and `scope_expression` over 4096 bytes are refused on REST. A stored group that holds another value is kept, read as static, and stays editable by a request that omits the field; a request that echoes the stored value back is refused.
+- MCP `get_management_group` and `list_management_group_roles`: a non-string `group_id` answers "group_id must be a string" instead of "group_id is required". The other management-group tools answer "<field> must be a string" for a present non-string (an absent `principal_type` still means `user`).
+- Guardian rule create and update, REST and MCP: a present top-level field of the wrong JSON type (`null` included), and a wrong-typed nested field (block `type` and `params`, the string parameters of the registry, file and service assertions, `settle_ms`, and the numeric resilience keys in any mode), is refused with `400` / `-32602` and one `denied` audit row. On MCP such a call used to succeed with the default or the stored value, including a rule created with an empty scope.
+- Guardian values: `severity` is one of `critical`, `high`, `medium`, `low`; `os_target` is exactly `windows`, `linux`, `macos` or empty (`Windows` and `darwin` are no longer accepted on input); `scope_expr` is at most 2048 bytes. Stored rules outside these keep working and can be edited by omitting the field.
+- Guardian unused fields: `scope` is refused on REST update and on both MCP tools (use `scope_expr`); a PUT body `rule_id` that differs from the URL is refused.
+- Audit: a non-object `arguments` on `create_guardian_rule` is recorded as `mcp.create_guardian_rule` `denied`, no longer `guaranteed_state.rule.create` `denied`.
+
+**Who is affected.** Clients that sent a wrong-typed or out-of-set value and relied on it being ignored or defaulted; automation that sent `Windows` or `darwin` as an `os_target`.
+
+**What to do.** Send the documented types and values. A Guardian rule with an empty `scope_expr` applies to every agent of its OS target: that is a legitimate choice, and it is also what a wrong-typed scope sent through MCP used to produce, so review rules with an empty scope. No scan is provided.
+
+## Behaviour change: every MCP tool refuses `arguments` that is not a JSON object
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**What changed.** For every tool, an `arguments` value that is `null`, an array, a string, a number or a boolean is `-32602` "arguments must be a JSON object" with one `denied` audit row (`mcp.<tool>`), and `tools/call` with a `params` that is not a JSON object is `-32602` "params must be a JSON object" with no audit row. Only the tools served from the registry did this before; the others ignored the value, answered "<field> is required", or failed with an internal error. The refusal comes after the unknown-tool, read-only, service-scope, tier and approval checks (an approval-gated tool at the supervised tier keeps its schema refusal) and before the tool's own permission check, so a caller who lacks the permission and also sends a malformed `arguments` is told about the `arguments`, and the handler's permission-denied audit row is not written.
+
+**Who is affected.** A client that sends `"arguments": null` for a tool that takes no parameters, or positional `params`.
+
+**What to do.** Omit `arguments` or send `{}`.
+
 ## ⚠️ Breaking: a `service` tag write no longer creates a `Service: <value>` management group (#6352)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

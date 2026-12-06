@@ -169,6 +169,8 @@ curl -X POST https://yuzu.example.com/api/v1/guaranteed-state/rules \
 
 Requires `GuaranteedState:Write`. Response: `201 Created` with `data.rule_id`. Audits `guaranteed_state.rule.create`.
 
+Field types and values are checked before anything is stored. `severity` is exactly `critical`, `high`, `medium` or `low`; `os_target` is exactly `windows`, `linux`, `macos` or empty (all operating systems); `scope_expr` is at most 2048 bytes. A field of the wrong JSON type (a number for `scope_expr`, `null` for any field) is refused, not read as empty: an empty `scope_expr` offers the rule to every agent of its OS target, so a rule must say so on purpose. Updates take the field name `scope_expr`; the older `scope` name is read on create only. The refusal is `400` on REST and `-32602` on MCP, with one `denied` audit row; the full list of checked fields is in the REST API reference.
+
 ### 2. List or fetch rules
 
 ```bash

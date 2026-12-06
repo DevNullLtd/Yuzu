@@ -446,9 +446,22 @@ now refuses a bound text parameter that contains a NUL byte: the call returns a 
 (SQLSTATE 22021, "parameter $N contains a NUL byte") and the caller's statement is not executed.
 The value is never echoed. An open transaction aborts exactly as it does for any other failed
 statement, so a caller that runs inside `with_txn_for` rolls back as it already does for a failed
-query. A caller that manages its own `BEGIN` with `pg::PgTxn` gets `false` from `commit()` when a statement aborted the transaction (the guard rolls it back at once); `PgPool::with_txn*` already refused to commit an aborted transaction. A failed statement recovered with `ROLLBACK TO SAVEPOINT` still commits. Only NUL is refused; tab, newline and the rest of the control range are valid text and are
-bound unchanged. The refusal is produced by a server-side `DO` block, so it needs `USAGE` on
+query. A caller that manages its own `BEGIN` with `pg::PgTxn` gets `false` from `commit()` when a
+statement aborted the transaction (the guard rolls it back at once); `PgPool::with_txn*` already
+refused to commit an aborted transaction. A failed statement recovered with `ROLLBACK TO SAVEPOINT`
+still commits. Only NUL is refused; tab, newline and the rest of the control range are valid text and
+are bound unchanged. The refusal is produced by a server-side `DO` block, so it needs `USAGE` on
 `plpgsql`, which every database has by default.
+
+## Update (2026-12-06) -- `pg::PgTxn::commit()` is `[[nodiscard]]`
+
+`commit()` returns `false` when the transaction is not known to have persisted. That includes a
+COMMIT whose answer was lost with the connection, which the server may have applied, so `false` is
+never proof that nothing was written. A caller that drops the result now draws a compiler warning
+(the build does not treat warnings as errors, so `tests/unit/server/test_pg_raii.cpp` also pins the
+attribute lexically). A caller that cannot act on the answer says so with an explicit `(void)` and a
+comment; the one seed-time grant lambda in `rbac_store.cpp` now logs the failure and carries on, so
+a later grant in the same seed still applies.
 
 A trust boundary (a route or tool that takes the value from a client) should validate first, so the
 client receives a client error (400 or -32602) rather than a store failure. `sanitize_pg_text`
