@@ -42,6 +42,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      certificates_keystore_nss.hpp deserializes an image: it never opens a path, and no NSS key table is named.
      The extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
+  4b. the walk's own files (certificates_walk*): no std::thread, std::async, bounded_call, std::filesystem or password
+     name, and no file under tests/unit names read_walk_volumes or make_walk_leg (the two functions only a shell
+     defines), so no unit test can read the build host's mount table or walk its disks;
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
      never loaded).
@@ -308,6 +311,34 @@ def password_constant_findings(src: str) -> list[str]:
                               f"(the one constant), found {n}"]
 
 
+# The walk's files (certificates_walk.hpp and its shells) start no thread, take no throwing filesystem call and know no
+# password: the blocking OS calls it makes are the agent-core bounded reads, and the file legs it reuses (ADR-3008 D5).
+WALK_FILE_PREFIX = "certificates_walk"
+WALK_BANNED = (
+    (re.compile(r"\bstd::(?:thread|jthread|async)\b"), "a thread or an async task (a detached thread in a plugin is a use-after-unload)"),
+    (re.compile(r"\bbounded_call\b"), "bounded_call (a plugin-local bounded call is frozen: ADR-3008 D5)"),
+    (re.compile(r"\bstd::filesystem\b|\bfilesystem::"), "std::filesystem (its exceptions carry paths; the walk uses the shared walker)"),
+    (re.compile(r"\w*[Pp]assword\w*"), "a password name (the walk has no password parameter and never calls the secret plane)"),
+)
+# The two functions only a shell defines: no unit test names them, so none can run the real mount table on its host.
+WALK_SEAMS = re.compile(r"\b(?:read_walk_volumes|make_walk_leg)\b")
+UNIT_TESTS = ROOT / "tests" / "unit"
+
+
+def walk_file_findings(name: str, src: str) -> list[str]:
+    if not name.startswith(WALK_FILE_PREFIX):
+        return []
+    ident = lexh.lex(src, keep_strings=False)
+    return [f"{name}: names {m.group(0)} ({why})" for rx, why in WALK_BANNED for m in rx.finditer(ident)]
+
+
+def walk_seam_findings(name: str, src: str) -> list[str]:
+    """A unit test that names a shell function of the walk: it could run the real mount table or a real leg."""
+    ident = lexh.lex(src, keep_strings=False)
+    return [f"{name}: names {m.group(0)} (a unit test never reaches a walk shell: it would read the build host's disks)"
+            for m in WALK_SEAMS.finditer(ident)]
+
+
 def paged_dirs_pin_findings(name: str, src: str) -> list[str]:
     """The walk header must set paged_dirs in code: a comment or a string that says so does not count."""
     if name != PAGED_DIRS_SETTER[0]:
@@ -468,8 +499,11 @@ def scan() -> list[str]:
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
+    for path in sorted(UNIT_TESTS.rglob("*.cpp")):
+        out.extend(walk_seam_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8")))
     if WIN_READ_HPP.is_file():
         out.extend(table_findings(WIN_READ_HPP.read_text(encoding="utf-8")))
     if WIN_READ_CPP.is_file():
@@ -659,6 +693,25 @@ def self_check() -> list[str]:
         errs.append("self-check: did not flag paged_dirs in a discover shell")
     if findings("certificates_discover.hpp", "limits.paged_dirs = root.paged_dirs;\n"):
         errs.append("self-check: flagged paged_dirs in the file source, the one file that spells it")
+    # the walk's files: no thread, no async, no bounded_call, no std::filesystem, no password name. Each spelling is
+    # flagged in code and is not flagged in a line comment, a block comment or a string
+    for spelling in ("std::thread t([] {});", "auto f = std::async(g);", "bounded_call(op);", "std::filesystem::path p;",
+                     "void use(const std::string& password);"):
+        code = f"void f() {{ {spelling} }}\n"
+        if not walk_file_findings("certificates_walk_linux.cpp", code):
+            errs.append(f"self-check: did not flag {spelling!r} in a walk file")
+        if walk_file_findings("certificates_scan.hpp", code):
+            errs.append(f"self-check: applied the walk rules to a file that is not a walk file: {spelling!r}")
+        for hidden in (f"// {spelling}\n", f"/* {spelling} */\n", f'auto s = "{spelling.replace(chr(34), "")}";\n'):
+            if walk_file_findings("certificates_walk.hpp", hidden):
+                errs.append(f"self-check: flagged {spelling!r} in a comment or a string: {hidden!r}")
+    # no unit test names a walk shell function: in code it is flagged, in a comment or a string it is not
+    for seam in ("read_walk_volumes", "make_walk_leg"):
+        if not walk_seam_findings("test_x.cpp", f"auto v = {seam}();\n"):
+            errs.append(f"self-check: did not flag a unit test naming {seam}")
+        for hidden in (f"// {seam}\n", f"/* {seam} */\n", f'auto s = "{seam}";\n'):
+            if walk_seam_findings("test_x.cpp", hidden):
+                errs.append(f"self-check: flagged {seam} in a comment or a string: {hidden!r}")
     # the walk header sets it, and must: a comment or a string that says so is not the code
     walk_sets = "void f(FileRoot& fr) { fr.paged_dirs = true; }\n"
     if findings("certificates_walk.hpp", walk_sets) or paged_dirs_pin_findings("certificates_walk.hpp", walk_sets):
