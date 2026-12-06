@@ -1279,7 +1279,7 @@ This is the production shape, from `gateway/config/sys.config.prod` (comments sh
 | `service_protos` | The proto modules (`agent_pb`, `management_pb`) that describe the services the listener serves. |
 | `services` | `#{ServiceName => Module}`: the module that serves each service. |
 | `listen` | `#{port, ip, socket_opts}`. `ip` defaults to `0.0.0.0`. `port => 0` binds any free port (tests). An optional `socket_opts` list is appended to the socket options; it may not carry `ip`, `ifaddr`, `fd`, `port` or `{local, _}`, which would move the bind away from `listen` (boot refuses them on every listener, because an `ifaddr` of `0.0.0.0` on a listener whose `ip` says loopback would publish the plaintext management plane to the network). It may not carry `client_renegotiation` or `secure_renegotiate` either: the gateway fixes both (see `tls`), and boot refuses them (`listen_socket_opts_set_tls_policy`). |
-| `tls` | Keys: `certfile`, `keyfile`, `cacertfile`, `verify`, `fail_if_no_peer_cert`, `ciphers`, `witness_client_cert`. `witness_client_cert => true` (needs `verify => verify_peer` and `fail_if_no_peer_cert => false` SET EXPLICITLY or at those effective values: `verify_peer` alone defaults `fail_if_no_peer_cert` to `true`, a certificate required, so boot refuses a map that sets only `witness_client_cert`) asks every client for a certificate **without** aborting the handshake on one the gateway cannot validate (expired, issued by another CA) and without requiring one: the certificate is only **witnessed** (`yuzu_grpc:peer_cert/1`) and forwarded to the server as `RegisterRequest.gateway_attested_peer_cert_pem`, which verifies it itself. The TLS handshake still proves the client holds the certificate's key. `sys.config.prod` and `deploy/docker/reference-gateway-sys.config` set it on the agent listener. Omit the map for plaintext HTTP/2 (an explicit choice: a listener with no `tls` map is plaintext whatever certificates are mounted next to it). When present, `certfile`, `keyfile` **and** `cacertfile` are all required and an incomplete map refuses boot. A listener that still carries certificate settings under a legacy key (`transport_opts`, `ssl`) refuses boot rather than running plaintext, so "certificates configured but plaintext" cannot come from a half-converted entry. `verify` defaults to `verify_peer` and `fail_if_no_peer_cert` to `true` (mutual TLS); `verify => verify_none` is one-way TLS and then `fail_if_no_peer_cert` defaults to `false`. TLS 1.2 only. Cipher suites follow the certificate's key type when `ciphers` is unset: ECDHE-ECDSA AEAD suites for an EC key (the generated default certificates), ECDHE-RSA AES-GCM suites for an RSA key (a bring-your-own certificate); an explicit `ciphers` list always wins. FIPS mode is not claimed. The listener also sets `reuse_sessions => false` (every reconnect is a full TLS handshake, so a reconnect herd costs more CPU than with session resumption), `honor_cipher_order => true` (the gateway's list decides the suite, not the client's), and `client_renegotiation => false` with `secure_renegotiate => true` on every TLS listener, agent and management (the gateway answers a client's renegotiation request with a `no_renegotiation` warning alert and does not renegotiate, so a peer cannot make the gateway run one full handshake after another on one connection; an OTP client then carries on unchanged, but an OpenSSL-family client, measured with LibreSSL `s_client`, treats the refusal as fatal (`handshake_failure`) and the connection closes; OTP's own server default allows renegotiation; this is not configurable). Yuzu agents and the server do not ask to renegotiate (not measured against them; gRPC's TLS stack does not initiate renegotiation). A TLS-terminating or re-encrypting load balancer or proxy in front of a gateway listener must not renegotiate toward it either (for example a backend TLS profile with periodic renegotiation): its connections close, and the gateway log has a NOTICE `TLS server: In state connection received CLIENT ALERT: Fatal - Handshake Failure` for each one (observed with LibreSSL `s_client` against the gateway's settings). Pass TLS through, or turn renegotiation off on that profile; listeners built from the old `{grpcbox, [{servers, ...}]}` shape took OTP's defaults for both. **Not supported:** the `tls` map is closed, so an encrypted private key (`password`) and the ssl options `depth`, `crl_check`, `partial_chain` and `versions` that a `transport_opts` map could carry refuse boot. Decrypt the key first (`openssl pkey -in encrypted.key -out gateway.key`, with the file readable by the gateway user only) and use the defaults; supporting them is a follow-up, not something to work around. **Decrypting removes the passphrase protection the key had at rest**: if you answer "are private keys encrypted at rest?" for this key, the answer is now "protected by file permissions and the secret store that mounts it". |
+| `tls` | Keys: `certfile`, `keyfile`, `cacertfile`, `verify`, `fail_if_no_peer_cert`, `ciphers`, `witness_client_cert`, `ktls` (default `false`; `true` terminates the agent listener's TLS in kernel TLS, see [Kernel TLS on the agent listener](#kernel-tls-on-the-agent-listener-ktls)). `witness_client_cert => true` (needs `verify => verify_peer` and `fail_if_no_peer_cert => false` SET EXPLICITLY or at those effective values: `verify_peer` alone defaults `fail_if_no_peer_cert` to `true`, a certificate required, so boot refuses a map that sets only `witness_client_cert`) asks every client for a certificate **without** aborting the handshake on one the gateway cannot validate (expired, issued by another CA) and without requiring one: the certificate is only **witnessed** (`yuzu_grpc:peer_cert/1`) and forwarded to the server as `RegisterRequest.gateway_attested_peer_cert_pem`, which verifies it itself. The TLS handshake still proves the client holds the certificate's key. `sys.config.prod` and `deploy/docker/reference-gateway-sys.config` set it on the agent listener. Omit the map for plaintext HTTP/2 (an explicit choice: a listener with no `tls` map is plaintext whatever certificates are mounted next to it). When present, `certfile`, `keyfile` **and** `cacertfile` are all required and an incomplete map refuses boot. A listener that still carries certificate settings under a legacy key (`transport_opts`, `ssl`) refuses boot rather than running plaintext, so "certificates configured but plaintext" cannot come from a half-converted entry. `verify` defaults to `verify_peer` and `fail_if_no_peer_cert` to `true` (mutual TLS); `verify => verify_none` is one-way TLS and then `fail_if_no_peer_cert` defaults to `false`. TLS 1.2 only. Cipher suites follow the certificate's key type when `ciphers` is unset: ECDHE-ECDSA AEAD suites for an EC key (the generated default certificates), ECDHE-RSA AES-GCM suites for an RSA key (a bring-your-own certificate); an explicit `ciphers` list always wins. FIPS mode is not claimed. The listener also sets `reuse_sessions => false` (every reconnect is a full TLS handshake, so a reconnect herd costs more CPU than with session resumption), `honor_cipher_order => true` (the gateway's list decides the suite, not the client's), and `client_renegotiation => false` with `secure_renegotiate => true` on every TLS listener, agent and management (the gateway answers a client's renegotiation request with a `no_renegotiation` warning alert and does not renegotiate, so a peer cannot make the gateway run one full handshake after another on one connection; an OTP client then carries on unchanged, but an OpenSSL-family client, measured with LibreSSL `s_client`, treats the refusal as fatal (`handshake_failure`) and the connection closes; OTP's own server default allows renegotiation; this is not configurable). Yuzu agents and the server do not ask to renegotiate (not measured against them; gRPC's TLS stack does not initiate renegotiation). A TLS-terminating or re-encrypting load balancer or proxy in front of a gateway listener must not renegotiate toward it either (for example a backend TLS profile with periodic renegotiation): its connections close, and the gateway log has a NOTICE `TLS server: In state connection received CLIENT ALERT: Fatal - Handshake Failure` for each one (observed with LibreSSL `s_client` against the gateway's settings). Pass TLS through, or turn renegotiation off on that profile; listeners built from the old `{grpcbox, [{servers, ...}]}` shape took OTP's defaults for both. **Not supported:** the `tls` map is closed, so an encrypted private key (`password`) and the ssl options `depth`, `crl_check`, `partial_chain` and `versions` that a `transport_opts` map could carry refuse boot. Decrypt the key first (`openssl pkey -in encrypted.key -out gateway.key`, with the file readable by the gateway user only) and use the defaults; supporting them is a follow-up, not something to work around. **Decrypting removes the passphrase protection the key had at rest**: if you answer "are private keys encrypted at rest?" for this key, the answer is now "protected by file permissions and the secret store that mounts it". |
 | `auth_fun` | Management listener only: `fun(Der) -> {true, Id} \| true \| false`, run by the stream handler on the peer certificate before a handler exists. Needs `tls`. **Boot refuses an `auth_fun` on any listener that serves the agent service** (`auth_fun_on_agent_listener`), that is, whose `service_protos` include `agent_pb` **or** whose `services` map has `'yuzu.agent.v1.AgentService'` as a key (the management proto embeds the AgentService definition, so `service_protos` alone would miss it), including a combined agent-and-management listener that has one; a combined listener without an `auth_fun` is valid (the integration test uses one). That refusal and the boot and `/readyz` rule are two different tests: the refusal asks whether the entry *serves* the agent service by either route, while boot and `/readyz` require at least one entry that *routes* it (the `services` key). |
 | `origin` | Keys: `mode`, `sources`, `trusted_hops`. How the caller's address is decided; default `#{mode => transport}`. See [Client addresses behind a proxy](#client-addresses-behind-a-proxy). |
 | `acceptors` | Acceptor processes, a positive integer (default 4). `sys.config.prod` and the reference configs give the agent listener 32 for reconnect storms; the plaintext default, demo and UAT configs set nothing and so run 4. |
@@ -2458,6 +2458,68 @@ map is plaintext, and a `tls` map must carry all three of `certfile`, `keyfile` 
 Do not turn on client-certificate enforcement on the agent listener by adding an
 `auth_fun`: see [Moving the agent edge to mutual TLS](#moving-the-agent-edge-to-mutual-tls)
 for what exists and what does not. Full detail: `docs/pki-architecture.md` "Gateway TLS".
+
+#### Kernel TLS on the agent listener (`ktls`)
+
+`tls => #{..., ktls => true}` on the agent listener's entry changes HOW the gateway
+terminates TLS, not what the agents see: OpenSSL runs the handshake (a NIF,
+`yuzu_gw_ktls_nif`), hands the session keys to the Linux kernel (kernel TLS,
+`TCP_ULP "tls"`) and frees its own state, so after the handshake the gateway keeps
+no TLS library state and no `ssl` processes per agent connection. The kernel
+encrypts and decrypts the records (about 4 KB of kernel memory per connection). The
+default is `false`: OTP `ssl`, as before. Nothing in the shipped configurations
+turns it on.
+
+What it requires, all checked when the listener starts (the gateway refuses to boot
+rather than fall back to OTP `ssl`):
+
+- **Linux with the `tls` kernel module.** Load it on the host (`modprobe tls`, and
+  `echo tls > /etc/modules-load.d/tls.conf` to keep it across reboots). A container
+  cannot load it: without `CAP_NET_ADMIN` the kernel refuses to auto-load the module,
+  so it must already be loaded on the host. The listener tests the kernel with one
+  loopback connection of its own and refuses to start with
+  `{ktls_kernel_refused, 2}` (ENOENT) when the module is missing. macOS and Windows
+  have no kernel TLS: there the listener always refuses.
+- **The NIF.** It is built by `rebar3 compile` on Linux when a C compiler, the
+  kernel UAPI headers and the OpenSSL 3 headers are present (Debian/Ubuntu
+  `libssl-dev`, RHEL/Rocky `openssl-devel`, Alpine `build-base openssl-dev
+  linux-headers`); the gateway images build it, and their build fails without it.
+  A build host without the headers skips it with a NOTICE, and a `ktls => true`
+  listener on that build refuses to start with `ktls_nif_not_loaded`. It links the
+  host's `libssl.so.3` and `libcrypto.so.3`.
+- **One of the agent listener's two postures.** One-way (`verify => verify_none`)
+  or witnessing (`verify => verify_peer, fail_if_no_peer_cert => false,
+  witness_client_cert => true`, the shipped posture). On a witnessing listener the
+  NIF does what OTP `ssl` does: it asks for a client certificate naming the CAs of
+  `cacertfile`, never requires one, never judges its chain, and still checks the
+  client's proof that it holds the certificate's key; the leaf is forwarded to the
+  server as `gateway_attested_peer_cert_pem` exactly as on the `ssl` path. A
+  mutual-TLS map (`verify_peer` with `fail_if_no_peer_cert` true, the default when
+  `verify` is unset) is refused: the NIF verifies no chain.
+- **The agent listener only, one per gateway.** Not on a listener that routes the
+  `ManagementService` (`ktls_only_on_agent_listener`).
+- **An AES-256-GCM suite.** Kernel TLS here supports TLS 1.2
+  `ECDHE-ECDSA-AES256-GCM-SHA384` (what agents negotiate with the generated EC
+  certificates) and `ECDHE-RSA-AES256-GCM-SHA384`. The other suites of `ciphers`
+  are dropped; a `ciphers` list with neither refuses boot (`ktls_no_cipher`).
+
+What differs from the OTP `ssl` path:
+
+- The listener reads `certfile`, `keyfile` and (when witnessing) `cacertfile` once,
+  and checks them every 60 seconds; a change builds a new context for the handshakes
+  that start after it (a NOTICE line), and one that does not build keeps the
+  current context (a WARNING line). Connections already up are not affected.
+- After the handshake a TLS alert, a `close_notify` or a renegotiation request from
+  the agent ends the connection, and the gateway closes without sending
+  `close_notify`. Agents do not send any of these on a live connection. A TLS 1.3
+  KeyUpdate would end it too (the listener is TLS 1.2 only).
+- No session resumption and no tickets (the `ssl` path has none either).
+- `PROXY` protocol (`origin => #{mode => proxy_protocol, ...}`) works as on the
+  `ssl` path: the header is read before the handshake, so the client certificate
+  still reaches the gateway.
+
+Handshake counts since boot: `yuzu_gw_ktls:stats()` in a remote shell (`ok`,
+`tls_refused`, `closed`, `install_failed`). They are not exported as metrics yet.
 
 #### Enabling agent-listener TLS — order of operations + caveats (#1244)
 
