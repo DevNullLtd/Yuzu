@@ -1000,6 +1000,8 @@ Echo keeps roll-up tiers only. This is settled, not a mode: there is no configur
 
 A result set built from an Echo query reports `agents_failed`, `agents_unanswered` and `partial`. An agent whose query answered with an error, or with a non-success status, and never produced a matching row is counted in `agents_failed` and is not a member; an agent that never answered before the fill, or whose answer was not fully stored, is counted in `agents_unanswered`. `partial` is true when either is above zero, so a partial set is not read as "those devices do not match", and such a set is refused under `NOT`, `LEN` or `STARTSWITH` (`result_set_unusable`). The fill reads up to 100,000 stored answers for an execution; past that bound the set is marked `failed` rather than filled, reads `agents_failed` 0 and `partial` false, and the reason is in the server log only.
 
+Echo SQL returns pipe-separated columns and newline-separated rows. A projected value or column name containing a pipe, line feed or NUL cannot be represented. A carriage return at the end of a row or header, or a multi-column row beginning with a reserved `__schema__`, `__total__` or `error` cell, is also ambiguous. The agent returns an error before emitting any rows. Select a representable encoding such as `hex(value)` for these values.
+
 ### Warehouse tables
 
 Table names use `$`-prefixed identifiers (e.g., `$Process_Hourly`) which the agent translates to real SQLite names at execution time. Each tier is a view (`process_hourly`) over a physical table (`process_hourly_r`) and an interned string dictionary (`echo_dict`); `echo.sql` reaches the views only. Retention is by bucket start: 90 days hourly, 180 days daily, a year monthly.

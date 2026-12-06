@@ -5230,6 +5230,24 @@ private:
         }
         auto& result = *query_result;
 
+        // The plugin ABI carries C strings and Echo SQL has no escaping for pipes or LF.
+        // Check the full projection before publishing any row that could be used as evidence.
+        const auto ambiguous_cell = [](const std::string& cell) {
+            return cell.find_first_of("|\n\0", 0, 3) != std::string::npos;
+        };
+        const auto ambiguous_row = [&](const auto& row) {
+            return std::ranges::any_of(row, ambiguous_cell) ||
+                   (!row.empty() && row.back().ends_with('\r')) ||
+                   (row.size() > 1 && (row.front() == "__schema__" ||
+                                       row.front() == "__total__" || row.front() == "error"));
+        };
+        if ((!result.columns.empty() && result.columns.back().ends_with('\r')) ||
+            std::ranges::any_of(result.columns, ambiguous_cell) ||
+            std::ranges::any_of(result.rows, ambiguous_row)) {
+            ctx.write_output("error|SQL projection cannot be represented in Echo row output");
+            return 1;
+        }
+
         // Output schema line
         std::string schema_line = "__schema__";
         for (const auto& col : result.columns)

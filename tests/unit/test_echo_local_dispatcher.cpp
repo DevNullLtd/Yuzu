@@ -1755,6 +1755,18 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     (void)raw_sql(dir_guard.path / "echo.db",
                   "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 101) "
                   "INSERT INTO echo_config(key,value) SELECT 'test-row-' || n, 'a' FROM nums");
+    for (const char* sql : {"SELECT CAST(X'610062' AS TEXT) AS name",
+                            "SELECT CAST(X'610d' AS TEXT) AS name", "SELECT 'a|b' AS name", "SELECT CAST(X'610a62' AS TEXT) AS name",
+                            "SELECT 1 AS \"a|b\"", "SELECT '__schema__', 'name'",
+                            "SELECT '__total__', '1'", "SELECT 'error', 'value'"}) {
+        const YuzuParam params[] = {{"sql", sql}};
+        const auto rejected = d.run(desc, "sql", params);
+        REQUIRE(rejected.rc == 1);
+        const auto lines = rows_of(rejected.captured);
+        REQUIRE(lines.size() == 1);
+        CHECK(lines.front() == "error|SQL projection cannot be represented in Echo row output");
+    }
+
     // LocalDispatcher invokes the real plugin and host output callback. The repaired
     // bytes remain readable, but the host must override the plugin's Full declaration.
     const YuzuParam invalid_utf8[] = {{"sql", "SELECT CAST(X'ff61' AS TEXT) AS name"}};

@@ -2560,7 +2560,9 @@ EchoDatabase::execute_user_query(const std::string& sql, int max_rows,
         row.reserve(col_count);
         for (int i = 0; i < col_count; ++i) {
             auto text = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), i));
-            row.emplace_back(text ? text : "");
+            if (!text && sqlite3_column_type(stmt.get(), i) != SQLITE_NULL)
+                return std::unexpected("query failed: could not read a projected value");
+            row.emplace_back(text ? text : "", static_cast<size_t>(sqlite3_column_bytes(stmt.get(), i)));
         }
         result.rows.push_back(std::move(row));
     }
