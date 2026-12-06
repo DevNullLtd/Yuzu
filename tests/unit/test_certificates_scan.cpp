@@ -1862,3 +1862,67 @@ TEST_CASE("scan rotation: a position carries a stamp and a count together, or ne
     CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1").has_value());
     CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|").has_value());
 }
+
+// ---- the reference a scan names ----
+
+TEST_CASE("scan secret_ref: apply_secret_ref hands the readers the delivered pointer and binds the reference name into the query",
+          "[certificates_scan][secret_ref]") {
+    const auto fresh = [] { return request_with({}, cd::kScanSourceKinds); };
+    const std::array<unsigned char, 16> unbound = fresh().query_hash;
+    const char* const delivered = "delivered-value";
+    // no reference: nothing changes and the readers get no password
+    cd::Request none = fresh();
+    CHECK(scan::apply_secret_ref(none, "", delivered) == nullptr);
+    CHECK(none.query_hash == unbound);
+    CHECK(none.error.empty());
+    // a reference with a delivered secret: the pointer itself comes back, and the query is another query
+    cd::Request a = fresh();
+    CHECK(scan::apply_secret_ref(a, "ref_a", delivered) == delivered);
+    CHECK(a.error.empty());
+    CHECK(a.query_hash != unbound);
+    cd::Request b = fresh();
+    CHECK(scan::apply_secret_ref(b, "ref_b", delivered) == delivered);
+    CHECK(b.query_hash != a.query_hash); // two references, two queries
+    // nothing delivered (null or empty): no password and the request is refused before any read
+    for (const char* nothing : {static_cast<const char*>(nullptr), ""}) {
+        cd::Request r = fresh();
+        CHECK(scan::apply_secret_ref(r, "ref_a", nothing) == nullptr);
+        CHECK(r.error == "secret_not_delivered");
+        CHECK(r.query_hash == a.query_hash); // the same binding as a delivered one: only the error differs
+    }
+    // an earlier refusal is kept
+    cd::Request bad = request_with({{"source_kinds", "nonsense"}}, cd::kScanSourceKinds);
+    REQUIRE_FALSE(bad.error.empty());
+    const std::string earlier = bad.error;
+    CHECK(scan::apply_secret_ref(bad, "ref_a", nullptr) == nullptr);
+    CHECK(bad.error == earlier);
+    // the hash carries no password and no reference text
+    const std::string hash_text(reinterpret_cast<const char*>(a.query_hash.data()), a.query_hash.size());
+    CHECK(hash_text.find("ref_a") == std::string::npos);
+    CHECK(hash_text.find(delivered) == std::string::npos);
+}
+
+TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under another and under none, and accepted under the same",
+          "[certificates_scan][secret_ref]") {
+    FakeTree tree;
+    for (int i = 0; i < 40; ++i)
+        tree.files["/r/d" + std::to_string(100 + i) + ".pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto slice = [&](const std::string& reference, const std::string& cursor) {
+        cd::Request req = request_with(cursor.empty() ? std::map<std::string, std::string>{}
+                                                      : std::map<std::string, std::string>{{"cursor", cursor}},
+                                       cd::kScanSourceKinds);
+        const char* password = scan::apply_secret_ref(req, reference, "a-secret");
+        std::vector<cd::Source> plan;
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        return run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10);
+    };
+    const Slice first = slice("ref_a", {});
+    const std::string cursor = cursor_of(first);
+    REQUIRE_FALSE(cursor.empty());
+    CHECK(slice("ref_a", cursor).trailer.starts_with("discover|ok|")); // the control: the same reference continues
+    for (const char* other : {"ref_b", ""}) {
+        const Slice refused = slice(other, cursor);
+        CHECK(refused.exit_code == 1);
+        CHECK(refused.trailer.starts_with("discover|invalid|bad_cursor|"));
+    }
+}

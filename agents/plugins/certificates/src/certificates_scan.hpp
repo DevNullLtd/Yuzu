@@ -154,6 +154,31 @@ using keystore::kKdfMaxEncryptedSafes;
 using keystore::kKdfMaxIterations;
 using keystore::kKdfMaxTotalIterations;
 
+// ---- the keystore password a scan names ----
+
+/// The request parameter that names the ONE keystore password of a scan: the KEY of a secret the operator configured
+/// for this plugin (ADR-3011), never a value.
+inline constexpr std::string_view kKeystoreSecretParam = "keystore_secret_ref";
+
+/// Binds the reference NAME into the request's query hash (a cursor issued under another reference, or none, is then
+/// `bad_cursor` through the driver's own check) and decides what the readers get: `delivered` when it is a secret,
+/// null when no reference was named (nothing changes). A reference the dispatch delivered nothing for (null or empty)
+/// is `secret_not_delivered`, which the driver answers as `invalid` before any read: a named password is never
+/// silently the default behaviour. The returned pointer is `delivered` itself, never a copy.
+[[nodiscard]] inline const char* apply_secret_ref(cd::Request& req, std::string_view ref, const char* delivered) {
+    if (ref.empty())
+        return nullptr;
+    std::string bound(reinterpret_cast<const char*>(req.query_hash.data()), req.query_hash.size());
+    bound += "\nkeystore_secret_ref=";
+    bound += ref;
+    req.query_hash = cd::detail::hash16(bound);
+    if (delivered != nullptr && delivered[0] != '\0')
+        return delivered;
+    if (req.error.empty())
+        req.error = "secret_not_delivered";
+    return nullptr;
+}
+
 // ---- the parser ----
 
 namespace detail {

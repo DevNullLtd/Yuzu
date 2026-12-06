@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Lexical tripwire: certificate discovery never opens, decodes or exports a private key, on any OS.
 
-ADR-3010 ships certificate discovery without any secret delivery: a store can say a key is associated
-with a certificate (a property, a provider name, a keychain attribute), and that metadata is all that
-leaves the device. This gate pins the sources that read the stores, so a later change cannot add a call
-that opens a key.
+A store can say a key is associated with a certificate (a property, a provider name, a keychain attribute),
+and that metadata is all that leaves the device. This gate pins the sources that read the stores, so a later
+change cannot add a call that opens a key. A keystore password reaches the readers only as the one pointer the
+`scan` action reads, once, by the reference its parameter names (ADR-3010 D10c, ADR-3011): rule 6.
 
 Best-effort text pins read through cpp_lex_helper.lex (comments removed, adjacent string literals
 joined): a name built at run time or reached by indirection is not caught. Over every regular file under
@@ -44,6 +44,13 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
      never loaded).
+
+  6. the keystore password (ADR-3011): `yuzu_ctx_get_secret(` appears exactly once under the plugin source, in
+     certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
+     `operator_password` is named in the files that hand it down and read it, and no statement that names it (or
+     the resolved `pw` of a reader) formats, logs, throws, stores or copies it; every OPENSSL_utf82uni call is
+     owned on the next line by a PlainDeleter built with the length it returned; and `run_slice_contained` has no
+     catch of its own and one run_contained( call (the recovery whose log line a test captures).
 
 `python3 tests/test_certificates_no_key_material.py` scans the tree; `--selftest` plants each forbidden
 spelling in a snippet and requires it be named, and requires a comment or a string that merely mentions a
@@ -393,6 +400,27 @@ def utf16_owner_findings(name: str, ident: str) -> list[str]:
     return out
 
 
+RUN_SLICE_ACTION = re.compile(r"\bint\s+run_slice_action\s*\([^)]*\)\s*\{")
+
+
+def secret_call_findings(sources: dict[str, str]) -> list[str]:
+    """The one secret read of the plugin: exactly one `yuzu_ctx_get_secret(` call, in run_slice_action, and no use of
+    the C++ wrapper (a second call site is a second place a password could be kept or copied)."""
+    out, calls = [], []
+    for name, text in sources.items():
+        ident = lexh.lex(text, keep_strings=False)
+        calls.extend((name, ident, m.start()) for m in re.finditer(r"\byuzu_ctx_get_secret\s*\(", ident))
+        for m in re.finditer(r"\bget_secret\s*\(", ident):
+            out.append(f"{name}: calls the wrapper get_secret( (the one secret read is yuzu_ctx_get_secret in run_slice_action)")
+    if len(calls) != 1:
+        out.append(f"yuzu_ctx_get_secret( is called {len(calls)} times under the certificates plugin source (exactly one)")
+    for name, ident, pos in calls:
+        span = _function_span(ident, RUN_SLICE_ACTION) if name == PLUGIN_FILE else None
+        if span is None or not (span[0] <= pos < span[1]):
+            out.append(f"{name}: yuzu_ctx_get_secret( outside run_slice_action of {PLUGIN_FILE} (the one secret read)")
+    return out
+
+
 def password_constant_findings(src: str) -> list[str]:
     """Once the keystore file holds the default-password constant, its literal appears exactly once (whole-file rule)."""
     code = lexh.lex(src)
@@ -556,6 +584,8 @@ def scan() -> list[str]:
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
+    out.extend(secret_call_findings({p.name: p.read_text(encoding="utf-8") for p in files
+                                     if p.is_file() and p.parent == PLUGIN_DIR}))
     if WIN_READ_HPP.is_file():
         out.extend(table_findings(WIN_READ_HPP.read_text(encoding="utf-8")))
     if WIN_READ_CPP.is_file():
@@ -801,6 +831,21 @@ def self_check() -> list[str]:
                       ("a foreign pointer", utf16_good.replace("wide(\n      raw,", "wide(\n      other,"))):
         if not findings(KEYSTORE_FILE, bad):
             errs.append(f"self-check: did not flag the UTF-16 owner mutation: {what}")
+    # the one secret read: a positive control, then a second call, a call elsewhere and the wrapper
+    action_good = ("int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {\n"
+                   "  const char* s = yuzu_ctx_get_secret(c, ref);\n"
+                   "}\n")
+    if secret_call_findings({PLUGIN_FILE: action_good, "certificates_scan.hpp": "// yuzu_ctx_get_secret( in a comment\n"}):
+        errs.append(f"self-check: flagged the one secret read: {secret_call_findings({PLUGIN_FILE: action_good})}")
+    for what, sources in (
+            ("a second call in the same function",
+             {PLUGIN_FILE: action_good.replace("}\n", "  auto t = yuzu_ctx_get_secret(c, other);\n}\n")}),
+            ("a call in another file", {PLUGIN_FILE: action_good, "certificates_scan.hpp": "auto t = yuzu_ctx_get_secret(c, k);\n"}),
+            ("a call outside run_slice_action", {PLUGIN_FILE: "void other() { yuzu_ctx_get_secret(c, r); }\n" + action_good}),
+            ("no call at all", {PLUGIN_FILE: "int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {}\n"}),
+            ("the wrapper", {PLUGIN_FILE: action_good + "void g() { auto v = PluginContext{c}.get_secret(r); }\n"})):
+        if not secret_call_findings(sources):
+            errs.append(f"self-check: did not flag the secret read mutation: {what}")
     # no paging (#9314), and SQLite only on :memory: in the NSS reader
     if not findings("certificates_scan.hpp", "root.paged_dirs = true;\n"):
         errs.append("self-check: did not flag paged_dirs")

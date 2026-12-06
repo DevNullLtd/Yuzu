@@ -234,7 +234,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `file.modified` | time | `prop` row | file modification time |
 | `file.changed` | time | `prop` row | file change time |
 | `container.format` | text | `prop` row | format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks or cert9 |
-| `ks.opened_with` | text | `prop` row | how a keystore was opened or verified: no_password, empty_password, default_password or not_verified (never the password) |
+| `ks.opened_with` | text | `prop` row | how a keystore was opened or verified: operator_password (the secret the scan names by reference), no_password, empty_password, default_password or not_verified (never the password) |
 | `java.entry_type` | text | `prop` row | Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed) |
 | `p12.friendly_name` | text | `prop` row | PKCS#12 friendly name of the certificate's bag |
 | `p12.local_key_id` | bytes | `prop` row | PKCS#12 local key id of the certificate's bag |
