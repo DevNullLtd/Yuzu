@@ -1284,6 +1284,48 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(asked == 2);
 }
 
+TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for it and makes no lookup for it",
+          "[fs_walk][fs_posix][interrupted]") {
+    // ADR-3010 D8: the page builds no entry for a name it cannot take. Every entry is reported untyped (DT_UNKNOWN), so each
+    // name the page takes costs one logged no-follow stat, and a name it refuses costs none.
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.read_dir = [](DIR* d) {
+        struct dirent* e = ::readdir(d);
+        if (e != nullptr)
+            e->d_type = DT_UNKNOWN;
+        return e;
+    };
+    std::vector<std::string> log;
+    const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+    const auto name_lookups = [&] { // the lookups of the page's own names (the directory's hops are logged too)
+        return static_cast<std::size_t>(std::ranges::count_if(log, [&](const std::string& p) { return p.starts_with(dir + "/"); }));
+    };
+
+    // the control: with no floor every name is taken, and each is looked up once
+    const ListResult all = fs.list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(all.error);
+    CHECK(all.entries.size() == 30);
+    CHECK(name_lookups() == 30);
+
+    // a floor at the 20th name: the 20 names at or below it are refused and never looked up, the 10 above it are
+    log.clear();
+    const ListResult above = fs.list_page(dir, {"n000019", false}, 100, {});
+    CHECK(names_of(above).front() == "n000020");
+    CHECK(above.entries.size() == 10);
+    CHECK(name_lookups() == 10);
+    for (const auto& p : log)
+        if (p.starts_with(dir + "/"))
+            CHECK(p > dir + "/n000019");
+
+    // a floor above every name refuses all of them: the directory is read and nothing is looked up
+    log.clear();
+    CHECK(fs.list_page(dir, {"zzz", false}, 100, {}).entries.empty());
+    CHECK(name_lookups() == 0);
+}
+
 TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked once, one more name is asked again, "
           "and an empty directory is never asked",
           "[fs_walk][fs_posix][interrupted]") {
