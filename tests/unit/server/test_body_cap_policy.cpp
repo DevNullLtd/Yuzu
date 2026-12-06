@@ -215,6 +215,7 @@ constexpr ExpectedResolution kExpected[] = {
     // shares this literal prefix once past the role-name path segment.
     {"POST",   "/api/v1/rbac/roles/Operator/assignments",              4u * 1024, false, "rbac_role_assignment"},
     {"DELETE", "/api/v1/rbac/roles/Operator/assignments/alice",        4u * 1024, false, "rbac_role_assignment"},
+    {"DELETE", "/api/v1/rbac/roles/Operator/assignments",              4u * 1024, false, "rbac_role_assignment"},
     // body_cap_policy.hpp rbac_enforcement row — A1 enforcement toggle
     // (rest_api_v1.cpp). Body is {"enabled": true}. A segment-boundary
     // probe (not a literal prefix match) proves "enforcement-evil" does NOT

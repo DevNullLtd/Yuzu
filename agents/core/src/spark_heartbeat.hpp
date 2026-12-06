@@ -81,15 +81,30 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// restart. Pinned by "#2833 — a shutdown-window unwatch failure is counted but has NO
 /// heartbeat egress" in test_spark_mechanism.cpp.
 ///
-/// The `yuzu.spark_mechs` CSV lists only mechanisms that are registered AND FUNCTIONAL.
+/// The `yuzu.spark_mechs` CSV lists only mechanisms that are registered AND NOT REPORTED INERT.
 /// An inert mechanism, one that started but could not bind its OS facility (no systemd
 /// system bus in a container, OpenSCManager denied, IOCP creation failed), or one whose
 /// worker is in persistent pass failure (Registry and File; three consecutive failed passes,
-/// cleared on the next success), is EXCLUDED, because it is not currently serviceable:
-/// the first kind refuses every watch(), the second accepts it but cannot serve it until a
-/// pass succeeds. Listing it would advertise a capability the agent cannot honour:
+/// cleared on the next success), or a File worker stalled inside one pass (#8985), or a Service
+/// worker that is dead, has lost its system bus or is stalled inside one pass (#8985), is
+/// EXCLUDED, because it is not currently serviceable:
+/// a boot-inert mechanism and a DEAD Service worker refuse every watch(); a failed-pass File or
+/// Registry episode, a bus-lost Service worker and a stalled Service worker still accept it but
+/// cannot serve it until the cause clears. A stalled File worker never sets boot_inert, so
+/// Guardian still treats it as armable. If the mechanism lock is held across the stalled
+/// interval, either by the worker's own pass or by a caller thread the worker is waiting on,
+/// watch() waits for it (neither refused nor completed until it is released). At the Guardian
+/// layer (dormant while prefer_spark_ is false) the arm is a non-waiting attach whose backend
+/// call runs on a detached runtime worker: a claim unresolved after backend_op_deadline (5 s
+/// default) is abandoned as Wedged on the next heartbeat maintenance tick, and a worker
+/// blocked inside watch() holds the per-type mechanism-operations mutex, so other File arms
+/// and disarms queue behind it. The stall itself clears when the pass ends; a pass that never
+/// ends needs an agent restart. Listing it would advertise a capability the agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
-/// reached independently).
+/// reached independently). The converse is not claimed: a mechanism that is listed was seen
+/// bound, not failing and not stuck past the stall deadline, which is not proof its worker is
+/// serving (a worker deaf in its idle wait, or one whose passes keep completing but starve an
+/// obligation, reads listed).
 ///
 /// HOW AN INERT MECHANISM IS OBSERVED, precisely. Inertness suppresses the CAPABILITY CLAIM
 /// (the CSV above), not the telemetry: the per-type counter loop below does NOT skip inert
@@ -132,15 +147,21 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         return;
     }
     tags["yuzu.spark_running"] = "1";
-    // Capability: the registered AND functional mechanism types, as a CSV.
+    // Capability: the registered AND not-reported-inert mechanism types, as a CSV.
     std::string mechs;
     for (const auto& [type, ms] : by_type) {
-        // `.inert` here is deliberately the UNION of boot-inert and runtime-degraded
-        // (both reasons this CSV should stop advertising the type as a capability) -
+        // `.inert` here is deliberately the UNION of boot-inert and every runtime cause
+        // (all reasons this CSV should stop advertising the type as a capability) -
         // NOT the narrower boot-inert-only signal Guardian's capability filter reads
-        // (guardian_engine.cpp's reconcile_rule_locked, #4685): a transient
-        // runtime-degraded mechanism stays armable there, but has nothing to serve
-        // right now, so it correctly drops out of THIS CSV for that same window.
+        // (guardian_engine.cpp's reconcile_rule_locked, #4685): a failed-pass File or
+        // Registry episode, and a File worker stalled inside a pass (#8985; boot_inert
+        // untouched), stay armable there (a failed-pass episode accepts the watch and serves
+        // it once a pass succeeds; a stall across which the mechanism lock is held makes
+        // watch() wait until the lock is released), but have nothing to serve right now, so
+        // they correctly drop out of THIS CSV for that same window. A DEAD Service worker is
+        // inert yet its rule also
+        // stays in Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
+        // new arm attempt is refused by watch() and logged (design doc R5.7 (g)(5)).
         if (ms.inert)
             continue; // registered but not currently serviceable: not a capability
         if (!mechs.empty())

@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "dispatch_caller.hpp"
 #include "dex_types.hpp" // DexObserverState (pure enum)
 #include "dispatch_denial.hpp"
+#include "dispatch_secrets.hpp" // ADR-3011: SecretOpenFn, attach_dispatch_secrets, wipe_secrets
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
 #include "ota_transfer_watchdog.hpp"  // AgentRegistry::write_watchdog_ bounds command writes
@@ -286,7 +288,8 @@ class ClassifiedCommand; // Forward decl — completed below; needed as an
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters = {},
     const std::string& payload = {}, int stagger_seconds = 0, int delay_seconds = 0,
-    const std::string& target_arm = {}, const std::string& execution_id = {});
+    const std::string& target_arm = {}, const std::string& execution_id = {},
+    const SecretOpenFn& open_secret = {});
 
 /// PLAN item 3 (PLAN-011, provenance not syntax): the type-level guarantee
 /// that a `pb::CommandRequest` reaching `AgentRegistry::send_to`/`send_to_all`
@@ -315,6 +318,35 @@ public:
         return kill_switched_os_;
     }
 
+    /// ADR-3011 D4: how many targets of THIS dispatch the send path refused a secret to (a
+    /// gateway-routed session, the HA directory route, an unbound stream), counted by
+    /// `refuse_secret_route` through every copy of the command. The dispatch site reads it after
+    /// the fan-out and writes ONE aggregate `command.dispatch_withheld` audit row when it is
+    /// non-zero (reason `secret_route_refused`), so a refusal is audited as well as counted. Zero
+    /// for a command that carries no secret.
+    [[nodiscard]] std::size_t secret_refusals() const noexcept {
+        return secret_refusals_ ? secret_refusals_->load(std::memory_order_relaxed) : 0;
+    }
+
+    /// Counts one refused target. Called only by `refuse_secret_route` (agent_registry.cpp), the
+    /// one place a send path refuses a secret; it changes nothing on the wire message, so it
+    /// weakens none of this type's invariants.
+    void note_secret_refusal() const noexcept {
+        if (secret_refusals_)
+            secret_refusals_->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// ADR-3011: the delivered secret values (when the command carries any) are zeroed when the
+    /// command is destroyed. Copy and move CONSTRUCTION stay (a copy wipes its own values on its
+    /// own destruction); ASSIGNMENT is deleted, because it would replace a secret-bearing message
+    /// without running the wipe. If a production site ever needs to assign one, write a wiping
+    /// `operator=` and test it; never restore the default.
+    ~ClassifiedCommand() { wipe_secrets(cmd_); }
+    ClassifiedCommand(const ClassifiedCommand&) = default;
+    ClassifiedCommand(ClassifiedCommand&&) noexcept = default;
+    ClassifiedCommand& operator=(const ClassifiedCommand&) = delete;
+    ClassifiedCommand& operator=(ClassifiedCommand&&) = delete;
+
 private:
     friend class yuzu::server::ServerImpl;
     friend struct ClassifiedCommandTestAccess;
@@ -322,15 +354,25 @@ private:
         const CommandCapability&, const KillSwitchFn&,
         std::string_view, std::string_view, const std::string&,
         const std::unordered_map<std::string, std::string>&, const std::string&, int, int,
-        const std::string&, const std::string&);
+        const std::string&, const std::string&, const SecretOpenFn&);
 
     explicit ClassifiedCommand(pb::CommandRequest cmd,
                                std::unordered_set<std::string> kill_switched_os = {})
-        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)) {}
+        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)),
+          // Allocated only for a command that carries a secret (attach is the last step before
+          // construction); the defaulted copy and move constructors share it.
+          secret_refusals_(carries_secrets(cmd_)
+                               ? std::make_shared<std::atomic<std::size_t>>(0)
+                               : nullptr) {}
 
     pb::CommandRequest cmd_;
     std::unordered_set<std::string> kill_switched_os_;
+    std::shared_ptr<std::atomic<std::size_t>> secret_refusals_;
 };
+
+static_assert(!std::is_copy_assignable_v<ClassifiedCommand> &&
+                  !std::is_move_assignable_v<ClassifiedCommand>,
+              "ClassifiedCommand assignment would skip the secret wipe (ADR-3011)");
 
 /// #3687 (Gate 6 governance fix): the per-action kill-switch DECISION
 /// `finalize_classified_command` applies (below), extracted to its own
@@ -415,7 +457,8 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& payload, int stagger_seconds, int delay_seconds,
-    const std::string& target_arm, const std::string& execution_id) {
+    const std::string& target_arm, const std::string& execution_id,
+    const SecretOpenFn& open_secret) {
     auto kill_switched_os = kill_switch_denial(cap, action_allowed);
     if (!kill_switched_os) {
         return std::unexpected(kill_switched_os.error());
@@ -437,6 +480,12 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     const std::map<std::string, std::string> ordered_params(parameters.begin(), parameters.end());
     cmd.set_dispatch_tag(
         compute_dispatch_tag(cap, raw_plugin, raw_action, ordered_params, target_arm, execution_id));
+
+    // ADR-3011: LAST, after classify, authorize, the kill switch and the tag: the one place a
+    // secret is opened. It enters the wire message only, never `parameters` or the tag above.
+    if (auto attached = attach_dispatch_secrets(cap, parameters, open_secret, cmd); !attached) {
+        return std::unexpected(std::move(attached.error()));
+    }
 
     return ClassifiedCommand(std::move(cmd), std::move(*kill_switched_os));
 }
@@ -583,6 +632,13 @@ struct AgentSession {
     // the agent presented no client cert. Guarded by stream_mu alongside stream/
     // server_context.
     std::string peer_cert_pem;
+    /// ADR-3011: true only when the Subscribe call that attached the current stream presented the
+    /// agent's own verified client certificate (`AgentServiceImpl::stream_identity_bound`). Stored
+    /// by `set_stream` in the same `stream_mu` hold as the stream pointer and cleared with it, so
+    /// the send path reads the flag and the stream together and cannot judge one connection and
+    /// write another. Default false: every `set_stream` caller that does not say so stays
+    /// fail-closed for a secret-bearing command.
+    bool stream_identity_bound = false;
     /// PLAN item 5 (CC-03): the literal wire-capability strings this agent's
     /// gateway advertised on its most recent CONNECTED
     /// `StreamStatusNotification` — empty for a direct (non-gateway) agent
@@ -673,7 +729,8 @@ public:
                                              AgentCommandStream* stream,
                                              grpc::ServerContext* context = nullptr,
                                              const std::string& peer_cert_pem = {},
-                                             const std::string& session_id = {});
+                                             const std::string& session_id = {},
+                                             bool identity_bound = false);
 
     /// A stream's handler calls this on every exit path before it returns. It unpublishes `stream`
     /// if that is still the session's stream (a finished stream is cleared by identity), waits for

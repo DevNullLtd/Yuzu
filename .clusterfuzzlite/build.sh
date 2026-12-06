@@ -80,3 +80,17 @@ build_target fuzz_file_search_volume_cursor \
 
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
+
+# The pure closure of the certificate extractor (cert_der.hpp, cert_object.hpp under agents/shared, already
+# on the include path above). No libcrypto: this container has no OpenSSL.
+build_target fuzz_cert_der \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_der.cpp"
+
+# The pure layout readers of the keystore scan (JKS, JCEKS, BKS): no libcrypto and no SQLite, like fuzz_cert_der.
+# certificates_keystore_java.hpp includes cert_der.hpp by bare name, so this harness needs the agents/shared include
+# path (the certificates/src path mirrors tests/fuzz/meson.build and is not needed: the harness includes the readers
+# by relative path).
+build_target fuzz_cert_keystore \
+  "-I$SRC_DIR/agents/shared" \
+  "-I$SRC_DIR/agents/plugins/certificates/src" \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_keystore.cpp"

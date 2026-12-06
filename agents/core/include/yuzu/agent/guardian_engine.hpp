@@ -817,6 +817,20 @@ public:
         test_prune_interval_ = prune_interval;
     }
 
+    /// TEST-ONLY (#5766): the in-flight age at which both drain-worker lane send executors count a
+    /// stall (production: GuardianOutboxSendExecutor's kGuardianSendStallThreshold, 5 s), so a
+    /// test can reach the journal_stats() send_stalls forward in milliseconds instead of waiting
+    /// out the production value. A zero or negative value keeps the production default.
+    /// A SEPARATE setter, not a parameter of set_drain_worker_timing_for_test(): that function
+    /// assigns every one of its members unconditionally, so a later call to it that sets only the
+    /// periodic bound would have silently reset this threshold had it been a parameter. MUST be
+    /// called BEFORE wire_spark_engine(), which reads it once to build the worker (the same ordering constraint
+    /// as set_drain_worker_timing_for_test; a call afterward is silently inert). Not safe to call
+    /// concurrently with wire_spark_engine(). No production caller.
+    void set_drain_worker_send_stall_threshold_for_test(std::chrono::milliseconds threshold) {
+        test_send_stall_threshold_ = threshold;
+    }
+
     /// TEST-ONLY: shrink the bounded wait `GuardianSparkRuntime::attach_rule()`/
     /// `submit_disarm_off_lock()` place on their own backend arm/disarm claim
     /// (`GuardianSparkRuntime::Config::backend_op_deadline`, production default 5s) —
@@ -1010,11 +1024,14 @@ public:
     /// last_rearm_degrade_message_for_test above. `level` distinguishes the two
     /// Unsupported causes #4685 asks the log to tell apart: Warn for a mechanism that IS
     /// registered but refused to bind at start() (boot-inert - never emitted for a merely
-    /// runtime-degraded episode, which stays armable and never reaches this branch at
-    /// all), Info for a spark type with no mechanism registered on this host at all (the
-    /// routine cross-platform gap). `level == None` (the default) means no Unsupported
-    /// classification has logged yet this run. Locked, returned by value - same rationale
-    /// as the sibling accessors above. No production caller.
+    /// runtime-degraded episode (including a File worker stalled inside a pass, #8985), which
+    /// stays armable, nor for a dead Service worker, whose
+    /// rule stays in the supported set (a new arm attempt is refused by watch() and logged);
+    /// neither reaches this branch at all), Info for a spark type with no mechanism
+    /// registered on this host at all (the routine cross-platform gap). `level == None` (the
+    /// default) means no Unsupported classification has logged yet this run. Locked,
+    /// returned by value - same rationale as the sibling accessors above. No production
+    /// caller.
     enum class UnsupportedLogLevel { None, Info, Warn };
     struct UnsupportedLogRecord {
         UnsupportedLogLevel level{UnsupportedLogLevel::None};
@@ -1594,6 +1611,8 @@ private:
     std::uint64_t test_periodic_bound_ms_{0};
     std::chrono::milliseconds test_page_interval_{0};
     std::chrono::milliseconds test_prune_interval_{0};
+    /// TEST-ONLY (see set_drain_worker_send_stall_threshold_for_test); zero or negative = production default.
+    std::chrono::milliseconds test_send_stall_threshold_{0};
     /// TEST-ONLY (see set_spark_backend_op_deadline_for_test); nullopt = production default.
     std::optional<std::chrono::milliseconds> test_spark_backend_op_deadline_;
     /// TEST-ONLY (see set_spark_outbox_capacity_for_test); nullopt = production default.

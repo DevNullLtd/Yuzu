@@ -98,9 +98,13 @@ enum class ReadStatus {
 }
 
 /// What an open file says about itself: the identity, and the size and times a rewrite moves. The change time is
-/// whatever the OS reports (POSIX status-change time, Windows ChangeTime); two stamps are equal only when every
-/// field is, so equality is the whole contract. The change time is last, so a positional initialiser written
-/// before it existed keeps its meaning.
+/// whatever the OS reports (POSIX status-change time, Windows ChangeTime); two stamps are equal only when the
+/// seven fields before `birth_s` are, so that equality is the whole change contract. `birth_s` is the file's
+/// creation time in whole seconds where the OS reports one (macOS, Windows, Linux with statx and a filesystem
+/// that records it) and absent otherwise, never a stand-in such as the modification time. It is information
+/// about the file, not a sign of change: a rewrite does not move it, and a filesystem that begins to report one
+/// must not make two stamps of the same file unequal, so it is out of the comparison and out of the torn-read
+/// check of stamped_chunk. It is last, so a positional initialiser written before it existed keeps its meaning.
 struct FileStamp {
     std::uint64_t dev{0};
     std::uint64_t id{0};
@@ -109,7 +113,11 @@ struct FileStamp {
     std::int64_t mtime_ns{0};
     std::int64_t ctime_s{0};
     std::int64_t ctime_ns{0};
-    [[nodiscard]] bool operator==(const FileStamp&) const noexcept = default;
+    std::optional<std::int64_t> birth_s{};
+    [[nodiscard]] bool operator==(const FileStamp& o) const noexcept {
+        return dev == o.dev && id == o.id && size == o.size && mtime_s == o.mtime_s && mtime_ns == o.mtime_ns &&
+               ctime_s == o.ctime_s && ctime_ns == o.ctime_ns;
+    }
 };
 
 /// One ranged read. `bytes` and `eof` mean something only when `status` is ok; `stamp` is the stamp both

@@ -30,8 +30,9 @@
  * Suspend/resume: where the monotonic clock excludes sleep (Linux
  * CLOCK_MONOTONIC, Darwin mach_absolute_time) a resume reads as a forward step
  * and costs one quarantine of delayed work -- fail-safe, never an early
- * deletion. On Windows std::steady_clock is QueryPerformanceCounter, which
- * counts time asleep, so a resume is not read as a step.
+ * deletion. On Windows std::steady_clock is built on QueryPerformanceCounter;
+ * whether it counts time asleep has not been measured here, so a resume may or
+ * may not read as a step and no caller may rely on either.
  */
 
 #include <chrono>

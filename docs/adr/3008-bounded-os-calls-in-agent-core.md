@@ -126,14 +126,21 @@ covers the wait for the slot and the call together.
 - Production functions take no default argument and no `std::function`. The `_for_test` seams are
   for test binaries.
 - `read_hklm_values` is a generic read-only `HKEY_LOCAL_MACHINE` reader, not an allow-list. Its key
-  and value names are compile-time constants in the caller, never operator input.
+  and value names are compile-time constants in the caller, never operator input. There is one exception, the
+  certificates `protocols` SQL Server source: it builds `<constant root>\<instance>\<constant tail>` from a child
+  name it listed under the constant root with this reader, in both registry views. That name is admitted only
+  through a closed validator in the caller (`valid_sql_instance_key`: letters, digits, `_`, `.` and `$`, 1 to 64
+  bytes, no `..`, no leading or trailing dot), a test pins the validator, and the name is never operator input. A
+  second consumer of a host-listed child name is a new decision, not a use of this exception.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
-  `read_file_content_chunk` in a plugin (its allow-list is empty: the first plugin that reads a file's
-  content adds its file to the gate, on purpose).
+  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
+  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
+  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
 
 ### D6. Deadline sizing
 
@@ -157,6 +164,19 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+| `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
+| `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
+| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (1 to 64 bytes of ASCII letters, digits, space, `_`, `-` and `.`: no computer prefix, path, colon or control byte) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
+
+Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
+
+| Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|
+| `read_keychain_page_bounded` | `kKeychainPageDeadline` | 15000 ms | `g_keychain_page_slot` | the open and status of one keychain, the certificate query with attributes, the attributes-only query of its private keys (a public key hash each, no key read), and the copy of one page, up to 20,000 certificates looked at |
+| `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
+| `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
+
+The measured worst healthy time that sets each constant is reported in the pull request that adds the function, as D6 requires; each constant is to be at least four times it.
 
 `read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
 

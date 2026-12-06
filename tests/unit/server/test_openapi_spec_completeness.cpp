@@ -298,7 +298,7 @@ TEST_CASE("RestApiV1::register_routes vs openapi_spec_json(): every registered "
                                      const std::string&, const std::string&) { return true; };
 
     // Every store/engine dependency nullptr/{} - see file header SCOPE note.
-    // This is the shortest legal call: everything from `service_group_fn`
+    // This is the shortest legal call: everything from `tag_push_fn`
     // onward in rest_api_v1.hpp's sink-based register_routes overload is
     // trailing-optional.
     api.register_routes(sink, auth_fn, perm_fn, audit_fn,
@@ -1848,7 +1848,7 @@ std::set<std::pair<std::string, std::string>> registered_routes(bool wire_unavai
                         /*response_store=*/nullptr, /*instruction_store=*/nullptr,
                         /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
                         /*approval_manager=*/nullptr, /*tag_store=*/nullptr,
-                        /*audit_store=*/nullptr, /*service_group_fn=*/{}, /*tag_push_fn=*/{},
+                        /*audit_store=*/nullptr, /*tag_push_fn=*/{},
                         /*inventory_store=*/nullptr, /*product_pack_store=*/nullptr, sw, dt, lic);
     std::set<std::pair<std::string, std::string>> out;
     for (const auto& [method, pattern] : sink.registered_routes()) {
@@ -2499,7 +2499,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"3442191ab3cb5aa4\"";
+    static const std::string kOperationIdChecksum = "\"55200f44f50ade69\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));

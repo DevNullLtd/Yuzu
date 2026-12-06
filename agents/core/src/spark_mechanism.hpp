@@ -158,7 +158,14 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
 /// only new watch() calls, while teardown (unwatch / superseded-ancestor) is
 /// deliberately never gated, so in-flight teardowns can overshoot the cap
 /// (spark_file's watch() documents this) — it is NOT a `retiring <= retiring_cap`
-/// invariant. Treat each field as its own independent gauge.
+/// invariant. Treat each field as its own independent gauge. The three cause fields
+/// after `boot_inert` (`stalled`, `worker_dead`, `backend_down`, #8985) follow the same rule
+/// against each other and across two stats() calls: each is read from its own atomic (`stalled`
+/// from the pulse word plus a monotonic clock read), so two causes can skew, and a later call
+/// can differ from an earlier one. The Service mechanisms and the File mechanism compute `inert`
+/// from the very loads they return (File also folds its runtime failed-pass flag, which no
+/// returned field carries), so WITHIN one returned struct each returned cause (`boot_inert`,
+/// `stalled`, `worker_dead`, `backend_down`) implies `inert`.
 struct SparkMechanismStats {
     /// Watches cancelled (unwatch() or a superseded ancestor) but not yet
     /// drained by the mechanism's own worker — the #1979 retiring_ gauge.
@@ -189,8 +196,8 @@ struct SparkMechanismStats {
     /// cases, and only the first refuses watch():
     ///  - BOOT-TIME: start() could NOT bind its OS facility (no systemd system bus, e.g. in
     ///    a container: Dockerfile.agent ships libsystemd0, but a container has no bus;
-    ///    OpenSCManager denied; the IOCP/threadpool could not be created), so every
-    ///    watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
+    ///    OpenSCManager denied; the IOCP/threadpool could not be created), so
+    ///    every watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
     ///    rather than waiting on #2084's armed-but-deaf liveness (governance Gate-3
     ///    cross-platform + Gate-6 sre, reached independently). Mirrored by `boot_inert`
     ///    below (#4685).
@@ -199,28 +206,57 @@ struct SparkMechanismStats {
     ///    consecutive failed passes and clear it on the next successful pass, both while
     ///    running. watch() is still accepted (the obligation is served when a pass next
     ///    succeeds), so `inert` then means "not a capability right now", not "refusing
-    ///    arms".
+    ///    arms". The Service mechanisms raise it when their worker thread has died
+    ///    (`worker_dead`, #8985: the Linux poll thread, the Windows SCM thread). That cause
+    ///    DOES refuse watch() ("service mechanism not started" on Linux, "SCM unavailable"
+    ///    on Windows) and never clears while the mechanism runs: only stop() resets it.
+    ///    They also raise it while one pass of that worker has run longer than the stall
+    ///    deadline (`stalled`; the Windows SCM thread's alertable wait is its one parked
+    ///    stretch), and the Linux one while its system bus is lost, or has no
+    ///    org.freedesktop.systemd1 owner, and no reconnect has yet passed (`backend_down`: the
+    ///    worker's own owner check at start, and on every reopen, answered that an owner
+    ///    exists, and the re-arm pass saw no transport failure; a bus with no systemd1 owner
+    ///    is a bus fault, never boot-inert). Neither of those refuses watch(), and
+    ///    each clears itself.
+    ///    File raises it the same way while its IOCP worker has been inside one pass longer than
+    ///    the stall deadline (`stalled`, #8985; the worker's one parked stretch is its
+    ///    GetQueuedCompletionStatus wait). A File worker stalled in a pass is NOT boot-inert:
+    ///    a stall never sets `boot_inert`, so Guardian still treats the mechanism as armable.
+    ///    If the mechanism lock is held across the stalled interval, either by the worker's own
+    ///    pass or by a caller thread the worker is waiting on, watch() waits for it rather than
+    ///    failing: it is neither refused nor completed until the lock is released. The flag
+    ///    clears by itself when the pass ends; a pass that never ends needs an agent restart.
+    ///    A File worker parked in that wait never reads `stalled` (it reads `inert` only
+    ///    through a failed-pass episode, above).
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
     /// inert mechanism reports byte-identically to a healthy idle one: "looks healthy, can
-    /// detect nothing". Not every worker failure is reported through this flag: Service
-    /// worker death deliberately is NOT reported through `inert`. It refuses new watches
-    /// (the Linux mechanism clears `started_`, the Windows one clears `scm_ok_`) and
-    /// invalidates every tracked coverage, so `stats().inert` stays false and `service` stays
-    /// in the heartbeat CSV; spark_service.cpp keeps it out of this bit so a dead poll thread
-    /// is not misread as a bind failure at start(). `inert` stays the UNION of both cases —
-    /// what the heartbeat CSV (spark_heartbeat.hpp) and the subscription_establishment()
-    /// coverage overlay (spark_engine.cpp) both read, since either kind of gap means "not
-    /// currently serviceable" for their purposes.
+    /// detect nothing". A Service worker thread that has died (the Linux poll thread, the
+    /// Windows SCM thread) is reported through `inert` and `worker_dead` (#8985), never
+    /// through `boot_inert`: the mechanism also stops accepting watches (Linux clears
+    /// `started_`, Windows clears `scm_ok_`) and invalidates every tracked coverage. `inert` stays
+    /// the UNION of every cause, boot-time and runtime alike — what the heartbeat CSV
+    /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
+    /// (spark_engine.cpp) both read, since any kind of gap means "not currently
+    /// serviceable" for their purposes.
+    /// `inert == false` means only that none of the causes listed above that apply to this
+    /// mechanism was seen (a boot-time refusal, a failed-pass episode, a dead worker, a lost
+    /// bus, a pass past the stall deadline; Registry has no pulse, so the stall clause does
+    /// not apply to it). It is not proof the worker is serving: a worker
+    /// deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but
+    /// starve an obligation (the pulse measures an interval, not progress) both read not inert.
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
-    /// episode still accepts watch() and serves it once a pass next succeeds, so it is
-    /// NOT boot-inert. Declared AFTER `inert` deliberately: every stats() implementation
-    /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
-    /// initializer, and C++20 requires designated-initializer order to match declaration
-    /// order. The sole consumer today is Guardian's capability filter
+    /// episode is NOT boot-inert (a failed-pass episode still accepts watch() and serves it
+    /// once a pass next succeeds; a File stall across which the mechanism lock is held makes
+    /// watch() wait until the lock is released), and no RUNTIME cause (`stalled`,
+    /// `worker_dead`, `backend_down`, #8985) ever sets it. Declared AFTER `inert`
+    /// deliberately: every stats() implementation (spark_file.cpp, spark_registry.cpp,
+    /// spark_service.cpp) uses a designated initializer, and C++20 requires
+    /// designated-initializer order to match declaration order. The sole consumer today is
+    /// Guardian's capability filter
     /// (guardian_engine.cpp's reconcile_rule_locked): arming against `!boot_inert` rather
     /// than `!inert` keeps a rule ARMED through a transient runtime-degraded episode
     /// instead of misclassifying it Unsupported and stranding it there with no
@@ -228,9 +264,38 @@ struct SparkMechanismStats {
     /// `boot_inert => inert` holds per mechanism but is never asserted across the two
     /// independently-read atomics that back these fields (matches the skew-tolerance
     /// contract above) — each mechanism's stats() instead derives both fields from the
-    /// SAME two local atomic reads, so the implication holds within one returned
-    /// snapshot without needing a lock or a cross-field assert.
+    /// SAME local loads (the Linux Service one reads four values, the Windows Service one
+    /// three, the File one three: `boot_inert_`, `degraded_` and the worker pulse), so the
+    /// implication holds within one returned snapshot without needing a lock or a cross-field
+    /// assert.
     bool boot_inert{false};
+    /// The mechanism's worker is inside one pass (the stretch of its loop that is not a
+    /// deliberate wait) that has run longer than the stall deadline (#8985). A measured
+    /// interval, not proof of a deadlock; see spark_worker_pulse.hpp for exactly what it means.
+    /// `stalled == false` means a pass was not seen past the deadline, not that the worker is
+    /// serving.
+    /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. A worker
+    /// blocked on the mechanism's own lock while a caller thread holds it counts as inside a pass
+    /// (File). Folded into `inert`, never into `boot_inert`. Today the Service mechanisms and the
+    /// File mechanism report it (the Registry sweeper does not yet).
+    bool stalled{false};
+    /// The mechanism's worker thread has terminated on an error and will not run again until
+    /// the agent restarts (#8985). Never cleared while the mechanism runs; reset by stop().
+    /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    /// File has no writer: its run() has no outer try, so an escaping exception ends the
+    /// process rather than leaving a silent dead worker, and the worker leaves run() only
+    /// when stop_ is set. Any future File death path must publish `worker_dead` and must not
+    /// bypass the pulse.
+    bool worker_dead{false};
+    /// The Linux Service mechanism has lost its system-bus connection, or the bus has no
+    /// org.freedesktop.systemd1 owner (at the worker's first check, on a reopen, or when the
+    /// owner vanishes on a live connection), and no reconnect has yet passed (#8985): the reopen
+    /// connected, the bus answered the NameHasOwner probe with an owner for
+    /// org.freedesktop.systemd1, and the re-arm pass saw no transport failure. Retried every
+    /// absent_retry (30 s in production), so a systemd that registers late heals. Folded into
+    /// `inert`, never into `boot_inert`.
+    /// Always false for every other mechanism: Windows has no bus concept.
+    bool backend_down{false};
 };
 
 /// One watch mechanism for one event-driven SparkType. Lifecycle mirrors the
@@ -304,8 +369,9 @@ public:
     /// (governance Gate-2 security). `SparkEngine::stats_by_type()` calls this while
     /// holding the engine's `mu_`, and a mechanism worker can hold its own lock while
     /// calling `emit_event()`, which takes `mu_`. A mechanism that acquires a lock in
-    /// stats() therefore closes an ABBA cycle and can deadlock the agent. All three
-    /// shipped mechanisms read only `std::atomic`s here. Keep it that way.
+    /// stats() therefore closes an ABBA cycle and can deadlock the agent. The three
+    /// shipped mechanisms read only `std::atomic`s plus a monotonic clock read here (the
+    /// #8985 stall check). Keep it that way.
     [[nodiscard]] virtual SparkMechanismStats stats() const { return {}; }
 
     /// Additive establishment-signal seam (rung 9c PR-6 item 1). Default forwards to
@@ -526,7 +592,8 @@ enum class FileSentinelStage : std::uint8_t {
 /// test that lowers a cap (or any other scalar here) in one call must raise it
 /// again explicitly in a later call, or it stays lowered for the rest of the
 /// test (see the #2012 PR-B2 "admission refusal is never counted as a backend
-/// failure" test in test_spark_mechanism.cpp for a flake this caused).
+/// failure" test in test_spark_mechanism.cpp for a flake this caused). This
+/// holds for `stall_deadline` (#8985, last member): positive applies, zero leaves it unchanged.
 struct FileMechanismTestControls {
     /// Runs on the detached discovery-probe worker, BEFORE its OS calls, with
     /// the directory path being probed (the ORIGINAL target path passed to
@@ -827,6 +894,13 @@ struct FileMechanismTestControls {
     /// fsn::kSentinelExtendedTransientStrikes drives a member into the strike bound. Ignored
     /// while sentinel_extended_read_fail is zero. Replaced on every call.
     unsigned sentinel_extended_read_fail_count{1};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the File worker's
+    /// `stalled` stat (#8985). A positive value applies; zero (the default) leaves the deadline
+    /// unchanged, like ServiceMechanismTestControls::stall_deadline. Unlike the hooks above it is
+    /// NOT replaced on every call: a later call whose struct leaves it at zero keeps the value an
+    /// earlier call set. Declared LAST in the struct (C++20 designated initializers must follow
+    /// declaration order).
+    std::chrono::milliseconds stall_deadline{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -1230,8 +1304,12 @@ registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string
 /// RegistryMechanismTestControls above, for the same reason (the class lives
 /// in spark_service.cpp's anonymous namespace). Zero / empty means "leave
 /// unchanged"; a null `probe_hook` clears any installed hook. Set-then-use: no
-/// concurrent-access support. Only meaningful for the WINDOWS Service
-/// mechanism - the Linux sd-bus mechanism has no probe lane to control.
+/// concurrent-access support. Most fields are meaningful for the WINDOWS Service mechanism
+/// only. `stall_deadline` applies to both Service mechanisms; `absent_retry` applies to the
+/// Linux one only (the Windows mechanism accepts it and ignores it). The Linux sd-bus
+/// mechanism honours `stall_deadline` and `absent_retry` only (it has no probe lane, no SCM
+/// wait to fail), and refuses a control that sets any other Windows-only field (`probe_hook`,
+/// `probe_lane_cap`, `health_grace`, `admission_backoff_seed`, `fail_next_wait`).
 struct ServiceMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its own OpenServiceW call,
     /// with the service name being probed (the original, unfolded name).
@@ -1242,6 +1320,18 @@ struct ServiceMechanismTestControls {
     std::size_t probe_lane_cap{0};
     std::chrono::milliseconds health_grace{0};
     std::chrono::milliseconds admission_backoff_seed{0};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the Service worker's
+    /// `stalled` stat (#8985). Zero leaves it unchanged.
+    std::chrono::milliseconds stall_deadline{0};
+    /// One-shot (Windows Service): the next wait the worker performs is treated as if it had
+    /// failed (WAIT_FAILED), so a test can reach that branch without breaking a real handle.
+    /// False leaves it unchanged. (#8985)
+    bool fail_next_wait{false};
+    /// Overrides how long the Linux Service mechanism waits before re-trying an absent unit or
+    /// a lost bus (kAbsentRetryMs, 30 s) (#8985); the Linux mechanism honours it, like
+    /// `stall_deadline`. Zero leaves it unchanged. The Windows Service mechanism has its own,
+    /// separate constant and ignores this field.
+    std::chrono::milliseconds absent_retry{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -1267,9 +1357,11 @@ struct ServiceMechanismDebugCounters {
 };
 
 /// Returns true if `mech` is the Windows Service mechanism and the controls
-/// were applied; false on every non-Windows platform, for the Linux sd-bus
-/// mechanism, and for any other mechanism type (a caller that forgets to
-/// check gets a visible false).
+/// were applied, or the Linux sd-bus mechanism and the controls carry only fields it
+/// honours (`stall_deadline`, `absent_retry`); false on a platform with no Service mechanism, for a Linux
+/// control that sets any Windows-only field (`probe_hook`, `probe_lane_cap`, `health_grace`,
+/// `admission_backoff_seed`, `fail_next_wait`; nothing is applied then), and for any other
+/// mechanism type (a caller that forgets to check gets a visible false).
 [[nodiscard]] YUZU_EXPORT bool
 set_service_test_controls_for_test(ISparkMechanism& mech, ServiceMechanismTestControls controls);
 
