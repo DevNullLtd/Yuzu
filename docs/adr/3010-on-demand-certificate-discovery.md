@@ -345,7 +345,9 @@ read deadline (30) fit the 60 second action budget (`static_assert`): a floor, n
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
 at least four times the worst healthy enumeration measured on the lab hosts, reported in the pull request.
 
-**Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401); a read
+**Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
+the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
+16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS; a read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus and disk load are measured on the lab hosts and reported in the pull
 request.
