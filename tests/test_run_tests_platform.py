@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash")
 # One run_tier() call's limit, in seconds. A call takes about 0.8 s on an idle Windows host, but a loaded
 # CI runner has run calls 14 times slower than that, and the old 10 s limit failed a healthy call at
-# 10.8 s. Meson's shard timeout (30 s, doubled on macOS) is the real backstop for a hung runner: this
-# limit only names the hung call when it is the first in its shard, and on Windows a child that keeps
-# the pipes open can still hold the call until meson kills the shard.
+# 10.8 s. Meson's shard timeout (30 s, doubled on macOS) is the real backstop for a hung runner. This
+# limit can only fire first for a hung call early in its shard, and even then the log names the case
+# only if the rest of the shard finishes before meson kills it (unittest prints tracebacks at the
+# end). On Windows a child that keeps the pipes open can hold the call until meson's kill anyway.
 RUN_TIER_TIMEOUT = 25
 
 
