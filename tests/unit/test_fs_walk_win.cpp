@@ -39,6 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <fs_walk_win.hpp>
+#include <win_no_reparse_open.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -632,6 +633,21 @@ TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error wit
     bad = list_page_from_batches(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8);
     CHECK(bad.error);
     CHECK(bad.entries.empty());
+}
+
+TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter", "[fs_walk][fs_win]") {
+    static_assert(yuzu::win::is_drive_letter(L'A') && yuzu::win::is_drive_letter(L'Z'));
+    static_assert(yuzu::win::is_drive_letter(L'a') && yuzu::win::is_drive_letter(L'z'));
+    for (const wchar_t c : {L'A', L'Z', L'a', L'z'}) {
+        INFO("letter " << static_cast<unsigned>(c));
+        CHECK(yuzu::win::is_drive_letter(c));
+    }
+    // The characters just outside each range, a digit, the separators, NUL and two letters that only look
+    // like ASCII ones (Cyrillic A, fullwidth A).
+    for (const wchar_t c : {L'@', L'[', L'`', L'{', L'1', L'/', L':', L'\0', wchar_t{0x0410}, wchar_t{0xFF21}}) {
+        INFO("non-letter " << static_cast<unsigned>(c));
+        CHECK_FALSE(yuzu::win::is_drive_letter(c));
+    }
 }
 
 // ---- Windows only: the real leg over a real tree ----

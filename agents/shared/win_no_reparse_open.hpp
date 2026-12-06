@@ -54,6 +54,11 @@
 
 namespace yuzu::win {
 
+/// An ASCII drive letter, `A` to `Z` or `a` to `z`: the one letter rule of this opener.
+[[nodiscard]] constexpr bool is_drive_letter(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
 /// `X:\a\b\file` (or `X:/a/b/file`) -> `a\b\file`. Pure and lexical. nullopt (refuse) for anything
 /// the NT open would treat differently from CreateFileW: a name that is not `<drive letter>:` plus a
 /// separator (a UNC or relative name, a bare root), an empty segment, a `.` or `..` segment, a
@@ -62,8 +67,7 @@ namespace yuzu::win {
 [[nodiscard]] inline std::optional<std::wstring> drive_relative_name(const std::wstring& path) {
     if (path.size() < 4 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))
         return std::nullopt;
-    const wchar_t drive = path[0];
-    if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')))
+    if (!is_drive_letter(path[0]))
         return std::nullopt;
     std::wstring out;
     out.reserve(path.size() - 3);
