@@ -5308,7 +5308,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
-the 102-case total was timed once, and the 105-case total in the four whole-suite runs of the next paragraph), under the real
+the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
 all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all
@@ -5352,6 +5352,13 @@ failed in F, in an exact-count quiet-window check of the A-6a cases; three whole
 commit (a65ef1ea76) had none. The cause of those two failures is not established (the test was hardened afterwards);
 nothing here shows F's wall time contributed to them. F's time stays mostly fixed waits and not a function of the
 other shards (see the ratio above).
+At 105 cases again, on the final code commit of the next round (51586ab6a9, the A-6a cases now judge a quiet window
+against the creation of the mechanism; one Windows rig, author-reported, four concurrent whole-suite runs of the same
+command), F took 122.39, 122.51, 122.43 and 122.95 s, that is 2.4 to 3.0 s over the 120 s budget in every run, and
+all four whole-suite runs were clean (the A-6a failures of the earlier four did not recur). It is a small sample: it
+does not establish that the failures are fixed. F ran 122.39 to 122.95 s here against 120.17 to 121.19 s in the previous
+burst at the same case count; the cause of the difference is not established. The trigger above has fired on the rig in
+this burst as well.
 The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
 such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
 longer timeout.

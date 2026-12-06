@@ -2307,11 +2307,11 @@ flip, with a red-first test each:
       interval of 15 s or less under a lane that stays saturated (15 s is the sure-miss bound; a slightly longer interval can also miss,
       depending on timing: at 60 s the line fires only if the watch stays Idle and due for 15 s). They are visible only through the
       counters `chain_verify_refused` and `verify_admission_rejected`, which are test-only until #7658, and an exported
-      `chain_debt_starved` would read 0 for them. There is a design option, and the SRE reviewer's verdict is that neither it nor the
-      status quo is worth changing now: it helps only a watch whose launch is eventually admitted (such a watch bounces Idle,
-      refused, launched, Idle, so its wait accumulates), and it needs BOTH the clear when the watch is Deferred behind a refused
-      verification admission and the clear on a Pending periodic verification to go, and chain pin 15 (the clear sites) to be
-      amended. A refusal that persists forever never returns the watch to Idle, so for that case it would also need the latch
+      `chain_debt_starved` would read 0 for them. There is one design option, and the SRE reviewer's verdict is to make no change now,
+      to the option or to the behaviour as it is: the option helps only a watch whose launch is eventually admitted (such a watch
+      bounces Idle, refused, launched, Idle, so its wait accumulates), and it would mean narrowing the single clear
+      `if (w.probe != Idle)` that runs before the switch (to an Idle-only or admitted-launch-only condition) and amending chain pin 15
+      (the clear sites). A refusal that persists forever never returns the watch to Idle, so for that case it would also need the latch
       evaluated outside the Idle arm, which is a design change. The option concerns the periodic verification only: an EVENT
       verification's refusal is unaffected, because launching an event verification clears the episode in the reconcile step. Even with the
       option the line would fire only after a refusal loop ENDS, on the first Idle visit; a loop that never ends stays invisible.

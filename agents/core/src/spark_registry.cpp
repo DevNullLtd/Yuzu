@@ -605,17 +605,17 @@ using NtQueryKeyFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 /// NtQueryKey(KeyNameInformation) of an open key into `out` as UTF-16 (the units the
 /// kernel wrote: no NUL, no conversion). Returns the raw NTSTATUS, 0 on success; on ANY
 /// failure `out` is left EMPTY, so a half name is never stored or compared. Failures:
-/// the import is missing, a non-zero status, a length that is zero, odd or past the buffer
-/// (kStatusNameMalformed, a local sentinel: the kernel's own 0xC0000023 stays 0xC0000023),
-/// an allocation failure. A name past the stack buffer (4096 bytes including the 4-byte
-/// header, so about 4092 bytes of name, 2046 UTF-16 units, fit one call) is answered once
-/// more into a worker-local heap buffer sized from the length the kernel reported
-/// (STATUS_BUFFER_OVERFLOW carries it), up to kMaxKeyNameInfoBytes; past that cap the RAW
-/// 0x80000005 is returned. A second overflow whose reported size is within the cap means the
-/// name changed length between the two calls (kStatusNameUnstable: undecided, the next
-/// verification re-reads). noexcept with an internal catch: this runs on the probe worker for
-/// EVERY establishment and re-arm, so nothing in it may turn into WorkerThrew; the heap
-/// allocation sits inside the try.
+/// the import is missing, a non-zero status, a length that is zero, odd or past the
+/// buffer (kStatusNameMalformed, a local sentinel: the kernel's own 0xC0000023 stays
+/// 0xC0000023), an allocation failure. A name past the stack buffer (4096 bytes
+/// including the 4-byte header, so about 4092 bytes of name, 2046 UTF-16 units, fit one
+/// call) is answered once more into a worker-local heap buffer sized from the length
+/// the kernel reported (STATUS_BUFFER_OVERFLOW carries it), up to kMaxKeyNameInfoBytes;
+/// past that cap the RAW 0x80000005 is returned. A second overflow whose reported size
+/// is within the cap means the name changed length between the two calls
+/// (kStatusNameUnstable: undecided, the next verification re-reads). noexcept with an
+/// internal catch: this runs on the probe worker for EVERY establishment and re-arm, so
+/// nothing in it may turn into WorkerThrew; the heap allocation sits inside the try.
 ///
 /// Shape copied from the registry plugin's query_key_name() (agents/plugins/registry/
 /// src/registry_win.cpp; not linked into agent-core), with these stated differences:
@@ -4349,13 +4349,13 @@ private:
         work.old_events.reserve(2 * cap);
         work.old_keys.reserve(cap); // also takes a never-launched job's duplicate (<= 1 per visit)
         work.old_chains.reserve(cap);
-        // At most three staged warns per visited watch (one visit runs one arm of the switch: a
-        // commit's NameMissing plus ShelterConstrained plus ChainPartial, or a deferral's
-        // CommitUnconfirmed, a verification's NameMissing plus one of Undecided and
-        // ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a Deferred
-        // launch's DupFailed). An Idle visit runs the one arm that stages at most one warn (the
-        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the same
-        // three.
+        // At most three staged warns per visited watch (one visit runs one arm of the
+        // switch: a commit's NameMissing plus ShelterConstrained plus ChainPartial, or a
+        // deferral's CommitUnconfirmed, a verification's NameMissing plus one of Undecided
+        // and ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a
+        // Deferred launch's DupFailed). An Idle visit runs the one arm that stages at most
+        // one warn (the DebtStarved of chain_due_locked, once per visit), so the Idle arm
+        // stays under the same limit of three.
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -4431,13 +4431,13 @@ private:
                     {w.spark_key, w.incarnation, w.coverage_at, w.coverage});
                 w.coverage_report_due = false;
             }
-            // A probe in flight or in a fault/retry window is not starvation of owed chain debt
-            // (chain_due_locked is reached only for an Idle watch): end the episode here, so the
-            // floors are counted from the first Idle pass after the window, not from before it.
-            // This clear does NOT cover a watch parked Deferred because the saturated verification
-            // lane refused its launch: that ends the episode too, so the starvation line cannot
-            // report a refusal loop. It is visible only through chain_verify_refused and
-            // verify_admission_rejected.
+            // This clear covers every non-Idle watch (chain_due_locked is reached only for an Idle
+            // one). A probe in flight or in a fault/retry window is not starvation of owed chain
+            // debt: the episode ends here, so the floors are counted from the first Idle pass after
+            // the window, not from before it. A watch parked Deferred because the saturated
+            // verification lane refused its launch also ends the episode here, so the starvation
+            // line cannot report a refusal loop; that is visible only through
+            // chain_verify_refused and verify_admission_rejected (test-only until #7658).
             if (w.probe != ProbeState::Idle)
                 clear_chain_starvation_locked(w);
             switch (w.probe) {
