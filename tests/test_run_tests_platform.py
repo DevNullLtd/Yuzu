@@ -12,6 +12,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash")
+# One run_tier() call's limit, in seconds. It only has to catch a hung runner with a clearer error than
+# meson's 30 s shard timeout. A call takes about 0.8 s on an idle Windows host, but a loaded CI runner
+# has run calls 14 times slower than that: the old 10 s limit failed a healthy call at 10.8 s.
+RUN_TIER_TIMEOUT = 25
 
 
 @unittest.skipUnless(BASH, "the shell runner requires bash")
@@ -81,7 +85,7 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
 '''
         result = subprocess.run(
             [BASH, "-c", command, "runner-fixture", str(self.root), tier],
-            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIER_TIMEOUT,
         )
         calls = self.root / "calls.log"
         return result, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
