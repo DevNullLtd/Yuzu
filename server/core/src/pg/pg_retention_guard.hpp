@@ -78,12 +78,12 @@
 /// (and only when) that delete committed, from the SAME cutoff the delete used: a
 /// claim raised in a separate statement can run ahead of or behind the delete it
 /// describes. A second use: a store that removes a parent row once the capped
-/// delete took its last child rows (file_search_job_store). It is never run on a pass that is skipped on the lock, declined, finds
-/// nothing expired or fails before the delete, and a failure of the hook fails the
-/// whole pass (the delete rolls back, `error=true`). The statement MUST reference
-/// `$1`: it is sent with exactly one parameter, so a hook that does not bind it
-/// fails at execution. Empty (the default) leaves every other call site's
-/// behaviour unchanged.
+/// delete took its last child rows (file_search_job_store). It is never run on a pass
+/// that is skipped on the lock, declined, finds nothing expired or fails before the
+/// delete, and a failure of the hook fails the whole pass (the delete rolls back,
+/// `error=true`). The statement MUST reference `$1`: it is sent with exactly one
+/// parameter, so a hook that does not bind it fails at execution. Empty (the default)
+/// leaves every other call site's behaviour unchanged.
 ///
 /// OPTIONAL every-pass repair statement (`every_pass_sql`, a second extension of the same
 /// kind). When non-empty it runs inside the SAME transaction, under the advisory lock, AFTER
@@ -97,10 +97,11 @@
 /// already removes in `after_delete_sql`; the guard's step, wipe and no-anchor verdicts are
 /// not computed on a pass that finds nothing expired, so such a statement must be able to
 /// remove only rows that hold no data of their own. It must be a command (INSERT, UPDATE or
-/// DELETE) returning PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the whole pass (everything
-/// rolls back, `error=true`). Order inside a pass: this statement, then the capped delete,
-/// then `after_delete_sql`. A pass whose statement changed at least one row logs a WARN and
-/// reports the count in `ClockGuardedPruneOutcome::every_pass_changed`.
+/// DELETE) returning PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the
+/// whole pass (everything rolls back, `error=true`). Order inside a pass: this statement,
+/// then the capped delete, then `after_delete_sql`. A pass whose statement changed at least
+/// one row logs a WARN and reports the count in
+/// `ClockGuardedPruneOutcome::every_pass_changed`.
 
 #include "pg_pool.hpp"
 

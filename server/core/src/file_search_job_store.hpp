@@ -247,17 +247,18 @@ public:
     bool finish_job(const std::string& job_id, const std::string& expected_from,
                     const std::string& to, const std::string& reason, std::int64_t now_ms);
 
-    /// One clock-guarded retention pass (the shared guard, docs/clock-guarded-retention.md): deletes
-    /// settled device rows older than `kRetentionWindowMs`, at most the adapting cap of them, their
-    /// match rows with them by cascade, and removes a terminal job row that has no device row left.
-    /// Returns the device rows deleted: 0 for a declined, lock-skipped or empty pass, including a
-    /// pass that removed only job rows; -1 when the store is not open or the pass failed (counted as
-    /// a write degrade). The whole pass is one transaction, so a crash or a failed job statement
-    /// undoes the device delete, the cascade and the job delete together; a replay is idempotent; a
-    /// second replica skips on the advisory lock; a pass that reaches its cap leaves the rest for the
-    /// next pass. A job row whose device rows are only partly deleted stays until its last device
-    /// row goes, and a job row left without device rows is removed by the next pass that holds the
-    /// lock and is not declined, whether or not that pass deletes a device row. Call from one thread.
+    /// One clock-guarded retention pass (the shared guard, docs/clock-guarded-retention.md):
+    /// deletes settled device rows older than `kRetentionWindowMs`, at most the adapting cap of
+    /// them, their match rows with them by cascade, and removes a terminal job row that has no
+    /// device row left. Returns the device rows deleted: 0 for a declined, lock-skipped or empty
+    /// pass, including a pass that removed only job rows; -1 when the store is not open or the
+    /// pass failed (counted as a write degrade). The whole pass is one transaction, so a crash or
+    /// a failed job statement undoes the device delete, the cascade and the job delete together;
+    /// a replay is idempotent; a second replica skips on the advisory lock; a pass that reaches
+    /// its cap leaves the rest for the next pass. A job row whose device rows are only partly
+    /// deleted stays until its last device row goes, and a job row left without device rows is
+    /// removed by the next pass that holds the lock and is not declined, whether or not that pass
+    /// deletes a device row. Call from one thread.
     [[nodiscard]] int run_retention_prune();
 
     /// One slice's answer, in ONE transaction, only while the device is

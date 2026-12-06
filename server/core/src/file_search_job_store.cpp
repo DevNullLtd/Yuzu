@@ -731,8 +731,8 @@ int FileSearchJobStore::run_retention_prune() {
     //    same transaction and cutoff (the routine path), and on every pass that holds the lock and
     //    is not declined, with or without a device delete (it removes a terminal job row left
     //    without device rows, which an idle store would otherwise keep).
-    //  - Step floor 1 day at an hourly cadence; Decline when the anchor is missing, because a stored
-    //    search result cannot be regenerated.
+    //  - Step floor 1 day at an hourly cadence; Decline when the anchor is missing, because a
+    //    stored search result cannot be regenerated.
     //  - Cap: the cap counts device rows. One pass is at most 265,000 logical rows (5,000 device,
     //    250,000 match, 5,000 from each job statement), TOAST chunks not counted. One device row
     //    can carry about 9.4 MiB of match text (kMaxMatchRows x kMaxMatchRowBytes), so a full pass
