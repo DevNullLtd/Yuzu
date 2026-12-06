@@ -479,6 +479,17 @@ Both actions need a fresh MFA step-up for a signed-in user with MFA enrolled (th
 
 The dashboard edit, delete and Enable/Disable write the audit row **before** the change and fail closed: if the row cannot be written the request is refused (`503` with `Sec-Audit-Failed: true` for edit and delete; the toggle re-renders the list with a banner and the same header) and nothing changes. A change that is then rejected by the store (a name conflict, for example) adds a `result=failure` row for the same verb after the `success` row, so one request can leave a `success` and a `failure` row; read the pair together. The REST and MCP twins still audit after the change (tracked in #5797).
 
+### The reduced Guard page for a management-group caller
+
+A caller whose `GuaranteedState:Read` grant comes only through a management group can open the Guard page (`/guardian/guard/<id>`, content `GET /fragments/guardian/guard/<id>/page`) and gets a **reduced page**. Its devices are the members of the groups that carry the grant and of every group beneath them. The page has:
+
+- the Guard id as the title, the note "Limited to the devices you are permitted to see." and a **Refresh** button;
+- the status rows of the caller's own devices, with the compliance percentage, the device count and the filter chips counted over those rows alone.
+
+It has no name, severity, mode or enabled state, no "What it checks" definition, no delivering Baselines, no Drift detected or Last activity tiles (they count the whole fleet), no observe-mode note, no Edit, Delete or enable control, and no not-implemented rows (those rows exist only for a Guard in a deployed Baseline and are filtered by the Guard's OS target, so they would say more about the Guard than the page otherwise shows). An id that names no Guard shows `Guard not found`, as the REST read does. Each open writes a `guaranteed_state.rule.view` row whose `detail` ends `scope=confined agents=<n>`; when that row cannot be stored the page still renders and the response carries `Sec-Audit-Failed: true`.
+
+**How such a caller reaches it.** Not from the dashboard: every link to a Guard page sits in a panel that needs a global `GuaranteedState:Read` grant (the status cards, the Guards list, the Baseline page), and those panels, like the `/guardian` page's event poll, answer such a caller with `403`. The caller opens the page by its URL with a Guard id it already knows. The same per-device statuses, under the same scope, come from `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and the MCP tool `get_guardian_rule_status`. A caller with a global grant, or with RBAC off, sees the full page, unchanged.
+
 ## Baselines — how Guards reach agents
 
 A **Baseline** is a named collection of Guards and is the **only deployable unit**. Authoring a Guard (REST or the dashboard form) creates it *unscoped and inert* — it enforces nothing until it is a member of a **deployed** Baseline. This mirrors a GPO / Intune configuration profile / Jamf profile: you assemble controls into a baseline and deploy the baseline.
