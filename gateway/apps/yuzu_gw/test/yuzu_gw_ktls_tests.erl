@@ -76,7 +76,13 @@ without_nif_nothing_falls_back_test() ->
 
 %% A VM-wide delay_send default refuses the listener at the kernel probe (with
 %% the NIF loaded; without it the probe refuses with ktls_nif_not_loaded first).
-vm_delay_send_is_refused_test() ->
+vm_delay_send_is_refused_test_() ->
+    case yuzu_gw_ktls_nif:loaded() of
+        true -> [fun vm_delay_send_is_refused/0];
+        {false, Why} -> skipped("VM-wide delay_send", {nif, Why})
+    end.
+
+vm_delay_send_is_refused() ->
     case yuzu_gw_ktls_nif:loaded() of
         true ->
             Old = application:get_env(kernel, inet_default_listen_options),

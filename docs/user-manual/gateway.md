@@ -2466,7 +2466,7 @@ terminates TLS, not what the agents see: OpenSSL runs the handshake (a NIF,
 `yuzu_gw_ktls_nif`), hands the session keys to the Linux kernel (kernel TLS,
 `TCP_ULP "tls"`) and frees its own state, so after the handshake the gateway keeps
 no TLS library state and no `ssl` processes per agent connection. The kernel
-encrypts and decrypts the records (about 4 KB of kernel memory per connection). The
+encrypts and decrypts the records (about 4 KB of kernel memory per idle connection). The
 default is `false`: OTP `ssl`, as before. Nothing in the shipped configurations
 turns it on.
 
@@ -2480,8 +2480,8 @@ separately; today it is TLS 1.2 only, like the `ssl` path.
 What it requires, all checked when the listener starts (the gateway refuses to boot
 rather than fall back to OTP `ssl`):
 
-- **Linux 5.1 or later with the `tls` kernel module** (AES-256-GCM kernel TLS in
-  both directions arrived in 5.1; check that your distribution ships `tls.ko`,
+- **Linux 5.1 or later with the `tls` kernel module** (AES-256-GCM kernel TLS
+  arrived in 5.1; tested only on a 7.2 kernel; check that your distribution ships `tls.ko`,
   which some put in an extra-modules package). Load it on the host (`modprobe tls`, and
   `echo tls > /etc/modules-load.d/tls.conf` to keep it across reboots). A container
   cannot load it: without `CAP_NET_ADMIN` the kernel refuses to auto-load the module,
@@ -2534,13 +2534,14 @@ What differs from the OTP `ssl` path:
 - The listener reads `certfile`, `keyfile` and (when witnessing) `cacertfile` once,
   and checks them every 60 seconds; a change builds a new context for the handshakes
   that start after it (a NOTICE line). Files that cannot be read, or a change that
-  does not build, keep the current context with one WARNING line (not one a
-  minute; a build that failed is still retried every minute), and a NOTICE when
-  the files are usable again. With `ciphers` unset the
+  does not build, keep the current context. That logs one WARNING per failure
+  state, not one per minute (a failed build is still retried every minute), and
+  a NOTICE once a context builds again. With `ciphers` unset the
   suites follow the new certificate's key type, so a rotation from an EC key to an
   RSA key works. Connections already up are not affected.
 - The ECDHE groups are X25519, P-256 and P-384 (OTP `ssl` also offers P-521, X448
-  and the Brainpool curves). Yuzu agents offer X25519, P-256 and P-384.
+  and the Brainpool curves). A client that offers none of the three fails the
+  handshake.
 - The cryptographic module is different. On the `ssl` path OTP's `crypto`
   (OpenSSL, as built into the image) does all of TLS. With `ktls => true` the
   handshake runs in OpenSSL's `libssl`/`libcrypto` with the default provider (no
@@ -2555,8 +2556,7 @@ What differs from the OTP `ssl` path:
   `ssl` path: the header is read before the handshake, so the client certificate
   still reaches the gateway.
 
-**Checking it is on.** The listener's `up` log line reads `ktls=true`. `ss -tni` (a recent iproute2)
-on the host shows `tcp-ulp-tls` on agent connections. Handshake counts since
+**Checking it is on.** The listener's `up` log line reads `ktls=true`. Handshake counts since
 boot: `yuzu_gw_ktls:stats()` in a remote shell (`ok`, `tls_refused`, `closed`,
 `install_failed`); they are not exported as metrics yet, and a failed handshake
 writes no log line. `/readyz` reports a `ktls` check that fails when a

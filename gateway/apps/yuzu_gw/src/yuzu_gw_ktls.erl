@@ -6,7 +6,7 @@
 %%% NIF returns. When the handshake is done the NIF programs kTLS on the
 %%% socket's fd and frees its OpenSSL state, so the socket is then an ordinary
 %%% passive gen_tcp socket carrying plaintext, and nothing TLS-related is held
-%%% per connection except about 4 KB of kernel memory (and, on a witnessing
+%%% per connection except about 4 KB of kernel memory when idle (and, on a witnessing
 %%% listener, the client's leaf certificate, see yuzu_gw_ktls_transport).
 %%%
 %%% Order of the handover (both: TCP_ULP is only accepted on an ESTABLISHED

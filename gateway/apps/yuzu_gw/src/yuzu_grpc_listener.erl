@@ -542,8 +542,8 @@ ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
 
 cleared(undefined) -> undefined;
 cleared(_) ->
-    logger:notice("gateway kTLS listener: certificate files are back to the ones "
-                  "in use"),
+    logger:notice("gateway kTLS listener: the certificate files are readable again "
+                  "and unchanged; still serving the current context"),
     undefined.
 
 transport_opts(Entry, Tls) ->
