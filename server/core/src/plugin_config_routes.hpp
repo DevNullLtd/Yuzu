@@ -35,10 +35,10 @@
 ///   GET    /api/v1/plugin-config/:plugin/kill-switch  PluginConfig:Read  (?action=<name>, default = whole-plugin)
 ///   PUT    /api/v1/plugin-config/:plugin/kill-switch  PluginConfig:Write (?action=<name>; body {"enabled": bool, "reason": "..."})
 ///
-/// Deliberately NO GET/list route for secrets: the secret plane exposes only
-/// `set`/`delete` (write operations) — there is no `PluginSecret:Read`
-/// operation in the authorization list above, by design (a write-only plane
-/// needs no read operation to gate). `set`'s own response body is metadata
+/// Deliberately NO GET/list route for secrets: this REST and MCP surface exposes only
+/// `set`/`delete` (write operations), so no route here checks `PluginSecret:Read`. Delivery of a
+/// secret to a plugin is a different path, authorised at dispatch by `PluginSecret:Read` through
+/// the parameter-escalation mechanism (ADR-3011). `set`'s own response body is metadata
 /// only (`PluginConfigStore::SecretMeta` — no value field), which is the
 /// surface a caller uses to learn "was my secret accepted, and when".
 

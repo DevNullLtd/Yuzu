@@ -610,6 +610,28 @@ and REST has no approval-ticket path, so this is a
 refusal, not a four-eyes control; activation of the
 four-eyes feature is a separate, postponed decision (epic #6060).
 
+**Addendum: delivery of a stored plugin secret to an agent (CC6.1/CC6.3/CC7.2, ADR-3011, #9310).**
+A secret an operator configures (`PUT /api/v1/plugin-config/<plugin>/<key>/secret`) can now reach the
+one plugin call that names it. Credit as a CC6.1/CC6.3 control: the action must declare a secret
+parameter on its catalogue row and carry an approval gate (an administrator or an approval); a
+dispatch that names a secret is judged under `PluginSecret:Read` instead of the action's own grant, with
+the approval gate still applying; the secret is sent only to a directly connected agent whose Subscribe
+stream presented its own enrolled certificate (gateway-routed, HA-directory, plaintext, certificate-less
+and legacy sessions are refused). With RBAC off the `PluginSecret` check is not evaluated and the
+approval gate is the floor. CC7.2 evidence: every delivery writes a `plugin_secret.deliver` audit row
+naming the key and the command (never the value), written before the send and failing closed; a target
+the send path refuses is audited as one `command.dispatch_withheld` row (`reason=secret_route_refused`)
+and counted in `yuzu_server_secret_delivery_refused_total{reason}`; an unreadable secret raises
+`YuzuSecretDeliveryUnavailable`, and a decrypt failure writes `secret.decrypt_failure` under the principal
+`system:secret-codec`. **Residual, stated so a questionnaire answer is not overstated:** a delivered
+secret is readable by anyone who controls the agent process or its host root while the command is held,
+and it sits in agent memory from the command's arrival through any queue wait and stagger or delay (up
+to 600 seconds) until the plugin call returns. That is accepted under D2 of
+`docs/adr/3011-agent-secret-delivery.md`, which also lists what the plane does not cover
+(gRPC and protobuf buffers, unlocked agent memory, identity judged at Subscribe only). The secret is
+not device-scoped: a dispatch delivers it to every identity-bound agent it reaches. Operator-facing
+reference is `docs/user-manual/upgrading.md` and `docs/authz-model.md`.
+
 **Addendum: who can list the issued certificates (CC6.1/CC6.3, 2026-10-23).** The issued-certificate
 inventory (`GET /api/v1/ca/issued`, filtered or not, MCP `list_issued_certs`, and the list in the
 Settings certificate panel) carries every enrolled agent's subject, SAN and issuing identity. Before
