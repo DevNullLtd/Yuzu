@@ -1858,6 +1858,7 @@ struct BigDir {
                 return r;
             };
         }
+        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };

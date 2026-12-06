@@ -175,7 +175,7 @@ struct Rig {
             c.stamp.mtime_s = 1;
             return c;
         };
-        l.now = [] { return std::chrono::steady_clock::now(); };
+        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };
