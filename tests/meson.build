@@ -6387,6 +6387,24 @@ test('policy dispatch wiring lexical selftest',
   timeout: 30,
 )
 
+# #9163: only the sanctioned sites read a dispatch record's owner; the gate scans the server tree and
+# runs its own in-memory mutation self-test.
+test('record owner read site lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_record_owner_read_site_lexical.py')],
+  suite: 'docs',
+  # Reads every server/ and common/ source once, then about a dozen in-memory mutations.
+  timeout: 120,
+)
+# #9163: the result polls bind a stored result to its dispatch record (plugin, action) and owner; the
+# gate pins the wiring structure and runs its own in-memory mutation self-test.
+test('poll owner binding wiring lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_poll_owner_binding_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty
 # snapshot literal, policy_fragments has only the known writers, and server.cpp still hands the one
 # authoriser closure to the fragment route and to pack install. Lexical gate; runs without a build.
