@@ -2727,7 +2727,7 @@ root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because the CI leg's account is not LocalSystem and its token privileges are unmeasured (CI run 43294719354, #7637); CI may therefore never prove those three cases. They are proven on the rig, under an elevated Administrator and under NT AUTHORITY\SYSTEM, and the SYSTEM run is rig-only: it is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that the last chain case reports (a case that only loses its exact-count checks WARNs and continues; that is not a skip), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -5295,8 +5295,8 @@ the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
 does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
-`test_spark_mechanism.cpp` and the 40 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 102 cases in all, so it is non-empty on Linux and macOS (40
+`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5305,8 +5305,10 @@ which is why F exists; with them out D is 100 cases and 117 to 118 s (98 passed,
 is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that
 timeout, and the timeout is deliberately not raised.
 
-Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (the
-three cases that make it 102, two cause-text model cases and the W10h Windows case, joined later and were not timed on the rig), under the real
+Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
+more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
+cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+the 102-case total was timed once and the 105-case total not at all), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
 all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all
@@ -5320,10 +5322,12 @@ runs were slower (146.8 s concurrent, 149 s and 150 s serial); both serial ones 
 hive-unload case W20b, which then ran with the sampled check off and asserted a recovery the
 mechanism does not promise (a root-sheltered watch after a hive reload is recovered by the sampled
 check only; the case now runs it on at a 1 s interval, see the chain row of docs/spark-flip-gate.md).
-At 99 cases F was under the 120 s budget by about 3 s in the other runs. With the three later cases (102)
+At 99 cases F was under the 120 s budget by about 3 s in the other rig runs. With the three later cases (102)
 one concurrent whole-suite run on the same rig took F 120.30 s, 0.3 s over the budget (the same run: A 116.0 s,
-B 133.1 s, C 467.7 s, D 117.6 s, E 77.6 s; 46 of 46 passed). That is one measurement, so whether F now sits
-above 120 s is not established; a repeat is owed before PR-B (#9657). Against its 240 s
+B 133.1 s, C 467.7 s, D 117.6 s, E 77.6 s; 46 of 46 passed). The only REAL CI sample, run 47676308782
+(head 8a85db83ed, Windows MSVC debug, 99 cases), took F 120.83 s, which is over the budget at the
+smaller case count; the 102 and 105-case totals are in no CI sample. The figures, each with its case
+count: rig 117 s at 99 cases, rig 120.30 s at 102 cases (one run), CI 120.83 s at 99 cases. Against its 240 s
 timeout 120 s is 50%, the same margin D has. At the 2.1x contention factor this document uses for
 the server suite (an estimate carried over, not a measurement of the agent shards), 104 s becomes
 about 220 s of the 240 s and 117 s becomes about 245 s, past the timeout, so F's budget under
@@ -5336,8 +5340,10 @@ PR-B TRIGGER, a named precondition of PR-B: split F when a typical passing run e
 before PR-B adds cases. The earlier wording, "when any run exceeds 120 s", had already fired by its
 own record: one passing concurrent run took 146.8 s and two serial runs took 149 s and 150 s (both
 failed in W20b, before that case was fixed), against 116.5 to 119 s for every other passing run. The
-146.8 s run is a single unexplained outlier; the typical passing run is about 117 s, so the rule is
-set on the typical run and the outlier is recorded here, not hidden. A split must keep the cases that write under `HKCU\Software` in one shard, or give each
+146.8 s run is a single unexplained outlier; the rule is set on the typical run and the outlier is
+recorded here, not hidden. The typical passing rig run was about 117 s at 99 cases and 120.30 s at 102
+cases (one run), and the only CI sample is 120.83 s at 99 cases, so the trigger has already fired on
+the only CI sample and the split is owed before PR-B (#9657). A split must keep the cases that write under `HKCU\Software` in one shard, or give each
 shard its own sub-key, so that the concurrent shards no longer share that node.
 These are single-rig, author-run figures, not CI timings: the budget for each shard
 is at most 120 s, and past that the shard is split, never given a longer timeout.

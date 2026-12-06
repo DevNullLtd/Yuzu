@@ -1778,7 +1778,9 @@ public:
                                                ? "; the configured value was raised to the floor"
                                                : "";
                         spdlog::info("SparkEngine: Registry path verification: every {} ms "
-                                     "(opt-in; floor {} ms){}; each check re-opens every watched "
+                                     "(opt-in; floor {} ms){}; not enabled in any shipped agent "
+                                     "today: no Registry spark watch is armed, so this setting "
+                                     "currently changes nothing; each check re-opens every watched "
                                      "Registry key, duplicates the held handle and reads canonical "
                                      "names, and every establishment, re-arm and retry of a "
                                      "non-root Target watch whose first name read succeeds opens "

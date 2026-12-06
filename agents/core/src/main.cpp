@@ -580,7 +580,9 @@ int main(int argc, char* argv[]) {
 
     app.add_option("--spark-registry-path-verify-interval",
                    cfg.spark_registry_path_verify_interval_s,
-                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "Windows only (accepted and ignored elsewhere; the Registry spark is not "
+                   "enabled in any shipped agent today: no Registry spark watch is armed, so "
+                   "this setting currently changes nothing): how often, in seconds, the "
                    "Registry spark checks each watched key for a parent that was renamed "
                    "away (otherwise the watch stays healthy and silent). 0 (default) = OFF. "
                    "Each check re-opens the key by path, duplicates the held handle and reads "
