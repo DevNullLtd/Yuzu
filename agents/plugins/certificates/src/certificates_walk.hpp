@@ -349,30 +349,6 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     return leg;
 }
 
-/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield.
-[[nodiscard]] inline cd::FileLeg paced(cd::FileLeg leg, std::function<void()> pace) {
-    if (!pace)
-        return leg;
-    if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), pace](const std::string& dir, std::size_t cap) {
-            pace();
-            return inner(dir, cap);
-        };
-    if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace](const std::string& dir, const fsw::ListFloor& floor,
-                                                                      std::size_t cap, const std::function<bool()>& stop) {
-            pace();
-            return inner(dir, floor, cap, stop);
-        };
-    if (leg.read_chunk)
-        leg.read_chunk = [inner = std::move(leg.read_chunk), pace](const std::string& path, std::uint64_t offset,
-                                                                  std::size_t max_bytes) {
-            pace();
-            return inner(path, offset, max_bytes);
-        };
-    return leg;
-}
-
 // ---- the sources ----
 
 /// A source that answers with a coverage status of the walk itself: a note.
@@ -456,7 +432,7 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                           }
                           const auto all = volumes();
                           for (const WalkUnit& unit : all->units)
-                              plan.push_back(disk_source(unit, paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.pace),
+                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.pace),
                                                          ctx.links_are_gaps));
                           return plan;
                       },

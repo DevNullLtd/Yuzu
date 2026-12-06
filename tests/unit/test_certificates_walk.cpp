@@ -822,7 +822,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
         log.emplace_back("read");
         return read(p, o, n);
     };
-    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cw::paced(leg, [&] { log.emplace_back("pace"); }), false);
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] { log.emplace_back("pace"); }), false);
     std::string position;
     for (int guard = 0; guard < 20; ++guard) {
         const cd::Chunk c = source.read(position, 256, 1u << 24);

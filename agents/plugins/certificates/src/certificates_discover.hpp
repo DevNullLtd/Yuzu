@@ -630,6 +630,30 @@ struct FileLeg {
     std::function<bool()> stop; ///< empty: never
 };
 
+/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield.
+[[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace) {
+    if (!pace)
+        return leg;
+    if (leg.fs.list)
+        leg.fs.list = [inner = std::move(leg.fs.list), pace](const std::string& dir, std::size_t cap) {
+            pace();
+            return inner(dir, cap);
+        };
+    if (leg.fs.list_page)
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace](const std::string& dir, const fsw::ListFloor& floor,
+                                                                      std::size_t cap, const std::function<bool()>& stop) {
+            pace();
+            return inner(dir, floor, cap, stop);
+        };
+    if (leg.read_chunk)
+        leg.read_chunk = [inner = std::move(leg.read_chunk), pace](const std::string& path, std::uint64_t offset,
+                                                                  std::size_t max_bytes) {
+            pace();
+            return inner(path, offset, max_bytes);
+        };
+    return leg;
+}
+
 /// What a root makes of one file from its name alone (FileRoot::admit).
 enum class Admit {
     skip,        ///< not a candidate: never opened
