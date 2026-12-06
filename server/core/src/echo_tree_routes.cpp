@@ -118,7 +118,8 @@ constexpr const char* kServiceScopedRunRefusal =
 // The capture-sources push reads no result, so the run arms' reason (its results could not be read
 // back) does not apply to it. A service-scoped token is refused there by owner ruling (#9163): a
 // token confined to a service does not change what a device captures, which stays with an operator
-// session. Refused before the audit row, any permission probe, the result counter and any dispatch.
+// session. Refused before any permission probe, the result counter and any dispatch, and with one
+// `failure` audit row.
 constexpr const char* kServiceScopedPushRefusal =
     "Service-scoped API tokens cannot change capture sources. Use an operator session.";
 
@@ -1407,12 +1408,6 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             res.set_content("auth required", "text/plain");
             return;
         }
-        // Refused before anything else (no audit row, no permission probe, no dispatch, not
-        // counted): see `kServiceScopedPushRefusal`.
-        if (is_service_scoped_session(*session)) {
-            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
-            return;
-        }
         const auto count = [this](const char* result) {
             if (metrics_)
                 metrics_->counter("yuzu_echo_sources_push_total", {{"result", result}}).increment();
@@ -1425,6 +1420,28 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         if (!auth::agent_id_is_audit_safe(device)) {
             push_refusal(res, "Invalid device id.", "Invalid device id.");
             res.status = 400;
+            return;
+        }
+        // Refused before any permission probe, the result counter and any dispatch: see
+        // `kServiceScopedPushRefusal`. After the device id checks, so the id that reaches
+        // `target_id` is the audit-safe one. The one `failure` row names the operator account
+        // that minted the token and carries no request text. A row that cannot be stored does not
+        // change the refusal (nothing was going to be sent): the header carries the signal.
+        if (is_service_scoped_session(*session)) {
+            if (audit_as_session_fn_) {
+                const AuditFn refusal_audit =
+                    [this, &session](const httplib::Request& rq, const std::string& action,
+                                     const std::string& result, const std::string& target_type,
+                                     const std::string& target_id, const std::string& text) {
+                        return audit_as_session_fn_(
+                            rq, *session, auth::role_to_string(auth::effective_role(*session)),
+                            action, result, target_type, target_id, text);
+                    };
+                (void)detail::emit_behavioral_audit(refusal_audit, req, res,
+                                                    "echo.sources.configure", "failure", "Agent",
+                                                    device, "service_scoped_refused");
+            }
+            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
             return;
         }
         if (!scoped_perm_fn_(req, res, "Infrastructure", "Read", device)) {

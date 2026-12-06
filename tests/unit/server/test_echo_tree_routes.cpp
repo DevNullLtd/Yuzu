@@ -2554,25 +2554,56 @@ TEST_CASE("capture-sources push: every result series exists before the first pus
                         "}") != std::string::npos);
 }
 
-// #9163: owner ruling, the push is refused for a service-scoped token. The refusal comes before the
-// audit row, the permission probes, the result counter and the dispatch.
+// #9163: owner ruling, the push is refused for a service-scoped token. The refusal comes before any
+// permission probe, the result counter and any dispatch, and it writes one `failure` audit row.
 TEST_CASE("capture-sources push: a service-scoped token is refused before anything happens",
           "[echo][routes][capture-sources][metrics][owner_bind]") {
-    EchoHarness h;
-    h.service_scoped = true;
-    std::unique_ptr<httplib::Response> r;
-    CHECK_NOTHROW(r = push(h, "process%3Don"));
-    REQUIRE(r);
-    CHECK(r->status == 200);
-    CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
-          std::string::npos);
-    CHECK(toast_of(*r).at("level") == "error");
-    CHECK(h.dispatch_calls == 0);
-    CHECK(h.find_audit("echo.sources.configure", "attempted") == nullptr);
-    CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
-    for (const char* result : {"pushed", "none_applied", "audit_unavailable", "permission_revoked",
-                               "dispatch_denied", "dispatch_exception"})
-        CHECK(h.metric(kSourcesPushMetric, result) == 0);
+    const auto no_series_counted = [](EchoHarness& h) {
+        for (const char* result : {"pushed", "none_applied", "audit_unavailable",
+                                   "permission_revoked", "dispatch_denied", "dispatch_exception"})
+            CHECK(h.metric(kSourcesPushMetric, result) == 0);
+    };
+    SECTION("one failure row, nothing dispatched, nothing counted") {
+        EchoHarness h;
+        h.service_scoped = true;
+        std::unique_ptr<httplib::Response> r;
+        CHECK_NOTHROW(r = push(h, "process%3Don"));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
+              std::string::npos);
+        CHECK(toast_of(*r).at("level") == "error");
+        CHECK(r->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(h.dispatch_calls == 0);
+        CHECK(h.find_audit("echo.sources.configure", "attempted") == nullptr);
+        CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
+        const auto* row = h.find_audit("echo.sources.configure", "failure");
+        REQUIRE(row != nullptr);
+        CHECK(row->target_id == "dev-A");
+        CHECK(row->detail == "service_scoped_refused");
+        CHECK(h.audit_log.size() == 1);
+        no_series_counted(h);
+    }
+    SECTION("a row that cannot be stored flags the response and the refusal stands") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.audit_ok = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
+              std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.dispatch_calls == 0);
+        no_series_counted(h);
+    }
+    SECTION("an unsafe device id is refused first and writes no row") {
+        EchoHarness h;
+        h.service_scoped = true;
+        const auto r = h.sink.Post("/fragments/echo/capture-sources/push?device=a%0Ab&changes=process%3Don", "");
+        REQUIRE(r);
+        CHECK(r->status == 400);
+        CHECK(h.audit_log.empty());
+    }
 }
 
 // #7811: a device id reaches target_id on every audit row and the permission-denial audit, so
