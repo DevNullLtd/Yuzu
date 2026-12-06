@@ -20,6 +20,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/metrics.hpp>
+
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -214,6 +216,12 @@ public:
     int callers{0};
     int clock_reads{0};
     int fence_reads{0};
+    std::vector<std::pair<std::string, std::string>> errors; ///< on_job_error: job id, text
+    std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
+    std::int64_t mono{0};      ///< the monotonic clock: each reading advances it by `mono_step`
+    std::int64_t mono_step{0}; ///< zero: the tick budget is never spent
+    int mono_reads{0};
+    int page_rows{0}; ///< active jobs per page; set before make_runner(); 0 = the store's default
 
     FileSearchJobRunner make_runner() {
         return FileSearchJobRunner{FileSearchJobRunner::Deps{
@@ -248,6 +256,8 @@ public:
                 [this](const std::string& execution_id, const std::string& agent_id,
                        const authz::VisibleSet& visible) -> std::optional<ChunkRead> {
                 ++reads;
+                if (on_read)
+                    on_read(execution_id);
                 if (real_reads)
                     return read_slice_chunks(*responses, &forensics_plugin_set(), execution_id,
                                              agent_id, visible, max_chunks);
@@ -268,6 +278,18 @@ public:
                     return FileSearchJobStore::Fence{yuzu::server::kServerBackgroundLeaderLock,
                                                      epoch};
                 },
+            .on_job_error =
+                [this](const std::string& job_id, const std::string& what) {
+                    errors.emplace_back(job_id, what);
+                },
+            .mono_ms =
+                [this] {
+                    ++mono_reads;
+                    const std::int64_t reading = mono;
+                    mono += mono_step;
+                    return reading;
+                },
+            .active_page_rows = page_rows,
         }};
     }
 
@@ -428,7 +450,7 @@ TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it
     CHECK(row.pattern == "*.log");
     CHECK(row.kinds == "files");
     CHECK(row.created_at_ms == fx.now);
-    CHECK(row.canary_deadline_ms == fx.now + fsj::kCanaryWindowMs);
+    CHECK_FALSE(row.canary_deadline_ms.has_value()); // the trial window opens at its first dispatch
     CHECK(row.deadline_at_ms == fx.now + fsj::kJobWindowMs);
 
     auto hundred = agents(100);
@@ -477,6 +499,9 @@ TEST_CASE("FileSearchJobRunner claims a device before dispatching it and reverts
     CHECK(fx.device(job, ids[1]).state == "pending");
     CHECK(fx.device(job, ids[2]).state == "pending");
     CHECK(fx.in_flight() == 1);
+    // The revert is stamped with the runner's clock, as the claim is (the fixture clock is 1970).
+    CHECK(fx.device(job, ids[1]).updated_at_ms == fx.now);
+    CHECK(fx.device(job, ids[2]).updated_at_ms == fx.now);
 
     const Sent& first = fx.sent.front();
     CHECK(first.plugin == "file_search");
@@ -577,20 +602,203 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     CHECK(fx.job(first).status == "running");
 }
 
-TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and lets the error out",
+TEST_CASE("FileSearchJobRunner: a budget that never covers the list still reaches every job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    fx.page_rows = 2;
+    // A turn that has one slice to send looks at the budget three times (before the turn, after
+    // its collection, before its claim): 4,500 of the 5,000 ms. A second turn never starts.
+    fx.mono_step = 1500;
+    auto runner = fx.make_runner();
+    std::vector<std::string> jobs;
+    for (int i = 0; i < 5; ++i) {
+        jobs.push_back(fx.create(runner, agents(1, "d" + std::to_string(i) + "-")));
+        fx.now += 1;
+    }
+
+    runner.tick();
+    CHECK(fx.sent.size() == 1); // fewer than five
+    for (int tick = 2; tick <= 10 && fx.sent.size() < jobs.size(); ++tick) {
+        fx.now += 1000;
+        runner.tick();
+    }
+    CHECK(fx.sent.size() == jobs.size());
+    for (const auto& job : jobs)
+        CHECK(fx.count_state(job, "in_flight") == 1);
+}
+
+TEST_CASE("FileSearchJobRunner: a turn the budget cuts is first in the next pass and finishes",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto a = fx.create(runner, agents(1, "a-"), "alice");
+    fx.now += 1;
+    const auto b = fx.create(runner, agents(1, "b-"), "bob");
+    fx.now += 1;
+    const auto c = fx.create(runner, agents(1, "c-"), "carol");
+    runner.tick(); // all three send, with no budget pressure
+    REQUIRE(fx.sent.size() == 3);
+
+    // B's answer is waiting, and its stored-answer read costs the whole budget once.
+    fx.answer(fsj::slice_execution_id(b, "b-1000", 1), ok_answer(match_rows(0, 1)));
+    bool spent_once = false;
+    fx.on_read = [&](const std::string& execution_id) {
+        if (!spent_once && execution_id.find(b) != std::string::npos) {
+            spent_once = true;
+            fx.mono += fsj::kTickBudgetMs;
+        }
+    };
+
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick();
+    // B's answer was recorded, but its turn was cut before a verdict, and C was never reached.
+    CHECK(fx.resolver_asked == std::vector<std::string>{"alice", "bob"});
+    CHECK(fx.device(b, "b-1000").state == "done");
+    CHECK(fx.job(b, "bob").status == "running");
+
+    // The cut turn is first in the next pass, with the whole budget; C follows.
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.resolver_asked == std::vector<std::string>{"bob", "carol"});
+    CHECK(fx.job(b, "bob").status == "complete");
+    CHECK(fx.job(c, "carol").status == "running");
+    CHECK(fx.job(a).status == "running");
+}
+
+TEST_CASE("FileSearchJobRunner: an oldest job that always spends the budget starves no one",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto oldest = fx.create(runner, agents(1, "a-"), "alice");
+    runner.tick();
+    REQUIRE(fx.sent.size() == 1);
+    fx.now += 1;
+    const auto behind = fx.create(runner, agents(1, "b-"), "bob"); // nothing sent for it yet
+
+    // Every read of the oldest job's answer costs the whole budget.
+    fx.answer(fsj::slice_execution_id(oldest, "a-1000", 1), ok_answer(match_rows(0, 1)));
+    fx.on_read = [&](const std::string& execution_id) {
+        if (execution_id.find(oldest) != std::string::npos)
+            fx.mono += fsj::kTickBudgetMs;
+    };
+
+    fx.now += 1000;
+    // The oldest records its answer and is cut; it was already first, so it is passed.
+    runner.tick();
+    CHECK(fx.device(oldest, "a-1000").state == "done");
+    CHECK(fx.sent.size() == 1);
+    CHECK(fx.job(oldest).status == "running");
+
+    fx.now += 1000;
+    runner.tick(); // the job behind it is admitted
+    CHECK(fx.sent.size() == 2);
+    CHECK(fx.count_state(behind, "in_flight") == 1);
+
+    // The oldest has nothing left to read, so it completes in its turn.
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(oldest).status == "complete");
+}
+
+TEST_CASE("FileSearchJobRunner: a creator who loses Forensics:Read between passes is asked afresh",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    fx.page_rows = 2;
+    auto runner = fx.make_runner();
+    std::vector<std::string> jobs;
+    for (int i = 0; i < 3; ++i) {
+        jobs.push_back(fx.create(runner, agents(1, "d" + std::to_string(i) + "-")));
+        fx.now += 1;
+    }
+    runner.tick(); // the first page: the first two jobs
+    REQUIRE(fx.sent.size() == 2);
+
+    fx.visibility.insert_or_assign("alice", denied());
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick(); // the second page: only the third job, asked afresh
+    CHECK(fx.resolver_asked == std::vector<std::string>{"alice"});
+    CHECK(fx.job(jobs[2]).status == "failed");
+    CHECK(fx.job(jobs[2]).reason == "forensics_read_denied");
+    CHECK(fx.sent.size() == 2); // nothing was sent for it
+    // The first two did nothing in that tick: nothing was asked of them, read or recorded.
+    CHECK(fx.job(jobs[0]).status == "running");
+    CHECK(fx.job(jobs[1]).status == "running");
+    CHECK(fx.count_state(jobs[0], "in_flight") == 1);
+    CHECK(fx.count_state(jobs[1], "in_flight") == 1);
+
+    fx.now += 1000;
+    runner.tick(); // back at the oldest: the revocation is seen
+    CHECK(fx.job(jobs[0]).status == "failed");
+    CHECK(fx.job(jobs[1]).status == "failed");
+    CHECK(fx.job(jobs[0]).reason == "forensics_read_denied");
+}
+
+TEST_CASE("FileSearchJobRunner: a creator's authority is asked once per tick, however many jobs",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(2, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(2, "b-"), "alice");
+    fx.now += 1;
+    const auto third = fx.create(runner, agents(2, "c-"), "bob");
+    fx.resolver_asked.clear(); // create() asked the resolver; only the tick is under test
+    fx.admin_asked.clear();
+    const std::vector<std::string> once_each{"alice", "bob"};
+
+    SECTION("a grant") {
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == once_each);
+        CHECK(fx.sent.size() == 6); // every job still had its turn
+
+        // The answer lives for one tick: the next asks again, so a revocation is seen.
+        fx.resolver_asked.clear();
+        fx.admin_asked.clear();
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == once_each);
+    }
+    SECTION("a refusal ends every job of that creator from one answer") {
+        fx.visibility.insert_or_assign("alice", denied());
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == std::vector<std::string>{"bob"}); // not asked of a refused one
+        CHECK(fx.job(first).reason == "forensics_read_denied");
+        CHECK(fx.job(second).reason == "forensics_read_denied");
+        CHECK(fx.job(third, "bob").status == "running");
+        CHECK(fx.sent.size() == 2);
+    }
+}
+
+TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and is counted, not thrown",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto ids = agents(3);
     const auto job = fx.create(runner, ids);
+    fx.now += 1;
+    const auto next = fx.create(runner, agents(2, "b-"), "bob");
 
-    fx.on_dispatch = [](const Sent&) -> ConfinedDispatchOutcome {
-        throw std::runtime_error("dispatch failed");
+    fx.on_dispatch = [](const Sent& slice) -> ConfinedDispatchOutcome {
+        if (slice.agent_ids.front().starts_with("agent-"))
+            throw std::runtime_error("dispatch failed");
+        return delivered();
     };
-    CHECK_THROWS_AS(runner.tick(), std::runtime_error);
-    CHECK(fx.sent.size() == 1); // the error ended the tick at the first slice
-    CHECK(fx.count_state(job, "pending") == 3); // its claim is freed, not left in flight
-    CHECK(fx.in_flight() == 0);
+    CHECK_NOTHROW(runner.tick());
+    REQUIRE(fx.errors.size() == 1); // reported once, with the job it came from
+    CHECK(fx.errors.front().first == job);
+    CHECK(fx.errors.front().second == "dispatch failed");
+    // The error ended that job's turn at its first slice, and its claim is freed, not left in
+    // flight. The job behind it still had its turn.
+    CHECK(fx.count_state(job, "pending") == 3);
+    CHECK(fx.count_state(next, "in_flight") == 2);
+    CHECK(fx.in_flight() == 2);
+    CHECK(fx.sent.size() == 3);
 
     // The devices are tried again, the first under a new execution id.
     fx.on_dispatch = nullptr;
@@ -598,11 +806,288 @@ TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and lets 
     fx.now += 1000;
     runner.tick();
     REQUIRE(fx.sent.size() == 3);
-    CHECK(fx.in_flight() == 3);
+    CHECK(fx.errors.size() == 1);
+    CHECK(fx.in_flight() == 5);
     const auto again = std::ranges::find_if(
         fx.sent, [&](const Sent& slice) { return slice.agent_ids.front() == ids[0]; });
     REQUIRE(again != fx.sent.end());
     CHECK(again->execution_id == fsj::slice_execution_id(job, ids[0], 2));
+}
+
+TEST_CASE("FileSearchJobRunner: a job whose stored-answer read throws is counted every tick, "
+          "holds nobody, and still meets its window",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(2, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(2, "b-"), "bob");
+    runner.tick();
+    REQUIRE(fx.in_flight() == 4);
+
+    fx.on_read = [&](const std::string& execution_id) {
+        if (execution_id.find(first) != std::string::npos)
+            throw std::runtime_error("read failed");
+    };
+    fx.answer(fsj::slice_execution_id(second, "b-1000", 1), ok_answer(match_rows(0, 1)));
+    for (std::size_t tick = 1; tick <= 3; ++tick) {
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.errors.size() == tick); // once a tick, from the job whose read throws
+        CHECK(fx.errors.back().first == first);
+    }
+    // The job behind it was collected in every one of those ticks.
+    CHECK(fx.device(second, "b-1000").state == "done");
+    CHECK(fx.count_state(first, "in_flight") == 2); // held, not ended
+
+    // Its work throws on every tick, so only the window can end it, and that must still work and
+    // give its slots back.
+    fx.now = fx.job(first).deadline_at_ms;
+    runner.tick();
+    CHECK(fx.errors.size() == 4);
+    CHECK(fx.job(first).status == "failed");
+    CHECK(fx.job(first).reason == "job_window");
+    CHECK(fx.count_state(first, "in_flight") == 0);
+    CHECK(fx.count_state(first, "unknown") == 2);
+}
+
+TEST_CASE("FileSearchJobRunner: a claim the store cannot make sends nothing and ends the tick",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(3, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(3, "b-"), "bob");
+
+    // Fails every write that changes a device's state, which is what a claim does.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.fence_reads = 0;
+    runner.tick();
+    CHECK(fx.sent.empty());
+    CHECK(fx.fence_reads == 1); // the first claim, and the tick ended there
+    CHECK(fx.errors.empty());   // a store failure, not a thrown error
+    CHECK(fx.count_state(first, "pending") == 3); // nothing reverted, nothing left in flight
+    CHECK(fx.count_state(second, "pending") == 3);
+
+    // The first job was first in the pass, so the pass moved on past it. The next tick reads the
+    // second job only, and the tick after reads the first.
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.sent.size() == 3);
+    CHECK(fx.in_flight() == 3);
+    CHECK(fx.count_state(second, "in_flight") == 3);
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.sent.size() == 6);
+    CHECK(fx.in_flight() == 6);
+}
+
+TEST_CASE("FileSearchJobRunner: records the store cannot apply stop collection after three",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick); // the fourth device was never read
+    CHECK(fx.count_state(job, "in_flight") == 5);     // and nothing changed
+    for (const auto& d : fx.devices(job))
+        CHECK(d.matches == 0);
+
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.count_state(job, "done") == 5);
+    CHECK(fx.job(job).status == "complete");
+}
+
+TEST_CASE("FileSearchJobRunner: records that lose to another writer are not store failures",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+
+    // Another writer settles each device between its read and its record, so every record is a
+    // guarded miss. None of them counts toward the bound of three, and all five devices are read.
+    fx.on_read = [&](const std::string& execution_id) {
+        fx.exec("UPDATE file_search_job_store.job_device SET state = 'unknown', reason = 'raced' "
+                "WHERE execution_id = '" +
+                execution_id + "'");
+    };
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == 5);
+    CHECK(fx.count_state(job, "unknown") == 5);
+    CHECK(fx.job(job).status == "complete");
+}
+
+TEST_CASE("FileSearchJobRunner: response reads the store cannot answer stop collection after three",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+
+    fx.reads_fail = true;
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    for (const auto& d : fx.devices(job)) {
+        CHECK(d.state == "in_flight");
+        CHECK(d.stalls == 0);
+    }
+
+    fx.reads_fail = false;
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.count_state(job, "done") == 5);
+}
+
+TEST_CASE("FileSearchJobRunner: a turn the failure bound cuts is ended by its job window",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.in_flight() == 5);
+
+    // Every stored answer is unreadable: each tick is cut at the third read, and before the
+    // window that leaves the job as it was.
+    fx.reads_fail = true;
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    CHECK(fx.job(job).status == "running");
+
+    // At the window the same cut turn ends the job and gives its slots back.
+    fx.reads = 0;
+    fx.now = fx.job(job).deadline_at_ms;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "job_window");
+    CHECK(fx.count_state(job, "unknown") == 5);
+    CHECK(fx.in_flight() == 0);
+}
+
+TEST_CASE("FileSearchJobRunner: a device read the store cannot answer holds the job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store->set_metrics(&metrics);
+    auto runner = fx.make_runner();
+    const auto degraded = [&](const char* direction) {
+        return metrics
+            .counter(std::string("yuzu_server_file_search_job_store_") + direction +
+                         "_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    const auto device_table = [&](bool present) {
+        fx.exec(present ? "ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device"
+                        : "ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    };
+
+    SECTION("the in-flight list: nothing is read, judged or sent, and no later read follows") {
+        const auto job = fx.create(runner, agents(8));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 5); // the trial
+        fx.reads = 0;
+
+        device_table(false);
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 0);
+        CHECK(degraded("read") == 1.0); // the trial rows were not asked for after it
+        CHECK(degraded("write") == 0.0); // and nothing was finished or claimed
+        CHECK(fx.job(job).status == "canary");
+        CHECK(fx.sent.size() == 5);
+
+        // With the table back the next tick goes on.
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+    }
+
+    // The next two lose the device table after the in-flight list has answered, which is the
+    // first thing a turn reads: the stored-answer read of a device runs in between.
+    bool lost = false;
+    fx.on_read = [&](const std::string&) {
+        if (!lost)
+            device_table(false);
+        lost = true;
+    };
+
+    SECTION("the trial rows: the job stays on trial, and nothing is judged or sent") {
+        const auto job = fx.create(runner, agents(8));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 5);
+
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 5);            // every in-flight device was read
+        CHECK(degraded("read") == 1.0);  // the trial rows, and no admission read after them
+        CHECK(degraded("write") == 0.0); // no finish was attempted on rows it could not read
+        CHECK(fx.job(job).status == "canary");
+        CHECK(fx.sent.size() == 5);
+
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+    }
+
+    SECTION("the completion probe: the job stays running, and nothing is finished") {
+        const auto job = fx.create(runner, agents(3));
+        runner.tick();
+        REQUIRE(fx.sent.size() == 3);
+
+        fx.now += 1000;
+        runner.tick();
+        device_table(true);
+        CHECK(fx.reads == 3);
+        CHECK(degraded("read") == 1.0);  // the probe, and no admission read after it
+        CHECK(degraded("write") == 0.0); // no finish was attempted on a probe it could not read
+        CHECK(fx.job(job).status == "running");
+
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.count_state(job, "done") == 3);
+        CHECK(fx.job(job).status == "complete");
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {
@@ -643,6 +1128,7 @@ TEST_CASE("FileSearchJobRunner: with no active job the tick calls nothing",
     CHECK(fx.reads == 0);
     CHECK(fx.callers == 0);
     CHECK(fx.clock_reads == 0);
+    CHECK(fx.mono_reads == 0); // an idle store reads neither clock
     CHECK(fx.fence_reads == 0);
 }
 
@@ -667,6 +1153,7 @@ TEST_CASE("FileSearchJobRunner: a store that cannot list its active jobs holds t
     CHECK(fx.sent.empty());
     CHECK(fx.reads == 0);
     CHECK(fx.clock_reads == 0);
+    CHECK(fx.mono_reads == 0);
     CHECK(fx.fence_reads == 0);
 
     // Nothing was decided while the store could not answer.
@@ -965,6 +1452,60 @@ TEST_CASE("FileSearchJobRunner: a failed response read changes nothing", "[pg][f
     }
 }
 
+TEST_CASE("FileSearchJobRunner: a device that only answers busy ends at the busy bound",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, {"agent-1"});
+    runner.tick();
+    REQUIRE(fx.sent.size() == 1);
+
+    // 119 busy answers are already recorded: one more ends it.
+    fx.exec("UPDATE file_search_job_store.job_device SET busy = 119 WHERE job_id = '" + job + "'");
+    fx.answer(fx.sent.back().execution_id, trailer("busy", "device_busy"));
+    fx.now += 1000;
+    runner.tick();
+    const auto row = fx.device(job, "agent-1");
+    CHECK(row.state == "unknown");
+    CHECK(row.reason == "busy_limit");
+    CHECK(row.busy == fsj::kMaxDeviceBusy);
+    CHECK(fx.in_flight() == 0); // its slot is free again
+    CHECK(fx.job(job).status == "complete");
+    CHECK(fx.sent.size() == 1);
+}
+
+TEST_CASE("FileSearchJobRunner: an answer that returns the cursor it was sent ends the device",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, {"agent-1"});
+    runner.tick();
+    const auto reply = [&](const std::string& output) {
+        REQUIRE_FALSE(fx.sent.empty());
+        fx.answer(fx.sent.back().execution_id, output);
+        fx.now += 1000;
+        runner.tick();
+    };
+
+    reply(ok_answer("", "tok")); // the first page: a cursor, and progress
+    CHECK(fx.device(job, "agent-1").cursor == "tok");
+    CHECK(fx.device(job, "agent-1").stalls == 0);
+    for (int stall = 1; stall < fsj::kMaxDeviceStalls; ++stall) {
+        reply(ok_answer("", "tok")); // the same cursor again: a stall
+        const auto row = fx.device(job, "agent-1");
+        CHECK(row.state == "in_flight"); // sent again in the same tick
+        CHECK(row.stalls == stall);
+        CHECK(row.reason == "cursor_not_advancing");
+    }
+    reply(ok_answer("", "tok"));
+    const auto row = fx.device(job, "agent-1");
+    CHECK(row.state == "unknown");
+    CHECK(row.reason == "cursor_not_advancing");
+    CHECK(row.stalls == fsj::kMaxDeviceStalls);
+    CHECK(row.cursor == "tok");
+    CHECK(fx.job(job).status == "complete");
+}
+
 TEST_CASE("FileSearchJobRunner: the row cap counts distinct matches across a cursor restart",
           "[pg][file_search_job]") {
     RunnerPg fx;
@@ -1038,6 +1579,7 @@ TEST_CASE("FileSearchJobRunner: the job window ends a running job, keeping what 
     fx.now += 1000;
     runner.tick();
     REQUIRE(fx.device(job, "agent-a").state == "done");
+    CHECK(fx.device(job, "agent-a").updated_at_ms == fx.now); // a record carries the tick's clock
 
     // At the deadline b's answer is waiting: it is collected first and stands.
     fx.answer(fsj::slice_execution_id(job, "agent-b", 1), ok_answer(match_rows(1, 2)));
@@ -1092,13 +1634,15 @@ TEST_CASE("FileSearchJobRunner: a silent trial device holds the trial only until
     runner.tick();
     CHECK(fx.device(job, ids[0]).state == "done");
     CHECK(fx.job(job).status == "canary");
-    fx.now = fx.job(job).canary_deadline_ms - 1;
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    const std::int64_t deadline = *fx.job(job).canary_deadline_ms;
+    fx.now = deadline - 1;
     runner.tick();
     CHECK(fx.job(job).status == "canary");
     CHECK(only_trial(fx.sent, ids));
 
     fx.on_dispatch = nullptr;
-    fx.now = fx.job(job).canary_deadline_ms;
+    fx.now = deadline;
     const auto sent_before = fx.sent.size();
     runner.tick();
     CHECK(fx.job(job).status == "running");
@@ -1126,12 +1670,149 @@ TEST_CASE("FileSearchJobRunner: a trial with no usable answer fails and never le
     runner.tick();
     CHECK(fx.job(job).status == "canary");
 
-    fx.now = fx.job(job).canary_deadline_ms;
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    fx.now = *fx.job(job).canary_deadline_ms;
     runner.tick();
     CHECK(fx.job(job).status == "failed");
     CHECK(fx.job(job).reason == "canary_no_answer");
     CHECK(fx.count_state(job, "unknown") == 8);
     CHECK(only_trial(fx.sent, ids));
+}
+
+TEST_CASE("FileSearchJobRunner: the trial window opens at the first dispatch, not at creation",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+    REQUIRE_FALSE(fx.job(job).canary_deadline_ms.has_value());
+
+    SECTION("held by an authority that cannot answer") {
+        fx.visibility.insert_or_assign("alice", unknown());
+    }
+    SECTION("refused by the dispatch chokepoint") {
+        fx.on_dispatch = [](const Sent&) {
+            ConfinedDispatchOutcome outcome;
+            outcome.denied = yuzu::server::detail::DispatchDenial{
+                .reason = yuzu::server::detail::DispatchDenialReason::Forbidden,
+                .securable = "FileRetrieval"};
+            return outcome;
+        };
+    }
+
+    // Longer than the trial window, and well inside the job's own.
+    fx.now += fsj::kCanaryWindowMs + 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "canary"); // not failed canary_no_answer: the trial never ran
+    CHECK_FALSE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(fx.count_state(job, "pending") == 8);
+
+    fx.visibility.erase("alice");
+    fx.on_dispatch = nullptr;
+    fx.now += 1000;
+    const std::int64_t first_dispatch = fx.now;
+    runner.tick();
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(*fx.job(job).canary_deadline_ms == first_dispatch + fsj::kCanaryWindowMs);
+    CHECK(fx.job(job).status == "canary");
+    CHECK(fx.count_state(job, "in_flight") == static_cast<int>(fsj::kCanaryDevices));
+
+    // Silent trial devices fail it only once that window is over.
+    fx.now = first_dispatch + fsj::kCanaryWindowMs - 1;
+    runner.tick();
+    CHECK(fx.job(job).status == "canary");
+    fx.now = first_dispatch + fsj::kCanaryWindowMs;
+    runner.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "canary_no_answer");
+}
+
+TEST_CASE("FileSearchJobRunner: a trial window whose write was lost is opened late and never moved",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+
+    // The write that opens the window fails (the store test's trigger technique); the dispatch
+    // does not depend on it, so every trial slice is still sent.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE OF canary_deadline_ms "
+            "ON file_search_job_store.jobs "
+            "FOR EACH ROW EXECUTE FUNCTION file_search_job_store.fault()");
+    runner.tick();
+    CHECK(fx.sent.size() == fsj::kCanaryDevices);
+    CHECK(fx.in_flight() == static_cast<int>(fsj::kCanaryDevices));
+    CHECK_FALSE(fx.job(job).canary_deadline_ms.has_value());
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.jobs");
+
+    // The same runner, or a new one (the process stopped after the dispatch), opens it on its next
+    // tick, from that tick's clock.
+    std::optional<FileSearchJobRunner> restarted;
+    SECTION("the write failed") {}
+    SECTION("the process stopped") {
+        restarted.emplace(fx.make_runner());
+    }
+    FileSearchJobRunner& next = restarted ? *restarted : runner;
+    fx.now += 1000;
+    const std::int64_t opened_at = fx.now;
+    next.tick();
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(*fx.job(job).canary_deadline_ms == opened_at + fsj::kCanaryWindowMs);
+    CHECK(fx.sent.size() == fsj::kCanaryDevices);
+
+    // A later tick does not move it, and the trial can fail only after it.
+    fx.now += 2000;
+    next.tick();
+    CHECK(*fx.job(job).canary_deadline_ms == opened_at + fsj::kCanaryWindowMs);
+    CHECK(fx.job(job).status == "canary");
+    fx.now = opened_at + fsj::kCanaryWindowMs;
+    next.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "canary_no_answer");
+}
+
+TEST_CASE("FileSearchJobRunner: a missing root fails its trial device, and the job only when "
+          "every trial device lacks it",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+    runner.tick();
+    REQUIRE(fx.sent.size() == fsj::kCanaryDevices);
+    const std::string no_root = trailer("invalid", "root_not_found");
+
+    SECTION("one trial device of five") {
+        fx.answer(fsj::slice_execution_id(job, ids[0], 1), no_root);
+        for (std::size_t i = 1; i < fsj::kCanaryDevices; ++i)
+            fx.answer(fsj::slice_execution_id(job, ids[i], 1), ok_answer(""));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.device(job, ids[0]).state == "failed");
+        CHECK(fx.device(job, ids[0]).reason == "root_not_found");
+        CHECK_FALSE(only_trial(fx.sent, ids, fsj::kCanaryDevices)); // the rest of the job went out
+    }
+    SECTION("all five") {
+        for (std::size_t i = 0; i < fsj::kCanaryDevices; ++i)
+            fx.answer(fsj::slice_execution_id(job, ids[i], 1), no_root);
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "root_not_found");
+        CHECK(fx.count_state(job, "failed") == static_cast<int>(fsj::kCanaryDevices));
+        CHECK(fx.count_state(job, "unknown") == 3);
+        CHECK(fx.sent.size() == fsj::kCanaryDevices);
+    }
+    SECTION("another refusal still fails the job at once") {
+        fx.answer(fsj::slice_execution_id(job, ids[0], 1), trailer("invalid", "root_is_link"));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "root_is_link");
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: stored trial answers read back from the store start the job",

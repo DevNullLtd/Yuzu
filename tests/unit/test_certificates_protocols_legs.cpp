@@ -1,7 +1,8 @@
 /**
- * test_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
- * plans and collect_source over fake boundaries (file, directory, registry, command, clock). Every
- * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable.
+ * test_certificates_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
+ * plans and collect_source over fake boundaries (file, directory, registry, clock). Every
+ * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable, except the one
+ * Windows-only case at the end, which lists a real drive root and creates nothing.
  *
  * Fixture provenance: CONSTRUCTED; none is a capture.
  */
@@ -9,9 +10,15 @@
 
 #include "protocols_legs.hpp"
 
+#include <fs_walk_win.hpp> // the pure part: the rule a Windows leg lists a root by (a Windows build adds the leg)
+
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
+#if defined(_WIN32)
+#include <filesystem>
+#endif
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -37,7 +44,8 @@ struct Fake {
     std::map<std::string, yuzu::agent::BoundedStatus> dir_answer; ///< how an `unanswered` listing's call ended
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
-    std::map<std::string, win::RegRead> regs;
+    std::map<std::string, win::RegRead> regs;   ///< by subkey, the 64-bit view
+    std::map<std::string, win::RegRead> regs32; ///< by subkey, the 32-bit view (an absent key answers ERROR_FILE_NOT_FOUND)
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
     std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>"
     std::vector<std::vector<std::string>> reg_value_names; ///< the value names each registry call asked for
@@ -97,13 +105,14 @@ struct Fake {
             return r;
         };
         b.read_reg = [this](const win::RegRequest& q) {
-            calls.push_back("reg " + q.hklm_subkey);
+            calls.push_back((q.wow64_32 ? "reg32 " : "reg ") + q.hklm_subkey);
             reg_value_names.push_back(q.value_names);
             win::RegRead r;
             r.status = reg_status;
             if (reg_status != Bounded::Completed)
                 return r;
-            if (const auto it = regs.find(q.hklm_subkey); it != regs.end())
+            const auto& view = q.wow64_32 ? regs32 : regs;
+            if (const auto it = view.find(q.hklm_subkey); it != view.end())
                 return it->second;
             r.win_error = 2;
             return r;
@@ -121,10 +130,17 @@ struct Got {
     SourceEnd end;
 };
 
+/// True when the row carries the family and implementation of the source that emitted it: a source never speaks
+/// for another identity, so a filter on either is exact.
+bool row_matches_spec(const Row& r, const SourceSpec& spec) {
+    return std::visit([&](const auto& x) { return x.family == spec.family && x.implementation == spec.implementation; }, r);
+}
+
 Got collect(const SourceSpec& spec, Fake& f, std::size_t stop_after_rows = static_cast<std::size_t>(-1)) {
     Got g;
     const auto b = f.boundaries();
     const RowSink sink = [&](const Row& r) {
+        REQUIRE(row_matches_spec(r, spec));
         g.rows.push_back(format_row(r));
         f.events.push_back('W');
         return g.rows.size() < stop_after_rows;
@@ -228,8 +244,8 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
         return out;
     };
     CHECK(ids(plan_linux()) ==
-          std::vector<std::string>{"linux.openssl", "linux.crypto_policies", "linux.gnutls", "linux.nginx", "linux.apache",
-                                   "linux.java", "linux.sshd", "linux.ssh", "linux.strongswan", "linux.ipsec_conf",
+          std::vector<std::string>{"linux.openssl", "linux.crypto_policies", "linux.crypto_policies_ssh",
+                                   "linux.crypto_policies_ipsec", "linux.gnutls", "linux.nginx", "linux.apache", "linux.java", "linux.sshd", "linux.ssh", "linux.strongswan", "linux.ipsec_conf",
                                    "linux.openvpn", "linux.networkmanager", "linux.wpa_supplicant"});
     CHECK(ids(plan_macos()) ==
           std::vector<std::string>{"mac.openssl", "mac.nginx", "mac.apache", "mac.java", "mac.sshd", "mac.ssh",
@@ -241,17 +257,22 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     CHECK(win_ids.back() == "win.apache");
     CHECK(ids(plan_linux()) == ids(plan_linux()));
     CHECK(f.calls.empty());
-    // The list of sources that still need a spike is exactly these four ids, in this order.
-    CHECK(std::vector<std::string_view>(kUnverifiedSources.begin(), kUnverifiedSources.end()) ==
-          std::vector<std::string_view>{"win.winrm", "win.ipsec", "mac.profiles", "mac.managed_prefs"});
-    // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
-    for (const auto id : kUnverifiedSources) {
-        std::size_t found = 0;
-        for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
-            found += static_cast<std::size_t>(std::count_if(plan.begin(), plan.end(), [&](const auto& s) { return s.id == id; }));
-        INFO(id);
-        CHECK(found == 1);
-    }
+    // The unsupported sources of each OS are exactly these, each with its closed reason: a source that ships
+    // unsupported is a decision, never a default.
+    const auto unsupported = [](std::span<const SourceSpec> plan) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& s : plan)
+            if (s.source_kind == "unsupported")
+                out.emplace_back(std::string(s.id), std::string(collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason));
+        return out;
+    };
+    using Pairs = std::vector<std::pair<std::string, std::string>>;
+    CHECK(unsupported(plan_windows()) ==
+          Pairs{{"win.winrm", "winrm_listener_format"}, {"win.ipsec", "ipsec_policy_format"},
+                {"win.ldaps", "implicit_certificate_selection"}, {"win.nginx", "no_fixed_location"},
+                {"win.apache", "no_fixed_location"}});
+    CHECK(unsupported(plan_linux()).empty());
+    CHECK(unsupported(plan_macos()) == Pairs{{"mac.profiles", "profiles_not_readable"}, {"mac.managed_prefs", "binary_plist_unsupported"}});
 }
 
 TEST_CASE("protocols legs: every source over empty boundaries ends with a coverage state", "[protocols][legs]") {
@@ -451,25 +472,251 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "list /etc/nginx/conf.d"});
 }
 
-TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
-    Fake f;
-    const auto g = collect(find(plan_linux(), "linux.crypto_policies"), f);
-    CHECK(g.end.state == CoverageState::not_attempted);
-    CHECK(g.end.reason == reason::no_system_policy_file);
+TEST_CASE("protocols legs: crypto-policies is three sources of one family and one implementation each",
+          "[protocols][legs]") {
+    const std::string tls = "linux.crypto_policies", ssh = "linux.crypto_policies_ssh", ipsec = "linux.crypto_policies_ipsec";
+    // absent everywhere: each is not attempted, with its own reason and no gap
+    for (const auto& id : {tls, ssh, ipsec}) {
+        Fake f;
+        const auto g = collect(find(plan_linux(), id), f);
+        INFO(id);
+        CHECK(g.end.state == CoverageState::not_attempted);
+        CHECK(g.end.reason == reason::no_system_policy_file);
+    }
 
+    Fake f;
     f.files["/etc/crypto-policies/config"] = "DEFAULT\n";
     f.files["/etc/crypto-policies/back-ends/openssh.config"] = "Ciphers aes256-ctr\n";
     f.files["/etc/crypto-policies/back-ends/opensshserver.config"] = "MACs hmac-sha2-256\n";
     f.files["/etc/crypto-policies/back-ends/libreswan.config"] = "conn %default\n  ike=aes256-sha2\n";
-    const auto h = collect(find(plan_linux(), "linux.crypto_policies"), f);
+    const auto t = collect(find(plan_linux(), tls), f);
+    CHECK(t.end.state == CoverageState::complete);
+    REQUIRE(t.rows.size() == 1); // only TLS rows: the other back-ends are other sources
+    CHECK(t.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
+
+    const auto h = collect(find(plan_linux(), ssh), f);
     CHECK(h.end.state == CoverageState::complete);
-    REQUIRE(h.rows.size() == 4);
-    CHECK(h.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
-    CHECK(h.rows[1].starts_with("proto|ssh|openssh|client|explicit|"));
-    CHECK(h.rows[1].find("|ciphers|aes256-ctr") != std::string::npos);
-    CHECK(h.rows[2].starts_with("proto|ssh|openssh|server|explicit|")); // the server dialect, chosen by the file name
-    CHECK(h.rows[2].find("|macs|hmac-sha2-256") != std::string::npos);
-    CHECK(h.rows[3].starts_with("proto|ipsec|libreswan|both|explicit|"));
+    REQUIRE(h.rows.size() == 2);
+    CHECK(h.rows[0].starts_with("proto|ssh|openssh|client|explicit|linux.crypto_policies_ssh|"));
+    CHECK(h.rows[0].find("|ciphers|aes256-ctr") != std::string::npos);
+    CHECK(h.rows[1].starts_with("proto|ssh|openssh|server|explicit|linux.crypto_policies_ssh|")); // dialect by file name
+    CHECK(h.rows[1].find("|macs|hmac-sha2-256") != std::string::npos);
+
+    const auto i = collect(find(plan_linux(), ipsec), f);
+    CHECK(i.end.state == CoverageState::complete);
+    REQUIRE(i.rows.size() == 1);
+    CHECK(i.rows[0].starts_with("proto|ipsec|libreswan|both|explicit|linux.crypto_policies_ipsec|"));
+
+    // a back-end that is a link is named, per source
+    for (const auto& [id, path] : {std::pair{tls, std::string("/etc/crypto-policies/back-ends/gnutls.config")},
+                                   std::pair{ssh, std::string("/etc/crypto-policies/back-ends/openssh.config")},
+                                   std::pair{ipsec, std::string("/etc/crypto-policies/back-ends/libreswan.config")}}) {
+        Fake link;
+        link.file_status[path] = ReadStatus::link;
+        const auto g = collect(find(plan_linux(), id), link);
+        INFO(id);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::link_not_followed);
+    }
+}
+
+TEST_CASE("protocols legs: the identity check can fail: a row of another family or implementation is refused",
+          "[protocols][legs]") {
+    const auto& ssh = find(plan_linux(), "linux.sshd");
+    Setting own;
+    own.family = ssh.family;
+    own.implementation = std::string(ssh.implementation);
+    CHECK(row_matches_spec(Row{own}, ssh));
+    Setting other_family = own;
+    other_family.family = Family::ipsec;
+    CHECK_FALSE(row_matches_spec(Row{other_family}, ssh)); // the control of collect()'s REQUIRE
+    Binding other_impl;
+    other_impl.family = ssh.family;
+    other_impl.implementation = "openssh";
+    CHECK_FALSE(row_matches_spec(Row{other_impl}, ssh));
+}
+
+TEST_CASE("protocols legs: permission_denied and changed end a file, a listing and a registry key with their own reason",
+          "[protocols][legs]") {
+    const auto& sshd = find(plan_linux(), "linux.sshd");
+    for (const auto& [status, token] : {std::pair{ReadStatus::permission_denied, reason::permission_denied},
+                                        std::pair{ReadStatus::changed, reason::changed}}) {
+        INFO(token);
+        Fake f;
+        f.file_status["/etc/ssh/sshd_config"] = status;
+        const auto g = collect(sshd, f);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == token);
+        CHECK(g.rows.empty());
+    }
+    Fake whole; // the control: the same source read whole is complete
+    whole.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
+    CHECK(collect(sshd, whole).end.state == CoverageState::complete);
+
+    Fake d; // a listing the OS refused to the agent
+    d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    d.dir_status["/etc/nginx/conf.d"] = ListStatus::permission_denied;
+    auto g = collect(find(plan_linux(), "linux.nginx"), d);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::permission_denied);
+    Fake listed; // the control: the listing answers
+    listed.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    listed.dirs["/etc/nginx/conf.d"] = {};
+    CHECK(collect(find(plan_linux(), "linux.nginx"), listed).end.state == CoverageState::complete);
+
+    const std::string ciphers = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers";
+    Fake r; // a registry KEY the agent may not read
+    r.regs[ciphers] = reg_children({});
+    r.regs[ciphers].win_error = 5;
+    g = collect(find(plan_windows(), "win.schannel.ciphers"), r);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::permission_denied);
+    Fake other; // any other error on the key stays unreadable
+    other.regs[ciphers] = reg_children({});
+    other.regs[ciphers].win_error = 1117;
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), other).end.reason == reason::unreadable);
+    Fake ok; // the control: the key reads
+    ok.regs[ciphers] = reg_children({child("RC4 128/128", {dword("Enabled", 0)})});
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), ok).end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: an include cycle stops at kMaxSourceRows with partial source_row_cap, and the sink saw exactly the cap",
+          "[protocols][legs]") {
+    std::string conf = "http {\n";
+    for (std::size_t i = 0; i < 6000; ++i)
+        conf += "ssl_protocols TLSv1.2;\n";
+    conf += "include /etc/nginx/nginx.conf;\n}\n"; // the file includes itself, down to kMaxIncludeDepth
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = conf;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.rows.size() == kMaxSourceRows);
+    CHECK(g.end.rows == kMaxSourceRows);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::source_row_cap);
+    CHECK_FALSE(g.end.interrupted); // a final end, not a stop to resume
+
+    // control: one pass of the same file, with no cycle, is under the cap and complete
+    Fake once;
+    once.files["/etc/nginx/nginx.conf"] = conf.substr(0, conf.find("include ")) + "}\n";
+    const auto h = collect(find(plan_linux(), "linux.nginx"), once);
+    CHECK(h.rows.size() == 6000);
+    CHECK(h.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: SourceEnd::rows counts the rows the sink accepted, not the one it refused", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssh/sshd_config"] = "Ciphers a\nMACs b\nKexAlgorithms c\n";
+    const auto b = f.boundaries();
+    std::size_t offered = 0;
+    const auto end = collect_source(find(plan_linux(), "linux.sshd"), b, [&](const Row&) { return ++offered < 2; });
+    CHECK(offered == 2);    // the second row was offered and refused
+    CHECK(end.rows == 1);   // only the first was accepted
+    CHECK(end.interrupted);
+    CHECK(source_outcome(end) == SourceOutcome::continuing);
+}
+
+TEST_CASE("protocols legs: 64 oversize includes cause at most kMaxOversizeReads oversize reads", "[protocols][legs]") {
+    std::string conf = "http {\n";
+    Fake f;
+    for (int i = 0; i < 64; ++i) {
+        const std::string path = "/etc/nginx/big" + std::to_string(i) + ".conf";
+        conf += "include " + path + ";\n";
+        f.file_status[path] = ReadStatus::over_bound;
+    }
+    conf += "}\n";
+    f.files["/etc/nginx/nginx.conf"] = conf;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    const auto big_reads = std::count_if(f.calls.begin(), f.calls.end(),
+                                         [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); });
+    CHECK(static_cast<std::size_t>(big_reads) == kMaxOversizeReads);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::config_over_parse_bound);
+
+    // control: the same includes, each a small file, are all read
+    Fake small;
+    small.files["/etc/nginx/nginx.conf"] = conf;
+    for (int i = 0; i < 64; ++i)
+        small.files["/etc/nginx/big" + std::to_string(i) + ".conf"] = "ssl_protocols TLSv1.2;\n";
+    (void)collect(find(plan_linux(), "linux.nginx"), small);
+    CHECK(std::count_if(small.calls.begin(), small.calls.end(),
+                        [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); }) == 63); // kMaxSourceFiles less the main read
+}
+
+TEST_CASE("protocols legs: source_outcome reads an interrupted complete source as continuing, never as complete",
+          "[protocols][legs]") {
+    SourceEnd e;
+    CHECK(source_outcome(e) == SourceOutcome::complete);
+    e.interrupted = true;
+    CHECK(source_outcome(e) == SourceOutcome::continuing); // state is still `complete`: it is not final
+    for (const auto state : {CoverageState::partial, CoverageState::inaccessible, CoverageState::unsupported,
+                             CoverageState::not_attempted}) {
+        e.interrupted = false;
+        e.state = state;
+        CHECK(source_outcome(e) != SourceOutcome::complete);
+        CHECK(source_outcome(e) != SourceOutcome::continuing);
+        e.interrupted = true;
+        CHECK(source_outcome(e) == SourceOutcome::continuing);
+    }
+}
+
+TEST_CASE("protocols legs: plan ids are unique within each OS plan", "[protocols][legs]") {
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()}) {
+        std::vector<std::string_view> ids;
+        for (const auto& s : plan)
+            ids.push_back(s.id);
+        std::sort(ids.begin(), ids.end());
+        CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    }
+}
+
+TEST_CASE("protocols legs: a registry child listing cut at the cap yields registry_child_cap and no default row",
+          "[protocols][legs]") {
+    const std::string tls10 = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.0";
+    Fake f;
+    f.regs[tls10] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})}, true);
+    const auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::registry_child_cap);
+    for (const auto& row : g.rows)
+        if (row.find("TLS 1.0") != std::string::npos)
+            CHECK(row.find("|server|") == std::string::npos); // no default row invents the Server role
+    // control: the same listing uncut says the missing role is the OS default
+    Fake uncut;
+    uncut.regs[tls10] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    const auto h = collect(find(plan_windows(), "win.schannel.protocols"), uncut);
+    CHECK(std::count_if(h.rows.begin(), h.rows.end(), [](const std::string& r) {
+              return r.find("|server|default|") != std::string::npos && r.find("protocol=TLS 1.0") != std::string::npos;
+          }) == 1);
+}
+
+TEST_CASE("protocols legs: every reason a source ends with is in kProtocolReasons, a table with no duplicate",
+          "[protocols][legs]") {
+    for (std::size_t i = 0; i < kProtocolReasons.size(); ++i)
+        for (std::size_t j = i + 1; j < kProtocolReasons.size(); ++j)
+            CHECK(kProtocolReasons[i] != kProtocolReasons[j]);
+    CHECK(known_reason("permission_denied"));
+    CHECK(known_reason("abandoned_call_pending"));
+    CHECK_FALSE(known_reason("made_up"));
+
+    // every plan, over boundaries that fail in each way this file can feed, ends only with a table reason
+    for (const auto plan : {plan_linux(), plan_windows(), plan_macos()}) {
+        for (const auto status : {ReadStatus::absent, ReadStatus::unreadable, ReadStatus::permission_denied,
+                                  ReadStatus::changed, ReadStatus::refused_mount, ReadStatus::link, ReadStatus::over_bound,
+                                  ReadStatus::mount_table_unreadable, ReadStatus::invalid}) {
+            for (const auto& spec : plan) {
+                Fake f;
+                Boundaries denied = f.boundaries();
+                denied.read_file = [status](const std::string&) {
+                    FileRead r;
+                    r.status = status;
+                    return r;
+                };
+                const auto end = collect_source(spec, denied, [](const Row&) { return true; });
+                INFO(spec.id);
+                CHECK((end.reason.empty() || known_reason(end.reason)));
+            }
+        }
+    }
 }
 
 TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
@@ -517,12 +764,19 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     c.regs[tls10] = reg_children({refused, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), c);
     CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::unreadable);
-    std::size_t defaults = 0;
-    for (const auto& row : g.rows)
-        if (row.find("|TLS 1.0\\Client") != std::string::npos && row.find("|default|") != std::string::npos)
-            ++defaults;
-    CHECK(defaults == 0);
+    CHECK(g.end.reason == reason::permission_denied); // ERROR_ACCESS_DENIED names itself
+    // a default row of the refused role: scope `protocol=TLS 1.0`, role client, origin default
+    const auto client_defaults = [](const Got& got) {
+        return std::count_if(got.rows.begin(), got.rows.end(), [](const std::string& row) {
+            return row.starts_with("proto|tls|schannel|client|default|") &&
+                   row.find("|protocol=TLS 1.0|") != std::string::npos;
+        });
+    };
+    CHECK(client_defaults(g) == 0);
+    // the control forces one (the Client key is not listed at all): the same count must see it, so it can fail
+    Fake forced;
+    forced.regs[tls10] = reg_children({child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    CHECK(client_defaults(collect(find(plan_windows(), "win.schannel.protocols"), forced)) == 1);
 
     // The same key deleted since it was listed (2) is simply not there: a default row, a complete source.
     win::RegKeyValues gone = child("Client");
@@ -575,8 +829,9 @@ TEST_CASE("protocols legs: the SQL Server instance key is host data taken only t
     const std::string key = "SOFTWARE\\Microsoft\\Microsoft SQL Server\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib";
     f.regs[key] = reg_children({child("", {dword("ForceEncryption", 1)})});
     const auto g = collect(find(plan_windows(), "win.sqlserver"), f);
-    REQUIRE(f.calls.size() == 2);
-    CHECK(f.calls[1] == "reg " + key);
+    // the root is listed in both views (the 32-bit one is absent here), then the one valid instance is read
+    CHECK(f.calls == std::vector<std::string>{"reg SOFTWARE\\Microsoft\\Microsoft SQL Server",
+                                              "reg32 SOFTWARE\\Microsoft\\Microsoft SQL Server", "reg " + key});
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("instance=MSSQL16.MSSQLSERVER|force_encryption|yes") != std::string::npos);
     // Two names the report will not put into a path were refused, and the source says so.
@@ -610,16 +865,85 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
     REQUIRE(h.rows.size() == 1);
     CHECK(h.rows[0].find("instance=MSSQL16.B|force_encryption|no") != std::string::npos);
     CHECK(h.end.state == CoverageState::inaccessible);
-    CHECK(h.end.reason == reason::unreadable);
-    CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg " + netlib("MSSQL15.A"), "reg " + netlib("MSSQL16.B")});
+    CHECK(h.end.reason == reason::permission_denied);
+    CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL15.A"),
+                                              "reg " + netlib("MSSQL16.B")});
 
     // Once the slice has ended no further instance call is made.
     Fake c;
     c.regs[root] = reg_children({child("MSSQL15.A"), child("MSSQL16.B")});
-    c.out_of_time_after = 2; // the root listing and the first instance
+    c.out_of_time_after = 3; // the two root listings and the first instance
     const auto k = collect(find(plan_windows(), "win.sqlserver"), c);
     CHECK(k.end.interrupted);
-    CHECK(c.calls.size() == 2);
+    CHECK(c.calls.size() == 3);
+}
+
+TEST_CASE("protocols legs: SQL Server instances are read from both registry views, each from the view that listed it",
+          "[protocols][legs]") {
+    const std::string root = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+    const auto netlib = [&](const std::string& inst) { return root + "\\" + inst + "\\MSSQLServer\\SuperSocketNetLib"; };
+    const auto with_one_value = [](std::uint64_t force) { return reg_children({child("", {dword("ForceEncryption", force)})}); };
+    const auto instance_rows = [](const Got& g, const std::string& name) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& row) { return row.find("instance=" + name + "|") != std::string::npos; });
+    };
+
+    // the control: a 64-bit-only instance, the 32-bit root absent: complete, read once, from the 64-bit view
+    Fake only64;
+    only64.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});
+    only64.regs[netlib("MSSQL16.SIXTYFOUR")] = with_one_value(1);
+    const auto a = collect(find(plan_windows(), "win.sqlserver"), only64);
+    CHECK(a.end.state == CoverageState::complete);
+    CHECK(instance_rows(a, "MSSQL16.SIXTYFOUR") == 1);
+    CHECK(only64.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SIXTYFOUR")});
+
+    // a 32-bit-only instance (WOW6432Node) is read, from the 32-bit view, and its locator names where it lives
+    Fake only32;
+    only32.regs32[root] = reg_children({child("MSSQL12.THIRTYTWO")});
+    only32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
+    const auto b = collect(find(plan_windows(), "win.sqlserver"), only32);
+    CHECK(b.end.state == CoverageState::complete);
+    REQUIRE(instance_rows(b, "MSSQL12.THIRTYTWO") == 1);
+    CHECK(only32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
+    const auto row32 = *std::find_if(b.rows.begin(), b.rows.end(), [](const std::string& r) { return r.find("instance=") != std::string::npos; });
+    CHECK(row32.find("WOW6432Node") != std::string::npos);
+
+    // an invalid name beside a valid one in the 32-bit listing is refused like one in the 64-bit listing: never
+    // read, the valid 32-bit instance still is, and the source says so
+    Fake bad32;
+    bad32.regs32[root] = reg_children({child("MSSQL12.#X"), child("MSSQL12.THIRTYTWO")});
+    bad32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
+    const auto g32 = collect(find(plan_windows(), "win.sqlserver"), bad32);
+    CHECK(g32.end.state == CoverageState::partial);
+    CHECK(g32.end.reason == reason::malformed_config);
+    CHECK(instance_rows(g32, "MSSQL12.THIRTYTWO") == 1);
+    CHECK(bad32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
+
+    // a name in both views (the names differ only in case) is read once, from the 64-bit view
+    Fake both;
+    both.regs[root] = reg_children({child("MSSQL16.SHARED")});
+    both.regs32[root] = reg_children({child("mssql16.shared"), child("MSSQL12.ONLY32")});
+    both.regs[netlib("MSSQL16.SHARED")] = with_one_value(1);
+    both.regs32[netlib("MSSQL12.ONLY32")] = with_one_value(0);
+    const auto c = collect(find(plan_windows(), "win.sqlserver"), both);
+    CHECK(c.end.state == CoverageState::complete);
+    CHECK(instance_rows(c, "MSSQL16.SHARED") == 1);
+    CHECK(instance_rows(c, "MSSQL12.ONLY32") == 1);
+    CHECK(both.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SHARED"),
+                                                 "reg32 " + netlib("MSSQL12.ONLY32")});
+
+    // a 32-bit view the registry refuses ends the source inaccessible, never complete, and the 64-bit rows stay
+    Fake denied;
+    denied.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});
+    denied.regs[netlib("MSSQL16.SIXTYFOUR")] = with_one_value(1);
+    win::RegRead refused;
+    refused.status = Bounded::Completed;
+    refused.win_error = 5;
+    denied.regs32[root] = refused;
+    const auto d = collect(find(plan_windows(), "win.sqlserver"), denied);
+    CHECK(d.end.state == CoverageState::inaccessible);
+    CHECK(d.end.reason == reason::permission_denied);
+    CHECK(instance_rows(d, "MSSQL16.SIXTYFOUR") == 1);
 }
 
 TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and the file is read at its resolved path",
@@ -852,12 +1176,13 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     p.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
     CHECK(collect(find(plan_linux(), "linux.sshd"), p).end.state == CoverageState::complete);
 
-    // XML sources are exempt: libxml2 reads a UTF-16 plist (with its mark) itself.
+    // XML sources are exempt: libxml2 reads a UTF-16 profile (with its mark) itself.
     Fake m;
-    m.dirs["/Library/Managed Preferences"] = {"a.plist"};
-    m.files["/Library/Managed Preferences/a.plist"] = utf16le(
-        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>");
-    const auto mg = collect(find(plan_macos(), "mac.managed_prefs"), m);
+    const std::string wlan = "C:\\ProgramData\\Microsoft\\Wlansvc\\Profiles\\Interfaces";
+    m.subdirs[wlan] = {"guid"};
+    m.dirs[wlan + "\\guid"] = {"p.xml"};
+    m.files[wlan + "\\guid\\p.xml"] = utf16le("<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>");
+    const auto mg = collect(find(plan_windows(), "win.wlan"), m);
     REQUIRE(mg.rows.size() == 1);
     CHECK(mg.end.state == CoverageState::complete);
 }
@@ -968,6 +1293,68 @@ TEST_CASE("protocols legs: a default row is claimed only for a source that was r
     check("linux.openvpn", plan_linux(), ovpn_quote, CoverageState::partial, reason::malformed_config, ovpn_whole);
 }
 
+TEST_CASE("protocols legs: a distribution's default link is named link_not_followed and gives no default row (#9495)",
+          "[protocols][legs]") {
+    // each case: the link ends the source with link_not_followed and says nothing by default; the control makes
+    // the same entry a regular file, which is read (and then does yield a default row, so the check can fail)
+    const auto linked = [](const SourceSpec& spec, Fake& broken, Fake& regular, std::string_view id) {
+        INFO(id);
+        const auto b = collect(spec, broken);
+        CHECK(b.end.reason == reason::link_not_followed);
+        CHECK(b.end.state != CoverageState::complete);
+        CHECK_FALSE(has_default(b));
+        const auto r = collect(spec, regular);
+        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.reason != reason::link_not_followed);
+        return r;
+    };
+
+    // Debian and Ubuntu: nginx's sites-enabled holds links
+    const std::string nginx_conf = "http {\n include /etc/nginx/sites-enabled/*;\n server { listen 443 ssl; }\n}\n";
+    Fake nginx_link;
+    nginx_link.files["/etc/nginx/nginx.conf"] = nginx_conf;
+    nginx_link.dirs["/etc/nginx/sites-enabled"] = {};
+    nginx_link.skipped["/etc/nginx/sites-enabled"] = {{"default", reason::link_not_followed}};
+    Fake nginx_file;
+    nginx_file.files["/etc/nginx/nginx.conf"] = nginx_conf;
+    nginx_file.dirs["/etc/nginx/sites-enabled"] = {"default"};
+    nginx_file.files["/etc/nginx/sites-enabled/default"] = "# nothing\n";
+    CHECK(has_default(linked(find(plan_linux(), "linux.nginx"), nginx_link, nginx_file, "nginx sites-enabled")));
+
+    // Debian and Ubuntu: Apache's sites-enabled holds links
+    const std::string apache_conf = "IncludeOptional sites-enabled/*.conf\n<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n";
+    Fake apache_link;
+    apache_link.files["/etc/apache2/apache2.conf"] = apache_conf;
+    apache_link.dirs["/etc/apache2/sites-enabled"] = {};
+    apache_link.skipped["/etc/apache2/sites-enabled"] = {{"000-default.conf", reason::link_not_followed}};
+    Fake apache_file;
+    apache_file.files["/etc/apache2/apache2.conf"] = apache_conf;
+    apache_file.dirs["/etc/apache2/sites-enabled"] = {"000-default.conf"};
+    apache_file.files["/etc/apache2/sites-enabled/000-default.conf"] = "# nothing\n";
+    CHECK(has_default(linked(find(plan_linux(), "linux.apache"), apache_link, apache_file, "apache sites-enabled")));
+
+    // RHEL: a crypto-policies back-end is a link into /usr/share/crypto-policies
+    Fake rhel_link;
+    rhel_link.file_status["/etc/crypto-policies/back-ends/opensslcnf.config"] = ReadStatus::link;
+    Fake rhel_file;
+    rhel_file.files["/etc/crypto-policies/back-ends/opensslcnf.config"] = "MinProtocol = TLSv1.2\n";
+    (void)linked(find(plan_linux(), "linux.crypto_policies"), rhel_link, rhel_file, "crypto-policies back-end");
+
+    // a JDK's conf directory is a link on a packaged JDK
+    const auto jdk = [](const std::string& text, bool link) {
+        Fake f;
+        f.subdirs["/usr/lib/jvm"] = {"jdk-17"};
+        if (link)
+            f.file_status["/usr/lib/jvm/jdk-17/conf/security/java.security"] = ReadStatus::link;
+        else
+            f.files["/usr/lib/jvm/jdk-17/conf/security/java.security"] = text;
+        return f;
+    };
+    Fake jdk_link = jdk({}, true);
+    Fake jdk_file = jdk("# nothing\n", false);
+    CHECK(has_default(linked(find(plan_linux(), "linux.java"), jdk_link, jdk_file, "jdk conf")));
+}
+
 TEST_CASE("protocols legs: the crypto-policies java back-end is a fragment and gets no default row", "[protocols][legs]") {
     Fake f;
     f.files["/etc/crypto-policies/back-ends/java.config"] = "jdk.certpath.disabledAlgorithms=MD2\n";
@@ -983,13 +1370,16 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
     Fake n;
     n.dirs[nm_dir] = {"Zed-CorpWifi-Alice.nmconnection", "Alice Home VPN.nmconnection", "Bob.nmconnection"};
     for (const auto& name : n.dirs[nm_dir])
-        n.files[nm_dir + "/" + name] = "[802-1x]\neap=tls\nca-cert=/etc/ssl/ca.pem\n";
+        n.files[nm_dir + "/" + name] = "[802-1x]\neap=tls\nca-cert=/etc/ssl/ca.pem\nclient-cert=/etc/ssl/client.pem\n";
     const auto g = collect(find(plan_linux(), "linux.networkmanager"), n);
-    // byte order of the file names: "Alice Home VPN" #1, "Bob" #2, "Zed-CorpWifi-Alice" #3
-    REQUIRE(g.rows.size() == 6);
-    CHECK(g.rows[0].find("|" + nm_dir + "/#1|") != std::string::npos);
-    CHECK(g.rows[2].find("|" + nm_dir + "/#2|") != std::string::npos);
-    CHECK(g.rows[4].find("|" + nm_dir + "/#3|") != std::string::npos);
+    // byte order of the file names: "Alice Home VPN" #1, "Bob" #2, "Zed-CorpWifi-Alice" #3; each profile gives the
+    // eap setting, the CA reference and the certificate reference, all under the directory-plus-ordinal locator
+    REQUIRE(g.rows.size() == 9);
+    for (std::size_t profile = 0; profile < 3; ++profile)
+        for (std::size_t k = 0; k < 3; ++k)
+            CHECK(g.rows[profile * 3 + k].find("|" + nm_dir + "/#" + std::to_string(profile + 1) + "|") != std::string::npos);
+    CHECK(g.rows[1].starts_with("binding|")); // the CA
+    CHECK(g.rows[2].starts_with("binding|")); // the certificate
     for (const auto& row : g.rows)
         for (const auto* name : {"Alice", "Bob", "CorpWifi", "Zed", "Home VPN", ".nmconnection"})
             CHECK(row.find(name) == std::string::npos);
@@ -999,18 +1389,22 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
     Fake o;
     o.dirs["/etc/openvpn"] = {"alice-home.conf", "work.conf"};
     o.dirs["/etc/openvpn/client"] = {"bob.conf"};
-    o.files["/etc/openvpn/alice-home.conf"] = "client\nca ca.pem\ntls-version-min 1.2\n";
+    o.files["/etc/openvpn/alice-home.conf"] = "client\nca ca.pem\ncert alice-client.pem\ntls-version-min 1.2\n";
     o.files["/etc/openvpn/work.conf"] = "client\ntls-version-min 1.3\n";
     o.files["/etc/openvpn/client/bob.conf"] = "client\ntls-version-min 1.2\n";
     const auto h = collect(find(plan_linux(), "linux.openvpn"), o);
-    REQUIRE(h.rows.size() == 4);
+    REQUIRE(h.rows.size() == 5);
     CHECK(h.rows[0].find("|/etc/openvpn/#1:2|") != std::string::npos); // the ca binding, line 2
     CHECK(h.rows[0].find("|/etc/openvpn/ca.pem|") != std::string::npos);
-    CHECK(h.rows[1].find("|/etc/openvpn/#1:3|") != std::string::npos);
-    CHECK(h.rows[2].find("|/etc/openvpn/#2:2|") != std::string::npos);
-    CHECK(h.rows[3].find("|/etc/openvpn/client/#1:2|") != std::string::npos);
+    CHECK(h.rows[1].find("|/etc/openvpn/#1:3|") != std::string::npos); // the certificate binding, line 3
+    CHECK(h.rows[1].find("|/etc/openvpn/alice-client.pem|") != std::string::npos);
+    CHECK(h.rows[2].find("|/etc/openvpn/#1:4|") != std::string::npos);
+    CHECK(h.rows[3].find("|/etc/openvpn/#2:2|") != std::string::npos);
+    CHECK(h.rows[4].find("|/etc/openvpn/client/#1:2|") != std::string::npos);
+    // a CERTIFICATE'S own name is in its binding's `ref` (it is a path the config names); the PROFILE's name is in no
+    // locator and no other field
     for (const auto& row : h.rows)
-        for (const auto* name : {"alice", "work", "bob", ".conf"})
+        for (const auto* name : {"work", "bob", "alice-home", ".conf"})
             CHECK(row.find(name) == std::string::npos);
 
     // Windows keeps its separator and macOS its alias.
@@ -1049,13 +1443,15 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
 }
 
-TEST_CASE("protocols legs: the WinRM leg asks only for the value a parser reads", "[protocols][legs]") {
+TEST_CASE("protocols legs: WinRM is unsupported with its closed reason and makes no boundary call", "[protocols][legs]") {
     Fake f;
     f.regs["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"] = reg_children({child("*+HTTP")});
     const auto g = collect(find(plan_windows(), "win.winrm"), f);
-    REQUIRE(f.reg_value_names.size() == 1);
-    CHECK(f.reg_value_names[0] == std::vector<std::string>{"CertificateThumbprint"}); // no `Port`: nothing reads it
-    CHECK(g.rows.size() == 1);
+    CHECK(g.end.state == CoverageState::unsupported);
+    CHECK(g.end.reason == reason::winrm_listener_format);
+    CHECK(g.rows.empty());
+    CHECK(f.calls.empty()); // nothing is read for a layout nobody has seen
+    CHECK(find(plan_windows(), "win.winrm").source_kind == "unsupported");
 }
 
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {
@@ -1323,7 +1719,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
           "[protocols][legs]") {
     Fake f;
     std::string big;
-    while (big.size() < 200 * 1024)
+    while (big.size() < 14 * 1024) // 64 files stay under kMaxSourceRows
         big += "tls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384\n";
     for (int i = 0; i < 64; ++i) {
         char name[16];
@@ -1334,7 +1730,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
     const auto g = collect(find(plan_linux(), "linux.openvpn"), f);
     CHECK(g.end.state == CoverageState::complete);
     CHECK(g.end.peak_buffer_bytes == big.size()); // one buffer, never two
-    CHECK(g.rows.size() > 64 * 1000); // every line of every file was a row
+    CHECK(g.rows.size() > 64 * 250); // every line of every file was a row
     // rows were delivered before the next file was read: between two reads there is always a row
     bool row_since_read = true;
     for (const char e : f.events) {
@@ -1379,29 +1775,93 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
 }
 
-TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and the managed preferences are read",
+TEST_CASE("protocols legs: stock macOS ssh configs are read at the /private form and end at the crypto.conf link",
+          "[protocols][legs]") {
+    // The files macOS ships (measured on one macOS 27 host): the main file includes /etc/ssh/<kind>_config.d/*, whose
+    // 100-macos.conf includes /etc/ssh/crypto.conf, and crypto.conf is itself a link to crypto/apple.conf.
+    struct Stock {
+        const char* id;
+        const char* kind;
+        const char* dropin;
+    };
+    const Stock stock[] = {
+        {"mac.sshd", "sshd", "UsePAM yes\nAcceptEnv LANG LC_*\nInclude /etc/ssh/crypto.conf\n"},
+        {"mac.ssh", "ssh", "Host *\n  SendEnv LANG LC_*\n  Include /etc/ssh/crypto.conf\n"},
+    };
+    for (const auto& s : stock) {
+        const std::string kind = s.kind;
+        const std::string main = "/private/etc/ssh/" + kind + "_config";
+        const std::string dir = main + ".d";
+        const std::string dropin = dir + "/100-macos.conf";
+        const auto make = [&](bool crypto_is_link) {
+            Fake f;
+            // /etc is a link, so every spelling under it answers `link`: only the /private form is a real file
+            f.file_status["/etc/ssh/" + kind + "_config"] = ReadStatus::link;
+            f.file_status["/etc/ssh/" + kind + "_config.d/100-macos.conf"] = ReadStatus::link;
+            f.file_status["/etc/ssh/crypto.conf"] = ReadStatus::link;
+            f.dir_status["/etc/ssh/" + kind + "_config.d"] = ListStatus::link;
+            f.files[main] = "Include /etc/ssh/" + kind + "_config.d/*\n";
+            f.dirs[dir] = {"100-macos.conf"};
+            f.files[dropin] = s.dropin;
+            if (crypto_is_link)
+                f.file_status["/private/etc/ssh/crypto.conf"] = ReadStatus::link;
+            else
+                f.files["/private/etc/ssh/crypto.conf"] =
+                    "Ciphers aes128-gcm@openssh.com\nKexAlgorithms ecdh-sha2-nistp256\nMACs hmac-sha2-256\n";
+            return f;
+        };
+        INFO(s.id);
+
+        // The link inside the tree is named and never followed: the source ends inaccessible with no row (an
+        // incomplete source states no default), and the listing and every read were made at the /private form.
+        auto linked = make(true);
+        const auto g = collect(find(plan_macos(), s.id), linked);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::link_not_followed);
+        CHECK(g.rows.empty());
+        CHECK(linked.calls == std::vector<std::string>{"read " + main, "list " + dir, "read " + dropin,
+                                                       "read /private/etc/ssh/crypto.conf"});
+
+        // The control: crypto.conf as a regular file is read, so the source is complete and carries its three
+        // keys (this fails if any /etc spelling were read, since each of them answers `link`).
+        auto plain = make(false);
+        const auto h = collect(find(plan_macos(), s.id), plain);
+        CHECK(h.end.state == CoverageState::complete);
+        for (const std::string key : {"|ciphers|", "|kexalgorithms|", "|macs|"}) {
+            INFO(key);
+            CHECK(std::any_of(h.rows.begin(), h.rows.end(), [&](const std::string& row) {
+                return row.find(key) != std::string::npos && row.find("/private/etc/ssh/crypto.conf:") != std::string::npos;
+            }));
+        }
+        CHECK(plain.calls.size() == 4);
+    }
+}
+
+TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and the managed preferences are unsupported too",
           "[protocols][legs]") {
     Fake f;
     const auto g = collect(find(plan_macos(), "mac.profiles"), f);
-    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.state == CoverageState::unsupported);
     CHECK(g.end.reason == reason::profiles_not_readable);
+    CHECK(find(plan_macos(), "mac.profiles").source_kind == "unsupported");
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty());
-    CHECK(f.calls.empty()); // no runner exists in stage A: the source never touches a boundary
+    CHECK(f.calls.empty()); // no runner exists: the source never touches a boundary
 
+    // Managed preferences are binary property lists as an MDM writes them, and nothing here reads one: the source
+    // is unsupported with its closed reason and no file of the directory is listed or opened.
     Fake m;
-    m.dirs["/Library/Managed Preferences"] = {"com.example.plist", "bin.plist", "notes.txt"};
-    m.files["/Library/Managed Preferences/com.example.plist"] =
-        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
-    m.files["/Library/Managed Preferences/bin.plist"] = "bplist00\x01\x02";
+    m.dirs["/Library/Managed Preferences"] = {"com.example.plist"};
+    m.files["/Library/Managed Preferences/com.example.plist"] = "bplist00\x01\x02";
     const auto h = collect(find(plan_macos(), "mac.managed_prefs"), m);
-    CHECK(h.end.state == CoverageState::partial);
+    CHECK(h.end.state == CoverageState::unsupported);
     CHECK(h.end.reason == reason::binary_plist_unsupported);
-    REQUIRE(h.rows.size() == 1);
-    CHECK(h.rows[0].find("|com.example|") != std::string::npos);
+    CHECK(h.rows.empty());
+    CHECK(m.calls.empty());
+    CHECK(find(plan_macos(), "mac.managed_prefs").source_kind == "unsupported");
 }
 
-TEST_CASE("protocols legs: a parser that throws propagates out of the file read, which wipes its buffer on the way",
+TEST_CASE("protocols legs: a parser that throws propagates out of the file read",
           "[protocols][legs]") {
     Fake f;
     f.files["/etc/gnutls/config"] = "[priorities]\nSYSTEM=NORMAL\n";
@@ -1427,10 +1887,10 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
 
     const std::pair<S, ReadStatus> rows[] = {
         {S::not_found, ReadStatus::absent},         {S::mount_refused, ReadStatus::refused_mount},
-        {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::unreadable},
+        {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::permission_denied},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
-        {S::changed, ReadStatus::unreadable},       {S::invalid, ReadStatus::invalid},
+        {S::changed, ReadStatus::changed},          {S::invalid, ReadStatus::invalid},
     };
     for (const auto& [chunk, leg] : rows) {
         FakeReader r;
@@ -1540,7 +2000,7 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         {S::mount_refused, ListStatus::refused_mount, false},
         {S::link, ListStatus::link, false},
         {S::invalid, ListStatus::invalid, false},           // a `.` component, a filesystem root
-        {S::permission_denied, ListStatus::unreadable, false},
+        {S::permission_denied, ListStatus::permission_denied, false},
         {S::placeholder, ListStatus::unreadable, false},
         {S::io, ListStatus::unreadable, false},
         {S::changed, ListStatus::unreadable, false},
@@ -1769,3 +2229,240 @@ TEST_CASE("protocols legs: candidates that are not there do not spend the file b
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("jdk.tls.disabledalgorithms|SSLv3") != std::string::npos);
 }
+
+namespace {
+
+/// The shell's path conversion (protocols_win.cpp walk_form): the walk spells every separator `/`.
+std::string walk_form(std::string path) {
+    std::ranges::replace(path, '\\', '/');
+    return path;
+}
+
+/// A fake Windows leg for the directory boundary: the listing rule is the real leg's own pure rule
+/// (fsw::dir_open_of), over a map of walk directories; a listing holds at most the cap it is asked for and
+/// reports `truncated` when the directory holds more. Records the drives it was asked about and the
+/// directories it listed.
+struct FakeWindowsLeg {
+    std::map<std::string, std::vector<fsw::DirEntry>> dirs; ///< walk directory -> its entries
+    fsw::DriveClass drive_class = fsw::DriveClass::fixed;
+    std::vector<char> asked;
+    std::vector<std::string> listed;
+
+    [[nodiscard]] fsw::FsOps ops() {
+        fsw::FsOps o;
+        o.list = [this](const std::string& dir, std::size_t cap) {
+            fsw::ListResult r;
+            const fsw::DriveClassTest test = [this](char drive) {
+                asked.push_back(drive);
+                return drive_class;
+            };
+            if (fsw::dir_open_of(dir, test) == fsw::DirOpen::refused) {
+                r.error = true;
+                return r;
+            }
+            listed.push_back(dir);
+            const auto it = dirs.find(dir);
+            if (it == dirs.end()) {
+                r.error = true;
+                return r;
+            }
+            const auto& all = it->second;
+            const auto kept = std::min(cap, all.size());
+            r.entries.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(kept));
+            r.truncated = all.size() > cap;
+            return r;
+        };
+        return o;
+    }
+
+    /// The typing read of list_config_dir as the Windows reader answers it for a bare root and for a
+    /// directory leaf: refused for a path that is no walk path (a bare root, as fs_walk_win.hpp
+    /// open_for_content answers) and for a directory leaf, which both mean "a directory, list it";
+    /// not_found for anything else. The reader's drive check is not modelled: below the root of a drive that
+    /// is not fixed the real reader answers mount_refused, and this one answers refused or not_found.
+    [[nodiscard]] ReaderFn reader() {
+        return [this](const std::string& path, const std::vector<std::string>&, std::uint64_t, std::size_t) {
+            ReaderCall c;
+            c.call = Bounded::Completed;
+            c.chunk.status = (!fsw::native_path_from_walk(path) || dirs.contains(path)) ? fr::ReadStatus::refused
+                                                                                       : fr::ReadStatus::not_found;
+            return c;
+        };
+    }
+};
+
+/// The boundaries of `f` with the directory listing wired to `leg` the way protocols_win.cpp wires the real
+/// one: list_config_dir over the leg's ops, a Windows walk path, no mount table.
+[[nodiscard]] Boundaries windows_boundaries(Fake& f, FakeWindowsLeg& leg) {
+    Boundaries b = f.boundaries();
+    b.list_dir = [ops = leg.ops(), reader = leg.reader()](const std::string& dir, std::size_t max) {
+        return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
+    };
+    return b;
+}
+
+/// collect(), over boundaries the caller has already wired.
+Got collect_over(const SourceSpec& spec, const Boundaries& b) {
+    Got g;
+    const RowSink sink = [&](const Row& r) {
+        REQUIRE(row_matches_spec(r, spec));
+        g.rows.push_back(format_row(r));
+        return true;
+    };
+    g.end = collect_source(spec, b, sink);
+    return g;
+}
+
+[[nodiscard]] bool has_row(const Got& g, std::string_view needle) {
+    return std::ranges::any_of(g.rows, [&](const std::string& row) { return row.find(needle) != std::string::npos; });
+}
+
+[[nodiscard]] bool has_call(const Fake& f, const std::string& call) {
+    return std::ranges::find(f.calls, call) != f.calls.end();
+}
+
+const std::string kSshdRoot = "C:\\ProgramData\\ssh\\sshd_config";
+const std::string kSshRoot = "C:\\ProgramData\\ssh\\ssh_config";
+const std::string kIncludeRootSlash = "Include C:/*.conf\n";
+const std::string kIncludeRootBackslash = "Include C:\\*.conf\n";
+const std::string kIncludeBelowRoot = "Include C:/ProgramData/ssh/conf.d/*.conf\n";
+const std::string kCiphers = "Ciphers aes256-ctr\n";
+
+} // namespace
+
+TEST_CASE("protocols legs: on Windows an include at a drive root lists the root of a fixed drive and reads the "
+          "file that matches",
+          "[protocols][legs][boundary]") {
+    for (const std::string& include : {kIncludeRootSlash, kIncludeRootBackslash}) {
+        INFO("include: " << include);
+        FakeWindowsLeg leg;
+        leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file), entry("Users", fsw::DirEntry::Type::dir),
+                           entry("b.txt", fsw::DirEntry::Type::file)};
+        Fake f;
+        f.files[kSshdRoot] = include;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+        CHECK(leg.listed == std::vector<std::string>{"C:/"});
+        CHECK(leg.asked == std::vector<char>{'C'});
+        CHECK(has_call(f, "read C:/a.conf"));
+        CHECK_FALSE(has_call(f, "read C:/b.txt")); // the leaf pattern is matched
+        CHECK(has_row(g, "|ciphers|aes256-ctr"));
+    }
+}
+
+TEST_CASE("protocols legs: an include below a drive root is listed and read through the same fake leg",
+          "[protocols][legs][boundary]") {
+    FakeWindowsLeg leg;
+    leg.dirs["C:/ProgramData/ssh/conf.d"] = {entry("c.conf", fsw::DirEntry::Type::file)};
+    Fake f;
+    f.files[kSshdRoot] = kIncludeBelowRoot;
+    f.files["C:/ProgramData/ssh/conf.d/c.conf"] = kCiphers;
+    const Boundaries b = windows_boundaries(f, leg);
+    const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+    CHECK(leg.listed == std::vector<std::string>{"C:/ProgramData/ssh/conf.d"});
+    CHECK(leg.asked == std::vector<char>{'C'});
+    CHECK(has_call(f, "read C:/ProgramData/ssh/conf.d/c.conf"));
+    CHECK(has_row(g, "|ciphers|aes256-ctr"));
+}
+
+TEST_CASE("protocols legs: an include at a drive root is not listed on a drive that is not fixed or whose type "
+          "cannot be told",
+          "[protocols][legs][boundary]") {
+    for (const fsw::DriveClass c : {fsw::DriveClass::not_fixed, fsw::DriveClass::unknown}) {
+        FakeWindowsLeg leg;
+        leg.drive_class = c;
+        leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file)};
+        Fake f;
+        f.files[kSshdRoot] = kIncludeRootSlash;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+        CHECK(leg.listed.empty());
+        CHECK(leg.asked == std::vector<char>{'C'});
+        CHECK_FALSE(has_call(f, "read C:/a.conf"));
+        CHECK_FALSE(has_row(g, "|ciphers|aes256-ctr"));
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::unreadable);
+    }
+}
+
+TEST_CASE("protocols legs: a drive root listing is cut at 256 names and a cut root ends include_entries",
+          "[protocols][legs][boundary]") {
+    // The README and the changelog fragment state 256 names per listing: these literals are theirs, so the
+    // README's number is what fails if the bound moves.
+    const int names_at_the_cut = 256;
+    const int names_past_the_cut = 257;
+    // a.conf is first, so it is inside the cut; the rest are names the pattern does not match, so the 64-file
+    // bound is not in play.
+    const auto root_of = [](int names) {
+        FakeWindowsLeg leg;
+        auto& root = leg.dirs["C:/"];
+        root.push_back(entry("a.conf", fsw::DirEntry::Type::file));
+        for (int i = 1; i < names; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%03d", i);
+            root.push_back(entry(name, fsw::DirEntry::Type::file));
+        }
+        Fake f;
+        f.files[kSshdRoot] = kIncludeRootSlash;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        Got g = collect_over(find(plan_windows(), "win.sshd"), b);
+        return std::pair{std::move(g), has_call(f, "read C:/a.conf")};
+    };
+
+    const auto cut = root_of(names_past_the_cut);
+    CHECK(cut.second);
+    CHECK(has_row(cut.first, "|ciphers|aes256-ctr"));
+    CHECK(cut.first.end.state == CoverageState::partial);
+    CHECK(cut.first.end.reason == reason::include_entries);
+
+    // Control: a root of exactly 256 names is whole.
+    const auto whole = root_of(names_at_the_cut);
+    CHECK(whole.second);
+    CHECK(has_row(whole.first, "|ciphers|aes256-ctr"));
+    CHECK_FALSE(whole.first.end.reason == reason::include_entries);
+    CHECK(whole.first.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: the Windows client source reads an include at a drive root too",
+          "[protocols][legs][boundary]") {
+    FakeWindowsLeg leg;
+    leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file)};
+    Fake f;
+    f.files[kSshRoot] = kIncludeRootSlash;
+    f.files["C:/a.conf"] = kCiphers;
+    const Boundaries b = windows_boundaries(f, leg);
+    (void)collect_over(find(plan_windows(), "win.ssh"), b);
+    CHECK(has_call(f, "read C:/a.conf"));
+}
+
+#if defined(_WIN32)
+
+TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive root", "[protocols][legs][boundary]") {
+    const auto temp = std::filesystem::canonical(std::filesystem::temp_directory_path());
+    const std::string walk = fsw::walk_path_from_native(fsw::wtf8_from_utf16(temp.generic_u16string()));
+    if (!fsw::drive_of_walk_path(walk))
+        SKIP("the temporary directory is not on a lettered drive");
+    const std::string root = walk.substr(0, 3);
+    const std::string first = fsw::wtf8_from_utf16(temp.relative_path().begin()->generic_u16string());
+    const RefusedMounts no_mounts = std::vector<std::string>{};
+    FakeReader refused; // the typing read of a root: refused, which list_config_dir takes for a directory
+    refused.status = fr::ReadStatus::refused;
+
+    const fsw::FsOps fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::fixed; });
+    const auto got = list_config_dir(fixed, root, 1'000'000, no_mounts, refused.fn());
+    REQUIRE(got.status == ListStatus::ok);
+    const auto lower = [](std::string v) {
+        std::ranges::transform(v, v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return v;
+    };
+    CHECK(std::ranges::any_of(got.dirs, [&](const std::string& d) { return lower(d) == lower(first); }));
+
+    // Control: the same call over a leg whose drive is not fixed.
+    const fsw::FsOps not_fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::not_fixed; });
+    CHECK(list_config_dir(not_fixed, root, 1'000'000, no_mounts, refused.fn()).status == ListStatus::unreadable);
+}
+
+#endif // _WIN32

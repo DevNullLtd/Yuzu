@@ -24663,6 +24663,72 @@ TEST_CASE("MCP execute_instruction: a plugin absent from every target's inventor
     CHECK(ts.audit_details.back().find("plugin_not_found") != std::string::npos);
 }
 
+TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_denied with its "
+          "reason and the shared text, not no_agents_reached",
+          "[mcp][integration][execute][dispatch_secrets]") {
+    for (const auto reason : {yuzu::server::detail::DispatchDenialReason::SecretNotConfigured,
+                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable}) {
+        McpTestServer ts; // a fresh server per reason: start_with_dispatch is once per server
+        auto dispatch = [reason](const std::string&, const std::string&,
+                                 const std::vector<std::string>&, const std::string&,
+                                 const std::unordered_map<std::string, std::string>&,
+                                 const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            yuzu::server::ConfinedDispatchOutcome o;
+            o.sent = 0;
+            o.command_id = "cmd-denied";
+            o.denied = yuzu::server::detail::DispatchDenial{reason, "PluginSecret",
+                                                            yuzu::server::authz::Operation::Read};
+            return o;
+        };
+        ts.start_with_dispatch(dispatch, "operator");
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":31,"params":{"name":"execute_instruction","arguments":{"plugin":"example","action":"secret_check"}}})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        auto& sc = body["result"]["structuredContent"];
+        CHECK(sc["status"] == "dispatch_denied");
+        CHECK(sc["reason"] == std::string(yuzu::server::detail::to_string(reason)));
+        CHECK(sc["agents_reached"] == 0);
+        const auto message = sc["message"].get<std::string>();
+        CHECK(message.find("example.secret_check") != std::string::npos);
+        CHECK(message.find("no agents") == std::string::npos);
+        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable)
+            CHECK(sc["retry_after_ms"] == 5000);
+        else
+            CHECK(sc["retry_after_ms"].is_null());
+        REQUIRE_FALSE(ts.audit_details.empty());
+        CHECK(ts.audit_details.back().find("dispatch_denied") != std::string::npos);
+
+        // CF-1-2: the answer is one the tool's OWN declared output schema accepts (a closed
+        // oneOf of branches, additionalProperties false), and the schema's reason list is the
+        // full denial vocabulary.
+        auto listed = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":32})");
+        REQUIRE(listed);
+        const nlohmann::json* schema = nullptr;
+        const auto tools = nlohmann::json::parse(listed->body)["result"]["tools"];
+        for (const auto& t : tools)
+            if (t["name"] == "execute_instruction")
+                schema = &t["outputSchema"];
+        REQUIRE(schema != nullptr);
+        const nlohmann::json* branch = nullptr;
+        for (const auto& b : (*schema)["oneOf"])
+            if (b["properties"].contains("status") && b["properties"]["status"].contains("const") &&
+                b["properties"]["status"]["const"] == "dispatch_denied")
+                branch = &b;
+        REQUIRE(branch != nullptr); // the tool declares a dispatch_denied branch
+        CHECK(yuzu::test::schema_violation(*branch, sc).empty());
+        std::vector<std::string> declared;
+        for (const auto& r : (*branch)["properties"]["reason"]["enum"])
+            declared.push_back(r.get<std::string>());
+        std::vector<std::string> all;
+        for (const auto r : yuzu::server::detail::kAllDispatchDenialReasons)
+            all.emplace_back(yuzu::server::detail::to_string(r));
+        CHECK(declared == all);
+    }
+}
+
 TEST_CASE("MCP execute_instruction: targets withheld by a per-OS kill switch report "
           "status=kill_switched_os, non-retryable, with agents_kill_switched_os",
           "[mcp][integration][execute][5294]") {

@@ -851,6 +851,47 @@ TEST_CASE("evaluate_peer_binding: exact match short-circuits to ok (#1128)",
           O::exact_ok);
 }
 
+// ── ADR-3011 — does the Subscribe peer prove the agent? (stream_identity_bound) ──
+
+TEST_CASE("[stream_identity_bound] no identities is unbound: a plaintext listener and a TLS peer "
+          "with no client certificate both reach here with nothing (ADR-3011)",
+          "[agent_service][stream_identity_bound]") {
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] identities that do not contain the agent id are unbound "
+          "(a mismatched certificate)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> other{"agent-2", "yuzu://install/agent/agent-2"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(other, "agent-1", false, false));
+    // The match is exact: a prefix or a different case is a different identity.
+    const std::vector<std::string> near{"agent-10", "AGENT-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(near, "agent-1", false, false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity the wired recognizer rejects is unbound "
+          "(a foreign CA with a spoofed name)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "agent-1", /*recognizer_wired=*/true,
+                                                        /*recognised=*/false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity with no recognizer wired, or one the "
+          "recognizer accepts, is bound",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"host.example", "agent-1"};
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", false, false));
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] an empty agent id is unbound", "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"", "agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "", true, true));
+}
+
 TEST_CASE("evaluate_peer_binding: default (no accommodation) rejects a mismatch (#1128)",
           "[agent_service][peer_mismatch][issue1128]") {
     using O = AgentServiceImpl::PeerBindingOutcome;

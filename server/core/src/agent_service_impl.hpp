@@ -504,6 +504,18 @@ public:
                                                     bool client_identity_matches,
                                                     const std::vector<std::string>& trusted_nat_cidrs);
 
+    /// ADR-3011 D3 — does THIS Subscribe call's TLS peer prove the agent (pure)? True only when the
+    /// peer is authenticated and presented a client certificate (`identities`, from
+    /// `extract_peer_identities`, is empty for a plaintext listener and for a TLS peer with no
+    /// certificate), one of its identities equals the session's `agent_id`, and, where a certificate
+    /// authority recognizer is wired (`recognizer_wired`), it accepted the leaf (`recognised`). An
+    /// empty `agent_id` is never bound. A direct route is not proof of identity: Subscribe keeps
+    /// certificate-less and legacy sessions on purpose, so the secret-delivery gate computes this
+    /// fact itself, from the call that opens the stream. Pure + static for unit testability.
+    static bool stream_identity_bound(const std::vector<std::string>& identities,
+                                      std::string_view agent_id, bool recognizer_wired,
+                                      bool recognised);
+
     /// The metadata key carrying the session id on the direct Subscribe path
     /// (see Subscribe's own use below). Public — HA WS-4 4.1's
     /// GatewayUpstreamServiceImpl::ProxyRegister reuses this SAME key + reader

@@ -5,8 +5,9 @@
 ///
 /// It lives in its own header so the Access page's route and render layers
 /// (`access_routes.*`, `access_render.*`) can name the three outcomes without including
-/// `rbac_admin_predicate.hpp` and, through it, `auth_db.hpp`. Only the predicate header and the
-/// auth database header are kept out of them: `access_routes.hpp` and `access_render.hpp`
+/// `rbac_admin_predicate.hpp` and, through it, `auth_db.hpp`. Only the predicate header is kept out of them
+/// (`access_render.cpp` does include `rbac_assignable_principal.hpp`, the principal-id validator,
+/// and through it `auth_db.hpp`): `access_routes.hpp` and `access_render.hpp`
 /// already include `rbac_store.hpp` for the grant and role types they render. The function has
 /// TWO production callers: the `rbac_admin_hint_fn` wiring lambda in `server.cpp`, and
 /// `read_rbac_enforcement` in `rbac_enforcement_read.hpp` (the builder behind the machine twins

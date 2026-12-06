@@ -20,6 +20,7 @@
 /// Spark / Assertion); the RBAC securable stays "GuaranteedState" and the REST
 /// surface stays /api/v1/guaranteed-state/* until the dedicated rename PR.
 
+#include "auth_routes.hpp" // ListReadGate (S3, #4041)
 #include "mfa_step_up.hpp" // StepUpFn
 
 #include <yuzu/server/auth.hpp>
@@ -28,6 +29,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
@@ -49,6 +51,15 @@ public:
     using PermFn =
         std::function<bool(const httplib::Request&, httplib::Response&,
                            const std::string& securable_type, const std::string& operation)>;
+    /// ADR-0017 admit-then-filter list-read gate (production wires `require_list_read`, the SAME
+    /// closure the REST and MCP twins of the guard-status read use). S3 (#4041): the guard page's
+    /// SOLE read-admission gate, never stacked with `perm_fn_`. An unwired gate is a
+    /// misconfiguration and the route FAILS CLOSED (503), never an ungated render. Supplied
+    /// through `set_list_read_fn` so `register_routes`' signature, and every test calling it, is
+    /// untouched.
+    using ListReadFn = std::function<ListReadGate(const httplib::Request&, httplib::Response&,
+                                                  const std::string& securable_type,
+                                                  const std::string& operation)>;
     /// Returns whether the audit row was persisted (production wires `audit_log`'s
     /// bool). A mutation that must fail closed on audit failure (ADR-0033 §9) reads it
     /// through `detail::emit_behavioral_audit` and refuses to apply the change.
@@ -78,6 +89,9 @@ public:
     void set_csrf_trusted_origins(std::vector<std::string> origins) {
         csrf_trusted_origins_ = std::move(origins);
     }
+
+    /// Wire the list-read gate for the guard page (S3, #4041). Call BEFORE `register_routes`.
+    void set_list_read_fn(ListReadFn fn) { list_read_fn_ = std::move(fn); }
 
     /// Register all Guardian routes on the given server.
     /// `store` may be null (degrades to fully-mock rendering). `baseline_store`
@@ -175,8 +189,16 @@ private:
     /// `can_write` / `can_delete` come from ONE render-time permission probe in the
     /// page-fragment route (never from the polled fragments); they only decide
     /// whether the Edit / Delete buttons are drawn. The mutators re-check.
-    std::string render_guard_page_fragment(const std::string& guard_id, bool can_write = false,
-                                           bool can_delete = false) const;
+    ///
+    /// `scope` is the caller's ADR-0017 scope: `nullopt` = unfiltered (the full page, byte-for-byte
+    /// what it was before S3); engaged, EMPTY INCLUDED = the reduced page for a confined caller
+    /// (the id as title, no definition, no activity tile, no controls, census, not-implemented
+    /// fold and tallies over exactly the in-scope agents). `visible_agents`, when given, receives
+    /// the number of device rows the page shows (the audit row's `agents=N`).
+    std::string render_guard_page_fragment(
+        const std::string& guard_id, bool can_write = false, bool can_delete = false,
+        const std::optional<std::vector<std::string>>& scope = std::nullopt,
+        std::size_t* visible_agents = nullptr) const;
 
     /// True iff a DEPLOYED Baseline's current member set differs from the set
     /// captured at its last deploy (`deployed_snapshot`) — i.e. members were
@@ -258,6 +280,7 @@ private:
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;
     PermFn perm_fn_;
+    ListReadFn list_read_fn_; // S3: the guard page's read gate (set_list_read_fn)
     AuditFn audit_fn_;
     EmitEventFn emit_event_fn_;
     GuaranteedStateStore* store_{};

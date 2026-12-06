@@ -1655,9 +1655,17 @@ grpc::Status AgentServiceImpl::Subscribe(
     // can tear this long-lived stream down if the cert is later revoked (the gate
     // above only runs once, at establishment). Only captured when a revocation
     // checker is wired (CA active) so a non-PKI deployment stores nothing.
+    // ADR-3011: whether THIS call's peer proves the agent, computed from this call's own context
+    // and stored with the stream, never derived from the revocation argument below.
+    const auto stream_identities = extract_peer_identities(*context);
+    const bool identity_bound = stream_identity_bound(
+        stream_identities, agent_id, peer_cert_recognizer_ != nullptr,
+        peer_cert_recognizer_ && !stream_identities.empty() &&
+            peer_cert_recognizer_(extract_peer_cert_pem(*context)));
     const auto attached = registry_.set_stream(
         agent_id, stream, context,
-        revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{}, session_id);
+        revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{}, session_id,
+        identity_bound);
     // Every way out of this frame, unwinding included, detaches this stream: detach_stream clears
     // it by identity and returns only once no send is still using it. The call after the read loop
     // makes this one a repeat, which is safe.
@@ -3497,6 +3505,19 @@ AgentServiceImpl::PeerBindingOutcome AgentServiceImpl::evaluate_peer_binding(
     if (::yuzu::server::detail::ips_share_trusted_cidr(trusted_nat_cidrs, register_ip, subscribe_ip))
         return PeerBindingOutcome::advisory_nat_cidr;
     return PeerBindingOutcome::reject;
+}
+
+bool AgentServiceImpl::stream_identity_bound(const std::vector<std::string>& identities,
+                                             std::string_view agent_id, bool recognizer_wired,
+                                             bool recognised) {
+    if (agent_id.empty())
+        return false;
+    // No identities: a plaintext listener, or a TLS peer that presented no client certificate
+    // (extract_peer_identities answers nothing unless the peer is authenticated).
+    if (std::find(identities.begin(), identities.end(), agent_id) == identities.end())
+        return false;
+    // Hermes CRITICAL-1 (as in Register): a foreign-CA leaf carrying a spoofed CN is not ours.
+    return !recognizer_wired || recognised;
 }
 
 bool AgentServiceImpl::has_identity_overlap(const std::vector<std::string>& lhs,
