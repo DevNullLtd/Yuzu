@@ -692,7 +692,9 @@ struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
-    std::uint32_t tries = 0; ///< reads of this position the action's stop cut, and listings of it that stalled or threw
+    /// Reads of this position the action's stop cut, listings of it that stalled, and walks that threw outside a
+    /// listing (a listing's own throw is that directory's gap, not a try).
+    std::uint32_t tries = 0;
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};

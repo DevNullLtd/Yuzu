@@ -12,6 +12,8 @@
 //   - the volume allow-list, the network and pseudo mount refusals and the prune sets are agents/shared/
 //     file_search_volume_plan.hpp's build_plan (volumes_of reads its answer, never repeats its rules);
 //   - ADR-3010 D10a: Windows and macOS user profile directories are not walked (a note says so); Linux homes are.
+//     On macOS the rule is a path rule (/Users/<name>, /private/var/root and the same paths below /Volumes/<volume>):
+//     a macOS home kept anywhere else is read.
 //     The rule is applied to every entry of a listing, to every unit root and to every refused mount (in_user_dir);
 //   - one walk at a time per device (with_walk_slot), a busy device or walk answered before any plan is built
 //     (walk_busy), the slice governor's pace before every listing and read of every stage (cd::paced for a file leg,
