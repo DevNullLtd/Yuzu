@@ -610,7 +610,16 @@ class CertificatesScanDefinition(unittest.TestCase):
         row = re.search(r'\.action = "scan",(.*?)\n    \},', _text(FRAGMENT), re.S)
         self.assertTrue(row, "no scan row in the certificates fragment")
         self.assertIn("ExecuteGate::AdminOrApproval", row.group(1))
+        self.assertIn('.securable = "Security"', row.group(1))
+        self.assertIn("authz::Operation::Read", row.group(1))
         self.assertNotIn(".continuation_param", row.group(1))  # an approval covers one dispatch: roadmap L5
+        # the reference parameter: its YAML name, the catalogue's secret parameter and escalation key, and the agent's
+        # constant are one name, and a dispatch that names it is judged under PluginSecret (ADR-3011 D5)
+        self.assertIn(SECRET_PARAM, _scan_definition()["spec"]["parameters"]["properties"])
+        self.assertIn(f'.param_escalation_key = "{SECRET_PARAM}"', row.group(1))
+        self.assertIn(f'.secret_param = "{SECRET_PARAM}"', row.group(1))
+        self.assertIn('.param_escalation_securable = "PluginSecret"', row.group(1))
+        self.assertIn(f'kKeystoreSecretParam = "{SECRET_PARAM}"', _text(SCAN))
         self.assertIn("DispatchClass::ReadOnly", row.group(1))
         self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
         self.assertEqual(_scan_definition()["spec"]["approval"]["mode"], "role-gated")
