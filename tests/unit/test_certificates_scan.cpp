@@ -1207,6 +1207,36 @@ TEST_CASE("scan parser: the file buffer is zero after the parse, and after a thr
     CHECK(all_zero(thrown));
 }
 
+TEST_CASE("scan wipe: the object guard zeroes its bytes on a normal exit, on a continue and on a throw", "[certificates_scan][wipe]") {
+    // the driver declares one WipeBytesOnExit per object (run_slice): the guard is the whole contract of that exit, and
+    // the buffers it wipes are the item's own (a test cannot read a driver local after the driver returns)
+    const auto all_zero = [](const std::vector<unsigned char>& v) {
+        return std::ranges::all_of(v, [](unsigned char c) { return c == 0; });
+    };
+    const std::vector<unsigned char> filled(48, 0x5A);
+    std::vector<unsigned char> control = filled; // no guard: the bytes stay
+    std::vector<unsigned char> normal = filled;
+    {
+        const cd::WipeBytesOnExit guard{normal};
+    }
+    std::vector<unsigned char> skipped = filled;
+    for (int i = 0; i < 1; ++i) { // an object that is not a certificate leaves the loop body by `continue`
+        const cd::WipeBytesOnExit guard{skipped};
+        continue;
+    }
+    std::vector<unsigned char> thrown = filled;
+    try {
+        const cd::WipeBytesOnExit guard{thrown};
+        throw std::runtime_error("x");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(all_zero(control));
+    for (const auto* buffer : {&normal, &skipped, &thrown}) {
+        CHECK(buffer->size() == filled.size()); // wiped in place, never released
+        CHECK(all_zero(*buffer));
+    }
+}
+
 TEST_CASE("scan keys: every property key a scan reader sets is a filter key and a typo is unknown_key",
           "[certificates_scan][keys]") {
     // each key passes a filter (the positive control), and the same key with one letter wrong is unknown_key
