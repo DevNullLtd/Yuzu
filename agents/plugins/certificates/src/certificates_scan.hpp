@@ -566,4 +566,11 @@ struct LocalUsers {
 /// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
 [[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx);
 
+#if defined(_WIN32)
+/// The one Windows file leg (certificates_scan_win.cpp): the shared no-reparse listing of fixed drives only, the bounded
+/// content read, and the root-state answer that judges a bare drive root as well as a path below one. The `scan` plan
+/// and the `walk` shell (certificates_walk_win.cpp) both build their legs from it.
+[[nodiscard]] cd::FileLeg make_win_file_leg(std::function<bool()> stop);
+#endif
+
 } // namespace yuzu::certificates_scan

@@ -300,6 +300,8 @@ struct ProfileListFacts {
         case ProfileRoot::unknown: failed = true; break;
         }
     }
+    if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
+        v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
     if (failed) {
         v.notes.push_back({"walk:profiles", {"inaccessible", "read_failed"}});
     } else if (linked) {

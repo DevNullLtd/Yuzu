@@ -684,6 +684,17 @@ TEST_CASE("walk windows: a linked profile directory stops the disk stage, an abs
     CHECK(std::ranges::find(b.user_roots, "/D:/Profiles/network") == b.user_roots.end());
 }
 
+TEST_CASE("walk windows: a drive list with no drive is one failed read and no unit, never a walk of nothing",
+          "[certificates_walk][plan]") {
+    const auto v = cw::windows_volumes(std::span<const cw::WinDrive>{}, good_list());
+    CHECK(v.units.empty());
+    const auto* disks = note_named(v, "walk:disks");
+    REQUIRE(disks != nullptr);
+    CHECK(disks->status.state == "inaccessible");
+    CHECK(disks->status.reason == "read_failed");
+    CHECK(note_named(cw::windows_volumes(drives(), good_list()), "walk:disks") == nullptr); // the control
+}
+
 TEST_CASE("walk windows: profile directories are pruned in either letter case, a sibling that only starts with one is not",
           "[certificates_walk][plan]") {
     const auto v = cw::windows_volumes(drives(), good_list());
