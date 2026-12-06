@@ -32846,6 +32846,21 @@ template <typename Harness>
     return h.counters().chain_signals == since;
 }
 
+/// g8g-flake-1: true when the chain saw NO signal since the mechanism was created. The counters
+/// belong to the mechanism instance, so "since creation" is "since the harness was built": a signal
+/// on a shared chain node (HKCU\Software, another job's write) that landed during the rig or
+/// harness set-up, or during a `quiesced()` sleep, counts. A baseline `c0` taken AFTER `quiesced()`
+/// cannot see such a signal, yet its event verification (served up to one chain floor, 5 s, later)
+/// can land inside the case's window and move the resync counters with `chain_signals` unchanged
+/// since `c0`: the exact checks then failed on a signal the case never saw. What this proves: no
+/// signal reached any chain node of this mechanism since it was built, so no event verification
+/// was owed and every verification in the window was a periodic one. What it cannot prove: that
+/// no signal was DROPPED (a callback that did not run) or that nothing wrote before the mechanism
+/// existed (that write earns no chain and no verification, so it cannot move a counter).
+[[nodiscard]] bool chain_quiet_since_creation(const RegistryMechanismDebugCounters& c) {
+    return c.chain_signals == 0;
+}
+
 /// Counts a run whose EXACT-count checks were skipped because of a shared-node signal while the
 /// other checks of the case still ran (so the case is not skipped, but the gap is on the record); a
 /// failure when YUZU_R3_REQUIRE_QUIET is set.
@@ -33904,7 +33919,10 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
     // A signal on a SHARED chain node (HKCU\Software, another job's change) earns an event
     // verification whose install is not a periodic one: the exact counts below then do not hold,
     // and the case records itself inconclusive (the plan's W9b rule); the lower bounds still do.
-    const bool quiet = c.chain_signals == c0.chain_signals;
+    // The quiet check is against the mechanism's creation, not `c0` (chain_quiet_since_creation:
+    // a signal from the set-up whose event verification lands in the window counts), and a
+    // genuine periodic resync still fails the exact checks, since nothing signalled.
+    const bool quiet = chain_quiet_since_creation(c);
     if (!quiet)
         chain_exact_counts_skipped("harvest install: a shared-node signal arrived in the window");
     // Never a resync (an Ancestor watch has none), whatever the chain does.
@@ -33963,10 +33981,13 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
     INFO("periodic verifications " << harvests);
     // A signal on a shared chain node (another job's change under HKCU\Software) earns an event
     // verification that replaces the chain and stages a resync: the exact claims then do not hold
-    // and the case records itself inconclusive (the plan's W9b rule).
-    const bool quiet = c.chain_signals == c0.chain_signals;
+    // and the case records itself inconclusive (the plan's W9b rule). The quiet check is against
+    // the mechanism's creation, not `c0` (chain_quiet_since_creation: a signal from the set-up
+    // whose event verification lands in the window counts); a genuine periodic resync still fails
+    // the exact checks, since nothing signalled.
+    const bool quiet = chain_quiet_since_creation(c);
     if (!quiet)
-        chain_exact_counts_skipped("harvest keep: a shared-node signal arrived in the window");
+        chain_exact_counts_skipped("harvest keep: a shared-node signal arrived since set-up");
     if (quiet) {
         CHECK(c.synthetic_fires == c0.synthetic_fires);
         CHECK(c.chain_same_resync == 0);
@@ -34022,8 +34043,9 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         CHECK(faulted_events(h, 0) == 0);
         // A shared-node signal (another job under HKCU\Software) earns event verifications whose
         // installs and scripted-name reads change the exact counts: record the section
-        // inconclusive.
-        const bool quiet = c.chain_signals == c0.chain_signals;
+        // inconclusive. The quiet check is against the mechanism's creation, not `c0`
+        // (chain_quiet_since_creation).
+        const bool quiet = chain_quiet_since_creation(c);
         if (!quiet)
             chain_exact_counts_skipped("strike harvest (Ancestor): a shared-node signal arrived");
         CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests); // the strikes installed too
@@ -34061,7 +34083,9 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         const std::uint64_t harvests = c.verify_launched;
         CHECK(c.verify_name_undecided == 2);
         CHECK(c.verify_strike_faults == 0);
-        const bool quiet = c.chain_signals == c0.chain_signals;
+        // The quiet check is against the mechanism's creation, not `c0`
+        // (chain_quiet_since_creation).
+        const bool quiet = chain_quiet_since_creation(c);
         if (!quiet)
             chain_exact_counts_skipped("strike harvest (Target): a shared-node signal arrived");
         if (quiet) {
@@ -34125,7 +34149,10 @@ TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a pa
     CHECK(c.chain_nodes_live == ChainRig::kNodes);
     CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
     CHECK(c.chain_kept_stale == 0);
-    if (c.chain_signals == c00.chain_signals) { // a shared-node signal would earn a resync
+    // A shared-node signal would earn a resync. Against the mechanism's creation, not `c00`
+    // (chain_quiet_since_creation): a signal from the set-up whose event verification lands in the
+    // repair window counts; a genuine periodic resync still fails, since nothing signalled.
+    if (chain_quiet_since_creation(c)) {
         CHECK(c.synthetic_fires == 0);
         CHECK(c.chain_same_resync == 0);
     } else {
@@ -36561,6 +36588,14 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
         auto st_invalid = std::make_shared<ChainHookState>();
         st_invalid->inject_code(RegistryChainStage::open, 2, ERROR_INVALID_NAME);
         RegVerifyHarness h({rig.path}, chain_controls(60s, st_invalid));
+        // g8g-safe-1: the establishment's own install runs inside watch() and stages its
+        // ChainPartial warn into a discarded SweepWork that is never logged, so a 60 s interval
+        // alone can never reach the line. Settle, then shorten the interval: the periodic
+        // verification of a partial-chain watch re-arms the chain on the sweeper
+        // (periodic_wants_chain), the open at level 2 answers the injected ERROR_INVALID_NAME again
+        // (denied, Win32 error 123), and the sweeper's install stages and logs the line.
+        REQUIRE(quiesced(h));
+        h.apply(chain_controls(200ms, st_invalid));
         REQUIRE(
             eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
         CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::denied) >= 1);

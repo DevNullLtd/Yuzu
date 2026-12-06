@@ -1359,9 +1359,9 @@ struct RegistryMechanismDebugCounters {
     /// the counter cannot see whether the sink wrote it).
     std::uint64_t warns_claimed_chain_partial{0};
     /// The same, for the DebtStarved warn (owed chain debt unlaunched for three floors: at most one
-    /// claimed line per starvation episode and per watch per hold-off; a line the hold-off or a
-    /// failed log call kept back is staged again while the starvation lasts; its trigger also
-    /// counts `chain_debt_starved`).
+    /// claimed line per starvation episode and per watch per hold-off; a claimed line is not
+    /// repeated within an episode; one that was held off or not emitted is tried again, after the
+    /// hold-off where one applies; its trigger also counts `chain_debt_starved`).
     std::uint64_t warns_claimed_chain_debt_starved{0};
     /// Per-watch warnings that were due (their episode flag was clear) but held off because the
     /// same kind had been emitted on the same watch inside the hold-off (#8848). Each is a line

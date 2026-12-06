@@ -3,12 +3,13 @@
 (#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record), the verification
 lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
 
-Numbering. The numbered paragraphs below (1 to 9) are this docstring's own. The chain's pins carry
-this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
-1 to 5, 8, 9 and 12 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
-notify flags, the native view, the ProbeJob initialiser count and the empty-prefix guard), paragraph 5 holds
-pin 10 (the install's order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are
-called), paragraph 7 holds pin 11 (the ProbeLaunch initialiser count), paragraph 8 holds pin 13 (the
+Numbering. The numbered paragraphs below (1 to 10) are this docstring's own. The chain's pins carry
+this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 3 holds
+pin 7 (the lane order), paragraph 4 holds pins 1 to 5, 8, 9 and 12 (the arm's body, its two OS
+calls, the loop start, the result fields it never writes, the notify flags, the native view, the
+ProbeJob initialiser count and the empty-prefix guard), paragraph 5 holds pin 10 (the install's
+order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called),
+paragraph 7 holds pin 11 (the ProbeLaunch initialiser count), paragraph 8 holds pin 13 (the
 harvest's install guard), paragraph 9 holds pin 14 (the order of rows 6 and 7) and paragraph 10
 holds pin 15 (the clear sites of the starvation episode).
 
@@ -186,7 +187,11 @@ is ignored or whose block is dead, and the order of pin 14 defeated by a helper 
 vacuous ternary such as `!is_predefined_hkey(h_) ? true : true` in the condition, `#if 0` around
 only the operand (the `//` and `/* */` blanking does not model the preprocessor), and a replaced
 body of `is_predefined_hkey` itself: no unit test covers the predicate on any OS (rig cases N15 and
-N15c do). The self-test plants each
+N15c do). Pin 15 matches the exact text of each pinned statement, and pin 12's regex does too: a
+harmless re-bracing, or a merge of a pinned statement with its neighbour, is a false red, and the
+pin is edited in the same change. Pin 15 does not see a clear added by a direct field write (for
+example `w.chain_due_since = {}`) or a `clear_chain_starvation_locked` body weakened to do less;
+the Windows starvation section (a) is the net for the helper body. The self-test plants each
 violation in a small in-memory source that is first shown to pass, and requires it flagged; a
 mutation whose pattern no longer matches fails loudly rather than passing vacuously.
 

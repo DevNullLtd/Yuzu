@@ -613,10 +613,9 @@ using NtQueryKeyFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 /// (STATUS_BUFFER_OVERFLOW carries it), up to kMaxKeyNameInfoBytes; past that cap the RAW
 /// 0x80000005 is returned. A second overflow whose reported size is within the cap means the
 /// name changed length between the two calls (kStatusNameUnstable: undecided, the next
-/// verification re-reads).
-/// noexcept with an internal catch: this runs on the probe worker for EVERY establishment
-/// and re-arm, so nothing in it may turn into WorkerThrew; the heap allocation sits inside
-/// the try.
+/// verification re-reads). noexcept with an internal catch: this runs on the probe worker for
+/// EVERY establishment and re-arm, so nothing in it may turn into WorkerThrew; the heap
+/// allocation sits inside the try.
 ///
 /// Shape copied from the registry plugin's query_key_name() (agents/plugins/registry/
 /// src/registry_win.cpp; not linked into agent-core), with these stated differences:
@@ -782,7 +781,9 @@ struct ProbeResult {
     std::uint8_t chain_nodes{0};       ///< the number of armed nodes (== chain_keys.size())
     registry_chain::ChainResult chain_result{registry_chain::ChainResult::NotAttempted};
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
-    DWORD chain_err{0}; ///< the Win32 status of the first degrade (kept with its cause)
+    /// The Win32 status of the first degrade. The chain_observable refinement at the end of the arm
+    /// replaces `chain_cause`, but not this code (it stays that of the first degrade, or 0).
+    DWORD chain_err{0};
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 
@@ -1462,10 +1463,11 @@ struct RegWatch {
     /// Set when the DebtStarved warn was claimed (claim_warn, at log time) and handed back when
     /// the log call threw; cleared with `chain_starved` when the episode ends. The staging is
     /// level-triggered: while `chain_starved` holds and this flag is clear, chain_due_locked stages
-    /// the line again once the kind's hold-off has elapsed, so a line the hold-off refused, a
-    /// throwing log call gave back or a failed staging push lost is retried after the hold-off
-    /// within the episode. A claimed line is not repeated within the episode; the hold-off bounds
-    /// a run of episodes to one line an hour per watch.
+    /// the line again once the kind's hold-off has elapsed (at once when no earlier line set a
+    /// stamp). A line the hold-off held off, or that was not emitted (a failed staging push, or a
+    /// log call that threw and was given back whole), is therefore tried again while the starvation
+    /// lasts, after the hold-off where one applies. A claimed line is not repeated within the
+    /// episode; the hold-off bounds a run of episodes to one line an hour per watch.
     bool chain_starved_warned{false};
     WindowsRegistryMechanism* owner{nullptr};
     /// Intrusive link while this RETIRED watch waits for a drain worker: the
@@ -4033,8 +4035,8 @@ private:
                         "ancestor that the chain signalled is found only after the debt "
                         "is served; observation only, nothing is faulted; this line is not "
                         "repeated within a starvation episode and is logged at most once an "
-                        "hour for a watch, and one that was held off or lost is tried again "
-                        "after that hour while the starvation lasts",
+                        "hour for a watch; one that was held off or not emitted is tried "
+                        "again while the starvation lasts, after the hold-off where one applies",
                         ::yuzu::log_key_token(wn.key),
                         (registry_chain::kRegChainDebtStarvedFloors * chain_floor() +
                          std::chrono::milliseconds(999)) /
@@ -4352,8 +4354,8 @@ private:
         // CommitUnconfirmed, a verification's NameMissing plus one of Undecided and
         // ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a Deferred
         // launch's DupFailed). An Idle visit runs the one arm that stages at most one warn (the
-        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the
-        // same three.
+        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the same
+        // three.
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -4429,9 +4431,13 @@ private:
                     {w.spark_key, w.incarnation, w.coverage_at, w.coverage});
                 w.coverage_report_due = false;
             }
-            // A probe in flight or waiting out a retry window is not starvation of owed chain debt
+            // A probe in flight or in a fault/retry window is not starvation of owed chain debt
             // (chain_due_locked is reached only for an Idle watch): end the episode here, so the
             // floors are counted from the first Idle pass after the window, not from before it.
+            // This clear does NOT cover a watch parked Deferred because the saturated verification
+            // lane refused its launch: that ends the episode too, so the starvation line cannot
+            // report a refusal loop. It is visible only through chain_verify_refused and
+            // verify_admission_rejected.
             if (w.probe != ProbeState::Idle)
                 clear_chain_starvation_locked(w);
             switch (w.probe) {
