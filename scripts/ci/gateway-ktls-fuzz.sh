@@ -75,8 +75,8 @@ raw_pid=$!
 run_mode client fuzz_client &
 client_pid=$!
 rc=0
-wait "$raw_pid" || { echo "::error title=kTLS fuzz::raw mode failed (exit $?), see logs/raw.log" >&2; rc=1; }
-wait "$client_pid" || { echo "::error title=kTLS fuzz::client mode failed (exit $?), see logs/client.log" >&2; rc=1; }
+wait "$raw_pid" || { echo "::error title=kTLS fuzz::raw mode failed (exit $?); reproduce locally, a public run publishes no logs" >&2; rc=1; }
+wait "$client_pid" || { echo "::error title=kTLS fuzz::client mode failed (exit $?); reproduce locally, a public run publishes no logs" >&2; rc=1; }
 
 redact() {
     # libFuzzer prints a crashing unit of up to 256 bytes as a hex array, then as
