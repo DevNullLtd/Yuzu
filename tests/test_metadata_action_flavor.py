@@ -115,7 +115,9 @@ What it pins in those files:
   followed by `:-`, `-`, `:?`, `?`, `:+` or `+`. Any other mention, an echo or
   a comment included, is refused, as is a longer name ending in TAGS after a
   letter (`XTAGS`) or after a positional parameter (`$1TAGS`, which bash reads
-  as TAGS). A tag list typed by hand into TAGS would skip the flavor pin.
+  as TAGS). The script is checked as written and with its backslash-newlines
+  removed, as bash removes them, so a line continuation cannot split or hide
+  the name. A tag list typed by hand into TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs;
 - any job in any workflow whose step runs `image-publish.sh tag` is one of
@@ -245,14 +247,19 @@ TAGS_READ_AFTER = ("}", ":-", "-", ":?", "?", ":+", "+")
 
 
 def tags_write(run):
-    """The script text around the first mention of TAGS in run that is not a plain read, or None."""
-    for m in TAGS_NAME_RE.finditer(run):
-        i, j = m.start(), m.end()
-        if run[i - 1:i] == "$" and i > 0:
-            continue
-        if i > 1 and run[i - 2:i] == "${" and run.startswith(TAGS_READ_AFTER, j):
-            continue
-        return run[max(0, i - 40):j + 40].strip()
+    """The script text around the first mention of TAGS in run that is not a plain read, or None.
+
+    bash removes a backslash-newline before it reads words (`$\\` then `1TAGS` on the next line is
+    `$1TAGS`), so the text is checked as written and with those removed.
+    """
+    for text in (run, run.replace("\\\n", "")):
+        for m in TAGS_NAME_RE.finditer(text):
+            i, j = m.start(), m.end()
+            if text[i - 1:i] == "$" and i > 0:
+                continue
+            if i > 1 and text[i - 2:i] == "${" and text.startswith(TAGS_READ_AFTER, j):
+                continue
+            return text[max(0, i - 40):j + 40].strip()
     return None
 
 
@@ -899,7 +906,9 @@ class SelfTest(unittest.TestCase):
                             "TAGS as a loop variable": "for TAGS in x:latest; do :; done",
                             "TAGS named in a comment": "# TAGS is set below",
                             "TAGS declared after an empty positional parameter": "declare -g $1TAGS=x:latest",
-                            "TAGS read after an empty positional parameter": "read -r $9TAGS <<< x:latest"}.items():
+                            "TAGS read after an empty positional parameter": "read -r $9TAGS <<< x:latest",
+                            "TAGS after a parameter split by a continuation": "declare -g $\\\n          1TAGS=x:latest",
+                            "TAGS split by a continuation": "TA\\\n          GS=x:latest"}.items():
             cases[label] = (r.replace("        run: |\n          mapfile", f"        run: |\n          {line}\n          mapfile", 1),
                             "job docker-publish: the Tag step's run mentions TAGS other than as a plain read")
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
@@ -961,6 +970,9 @@ class SelfTest(unittest.TestCase):
         # bash ends a line only at \n, so no other line break may hide a write.
         for sep in ("\f", "\v", "\r", "\x1c", "\x85", "\u2028"):
             self.assertIsNotNone(tags_write(f"read -r -d '{sep}' TAGS"), repr(sep))
+        # bash joins a backslash-newline before it reads words.
+        for split in ("declare -g $\\\n1TAGS=x", "TA\\\nGS=x", "read -r T\\\nAGS"):
+            self.assertIsNotNone(tags_write(split), repr(split))
         for unit in ("read ", "printf -v ", '"$TAGS" ', "${TAGS} "):
             text = unit * (300_000 // len(unit))
             start = time.monotonic()
