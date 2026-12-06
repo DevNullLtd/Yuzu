@@ -34,15 +34,18 @@
 // The header never logs (agents/shared headers do not pull spdlog into consumers); a consumer
 // that wants the `unsupported` cause in its log reads the status.
 //
-// THREE OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
+// FOUR OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
 // primitive behind the runtimes plugin's JVM `release` read); `open_dir_no_reparse` opens a
-// directory for listing (the component_inventory Windows leg); `open_file_for_delete_no_reparse`
-// opens a file asking DELETE and nothing else (the agent's KvStore, to move a store aside that the
-// agent account has no entry on). All three are one call to `no_reparse_detail::open_below_root`,
-// which holds the `drive_relative_name` filter, the root handle, the OBJ_DONT_REPARSE NtCreateFile
-// call and the status mapping; each open chooses only the access mask, the share mask and the
-// create options (FILE_OPEN_REPARSE_POINT in all three). The directory open adds one by-handle
-// check of its own (below) because a leaf reparse point is opened as itself, not followed.
+// directory below a drive root for listing (the component_inventory and certificates Windows legs);
+// `open_file_for_delete_no_reparse` opens a file asking DELETE and nothing else (the agent's
+// KvStore, to move a store aside that the agent account has no entry on). Those three are one call
+// to `no_reparse_detail::open_below_root`, which holds the `drive_relative_name` filter, the root
+// handle, the OBJ_DONT_REPARSE NtCreateFile call and the status mapping; each open chooses only the
+// access mask, the share mask and the create options (FILE_OPEN_REPARSE_POINT in all three). The
+// directory open adds one by-handle check of its own (below) because a leaf reparse point is opened
+// as itself, not followed. The fourth, `open_drive_root_no_reparse`, returns step 1 of the mechanism
+// on its own: the verified root handle, so a bare drive root can be listed. Its answer is `ok` or
+// `refused` only, and its CreateFileW has no deadline.
 //
 // The Windows body is `#ifdef _WIN32`; `drive_relative_name` is pure and above the guard so every
 // OS tests it.
@@ -286,9 +289,9 @@ open_file_no_reparse(const std::wstring& path,
                                kFileOpenReparsePoint);
 }
 
-/// Open the directory `path` (`X:\...` or `X:/...`, never the bare drive root) for listing with no
-/// reparse point followed below the drive root: the file open's mechanism with FILE_DIRECTORY_FILE
-/// and list access. The status mapping is the file open's. One more refusal: a leaf that is a
+/// Open the directory `path` (`X:\...` or `X:/...`; a bare drive root is `open_drive_root_no_reparse`'s)
+/// for listing with no reparse point followed below the drive root: the file open's mechanism with
+/// FILE_DIRECTORY_FILE and list access. The status mapping is the file open's. One more refusal: a leaf that is a
 /// reparse point is opened as itself (FILE_OPEN_REPARSE_POINT, never its target), so the handle's own
 /// attributes are read before it is returned and a reparse point, or anything that is not a
 /// directory, is `refused` with the handle closed. The returned handle is synchronous: list it with
@@ -309,6 +312,26 @@ open_file_no_reparse(const std::wstring& path,
         result.file = NoReparseHandle{}; // closed here
         result.status = NoReparseOpen::refused;
     }
+    return result;
+}
+
+/// Open the bare root `X:\` of a volume as a directory handle for listing: step 1 of the mechanism,
+/// returned on its own. The handle is the one `no_reparse_detail::open_volume_root` makes: the traverse
+/// right first, retried once without it, and checked by its own attributes to be a directory and not
+/// a reparse point. `ok` carries the owned handle; every
+/// other answer is `refused` with no handle and `nt_status` 0: a character that is not a drive letter
+/// (no OS call is made), no such volume, access denied, a root that is a reparse point or not a
+/// directory. It never answers `absent` or `unsupported`. The handle is synchronous with list access:
+/// list it with GetFileInformationByHandleEx(FileIdBothDirectoryInfo). No name below the drive letter
+/// is resolved. The caller asks the drive type first (fs_walk_win.hpp does, before every open), and
+/// the CreateFileW has no deadline of its own.
+[[nodiscard]] inline NoReparseOpenResult open_drive_root_no_reparse(wchar_t drive_letter) {
+    NoReparseOpenResult result; // refused, no handle, nt_status 0
+    if (!is_drive_letter(drive_letter))
+        return result;
+    result.file = no_reparse_detail::open_volume_root(drive_letter);
+    if (result.file.get() != INVALID_HANDLE_VALUE)
+        result.status = NoReparseOpen::ok;
     return result;
 }
 
