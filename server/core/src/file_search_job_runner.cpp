@@ -287,18 +287,19 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
         }
         rows = std::move(trial);
     });
-    if (cut)
-        return false;
     if (ended)
         return true;
-    // The window ends a held job too, and a job whose work throws on every tick: it applies
-    // outside the guarded work above. What this tick collected is stored.
+    // The window ends a held job, a job whose work throws on every tick and a job whose turn was
+    // cut by the failure bound or the budget: it applies outside the guarded work above, and
+    // before a cut turn returns. What this tick collected is stored.
     if (pass.now >= job.deadline_at_ms) {
         guarded(job.job_id, [&] {
             d_.store->finish_job(job.job_id, job.status, "failed", "job_window", pass.now);
         });
         return true;
     }
+    if (cut)
+        return false;
     if (!rows)
         return true;
     bool whole = true; // a throw in admission ends this job's turn, which then counts as whole

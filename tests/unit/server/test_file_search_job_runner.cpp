@@ -941,6 +941,34 @@ TEST_CASE("FileSearchJobRunner: response reads the store cannot answer stop coll
     CHECK(fx.count_state(job, "done") == 5);
 }
 
+TEST_CASE("FileSearchJobRunner: a turn the failure bound cuts is ended by its job window",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.in_flight() == 5);
+
+    // Every stored answer is unreadable: each tick is cut at the third read, and before the
+    // window that leaves the job as it was.
+    fx.reads_fail = true;
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    CHECK(fx.job(job).status == "running");
+
+    // At the window the same cut turn ends the job and gives its slots back.
+    fx.reads = 0;
+    fx.now = fx.job(job).deadline_at_ms;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "job_window");
+    CHECK(fx.count_state(job, "unknown") == 5);
+    CHECK(fx.in_flight() == 0);
+}
+
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();

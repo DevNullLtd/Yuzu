@@ -10,10 +10,11 @@
 /// A tick gives each active job ONE TURN, oldest first: its authority, the collection of its
 /// answers, its verdict, its window and its admission, in that order. An error in one job's turn
 /// (a throw) is caught, reported through `Deps::on_job_error` and ends that job's turn only, and
-/// the pass goes on to the next job. The job's window is applied outside that guarded work, so a
-/// job that throws on every tick is still ended by its window and gives its slots back. A tick
-/// stops, to try again at the next, at the first claim the store could not answer, and after
-/// `kMaxStoreFailuresPerTick` other store calls that did not.
+/// the pass goes on to the next job. The job's window is applied outside that guarded work, and
+/// also to a turn the budget or the failure bound cuts, so a job that throws on every tick, or
+/// whose answers cannot be read or recorded, is still ended by its window and gives its slots
+/// back. A tick stops, to try again at the next, at the first claim the store could not answer,
+/// and after `kMaxStoreFailuresPerTick` other store calls that did not.
 ///
 /// The tick is also bounded by time, COOPERATIVELY. `kTickBudgetMs` of monotonic time
 /// (`Deps::mono_ms`), counted from after the first page of active jobs is read, is looked at
@@ -188,7 +189,8 @@ private:
     void store_failed(Pass& pass) const;
     /// Runs `body`. A throw ends only this job's work, and goes to `Deps::on_job_error`.
     void guarded(const std::string& job_id, const std::function<void()>& body);
-    /// One job's turn. False when the turn was cut (the pass is spent) and the pass must stop.
+    /// One job's turn. False when the turn was cut (the pass is spent) and the job's window did
+    /// not end it, and the pass must stop.
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
     /// Reads and records the answers of the job's in-flight devices. False when it was cut.
     [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
