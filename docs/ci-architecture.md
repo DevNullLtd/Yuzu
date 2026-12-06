@@ -5281,12 +5281,12 @@ on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Wi
 parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
 `[f2sentinel]` selection, cross-platform pure cases included. It is 89 cases on the current tree
 (38 cross-platform pure cases, the whole of E on Linux, plus 51 Windows mechanism cases), counted
-at commit 8a85db83ed: the 38 from `yuzu_agent_tests --list-tests '[f2sentinel]'` on a Linux
+on the current tree (the count at commit 8a85db83ed still holds at a65ef1ea76, because the case added since, W10h, carries `[r3chain]` and not `[f2sentinel]`): the 38 from `yuzu_agent_tests --list-tests '[f2sentinel]'` on a Linux
 build, the 51 as the `TEST_CASE` headers in `test_spark_mechanism.cpp` that carry the tag (the same
 count run at 05790d14ab gives 84, 38 plus 46). The timing is older than the count: 84 cases in 66 s
 standalone on
 the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
-measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). The 89-case selection has not been timed. Re-measure it whenever a case
+measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). The 89-case selection has not been timed standalone: the 66 s figure is the standalone one, taken at 84 cases, and the 77.6 s figure for E in the concurrent whole-suite runs below is a different arrangement, taken on the final tree of that round without a case count. Re-measure it whenever a case
 is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
 given a longer timeout. No contention figure was measured for any agent shard: the only
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
@@ -5306,7 +5306,7 @@ is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention appli
 timeout, and the timeout is deliberately not raised.
 
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (the
-three cause-text cases that make it 102, two pure model cases and the W10h Windows case, joined later and were not timed on the rig), under the real
+three cases that make it 102, two cause-text model cases and the W10h Windows case, joined later and were not timed on the rig), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
 all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all

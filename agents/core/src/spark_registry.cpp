@@ -207,8 +207,8 @@
  *     neither an event nor a sample. The wait is ONE-SHOT: it is armed only by an install (a
  *     commit or a verification harvest), so after a signal the chain is deaf until the
  *     verification that answers it installs again, and a verification that cannot decide strikes
- *     (the third consecutive strike faults the watch, about three floors, 15 s, from the signal). The
- *     interval is the one enable switch: 0 means no chain and no extra open, and a positive
+ *     (the third consecutive strike faults the watch, about three floors, 15 s, from the signal).
+ *     The interval is the one enable switch: 0 means no chain and no extra open, and a positive
  *     value is not a rate governor (an event verification runs up to once per watch per floor
  *     whatever the interval). The ChainPartial warn is a first-occurrence marker, not a
  *     heartbeat: a persistent partial chain logs once (the flag clears only when a complete or

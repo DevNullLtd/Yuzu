@@ -33185,8 +33185,10 @@ void run_w10_stage(const W10Stage& s) {
 
 } // namespace
 
-// W10a to W10f, the ESTABLISHMENT half (the recovery half, a later periodic verification that
-// installs a complete chain, needs the consumer and is A-6's): one case per injection stage. The
+// W10a to W10f, plus W10h, the ESTABLISHMENT half (the recovery half, a later periodic
+// verification that installs a complete chain, needs the consumer and is A-6's): W10a to W10f are
+// one case per injection stage, and W10h is a second answer of the open stage (W10d's), not a
+// further stage. W10g, the chain budget, is a separate case below. The
 // establishment stands every time, the cause is the injected one, and the owned set is exactly
 // what the stage leaves. Each case begins with a warm-up and a reference establishment (a complete
 // chain) so the handle arithmetic is relative to the same key in the same process.

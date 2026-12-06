@@ -7,11 +7,12 @@
 // F on every OS; that also keeps shard F non-empty on Linux and macOS.
 //
 // This file holds the pure cases L2, L3, L6, L7, L8 and L9 (constants, the cause table and its warn
-// text, predicates, the transient/permanent classification of a partial cause) and L1, the chain-debt table, plus a
-// floor_due case (a never-launched watch is due at once). L1 drives the header's five debt transitions and the fire-converted
-// helper through a small test-local model of the rows (the ROWS legend in the header); the model
-// owns every field the header does not (probe state, the staged purpose, the retry deadline, the
-// counters), and the header owns the five debt scalars. The model pins the TABLE; it cannot see
+// text, predicates, the transient/permanent classification of a partial cause) and L1, the
+// chain-debt table, plus a floor_due case (a never-launched watch is due at once). L1 drives the
+// header's five debt transitions and the fire-converted helper through a small test-local model of
+// the rows (the ROWS legend in the header); the model owns every field the header does not (probe
+// state, the staged purpose, the retry deadline, the counters), and the header owns the five debt
+// scalars. The model pins the TABLE; it cannot see
 // statement order or call guards inside spark_registry.cpp, which the real-mechanism Windows cases
 // prove. It also ABSTRACTS retry timing: its row 5 retries at now plus a fixed seed where production
 // doubles the admission backoff, its fault restamp (row 9) uses the seed where production's
@@ -373,7 +374,8 @@ TEST_CASE("Registry chain L8: chain_cause_text names every cause with its exact 
     }
 }
 
-TEST_CASE("Registry chain L8: the partial causes read distinct and non-empty, the rest read complete",
+TEST_CASE("Registry chain L8: the partial causes read distinct and non-empty, the rest read "
+          "complete",
           "[spark][mechanism][7877][r3chain]") {
     // Mutation: two partial causes sharing one text (an operator could not tell them apart), an
     // empty text, or a partial cause reading "complete" or "unknown".

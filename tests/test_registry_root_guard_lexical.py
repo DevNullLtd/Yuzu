@@ -106,10 +106,11 @@ agents/core/src/spark_registry.cpp:
      or after the guard makes the chain a function of the interval, the one coupling D2 rules out
      (M11). `sweep_locked` and `next_wake_locked` are themselves DEFINED ONCE and inline (a declaration
      or a second definition makes the body lookup read the wrong body), each holds exactly one
-     Idle case, and EVERY call of the helper in that case precedes the periodic guard (the last
-     call is the one compared, so a second call planted inside or after the guard is refused). The
-     bodies are read from the Idle case of `sweep_locked` up to its first `break;` and of
-     `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
+     Idle case, and every call of the helper before the slice's terminator precedes the periodic
+     guard (the last such call is the one compared, so a second call planted inside or after the
+     guard but before the terminator is refused; a call planted after the terminator is not
+     read). The bodies are read from the Idle case of `sweep_locked` up to its first `break;` and
+     of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
 
   7. The probe launch (#7877 R3 PR-A; lexical pin 11 of this gate, the pin-9 shape for the
      other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
