@@ -1,5 +1,5 @@
 /* seedgen (2026-10-28): writes real client->server byte streams as mode-1 seeds.
- * Each seed is one selector byte (bit 0: TLS 1.3 server) then every record the client
+ * Each seed is one selector byte (ktls_fuzz.c's bits) then every record the client
  * sent in a complete handshake against the server core, so mode 1 starts from inputs
  * that reach key exchange and Finished (the Finished then fails: the server random of
  * the replay differs).   seedgen <outdir>   (KTLS_CERT / KTLS_KEY set) */
@@ -11,20 +11,22 @@
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     init_once();
-    const char *alpn[] = {"\x02h2", "\x02h2\x08http/1.1", "", "\x08http/1.1"};
+    const char *alpn[] = {"\x02h2", "\x02h2\x08http/1.1", "", "\x08http/1.1", "\x02h2", ""};
     int k = 0;
     for (int v13 = 0; v13 < 2; v13++)
-        for (int a = 0; a < 4; a++) {
+        for (int a = 0; a < 6; a++) {
+            /* a = 4, 5: a witnessing server, and a client that presents a certificate */
+            int w = a >= 4, sel = v13 | (w ? 8 | 16 : 0);
             ktls_conn c;
-            ktls_conn_init(&c, v13 ? &g13 : &g12);
-            SSL *cl = SSL_new(v13 ? cctx13 : cctx12);
+            ktls_conn_init(&c, server_ctx(sel));
+            SSL *cl = SSL_new(w ? (v13 ? cctx13c : cctx12c) : (v13 ? cctx13 : cctx12));
             BIO *crb = BIO_new(BIO_s_mem()), *cwb = BIO_new(BIO_s_mem());
             SSL_set_bio(cl, crb, cwb);
             SSL_set_connect_state(cl);
             if (alpn[a][0]) SSL_set_alpn_protos(cl, (const unsigned char *)alpn[a], (unsigned)strlen(alpn[a]));
             unsigned char sent[65536], buf[65536];
             size_t sl = 1;
-            sent[0] = (unsigned char)v13;
+            sent[0] = (unsigned char)sel;
             int st = STEP_CONTINUE;
             for (int round = 0; round < 8 && st != STEP_ERROR && st != STEP_DONE; round++) {
                 SSL_do_handshake(cl);

@@ -2,8 +2,9 @@
  * BIOs for an Erlang-owned TCP socket; when it is done the NIF derives the traffic keys,
  * programs kernel TLS (kTLS) on the socket itself, and frees every byte of OpenSSL
  * per-connection state. The socket then carries plaintext for the life of the
- * connection and no TLS library state is held for it (spike, 2026-10-28, branch
- * perf/gateway-idle-mem-ktls; see the private wiki page openssl-ktls).
+ * connection and no TLS library state is held for it. Used by the agent listener's
+ * `tls => #{ktls => true}' (yuzu_grpc_listener, yuzu_gw_ktls); first written as the
+ * N1 spike of 2026-10-28 (branch perf/gateway-idle-mem-ktls).
  *
  * What the NIF never does: read or write the socket. Erlang (yuzu_gw_ktls) reads whole
  * TLS records with gen_tcp and passes them to step/2, and sends what step/2 returns.
@@ -19,9 +20,20 @@
  *
  * Scope: TLS 1.2 ECDHE-{ECDSA,RSA}-AES256-GCM-SHA384 and TLS 1.3 TLS_AES_256_GCM_SHA384
  * only (the suites the kernel crypto_info below describes); ALPN must select h2 when
- * the client offers ALPN; no client certificate is requested (one-way TLS, the agent
- * listener's verify_none posture). The kernel cannot rekey before 6.14, so TLS 1.3
- * KeyUpdate from the peer after the handover ends the connection (EIO).
+ * the client offers ALPN. The kernel cannot rekey before 6.14, so TLS 1.3 KeyUpdate
+ * from the peer after the handover ends the connection (EIO).
+ *
+ * Client certificates: two postures only, the agent listener's two.
+ *   witness = 0  none is requested (one-way TLS, verify_none).
+ *   witness = 1  one is REQUESTED (CertificateRequest naming the CAs of cacertfile) but
+ *                never required and never judged: the verify callback accepts any chain,
+ *                as yuzu_grpc_listener's witness_verify/3 does on the OTP ssl path. OpenSSL
+ *                still checks the client's CertificateVerify signature, so a presented
+ *                leaf is proven to be held by the peer. The leaf's DER is copied out
+ *                (step/2's `peer_cert') for the gateway to WITNESS to the server, which
+ *                decides whether it is one the install issued. Nothing here authorizes.
+ * There is no posture that verifies a chain (mutual TLS); yuzu_grpc_listener refuses
+ * kTLS with one.
  *
  * Built with -DKTLS_FUZZ the erl_nif glue is left out and the core (ktls_* functions)
  * is linked into the fuzz/ASan driver in c_src/fuzz/.
@@ -32,11 +44,18 @@
 #include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+
+/* EVP_Q_mac, SSL_get0_peer_certificate */
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#error "the kTLS NIF needs OpenSSL 3.0 or later"
+#endif
 
 #ifndef SOL_TLS
 #define SOL_TLS 282
@@ -65,7 +84,12 @@ typedef struct {
     int version;              /* TLS1_2_VERSION / TLS1_3_VERSION once known */
     char alpn[16];
     char cipher[64];
+    unsigned char *peer_der;  /* the client's leaf certificate (DER), not secret; or NULL */
+    int peer_len;
 } ktls_conn;
+
+/* A client leaf larger than this is refused: agent certificates are about 1 KB. */
+#define MAX_PEER_DER 65536
 
 static int exidx = -1;
 
@@ -86,9 +110,16 @@ static int alpn_cb(SSL *s, const unsigned char **out, unsigned char *outlen, con
     return SSL_TLSEXT_ERR_ALERT_FATAL; /* no_application_protocol, as ssl does */
 }
 
-/* ktls_ctx_init: 0 on success, else -1 with err filled. */
+/* witness = 1: request, never judge (see the header). */
+static int witness_verify_cb(int preverify_ok, X509_STORE_CTX *store) {
+    (void)preverify_ok; (void)store;
+    return 1;
+}
+
+/* ktls_ctx_init: 0 on success, else -1 with err filled. cacert is read only when
+ * witness is 1 (the CA names the CertificateRequest carries). */
 static int ktls_ctx_init(ktls_ctx *x, const char *cert, const char *key, const char *ciphers12, int ver,
-                         char *err, size_t errlen) {
+                         const char *cacert, int witness, char *err, size_t errlen) {
     ERR_clear_error();
     x->ctx = SSL_CTX_new(TLS_server_method());
     if (!x->ctx) goto fail;
@@ -102,7 +133,16 @@ static int ktls_ctx_init(ktls_ctx *x, const char *cert, const char *key, const c
     SSL_CTX_set_num_tickets(x->ctx, 0);
     SSL_CTX_set_session_cache_mode(x->ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_mode(x->ctx, SSL_MODE_RELEASE_BUFFERS);
-    SSL_CTX_set_verify(x->ctx, SSL_VERIFY_NONE, NULL);
+    if (witness) {
+        STACK_OF(X509_NAME) *names = cacert ? SSL_load_client_CA_file(cacert) : NULL;
+        if (!names) goto fail;
+        SSL_CTX_set_client_CA_list(x->ctx, names); /* takes ownership */
+        static const unsigned char sid[] = "yuzu_gw_ktls";
+        if (SSL_CTX_set_session_id_context(x->ctx, sid, sizeof sid - 1) != 1) goto fail;
+        SSL_CTX_set_verify(x->ctx, SSL_VERIFY_PEER, witness_verify_cb);
+    } else {
+        SSL_CTX_set_verify(x->ctx, SSL_VERIFY_NONE, NULL);
+    }
     SSL_CTX_set_keylog_callback(x->ctx, keylog_cb);
     SSL_CTX_set_alpn_select_cb(x->ctx, alpn_cb, NULL);
     if (SSL_CTX_use_certificate_chain_file(x->ctx, cert) != 1) goto fail;
@@ -118,9 +158,16 @@ fail:;
     return -1;
 }
 
+static void drop_peer(ktls_conn *c) {
+    OPENSSL_free(c->peer_der);
+    c->peer_der = NULL;
+    c->peer_len = 0;
+}
+
 static void ktls_conn_wipe(ktls_conn *c) {
     if (c->ssl) SSL_free(c->ssl);
     c->ssl = NULL;
+    drop_peer(c);
     OPENSSL_cleanse(c->log, sizeof c->log);
     OPENSSL_cleanse(&c->tx, sizeof c->tx);
     OPENSSL_cleanse(&c->rx, sizeof c->rx);
@@ -287,6 +334,22 @@ static void fail(ktls_conn *c, char *err, size_t errlen, const char *what) {
     OPENSSL_cleanse(&c->rx, sizeof c->rx);
     c->nlog = 0;
     c->have_tx = c->have_rx = 0;
+    drop_peer(c);
+}
+
+/* The client's leaf, copied out of OpenSSL before it is freed: 0, or -1. */
+static int take_peer(ktls_conn *c) {
+    X509 *pc = SSL_get0_peer_certificate(c->ssl);
+    if (!pc) return 0;
+    int l = i2d_X509(pc, NULL);
+    if (l <= 0 || l > MAX_PEER_DER) return -1;
+    unsigned char *p = OPENSSL_malloc((size_t)l);
+    if (!p) return -1;
+    unsigned char *q = p;
+    if (i2d_X509(pc, &q) != l) { OPENSSL_free(p); return -1; }
+    c->peer_der = p;
+    c->peer_len = l;
+    return 0;
 }
 
 /* Feed one TLS record. What OpenSSL wants sent is left in the wbio: the caller sizes
@@ -311,6 +374,7 @@ static int ktls_step(ktls_conn *c, const unsigned char *in, size_t inl, char *er
         if (al >= sizeof c->alpn) al = sizeof c->alpn - 1;
         if (al) memcpy(c->alpn, a, al);
         c->alpn[al] = 0;
+        if (take_peer(c)) { fail(c, err, errlen, "peer_cert"); return STEP_ERROR; }
         int d;
         if (c->version == TLS1_2_VERSION) d = derive12(c);
         else {
@@ -354,15 +418,19 @@ static void ktls_take_out(ktls_conn *c, unsigned char *p, size_t n) {
 
 enum { INST_ULP = 0, INST_RX = 1, INST_TX = 2 };
 
+/* TCP_ULP "tls" on an ESTABLISHED socket: 0 when the kernel accepts it, else an errno
+ * (ENOENT: no tls module, and it could not be loaded). */
+static int ktls_set_ulp(int fd) {
+    if (setsockopt(fd, SOL_TCP, TCP_ULP, "tls", 4) != 0) return errno;
+    char ulp[16] = {0};
+    socklen_t ul = sizeof ulp;
+    if (getsockopt(fd, SOL_TCP, TCP_ULP, ulp, &ul) != 0) return errno;
+    return strcmp(ulp, "tls") ? EPROTO : 0;
+}
+
 /* 0 or an errno; EALREADY / ENOKEY for misuse */
 static int ktls_install(ktls_conn *c, int fd, int which) {
-    if (which == INST_ULP) {
-        if (setsockopt(fd, SOL_TCP, TCP_ULP, "tls", 4) != 0) return errno;
-        char ulp[16] = {0};
-        socklen_t ul = sizeof ulp;
-        if (getsockopt(fd, SOL_TCP, TCP_ULP, ulp, &ul) != 0) return errno;
-        return strcmp(ulp, "tls") ? EPROTO : 0;
-    }
+    if (which == INST_ULP) return ktls_set_ulp(fd);
     int *have = which == INST_RX ? &c->have_rx : &c->have_tx;
     struct tls12_crypto_info_aes_gcm_256 *ci = which == INST_RX ? &c->rx : &c->tx;
     if (!*have) return ENOKEY;
@@ -377,7 +445,8 @@ static int ktls_install(ktls_conn *c, int fd, int which) {
 #include <erl_nif.h>
 
 static ErlNifResourceType *ctx_rt, *conn_rt;
-static ERL_NIF_TERM a_ok, a_error, a_continue, a_tx_ready, a_done, a_ulp, a_rx, a_tx;
+static ERL_NIF_TERM a_ok, a_error, a_continue, a_tx_ready, a_done, a_ulp, a_rx, a_tx, a_undefined, a_true,
+    a_false;
 
 static ERL_NIF_TERM mk_bin(ErlNifEnv *env, const void *p, size_t n) {
     ERL_NIF_TERM t;
@@ -399,18 +468,22 @@ static int path_arg(ErlNifEnv *env, ERL_NIF_TERM t, char *buf, size_t max) {
     return 1;
 }
 
-/* ctx_new(CertFile, KeyFile, Ciphers12, Ver) -> {ok, Ctx} | {error, Reason} */
+/* ctx_new(CertFile, KeyFile, Ciphers12, Ver, CaCertFile, Witness) -> {ok, Ctx} | {error, Reason}
+ * CaCertFile is read only when Witness is true. */
 static ERL_NIF_TERM ctx_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    char cert[4096], key[4096], ciphers[1024], err[256];
-    int ver;
+    char cert[4096], key[4096], ciphers[1024], cacert[4096], err[256];
+    int ver, witness;
+    if (enif_is_identical(argv[5], a_true)) witness = 1;
+    else if (enif_is_identical(argv[5], a_false)) witness = 0;
+    else return enif_make_badarg(env);
     if (!path_arg(env, argv[0], cert, sizeof cert) || !path_arg(env, argv[1], key, sizeof key) ||
         !path_arg(env, argv[2], ciphers, sizeof ciphers) || !enif_get_int(env, argv[3], &ver) ||
-        (ver != 12 && ver != 13))
+        (ver != 12 && ver != 13) || (witness && !path_arg(env, argv[4], cacert, sizeof cacert)))
         return enif_make_badarg(env);
     ktls_ctx *x = enif_alloc_resource(ctx_rt, sizeof *x);
     x->ctx = NULL;
-    if (ktls_ctx_init(x, cert, key, ciphers, ver, err, sizeof err)) {
+    if (ktls_ctx_init(x, cert, key, ciphers, ver, witness ? cacert : NULL, witness, err, sizeof err)) {
         enif_release_resource(x);
         return mk_err(env, err);
     }
@@ -461,6 +534,9 @@ static ERL_NIF_TERM step(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     enif_make_map_put(env, m, enif_make_atom(env, "version"), mk_bin(env, v, strlen(v)), &m);
     enif_make_map_put(env, m, enif_make_atom(env, "cipher"), mk_bin(env, c->cipher, strlen(c->cipher)), &m);
     enif_make_map_put(env, m, enif_make_atom(env, "alpn"), mk_bin(env, c->alpn, strlen(c->alpn)), &m);
+    ERL_NIF_TERM pc = c->peer_der ? mk_bin(env, c->peer_der, (size_t)c->peer_len) : a_undefined;
+    drop_peer(c);
+    enif_make_map_put(env, m, enif_make_atom(env, "peer_cert"), pc, &m);
     return enif_make_tuple3(env, a_done, out, m);
 }
 
@@ -479,6 +555,16 @@ static ERL_NIF_TERM install(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     int e = ktls_install(c, fd, which);
     if (!e) return a_ok;
     return enif_make_tuple2(env, a_error, enif_make_int(env, e));
+}
+
+/* probe_ulp(Fd) -> ok | {error, Errno}: can this kernel take TCP_ULP "tls" on an
+ * ESTABLISHED socket? The listener asks once at start, on a loopback pair of its own. */
+static ERL_NIF_TERM probe_ulp(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int fd;
+    if (!enif_get_int(env, argv[0], &fd) || fd < 0) return enif_make_badarg(env);
+    int e = ktls_set_ulp(fd);
+    return e ? enif_make_tuple2(env, a_error, enif_make_int(env, e)) : a_ok;
 }
 
 /* wipe(Conn) -> ok: free OpenSSL and wipe every secret now, not at GC */
@@ -504,15 +590,19 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     a_ulp = enif_make_atom(env, "ulp");
     a_rx = enif_make_atom(env, "rx");
     a_tx = enif_make_atom(env, "tx");
+    a_undefined = enif_make_atom(env, "undefined");
+    a_true = enif_make_atom(env, "true");
+    a_false = enif_make_atom(env, "false");
     return ctx_rt && conn_rt && exidx >= 0 ? 0 : 1;
 }
 
 static ErlNifFunc funcs[] = {
-    {"ctx_new", 4, ctx_new, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"ctx_new", 6, ctx_new, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"conn_new", 1, conn_new, 0},
     {"step", 2, step, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"install", 3, install, 0},
     {"wipe", 1, wipe, 0},
+    {"probe_ulp", 1, probe_ulp, 0},
 };
 
 ERL_NIF_INIT(yuzu_gw_ktls_nif, funcs, load, NULL, NULL, NULL)
