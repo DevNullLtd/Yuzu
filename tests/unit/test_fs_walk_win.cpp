@@ -264,14 +264,21 @@ TEST_CASE("component_legs_win: GetDriveTypeW's answer is fixed, not fixed, or un
     }
 }
 
+// `C:/` followed by a NUL byte: four bytes, built with an explicit length, outside any macro argument.
+constexpr char kRootWithNulBytes[] = {'C', ':', '/', '\0'};
+constexpr std::string_view kRootWithNul{kRootWithNulBytes, sizeof kRootWithNulBytes};
+
 TEST_CASE("component_legs_win: the drive of a walk path and the per-open fixed-volume gate",
           "[component_inventory][fs_win]") {
     CHECK(drive_of_walk_path("C:/Program Files") == 'C');
     CHECK(drive_of_walk_path("e:/Apps/lib.dll") == 'E'); // upper case: the shell asks about `E:\`
-    for (const char* none : {"", "C:/", "C:", "/opt/app", "app", "//srv/share/x", "C:\\Program Files"}) {
+    CHECK(drive_of_walk_path("C:/") == 'C');             // a bare root names its drive, so the gate judges it
+    CHECK(drive_of_walk_path("c:/") == 'C');
+    for (const char* none : {"", "C:", "/opt/app", "app", "//srv/share/x", "C:\\Program Files"}) {
         INFO("path: " << none);
         CHECK_FALSE(drive_of_walk_path(none).has_value());
     }
+    CHECK_FALSE(drive_of_walk_path(kRootWithNul).has_value());
 
     // The gate the shell runs before every directory open and every file open: only `fixed` passes, and
     // it asks about the path's own drive, every time it is called.
@@ -648,6 +655,51 @@ TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter"
         INFO("non-letter " << static_cast<unsigned>(c));
         CHECK_FALSE(yuzu::win::is_drive_letter(c));
     }
+}
+
+TEST_CASE("fs_walk_win: a bare drive root is exactly X:/", "[fs_walk][fs_win]") {
+    static_assert(is_drive_root_walk_path("C:/"));
+    static_assert(!is_drive_root_walk_path("C:/x"));
+    for (const std::string_view root : {std::string_view{"C:/"}, std::string_view{"c:/"}, std::string_view{"Z:/"}}) {
+        INFO("root: " << root);
+        CHECK(is_drive_root_walk_path(root));
+    }
+    const std::string_view not_roots[] = {
+        "", "C:", "C:/x", "/", "C:\\", "1:/", "C://", ":/", "C:/Program Files", "//srv/share", kRootWithNul};
+    for (const std::string_view p : not_roots) {
+        INFO("path of " << p.size() << " bytes: " << p);
+        CHECK_FALSE(is_drive_root_walk_path(p));
+    }
+    // A root and a path below one are two classes: no spelling is both.
+    for (const std::string_view p : {std::string_view{"C:/"}, std::string_view{"C:/x"}, std::string_view{""},
+                                     kRootWithNul}) {
+        INFO("path of " << p.size() << " bytes");
+        CHECK_FALSE((is_drive_root_walk_path(p) && win_detail::is_drive_relative_walk_path(p)));
+    }
+}
+
+TEST_CASE("fs_walk_win: the per-open gate asks about a bare root's own drive on every call", "[fs_walk][fs_win]") {
+    std::vector<char> asked;
+    DriveClass answer = DriveClass::fixed;
+    const DriveClassTest test = [&](char d) {
+        asked.push_back(d);
+        return answer;
+    };
+    CHECK(volume_is_fixed("c:/", test));
+    answer = DriveClass::not_fixed;
+    CHECK_FALSE(volume_is_fixed("c:/", test));
+    answer = DriveClass::unknown;
+    CHECK_FALSE(volume_is_fixed("c:/", test));
+    CHECK(asked == std::vector<char>{'C', 'C', 'C'});
+
+    asked.clear();
+    CHECK_FALSE(volume_is_fixed(kRootWithNul, test)); // not a root: refused without asking
+    CHECK(asked.empty());
+}
+
+TEST_CASE("fs_walk_win: the walker joins a name under a drive root with one separator", "[fs_walk][fs_win]") {
+    CHECK(walk_detail::join("C:/", "Users") == "C:/Users");
+    CHECK(walk_detail::join("C:/Users", "Public") == "C:/Users/Public");
 }
 
 // ---- Windows only: the real leg over a real tree ----

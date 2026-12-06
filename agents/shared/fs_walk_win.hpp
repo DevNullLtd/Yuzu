@@ -211,12 +211,19 @@ namespace win_detail {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-/// `X:/` followed by at least one more character: a path below a drive root, never a bare root.
+/// `X:/` followed by at least one more character: a path below a drive root, not the root itself
+/// (is_drive_root_walk_path names that).
 [[nodiscard]] constexpr bool is_drive_relative_walk_path(std::string_view p) noexcept {
     return p.size() > 3 && is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/' && p.find('\0') == std::string_view::npos;
 }
 
 } // namespace win_detail
+
+/// Pure. A bare drive root: exactly `X:/`, three bytes. `C:`, `C:/x`, `/`, the backslash form and a
+/// path with an embedded NUL are none.
+[[nodiscard]] constexpr bool is_drive_root_walk_path(std::string_view p) noexcept {
+    return p.size() == 3 && win_detail::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/';
+}
 
 /// The walk's form of a native path (already WTF-8): every `\` becomes `/` (neither is legal inside a
 /// Windows name, so nothing is lost) and trailing separators go. `C:\Program Files\` reads
@@ -280,10 +287,10 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
 /// on `X:\`, through drive_class_from_type.
 using DriveClassTest = std::function<DriveClass(char drive)>;
 
-/// Pure. The upper-case drive letter of a walk path (`X:/` plus something), nullopt for any other path
-/// (UNC, relative, a bare drive root, an embedded NUL).
+/// Pure. The upper-case drive letter of a walk path: `X:/` plus something, or a bare drive root
+/// (`X:/`). nullopt for any other path (UNC, relative, `X:` alone, an embedded NUL).
 [[nodiscard]] inline std::optional<char> drive_of_walk_path(std::string_view walk_path) {
-    if (!win_detail::is_drive_relative_walk_path(walk_path))
+    if (!win_detail::is_drive_relative_walk_path(walk_path) && !is_drive_root_walk_path(walk_path))
         return std::nullopt;
     return win_detail::ascii_upper(walk_path[0]);
 }
