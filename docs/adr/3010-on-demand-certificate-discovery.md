@@ -278,7 +278,7 @@ nothing from that file is reported. A read, a second read, a sniff or a key deri
 predicate cut is read again by the next slice from the same position, and the third cut at one position is
 `partial` with `deadline_exceeded`; a read cut by the file's own 30 second deadline is `deadline_exceeded` at once.
 A second read that fails or is cut is that, never a change; the one exception is a second read that finds the file
-gone or no longer a regular file, which is `store_changed_during_read`. The rule is keyed on how the bytes were
+gone, or a link or another non-regular file in its place, which is `store_changed_during_read`. The rule is keyed on how the bytes were
 assembled, never on file size, and a tier 2 file that hits the sniff is read from offset 0 again through the same
 path. It cannot see a rewrite that lands identically twice. A listing the walker could not finish before it entered
 a directory, completed an entry or restarted is tried again, and the third such cut at one position skips the
