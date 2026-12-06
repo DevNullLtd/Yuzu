@@ -6,9 +6,10 @@
 // through the Emitter; no I/O, no retained row list. Every parser copies only the keys of its
 // constexpr allow-list and drops every other line unparsed.
 //
-// The formats come from the vendors' documentation and none is proved on a lab host yet
-// (kUnverifiedSources in protocols_legs.hpp names the sources whose own format or read still needs a
-// spike); an approximation of a grammar emits what it cannot evaluate as written with origin explicit.
+// The formats come from the vendors' documentation and are tested against constructed fixtures, not captures.
+// A source whose format no capture proves is not parsed at all: win.winrm, win.ipsec, mac.profiles and
+// mac.managed_prefs are `unsupported` coverage rows with closed reasons (protocols_legs.hpp). An approximation of
+// a grammar emits what it cannot evaluate as written with origin explicit.
 
 #include "protocols_model.hpp"
 
@@ -44,6 +45,15 @@ inline constexpr std::uint32_t kRegQword = 11;  ///< REG_QWORD
 inline constexpr std::uint32_t kErrorFileNotFound = 2;
 /// ERROR_PATH_NOT_FOUND: the key itself is missing (an empty answer, as with ERROR_FILE_NOT_FOUND).
 inline constexpr std::uint32_t kErrorPathNotFound = 3;
+/// ERROR_ACCESS_DENIED: the agent may not read the key. A key or child that answers it ends the source with
+/// `permission_denied` rather than `unreadable`. (A VALUE's error is not carried, so a refused value stays
+/// `unreadable`.)
+inline constexpr std::uint32_t kErrorAccessDenied = 5;
+
+/// The coverage reason of a registry key or child that answered `win_error` (never 0, 2 or 3).
+[[nodiscard]] inline std::string_view refusal_reason(std::uint32_t win_error) {
+    return win_error == kErrorAccessDenied ? reason::permission_denied : reason::unreadable;
+}
 
 inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -140,8 +150,8 @@ enum class ChildState { read, gone, refused };
 /// A key whose value could not be read: origin unknown, value `unreadable`, and the source says so (it is never
 /// complete, and no default row stands in for what could not be read).
 [[nodiscard]] inline bool emit_unreadable(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
-                                          std::string key) {
-    out.end().note(CoverageState::inaccessible, reason::unreadable);
+                                          std::string key, std::uint32_t win_error = 0) {
+    out.end().note(CoverageState::inaccessible, refusal_reason(win_error));
     return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::move(key), "unreadable"));
 }
 
@@ -188,8 +198,11 @@ enum class ChildState { read, gone, refused };
 /// and claims nothing: a role with no key gets one `enabled` default row, and a protocol with neither role one
 /// for both. A key or value that could not be READ (any other error) gets no default row: its rows are origin
 /// unknown with value `unreadable`, and the source is inaccessible. `f.path` is the protocol key's path.
+/// `listing_cut`: the child listing stopped at its cap, so a role it does not name may exist: no default row
+/// stands in for it.
 inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
-                                    std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
+                                    std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out,
+                                    bool listing_cut = false) {
     const std::string scope = "protocol=" + std::string(protocol);
     bool client = false, server = false; // the role's key is there, or could not be read: no default stands in
     for (const auto& k : children) {
@@ -201,7 +214,7 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
         if (state == detail::ChildState::refused) {
             for (const std::string_view key : {"enabled", "disabled_by_default"})
                 if (!detail::emit_unreadable(out, detail::value_where(f, k, key == "enabled" ? "Enabled" : "DisabledByDefault"),
-                                             *role, scope, std::string(key)))
+                                             *role, scope, std::string(key), k.win_error))
                     return false;
             continue;
         }
@@ -209,6 +222,8 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
             !detail::emit_yes_no(out, f, *role, scope, k, "DisabledByDefault", "disabled_by_default"))
             return false;
     }
+    if (listing_cut)
+        return true; // absence is not proven by a listing that was cut
     if (!client && !server)
         return out.emit(make_default(f, Role::both, scope, "enabled", kOsDefault));
     for (const auto [seen, role] : {std::pair{client, Role::client}, std::pair{server, Role::server}})
@@ -219,9 +234,11 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
 
 /// SCHANNEL Ciphers, Hashes or KeyExchangeAlgorithms: each child is one algorithm with an Enabled
 /// value. `kind` is `cipher`, `hash` or `kex`. A branch with no algorithm child sets nothing: one default row
-/// at scope `<kind>`. A child that could not be read is one `unreadable` row, never a default.
+/// at scope `<kind>`, unless the listing was cut (`listing_cut`: an algorithm it does not name may exist). A child
+/// that could not be read is one `unreadable` row, never a default.
 inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
-                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
+                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out,
+                                      bool listing_cut = false) {
     bool any = false;
     for (const auto& k : children) {
         const auto state = detail::child_state(k);
@@ -230,13 +247,14 @@ inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
         any = true;
         const std::string scope = std::string(kind) + "=" + k.child;
         if (state == detail::ChildState::refused) {
-            if (!detail::emit_unreadable(out, detail::value_where(f, k, "Enabled"), Role::both, scope, "enabled"))
+            if (!detail::emit_unreadable(out, detail::value_where(f, k, "Enabled"), Role::both, scope, "enabled",
+                                         k.win_error))
                 return false;
         } else if (!detail::emit_yes_no(out, f, Role::both, scope, k, "Enabled", "enabled")) {
             return false;
         }
     }
-    return any || out.emit(make_default(f, Role::both, std::string(kind), "enabled", kOsDefault));
+    return any || listing_cut || out.emit(make_default(f, Role::both, std::string(kind), "enabled", kOsDefault));
 }
 
 /// The cipher suite order: the `Functions` value of the policy key (scope `policy`) or of the local
@@ -301,6 +319,34 @@ inline std::optional<Kv> split_kv(std::string_view line, char sep = '=') {
     return Kv{lower_ascii(key), unquote(trim(line.substr(eq + 1)))};
 }
 
+/// One java.util.Properties line (java.security): the key ends at the first UNESCAPED `=`, `:` or whitespace, the
+/// separator is that character with the whitespace around it, so `k=v`, `k = v`, `k: v` and `k v` all split.
+/// A backslash escapes the next character of the key (it never ends it). nullopt for a blank line, a `#` or `!`
+/// comment and a line with no key. A key with no value has an empty value. The other formats here are `=` only
+/// and keep split_kv.
+inline std::optional<Kv> split_java_property(std::string_view line) {
+    line = trim(line);
+    if (line.empty() || line[0] == '#' || line[0] == '!')
+        return std::nullopt;
+    std::size_t end = 0;
+    while (end < line.size()) {
+        const char c = line[end];
+        if (c == '\\' && end + 1 < line.size()) {
+            end += 2;
+            continue;
+        }
+        if (c == '=' || c == ':' || c == ' ' || c == '\t' || c == '\f')
+            break;
+        ++end;
+    }
+    if (end == 0)
+        return std::nullopt;
+    auto rest = trim(line.substr(end));
+    if (!rest.empty() && (rest[0] == '=' || rest[0] == ':'))
+        rest = trim(rest.substr(1));
+    return Kv{lower_ascii(line.substr(0, end)), rest};
+}
+
 } // namespace detail
 
 /// A flat file of `key = value` lines (no sections): the allow-listed keys only, in file order.
@@ -340,7 +386,7 @@ inline constexpr std::size_t kMaxOpensslPassedSections = 256;
 /// emitted from the sections the `ssl_conf` chain reaches (scope `ssl_conf.<name>`). The chain is read in ONE
 /// pass, so it must be defined before it is used, which is how every shipped configuration is laid out. A
 /// section whose header was passed before the chain named it is not read: the source is partial with reason
-/// `unsupported_layout` and gets no default row (reading such a file is a later change).
+/// `unsupported_layout` and gets no default row (this report does not read such a file).
 inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslState& st, Emitter& out,
                               const IncludeFn& inc) {
     return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
@@ -521,7 +567,7 @@ inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter
             out.end().partial(reason::include_unsupported); // an `include` line, which no parser follows
             return true;
         }
-        const auto kv = detail::split_kv(raw);
+        const auto kv = detail::split_java_property(raw);
         if (!kv || !allow_listed(kJavaKeys, kv->key))
             return true;
         if (kv->key == "jdk.tls.disabledalgorithms")

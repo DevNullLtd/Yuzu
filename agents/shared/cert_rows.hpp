@@ -254,7 +254,13 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"file.birth", FieldType::time, KeyWhere::prop, "file birth time"},
     {"file.modified", FieldType::time, KeyWhere::prop, "file modification time"},
     {"file.changed", FieldType::time, KeyWhere::prop, "file change time"},
-    {"key.association", FieldType::text, KeyWhere::prop, "present, none or unknown: the key associated with the certificate, never opened"},
+    {"container.format", FieldType::text, KeyWhere::prop, "format of the file a scanned certificate came from: pem, der, pkcs7, pkcs12, jks, jceks, bks or cert9"},
+    {"ks.opened_with", FieldType::text, KeyWhere::prop, "how a keystore was opened or verified: no_password, empty_password, default_password or not_verified (never the password)"},
+    {"java.entry_type", FieldType::text, KeyWhere::prop, "Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed)"},
+    {"p12.friendly_name", FieldType::text, KeyWhere::prop, "PKCS#12 friendly name of the certificate's bag"},
+    {"p12.local_key_id", FieldType::bytes, KeyWhere::prop, "PKCS#12 local key id of the certificate's bag"},
+    {"nss.trust", FieldType::text, KeyWhere::prop, "NSS trust flags of a cert9 certificate: ssl, email and object signing (for example CT,C,C)"},
+    {"key.association", FieldType::text, KeyWhere::prop, "present, none or unknown: the key associated with the certificate, never parsed or returned"},
     {"key.provider", FieldType::text, KeyWhere::prop, "the key provider's raw name"},
     {"key.exportable", FieldType::text, KeyWhere::prop, "always unknown"},
     {"key.note", FieldType::text, KeyWhere::prop, "key_may_since_have_been_deleted, on every key answer"},
@@ -280,7 +286,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"p11kit.distrust_after.email", FieldType::time, KeyWhere::prop, "p11-kit: e-mail distrust-after"},
     {"p11kit.label", FieldType::text, KeyWhere::prop, "p11-kit label"},
     // ---- columns of the occurrence and of the object, filterable like any key ----
-    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise or trust"},
+    {"occ.source_kind", FieldType::text, KeyWhere::occ_column, "machine, user, service, policy, enterprise, trust or file"},
     {"occ.source_id", FieldType::text, KeyWhere::occ_column, "the source's id"},
     {"occ.store_id", FieldType::text, KeyWhere::occ_column, "canonical store id"},
     {"occ.store_or_path", FieldType::text, KeyWhere::occ_column, "store name or file path"},
@@ -375,15 +381,17 @@ inline void put_inline(std::string& row, std::string_view v) {
 
 } // namespace detail
 
-/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|objects=n`.
+/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|<unit>=n`. `unit` names what the
+/// count counts: `objects` for discover, `rows` for the protocol report.
 [[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              std::string_view state, std::string_view reason, std::uint64_t objects) {
+                                              std::string_view state, std::string_view reason, std::uint64_t objects,
+                                              std::string_view unit = "objects") {
     std::string row = "coverage";
     detail::put(row, source_id, kMaxCoverageIdBytes);
     detail::put(row, source_kind, kToken);
     detail::put(row, state, kToken);
     detail::put(row, reason.empty() ? "-" : reason, kToken);
-    row += "|objects=" + std::to_string(objects);
+    row += "|" + std::string(unit) + "=" + std::to_string(objects);
     return row;
 }
 
