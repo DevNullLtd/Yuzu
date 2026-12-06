@@ -45,7 +45,7 @@
  *  - treating a bare root as a file fails the root-is-not-a-file case: the three file opens must refuse it.
  *  - deleting any one of the three checks on the bare root's own handle (the query succeeded, it is a
  *    directory, it is not a reparse point) from root_attributes_accepted fails the case that names it: a
- *    root that is a reparse point, a plain file or an unreadable handle would be listed.
+ *    root that is a reparse point or a plain file would be listed, or a failed query would be trusted.
  */
 #include <catch2/catch_test_macros.hpp>
 

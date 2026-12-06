@@ -47,8 +47,8 @@
 // on its own: the verified root handle, so a bare drive root can be listed. Its answer is `ok` or
 // `refused` only, and its CreateFileW has no deadline.
 //
-// The Windows body is `#ifdef _WIN32`; `drive_relative_name` is pure and above the guard so every
-// OS tests it.
+// The Windows body is `#ifdef _WIN32`; `drive_relative_name`, `is_drive_letter` and
+// `root_attributes_accepted` are pure and above the guard so every OS tests them.
 #pragma once
 
 #include <cstddef>
