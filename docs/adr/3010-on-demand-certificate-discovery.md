@@ -3,8 +3,8 @@ status: accepted
 date: 2026-12-04
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
-  @Doomgoose (author and product owner for this decision; scoping rulings of 2026-12-03 and
-  2026-12-04). Ratified by PR approval from the engineering colleagues under the dev-branch
+  @Doomgoose (author and product owner for this decision; scoping rulings of 2026-12-03,
+  2026-12-04 and 2026-12-06). Ratified by PR approval from the engineering colleagues under the dev-branch
   protection rule (at least one non-author approval).
 effective: >-
   Binding on merge for the `certificates` plugin: the `discover`, `scan` and `walk` actions, the restricted stored-row
