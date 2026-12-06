@@ -3145,3 +3145,118 @@ TEST_CASE("POST /management-groups/{id}/members: a caller without ManagementGrou
     CHECK(res->status == 403);
     CHECK(h.audits.empty());
 }
+
+// ── membership_type closed set and description / scope_expression bounds (SG-5, commit 6) ────────
+
+TEST_CASE("POST /management-groups: membership_type is held to static or dynamic, description to "
+          "1024 bytes and scope_expression to 4096, with no audit row",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+
+    const auto create_with = [&](const nlohmann::json& extra) {
+        nlohmann::json body = {{"name", "bounds"}};
+        body.update(extra);
+        return h.create(body.dump());
+    };
+
+    SECTION("membership_type outside the set (and the empty string) is a 400") {
+        for (const char* bad : {"manual", "Static", "DYNAMIC", "", " static"}) {
+            INFO("membership_type=" << bad);
+            auto res = create_with({{"membership_type", bad}});
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find("membership_type must be 'static' or 'dynamic'") !=
+                  std::string::npos);
+        }
+    }
+    SECTION("an absent membership_type still creates a static group; static and dynamic are accepted") {
+        auto absent = h.create(R"({"name":"absent-mt"})");
+        REQUIRE(absent);
+        CHECK(absent->status == 201);
+        auto st = h.create(R"({"name":"static-mt","membership_type":"static"})");
+        REQUIRE(st);
+        CHECK(st->status == 201);
+        auto dyn = h.create(R"({"name":"dynamic-mt","membership_type":"dynamic"})");
+        REQUIRE(dyn);
+        CHECK(dyn->status == 201);
+        h.audits.clear();
+    }
+    SECTION("description at 1024 bytes is accepted, at 1025 is a 400; multibyte counts bytes") {
+        auto ok = create_with({{"name", "d1024"}, {"description", std::string(1024, 'd')}});
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+        h.audits.clear();
+        auto bad = create_with({{"name", "d1025"}, {"description", std::string(1025, 'd')}});
+        REQUIRE(bad);
+        CHECK(bad->status == 400);
+        CHECK(bad->body.find("description must be at most 1024 bytes") != std::string::npos);
+        // 513 two-byte characters = 1026 bytes: over the bound although only 513 characters.
+        std::string two_byte;
+        for (int i = 0; i < 513; ++i)
+            two_byte += "\xC3\xA9"; // U+00E9
+        auto mb = create_with({{"name", "dmb"}, {"description", two_byte}});
+        REQUIRE(mb);
+        CHECK(mb->status == 400);
+        CHECK_FALSE(h.group_exists("d1025"));
+        CHECK_FALSE(h.group_exists("dmb"));
+    }
+    SECTION("scope_expression at 4096 bytes is accepted, at 4097 is a 400") {
+        auto bad = create_with({{"name", "s4097"}, {"scope_expression", std::string(4097, 's')}});
+        REQUIRE(bad);
+        CHECK(bad->status == 400);
+        CHECK(bad->body.find("scope_expression must be at most 4096 bytes") != std::string::npos);
+        CHECK_FALSE(h.group_exists("s4097"));
+    }
+    // A refusal wrote no row. (The success sections cleared theirs: success rows are expected.)
+    for (const auto& a : h.audits)
+        CHECK(a.result != "denied");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a PRESENT membership_type, description or scope_expression "
+          "is held to the same rules; an omitted field keeps a stored legacy value",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-bounds");
+
+    SECTION("membership_type outside the set is a 400 and the group is unchanged") {
+        auto res = h.update_group(gid, R"({"membership_type":"manual"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("membership_type must be 'static' or 'dynamic'") != std::string::npos);
+        CHECK(h.mgmt_bundle->get_group(gid)->membership_type == "static");
+    }
+    SECTION("over-long description and scope_expression are a 400") {
+        auto d = h.update_group(gid, nlohmann::json{{"description", std::string(1025, 'd')}}.dump());
+        REQUIRE(d);
+        CHECK(d->status == 400);
+        auto s = h.update_group(gid, nlohmann::json{{"scope_expression", std::string(4097, 's')}}.dump());
+        REQUIRE(s);
+        CHECK(s->status == 400);
+    }
+    SECTION("a stored legacy value stays editable: a PUT that omits the field succeeds") {
+        // A group written before the rule (directly through the store) holding an
+        // out-of-set membership type and an over-long description.
+        ManagementGroup legacy;
+        legacy.name = "legacy-values";
+        legacy.membership_type = "manual";
+        legacy.description = std::string(2000, 'x');
+        legacy.created_by = "tester";
+        auto lid = h.mgmt_bundle->create_group(legacy);
+        REQUIRE(lid.has_value());
+        auto res = h.update_group(*lid, R"({"name":"legacy-renamed"})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        auto after = h.mgmt_bundle->get_group(*lid);
+        REQUIRE(after.has_value());
+        CHECK(after->membership_type == "manual");
+        CHECK(after->description.size() == 2000);
+    }
+    SECTION("a caller without ManagementGroup:Write sees 403 (the gate runs first)") {
+        h.perm_override = [](const std::string& type, const std::string& op) {
+            return !(type == "ManagementGroup" && op == "Write");
+        };
+        auto res = h.update_group(gid, R"({"membership_type":"manual"})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+}

@@ -67681,3 +67681,23 @@ TEST_CASE("MCP get_management_group and list_management_group_roles: a wrong-typ
         CHECK(body["error"]["message"] == "group_id must be a string");
     }
 }
+
+TEST_CASE("MCP create_management_group and update_management_group: a membership_type outside "
+          "{static, dynamic} is -32602 on both tools",
+          "[mcp][integration][management_group][sg5]") {
+    McpTestServer ts;
+    ts.start(); // no tier: the handler is the only check
+    for (const char* bad : {"manual", "Static", "", " dynamic"}) {
+        INFO("membership_type=" << bad);
+        const auto c = mg_tool_call(ts, "create_management_group",
+                                    {{"name", "mt-bad"}, {"membership_type", bad}});
+        REQUIRE(c.contains("error"));
+        CHECK(c["error"]["code"] == kInvalidParams);
+        CHECK(c["error"]["message"] == "membership_type must be 'static' or 'dynamic'");
+        const auto u = mg_tool_call(ts, "update_management_group",
+                                    {{"group_id", "abc"}, {"membership_type", bad}});
+        REQUIRE(u.contains("error"));
+        CHECK(u["error"]["code"] == kInvalidParams);
+        CHECK(u["error"]["message"] == "membership_type must be 'static' or 'dynamic'");
+    }
+}

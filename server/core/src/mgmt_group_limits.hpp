@@ -42,6 +42,27 @@ inline constexpr std::size_t kMgmtGroupAgentIdMaxBytes = auth::kMaxAgentIdLength
 /// bound (`kMgmtGroupIdMaxLen`).
 inline constexpr std::size_t kMgmtGroupIdMaxBytes = 256;
 
+/// Longest group `description` the REST create and update routes accept. Equals the MCP schema
+/// bound (`kMgmtGroupDescriptionMaxLen`, mcp_input_bounds.hpp); mcp_server.cpp static_asserts the
+/// two agree. Held at the route on a PRESENT field, never in the store: update starts from the
+/// stored row, so a store rule would block every later edit of a group holding a legacy value.
+inline constexpr std::size_t kMgmtGroupDescriptionMaxBytes = 1024;
+
+/// Longest group `scope_expression` the REST create and update routes accept. Equals the MCP
+/// schema bound (`kMgmtGroupScopeExprMaxLen`); mcp_server.cpp static_asserts the two agree.
+inline constexpr std::size_t kMgmtGroupScopeExprMaxBytes = 4096;
+
+/// The two membership types a write accepts. A present value outside this set is refused at the
+/// route / tool / form (never in the store, for the reason above); an absent one means `static`.
+/// ONE definition for the REST routes, the MCP tools and the Settings form.
+[[nodiscard]] constexpr bool mgmt_group_membership_type_ok(std::string_view v) noexcept {
+    return v == "static" || v == "dynamic";
+}
+
+/// Refusal text for a membership type outside the set above (REST 400, MCP -32602, Settings form).
+inline constexpr std::string_view kMgmtGroupMembershipTypeText =
+    "membership_type must be 'static' or 'dynamic'";
+
 /// True when `s` holds no control byte, no DEL and only well-formed UTF-8. An empty string is
 /// clean. This is the single predicate behind the REST and MCP `mgmt_text_ok`.
 [[nodiscard]] inline bool mgmt_group_text_is_clean(std::string_view s) noexcept {

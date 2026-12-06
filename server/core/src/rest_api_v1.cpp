@@ -771,6 +771,18 @@ const std::string& openapi_spec() {
           "updated_at": {"type": "integer"}
         }
       },
+      "ManagementGroupCreateRequest": {
+        "type": "object",
+        "description": "Request body for creating a management group. Request-only: the ManagementGroup response schema carries no bounds, because a stored group may hold a legacy value.",
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "maxLength": 256},
+          "description": {"type": "string", "maxLength": 1024},
+          "parent_id": {"type": "string", "maxLength": 256},
+          "membership_type": {"type": "string", "enum": ["static", "dynamic"], "default": "static"},
+          "scope_expression": {"type": "string", "maxLength": 4096}
+        }
+      },
       "ApiToken": {
         "type": "object",
         "properties": {
@@ -2046,11 +2058,11 @@ const std::string& openapi_spec() {
     },
     "/management-groups": {
       "get": {"operationId": "getManagementGroups", "summary": "List management groups", "tags": ["Management Groups"], "responses": {"200": {"description": "List of management groups", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupListResponse"}}}}}},
-      "post": {"operationId": "postManagementGroups", "summary": "Create a management group", "tags": ["Management Groups"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ManagementGroup"}}}}, "description": "Audit-first: an attempted audit row is stored before the group is created, and a call whose attempted row cannot be stored creates nothing. The session and the permission are checked again after that row.", "responses": {"201": {"description": "Group created. If only the closing audit row could not be stored the 201 stands and the response carries Sec-Audit-Failed: true.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row for this request could not be stored"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupCreatedResponse"}}}}, "400": {"description": "Invalid JSON; a body that is not a JSON object, or a name, description, parent_id, membership_type or scope_expression that is not a string; an empty name; a name over 256 bytes or holding a control character or invalid UTF-8 (group name must be at most 256 bytes and must not contain control characters or invalid UTF-8); a parent_id over 256 bytes, holding such a character, or naming no group (parent group not found); a hierarchy deeper than five levels; or a name already used by another group (a group with that name already exists). A name conflict, and a parent removed after the check, are answered after the attempted row is stored and are recorded as a failure row; every other refusal writes no audit row."}, "503": {"description": "The group store could not answer, including a failed read of the parent group (fixed message; the store error text is not returned), or the attempted audit row could not be stored, in which case the response carries Sec-Audit-Failed: true. Nothing is created either way; the envelope includes retry_after_ms.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row for this request could not be stored"}}}}}
+      "post": {"operationId": "postManagementGroups", "summary": "Create a management group", "tags": ["Management Groups"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ManagementGroupCreateRequest"}}}}, "description": "Audit-first: an attempted audit row is stored before the group is created, and a call whose attempted row cannot be stored creates nothing. The session and the permission are checked again after that row.", "responses": {"201": {"description": "Group created. If only the closing audit row could not be stored the 201 stands and the response carries Sec-Audit-Failed: true.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row for this request could not be stored"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupCreatedResponse"}}}}, "400": {"description": "Invalid JSON; a body that is not a JSON object, or a name, description, parent_id, membership_type or scope_expression that is not a string; an empty name; a name over 256 bytes or holding a control character or invalid UTF-8 (group name must be at most 256 bytes and must not contain control characters or invalid UTF-8); a parent_id over 256 bytes, holding such a character, or naming no group (parent group not found); a hierarchy deeper than five levels; or a membership_type other than static or dynamic; a description over 1024 bytes; a scope_expression over 4096 bytes; or a name already used by another group (a group with that name already exists). A name conflict, and a parent removed after the check, are answered after the attempted row is stored and are recorded as a failure row; every other refusal writes no audit row."}, "503": {"description": "The group store could not answer, including a failed read of the parent group (fixed message; the store error text is not returned), or the attempted audit row could not be stored, in which case the response carries Sec-Audit-Failed: true. Nothing is created either way; the envelope includes retry_after_ms.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when an audit row for this request could not be stored"}}}}}
     },
     "/management-groups/{id}": {
       "get": {"operationId": "getManagementGroupsById", "summary": "Get a management group with members", "tags": ["Management Groups"], "description": "Both the group row itself and its member list are read in a way that distinguishes a degraded store from a missing record, so a store-not-open, pool-acquire-timeout or query-error degrade on EITHER read fails closed with 503 rather than rendering a flat 404 (group-row degrade) or an authoritative empty members:[] (member-list degrade); retry_after_ms 2000 either way. A genuine not-found (the group row does not exist) still 404s.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Management group details", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupDetailResponse"}}}}, "404": {"description": "Group not found"}, "503": {"description": "Management group store read degraded (group-row or member resolution failed); retry shortly (standard error envelope, retry_after_ms 2000)."}}},
-      "put": {"operationId": "putManagementGroupsById", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "Only the supplied fields change.", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "parent_id": {"type": "string"}, "membership_type": {"type": "string", "enum": ["static", "dynamic"]}, "scope_expression": {"type": "string"}}}}}}, "summary": "Update a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "description": "Requires ManagementGroup:Write. Audited FIRST: an attempted audit row is written before anything changes, and if it cannot be stored the call is refused 503 with Sec-Audit-Failed: true and nothing is changed. The session and the permission are checked again after that row.", "responses": {"200": {"description": "Group updated. If only the outcome audit row could not be stored the 200 stands and the response carries Sec-Audit-Failed: true.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the OUTCOME audit row did not persist; the group is updated and stays updated"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupUpdatedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, a name over 256 bytes or with a control character, a parent id over 256 bytes or that names no group, the root group re-parented, a cycle, too deep a hierarchy, or a name another group holds"}, "401": {"description": "Authentication required, or the session ended after the attempted audit row was stored (a session_revoked failure row is written and nothing is changed)"}, "403": {"description": "Requires ManagementGroup:Write, or the permission was lost after the attempted audit row was stored (a permission_revoked failure row is written and nothing is changed)"}, "404": {"description": "No group with this id, or an id over 256 bytes"}, "503": {"description": "The group store is unavailable or a store read or write failed (retryable; the envelope includes retry_after_ms), or the attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was changed)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the audit row did not persist"}}}}},
+      "put": {"operationId": "putManagementGroupsById", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "Only the supplied fields change.", "properties": {"name": {"type": "string", "maxLength": 256}, "description": {"type": "string", "maxLength": 1024}, "parent_id": {"type": "string", "maxLength": 256}, "membership_type": {"type": "string", "enum": ["static", "dynamic"]}, "scope_expression": {"type": "string", "maxLength": 4096}}}}}}, "summary": "Update a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "description": "Requires ManagementGroup:Write. Audited FIRST: an attempted audit row is written before anything changes, and if it cannot be stored the call is refused 503 with Sec-Audit-Failed: true and nothing is changed. The session and the permission are checked again after that row.", "responses": {"200": {"description": "Group updated. If only the outcome audit row could not be stored the 200 stands and the response carries Sec-Audit-Failed: true.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the OUTCOME audit row did not persist; the group is updated and stays updated"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupUpdatedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, a name over 256 bytes or with a control character, a parent id over 256 bytes or that names no group, a membership_type other than static or dynamic, a description over 1024 bytes, a scope_expression over 4096 bytes, the root group re-parented, a cycle, too deep a hierarchy, or a name another group holds"}, "401": {"description": "Authentication required, or the session ended after the attempted audit row was stored (a session_revoked failure row is written and nothing is changed)"}, "403": {"description": "Requires ManagementGroup:Write, or the permission was lost after the attempted audit row was stored (a permission_revoked failure row is written and nothing is changed)"}, "404": {"description": "No group with this id, or an id over 256 bytes"}, "503": {"description": "The group store is unavailable or a store read or write failed (retryable; the envelope includes retry_after_ms), or the attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was changed)", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the audit row did not persist"}}}}},
       "delete": {"operationId": "deleteManagementGroupsById", "summary": "Delete a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "description": "Requires ManagementGroup:Delete. Audited FIRST: an attempted audit row is written before the delete, and if it cannot be stored the call is refused 503 with Sec-Audit-Failed: true and nothing is deleted. The attempted row carries the direct member count and the descendant group count as read just before the delete; the success row adds roles_removed=<n>, the number of role grants removed. The delete cascades to every descendant group and to their members and role grants. The grants are read inside the delete transaction after the group and the groups below it are locked, and each is recorded in one management_group.role_cascade_removed row after the delete (at most 500, then a roles_truncated row). On any 503, GET the group and its roles before a delete or retry.", "responses": {"200": {"description": "Group deleted", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the OUTCOME audit row did not persist; the group is deleted and stays deleted"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupDeletedResponse"}}}}, "401": {"description": "Authentication required, or the session ended after the attempted audit row was stored (a session_revoked failure row is written and nothing is deleted)"}, "403": {"description": "Requires ManagementGroup:Delete, the group is the root group, or the permission was lost after the attempted audit row was stored (a permission_revoked failure row is written); nothing is deleted"}, "404": {"description": "No group with this id"}, "503": {"description": "The group store is unavailable or the delete transaction failed and rolled back (a failure row with the token store_error), or the database did not acknowledge the commit and the transaction status did not confirm the delete (unavailable or not yet known, or committed with the group still there or unreadable) (a failure row with the token outcome_unknown, error.reason outcome_unknown, null retry_after_ms; the group may have been, or may yet be, deleted), or the attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was deleted). GET the group and its roles before any retry, and re-check after a short wait", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the audit row did not persist"}}}}}
     },
 )json"
@@ -5006,6 +5018,31 @@ void RestApiV1::register_routes(
             res.set_content(detail::a4_error(res, "parent group not found"), "application/json");
             return;
         }
+        // A membership type outside {static, dynamic} (an absent one is `static`; an explicit
+        // empty string is refused) and the two free-text bounds the MCP twin already holds.
+        // 400, fixed text, no audit row, like the name and parent checks above.
+        if (!mgmt_group_membership_type_ok(g.membership_type)) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, std::string(kMgmtGroupMembershipTypeText)),
+                            "application/json");
+            return;
+        }
+        if (g.description.size() > kMgmtGroupDescriptionMaxBytes) {
+            res.status = 400;
+            res.set_content(
+                detail::a4_error(res, "description must be at most " +
+                                          std::to_string(kMgmtGroupDescriptionMaxBytes) + " bytes"),
+                "application/json");
+            return;
+        }
+        if (g.scope_expression.size() > kMgmtGroupScopeExprMaxBytes) {
+            res.status = 400;
+            res.set_content(
+                detail::a4_error(res, "scope_expression must be at most " +
+                                          std::to_string(kMgmtGroupScopeExprMaxBytes) + " bytes"),
+                "application/json");
+            return;
+        }
 
         // The checks create_group runs before its insert, decided here so a refusal burns no
         // `attempted` row. A fault of the store itself is a retryable 503, never a 400.
@@ -5227,6 +5264,37 @@ void RestApiV1::register_routes(
                 updated.membership_type = body["membership_type"].get<std::string>();
             if (body.contains("scope_expression"))
                 updated.scope_expression = body["scope_expression"].get<std::string>();
+
+            // A PRESENT membership_type, description or scope_expression is held to the same set
+            // and bounds as create (decided on the body, not on the merged row, so a PUT that
+            // omits a field keeps a stored legacy value). 400, fixed text, no audit row.
+            if (body.contains("membership_type") &&
+                !mgmt_group_membership_type_ok(updated.membership_type)) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, std::string(kMgmtGroupMembershipTypeText)),
+                                "application/json");
+                return;
+            }
+            if (body.contains("description") &&
+                updated.description.size() > kMgmtGroupDescriptionMaxBytes) {
+                res.status = 400;
+                res.set_content(
+                    detail::a4_error(res, "description must be at most " +
+                                              std::to_string(kMgmtGroupDescriptionMaxBytes) +
+                                              " bytes"),
+                    "application/json");
+                return;
+            }
+            if (body.contains("scope_expression") &&
+                updated.scope_expression.size() > kMgmtGroupScopeExprMaxBytes) {
+                res.status = 400;
+                res.set_content(
+                    detail::a4_error(res, "scope_expression must be at most " +
+                                              std::to_string(kMgmtGroupScopeExprMaxBytes) +
+                                              " bytes"),
+                    "application/json");
+                return;
+            }
 
             // A NEW name is bounded and held to clean text BEFORE any row (mgmt_group_limits.hpp):
             // it lands in every row of this route. A name the group already has and the audit

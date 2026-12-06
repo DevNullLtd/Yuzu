@@ -8167,6 +8167,11 @@ static_assert(kMgmtGroupNameMaxLen == kMgmtGroupNameMaxBytes,
               "the MCP schema bound for a group name and the handler bound must agree");
 static_assert(kMgmtGroupIdMaxLen == kMgmtGroupIdMaxBytes,
               "the MCP schema bound for a group id and the handler bound must agree");
+static_assert(kMgmtGroupDescriptionMaxLen == kMgmtGroupDescriptionMaxBytes,
+              "the MCP schema bound for a group description and the REST route bound must agree");
+static_assert(kMgmtGroupScopeExprMaxLen == kMgmtGroupScopeExprMaxBytes,
+              "the MCP schema bound for a group scope_expression and the REST route bound must "
+              "agree");
 
 // True only when the store answered authoritatively that the group does not
 // exist (a failed read is not "absent"). Used after a write failed to tell a
@@ -16082,6 +16087,15 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
+                // A present membership_type outside {static, dynamic} is refused here, the one
+                // definition shared with the REST routes (no audit row, like the type checks above).
+                if (args.contains("membership_type") &&
+                    !mgmt_group_membership_type_ok(args["membership_type"].get<std::string>())) {
+                    res.set_content(
+                        a4_error(kInvalidParams, std::string(kMgmtGroupMembershipTypeText)),
+                        "application/json");
+                    return;
+                }
                 if (args.contains("scope_expression") && !args["scope_expression"].is_string()) {
                     res.set_content(a4_error(kInvalidParams, "scope_expression must be a string"),
                                     "application/json");
@@ -16378,6 +16392,12 @@ McpServer::HandlerFn McpServer::build_handler(
                         return;
                     }
                     new_membership_type = args["membership_type"].get<std::string>();
+                    if (!mgmt_group_membership_type_ok(*new_membership_type)) {
+                        res.set_content(
+                            a4_error(kInvalidParams, std::string(kMgmtGroupMembershipTypeText)),
+                            "application/json");
+                        return;
+                    }
                 }
                 if (args.contains("scope_expression")) {
                     if (!args["scope_expression"].is_string()) {
