@@ -1455,47 +1455,59 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
         e.make_plan = [&, id, kind] { return std::vector<cd::Source>{cutting(id, kind)}; };
         return e;
     };
-    const auto walk_stages_env = [&](const cd::Request& req, const std::string& kind) {
+    const auto walk_stages_env = [&](const cd::Request& req, const std::string& id, const std::string& kind) {
         cw::WalkCtx ctx;
-        auto stages = cw::walk_stages(ctx, [&, kind] { return std::vector<cd::Source>{cutting("discover:x", kind)}; }, no_sources(),
+        auto stages = cw::walk_stages(ctx, [&, id, kind] { return std::vector<cd::Source>{cutting(id, kind)}; }, no_sources(),
                                       [] { return cw::WalkVolumes{}; },
                                       [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
         return walk_env(req, std::move(stages));
     };
+    const auto is_bad_cursor = [](const Answer& a) { return a.trailer().starts_with("discover|invalid|bad_cursor|"); };
 
-    const auto discover_req = request_of({}, cd::kSourceKinds);
-    const Answer discover_issued = run(plain_env(discover_req, "discover:x", "machine"), discover_req);
-    const auto scan_req = request_of({}, cd::kScanSourceKinds);
-    const Answer scan_issued = run(plain_env(scan_req, "scan:x", "file"), scan_req);
-    const auto walk_req = request_of({{"source_kinds", "machine"}});
-    const Answer walk_issued = run(walk_stages_env(walk_req, "machine"), walk_req);
-    REQUIRE_FALSE(discover_issued.cursor().empty());
-    REQUIRE_FALSE(scan_issued.cursor().empty());
-    REQUIRE_FALSE(walk_issued.cursor().empty());
+    // Each pair is issued for the SAME request (one query hash) over the same one-source plan (one plan hash, one stage):
+    // the seal label is the only thing that tells a walk cursor from a discover or a scan cursor, so a refusal here is the
+    // label's and nothing else's. Scan seals under discover's label, so the scan pair names the one thing scan adds, its
+    // own vocabulary and plan.
+    struct Pair {
+        std::string kinds, id, kind;
+        std::span<const std::string_view> vocabulary;
+    };
+    for (const Pair& pair : {Pair{"machine", "discover:x", "machine", cd::kSourceKinds},
+                             Pair{"file", "scan:x", "file", cd::kScanSourceKinds}}) {
+        INFO(pair.id);
+        const auto plain_req = request_of({{"source_kinds", pair.kinds}}, pair.vocabulary);
+        const auto walk_req = request_of({{"source_kinds", pair.kinds}});
+        REQUIRE(plain_req.error.empty());
+        REQUIRE(walk_req.error.empty());
+        REQUIRE(plain_req.query_hash == walk_req.query_hash); // the request is the same: only the label can differ
+        const Answer plain_issued = run(plain_env(plain_req, pair.id, pair.kind), plain_req);
+        const Answer walk_issued = run(walk_stages_env(walk_req, pair.id, pair.kind), walk_req);
+        REQUIRE_FALSE(plain_issued.cursor().empty());
+        REQUIRE_FALSE(walk_issued.cursor().empty());
 
-    reads = 0;
-    for (const std::string& foreign : {discover_issued.cursor(), scan_issued.cursor()}) {
-        const auto req = request_of({{"source_kinds", "machine"}, {"cursor", foreign}});
-        const Answer refused = run(walk_stages_env(req, "machine"), req);
-        CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
+        reads = 0;
+        const auto into_walk = request_of({{"source_kinds", pair.kinds}, {"cursor", plain_issued.cursor()}});
+        CHECK(is_bad_cursor(run(walk_stages_env(into_walk, pair.id, pair.kind), into_walk)));
+        const auto into_plain = request_of({{"source_kinds", pair.kinds}, {"cursor", walk_issued.cursor()}}, pair.vocabulary);
+        CHECK(is_bad_cursor(run(plain_env(into_plain, pair.id, pair.kind), into_plain)));
+        CHECK(reads == 0); // no source was read by either refusal
+
+        // the controls: each action resumes the cursor it issued, with the same request and plan
+        const auto walk_again = request_of({{"source_kinds", pair.kinds}, {"cursor", walk_issued.cursor()}});
+        CHECK_FALSE(is_bad_cursor(run(walk_stages_env(walk_again, pair.id, pair.kind), walk_again)));
+        const auto plain_again = request_of({{"source_kinds", pair.kinds}, {"cursor", plain_issued.cursor()}}, pair.vocabulary);
+        CHECK_FALSE(is_bad_cursor(run(plain_env(plain_again, pair.id, pair.kind), plain_again)));
+        CHECK(reads > 0);
     }
-    // a walk cursor under another source_kinds
-    const auto other_kinds = request_of({{"source_kinds", "disk"}, {"cursor", walk_issued.cursor()}});
-    CHECK(run(walk_stages_env(other_kinds, "machine"), other_kinds).trailer().starts_with("discover|invalid|bad_cursor|"));
-    // and a walk cursor is refused by discover and by scan
-    const auto d = request_of({{"cursor", walk_issued.cursor()}}, cd::kSourceKinds);
-    CHECK(run(plain_env(d, "discover:x", "machine"), d).trailer().starts_with("discover|invalid|bad_cursor|"));
-    const auto s = request_of({{"cursor", walk_issued.cursor()}}, cd::kScanSourceKinds);
-    CHECK(run(plain_env(s, "scan:x", "file"), s).trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(reads == 0); // no source was read by any refusal
 
-    // the control: the issuing action, with the same request, resumes
-    const auto same = request_of({{"source_kinds", "machine"}, {"cursor", walk_issued.cursor()}});
-    const Answer resumed = run(walk_stages_env(same, "machine"), same);
-    CHECK_FALSE(resumed.trailer().starts_with("discover|invalid|"));
-    CHECK(reads > 0);
-    const auto dr = request_of({{"cursor", discover_issued.cursor()}}, cd::kSourceKinds);
-    CHECK_FALSE(run(plain_env(dr, "discover:x", "machine"), dr).trailer().starts_with("discover|invalid|"));
+    // a walk cursor under another source_kinds is refused by the query hash, before any read
+    const auto walk_req = request_of({{"source_kinds", "machine"}});
+    const Answer walk_issued = run(walk_stages_env(walk_req, "discover:x", "machine"), walk_req);
+    REQUIRE_FALSE(walk_issued.cursor().empty());
+    reads = 0;
+    const auto other_kinds = request_of({{"source_kinds", "disk"}, {"cursor", walk_issued.cursor()}});
+    CHECK(is_bad_cursor(run(walk_stages_env(other_kinds, "discover:x", "machine"), other_kinds)));
+    CHECK(reads == 0);
 }
 
 // ---- one walk at a time, and the busy answers ----
