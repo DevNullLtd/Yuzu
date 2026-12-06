@@ -1290,6 +1290,90 @@ TEST_CASE("walk stages: a read_volumes that throws leaves a cursor with no plan 
 
 // ---- the cursor ----
 
+TEST_CASE("walk replay: the same cursor sent twice gives the same rows at the discover stage, the notes stage and a parked stage",
+          "[certificates_walk][stages][replay]") {
+    struct Trace {
+        std::vector<std::string> reads;
+        std::string last, stop_after; ///< the stop turns true once `stop_after` has been read
+    };
+    const auto probe = [](Trace& t, const std::string& id, const std::string& kind) {
+        cd::Source s;
+        s.id = id;
+        s.kind = kind;
+        s.read = [&t, id](const std::string&, std::size_t, std::size_t) {
+            t.reads.push_back(id);
+            t.last = id;
+            return cd::Chunk{};
+        };
+        return s;
+    };
+    // discover: two bound sources; scan: one; the notes: two sources, unbound; the units: one
+    const auto stages_of = [&](Trace& t) {
+        std::vector<cd::Stage> stages;
+        stages.push_back({[&t, probe] { return std::vector<cd::Source>{probe(t, "discover:d1", "machine"), probe(t, "discover:d2", "machine")}; }, true});
+        stages.push_back({[&t, probe] { return std::vector<cd::Source>{probe(t, "scan:s1", "file")}; }, true});
+        stages.push_back({[&t, probe] { return std::vector<cd::Source>{probe(t, "walk:n1", "disk"), probe(t, "walk:n2", "disk")}; }, false});
+        stages.push_back({[&t, probe] { return std::vector<cd::Source>{probe(t, "walk:u1", "disk")}; }, true});
+        return stages;
+    };
+    const auto slice = [&](Trace& t, const std::string& cursor) {
+        std::map<std::string, std::string> params;
+        if (!cursor.empty())
+            params["cursor"] = cursor;
+        const cd::Request req = request_of(params);
+        return run(walk_env(req, stages_of(t), [&t] { return !t.stop_after.empty() && t.last == t.stop_after; }), req);
+    };
+    // a cursor that ends a slice after `stop_after` was read, then that cursor sent twice to fresh runs with no stop
+    const auto twice = [&](const std::string& stop_after, std::optional<cd::CursorState>& at, Trace& first_run, Trace& second_run,
+                           Answer& first_answer, Answer& second_answer) {
+        Trace cut;
+        cut.stop_after = stop_after;
+        const Answer ended = slice(cut, "");
+        REQUIRE_FALSE(ended.cursor().empty());
+        at = cd::decode_cursor(ended.cursor(), test_key(), cw::kWalkCursor);
+        REQUIRE(at.has_value());
+        first_answer = slice(first_run, ended.cursor());
+        second_answer = slice(second_run, ended.cursor());
+    };
+    const auto same_rows = [](const Answer& a, const Answer& b) { return a.rows == b.rows && a.result.exit_code == b.result.exit_code; };
+
+    SECTION("at the discover stage: the second source is read from its start, the first is not read again") {
+        std::optional<cd::CursorState> at;
+        Trace a, b;
+        Answer ra, rb;
+        twice("discover:d1", at, a, b, ra, rb);
+        CHECK(at->stage == 0);
+        CHECK(at->plan_set);
+        CHECK(same_rows(ra, rb));
+        CHECK(a.reads == std::vector<std::string>{"discover:d2", "scan:s1", "walk:n1", "walk:n2", "walk:u1"});
+        CHECK(a.reads == b.reads);
+        CHECK(ra.cursor().empty()); // each replay finishes the walk
+    }
+    SECTION("at the notes stage: unbound, so the stage is read again from its first source") {
+        std::optional<cd::CursorState> at;
+        Trace a, b;
+        Answer ra, rb;
+        twice("walk:n1", at, a, b, ra, rb);
+        CHECK(at->stage == 2);
+        CHECK(at->plan_set);
+        CHECK(same_rows(ra, rb));
+        CHECK(a.reads == std::vector<std::string>{"walk:n1", "walk:n2", "walk:u1"}); // n1 again, no earlier stage
+        CHECK(a.reads == b.reads);
+        CHECK(coverage_ids(ra) == std::vector<std::string>{"walk:n1", "walk:n2", "walk:u1"});
+    }
+    SECTION("at a parked stage: no plan was set, the stage's plan is built on resume") {
+        std::optional<cd::CursorState> at;
+        Trace a, b;
+        Answer ra, rb;
+        twice("scan:s1", at, a, b, ra, rb); // the slice ends between the scan and the notes
+        CHECK(at->stage == 2);
+        CHECK_FALSE(at->plan_set);
+        CHECK(same_rows(ra, rb));
+        CHECK(a.reads == std::vector<std::string>{"walk:n1", "walk:n2", "walk:u1"});
+        CHECK(a.reads == b.reads);
+    }
+}
+
 TEST_CASE("walk cursor: the deepest position seals under the walk's label within the bound; one level more is not held",
           "[certificates_walk][cursor]") {
     const auto deepest = [](std::size_t depth) {
