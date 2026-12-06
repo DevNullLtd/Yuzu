@@ -4,7 +4,7 @@
 **Date:** 2026-04-04
 **Audience:** Engineering, Security, Product, Operations, GTM, Executive Leadership
 
-> **Scope note (deployment contract).** Remarks in this document about rolling upgrades, rollbacks, mixed replicas or an earlier binary are hazard disclosures for the control they sit under, not statements that such an operation is supported. This build supports a fresh database only, with every writer on this build; no rolling, mixed-build or rollback operation is supported (`docs/user-manual/upgrading.md`, "Deployment contract (hard cutover)").
+> **Scope note (deployment contract).** Remarks in this document about rolling upgrades, rollbacks, mixed replicas or an earlier binary are hazard disclosures for the control they sit under, not statements that such an operation is supported. This build supports a fresh database only, with every writer on this build; no rolling, mixed-build or rollback operation is supported (`docs/user-manual/upgrading.md`, "Deployment contract (hard cutover)"). That holds for every build before the first production release; from that release onward, the contract's 2026-12-05 amendment in the same section supports an upgrade or a return only as the later release's reviewed upgrade notes state.
 
 ---
 
