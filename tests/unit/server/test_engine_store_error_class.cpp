@@ -7,6 +7,7 @@
  */
 
 #include "engine_store_error_class.hpp"
+#include "token_issuance_caller.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -301,15 +302,31 @@ TEST_CASE("confirm_result_label maps every class to a pre-seeded metric label",
 TEST_CASE("classify_engine_store_error: token issuance hardening strings", "[engine_store_error]") {
     using E = EngineStoreErrorClass;
 
+    // The store's own constants, never a retyped literal: a change to a constant's wording is a
+    // change to its class, and this is where that is caught.
     // A refusal is a definitive, terminal answer (REST 403 / MCP permission denied), never the
     // retryable default.
-    CHECK(classify_engine_store_error("token issuance refused") == E::IssuanceRefused);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceRefusedMsg) == E::IssuanceRefused);
     CHECK(confirm_result_label(E::IssuanceRefused) == std::string_view{"client_error"});
 
-    // The undecidable states carry "unavailable" and must stay retryable: a gate or lock that
-    // could not answer is never read as a refusal, and a refusal is never read as retryable.
-    CHECK(classify_engine_store_error("token issuance check unavailable, try again") ==
+    // The undecidable and store-fault states are retryable: a gate, lock or store that could not
+    // answer is never read as a refusal, and a refusal is never read as retryable.
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceGateUnavailableMsg) == E::Transient);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceLockUnavailableMsg) == E::Transient);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreFailedMsg) == E::Transient);
+
+    // The refusal text must keep the substring the classifier keys on, and carry no
+    // "unavailable" that could pull it into the retryable class.
+    CHECK(std::string_view{yuzu::server::kIssuanceRefusedMsg}.find("token issuance refused") !=
+          std::string_view::npos);
+    CHECK(std::string_view{yuzu::server::kIssuanceRefusedMsg}.find("unavailable") ==
+          std::string_view::npos);
+
+    // The old create-failure shape (PG text appended) now has no producer, but a stray
+    // "failed to create token: ..." still lands on the fail-safe Transient default.
+    CHECK(classify_engine_store_error("failed to create token: connection reset by peer") ==
           E::Transient);
-    CHECK(classify_engine_store_error("token issuance lock unavailable, try again") ==
-          E::Transient);
+
+    // The bearer lifetime refusal's folded wording is a client error (400), not retryable.
+    CHECK(classify_engine_store_error("no such token to rotate") == E::ClientValidation);
 }

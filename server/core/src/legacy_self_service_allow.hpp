@@ -35,9 +35,14 @@
 ///   (c) admitting a non-admin caller here grants no new AUTHORITY beyond
 ///       what they already hold over their own resource (rotation keeps the
 ///       predecessor's own tier and scope, per api_token_store.cpp's
-///       authority-inheritance guard, and a token caller may rotate only
-///       itself or an equal-or-longer-lived plain sibling, so a rotation does
-///       not lengthen a lineage the caller could not already reach);
+///       authority-inheritance guard). The lifetime rule is LINEAGE-neutral, not
+///       holder-neutral: the successor inherits its predecessor's expiry and
+///       lineage origin, never a longer one, and a bearer-token caller may rotate
+///       only itself or a plain sibling at least as long-lived as the caller's own
+///       lineage (so a short-lived bearer may rotate a longer-lived plain sibling
+///       and then holds that sibling's lineage). Tiered or service-scoped
+///       predecessors and cookie-session callers are exempt from that sibling
+///       rule (their authority is capped by the tier or by the ownership gate);
 ///       and
 ///   (d) the operation carries no separate, non-authority IMPACT that would
 ///       justify gating it regardless — irreversibility, availability loss

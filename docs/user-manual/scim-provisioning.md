@@ -1059,12 +1059,29 @@ requiring sub-minute containment.
 the dashboard create form, MCP `create_api_token` and the rotate routes and
 tools re-check the issuing token under the principal's lock, so a token revoked
 by a deprovision on one replica cannot mint or rotate a successor from another
-replica's cache. An `oidc:` or `saml:` account whose linked SCIM resource is
-deactivated, or whose link points at a resource that no longer exists, cannot
-issue a token either (`403 token issuance refused`, until the identity logs in
-again against a live resource). A browser session that another replica has
-just ended can still issue for the short interval until that replica's session
-cache observes the end.
+replica's cache. While SCIM is enabled, an `oidc:` or `saml:` account whose
+linked SCIM resource is deactivated, or whose link points at a resource that no
+longer exists, cannot issue a token either (`403 token issuance refused`). A
+deactivated resource admits issuance again as soon as SCIM reactivates it; an
+orphaned link (the resource was deleted) stays refused until the identity logs
+in again and the login re-links it to a live resource. When SCIM is disabled
+the check admits.
+
+**What a browser session can still do.** A cookie, OIDC or SAML session is not
+rechecked under the lock. A session that another replica has just ended can
+still mint a token for about 1 second, and up to about 30 seconds while that
+replica's session-generation poll is failing. A deprovision therefore revokes
+the principal's tokens a second time, once the Yuzu account is removed and the
+SCIM resource is deactivated or deleted, so a
+token minted by a still-cached session between the first revoke and the end of
+that cache is revoked too. The residual that remains is a mint that lands after
+that second revoke, inside the same cache bound, and a deprovision whose SCIM
+resource write itself failed runs no second revoke. If a deprovision completed
+with an error, revoke the principal's remaining tokens once the window has
+passed (an administrator can revoke any token by id with
+`DELETE /api/v1/tokens/{token_id}`). A single-token revoke takes no principal
+lock and covers one token only, so it does not stop a stolen bearer from
+minting children; use the principal-wide revoke that a deprovision performs.
 
 ### D1 — a deprovision refused because the account was elevated outside SCIM
 

@@ -20,11 +20,18 @@ CHECK 2 (checked entry points). Every call of `create_token_for(` / `rotate_toke
   in api_token_store.cpp, token_issuance_caller.hpp and (as a comment-free code token) nowhere
   else: a route never constructs a caller by hand.
 CHECK 3 (gate wiring). server.cpp calls `set_issuance_gate(` exactly once, with a body that calls
-  `decide_issuance(`, and asserts `issuance_gate_wired()` exactly once; api_token_store.cpp calls
-  `run_issuance_gate(` from both `create_token_impl` and `rotate_token_impl`.
+  `decide_issuance(` and hands it a null store when SCIM is disabled (`cfg_.scim_enable ? ... :
+  nullptr`); asserts `issuance_gate_wired()` exactly once, inside `run()` and BEFORE its
+  `start_web_server(` call (the serve point: an assertion beside the wiring would be deleted with
+  it); api_token_store.cpp calls `run_issuance_gate(` from both `create_token_impl` and
+  `rotate_token_impl`.
 CHECK 4 (the recheck is under the lock). In `create_token_impl` and `rotate_token_impl` the
   `pg_advisory_xact_lock(` statement precedes the first `recheck_bearer_caller(` call, which
   precedes the INSERT.
+CHECK 6 (the counters reach /metrics). server.cpp describes each of the five issuance counters once
+  and publishes each from its own accessor (`gauge("<name>").set(static_cast<double>(
+  api_token_store_->issuance_<x>()))`), so a counter that is incremented in the store but never
+  published, or published from a neighbour's accessor, fails here.
 CHECK 5 (the session carries the token id). `synthesize_token_session` assigns `api_token_id` exactly
   twice (the human and the engine branch) from `api_token.token_id`.
 
@@ -78,6 +85,15 @@ CHECKED_CALLS: dict[tuple[str, str], int] = {
     (SRC + "settings_routes.cpp", "create_token_for"): 1,
 }
 CALLER_CONSTRUCTION_FILES = {STORE_CPP, CALLER_HPP}
+
+# CHECK 6: metric name -> the ApiTokenStore accessor that must feed it.
+ISSUANCE_COUNTERS: dict[str, str] = {
+    "yuzu_server_token_issuance_caller_invalid_total": "issuance_caller_invalid",
+    "yuzu_server_token_issuance_gate_refused_total": "issuance_gate_refused",
+    "yuzu_server_token_issuance_gate_unavailable_total": "issuance_gate_unavailable",
+    "yuzu_server_token_issuance_store_unavailable_total": "issuance_store_unavailable",
+    "yuzu_server_token_issuance_bearer_lifetime_refused_total": "issuance_bearer_lifetime_refused",
+}
 
 
 def _src_files(read) -> list[str]:
@@ -137,7 +153,7 @@ def check(read=_read_disk, files=None) -> list[str]:
     rels = files if files is not None else _src_files(read)
     code = {rel: lex.code_only(read(rel)) for rel in rels}
     # Comments removed, string contents KEPT (the lock and the INSERT live in SQL literals).
-    live = {rel: re.sub(r"\s+", " ", lex.live_text(read(rel))) for rel in (STORE_CPP,) if rel in rels}
+    live = {rel: re.sub(r"\s+", " ", lex.live_text(read(rel))) for rel in (STORE_CPP, SERVER_CPP) if rel in rels}
 
     # CHECK 1
     seen1: dict[tuple[str, str], int] = {}
@@ -187,8 +203,24 @@ def check(read=_read_disk, files=None) -> list[str]:
         body = srv[srv.index("set_issuance_gate("):]
         if "decide_issuance(" not in body[:400]:
             fails.append("CHECK 3: the set_issuance_gate( body must call decide_issuance(")
+        elif not re.search(r"decide_issuance\(\s*cfg_\s*\.\s*scim_enable\s*\?\s*scim_store_\s*\.\s*get\(\)"
+                           r"\s*:\s*nullptr\s*,", body[:400]):
+            fails.append("CHECK 3: the gate must pass decide_issuance( a null store when SCIM is "
+                         "disabled (cfg_.scim_enable ? scim_store_.get() : nullptr)")
     if len(re.findall(r"\bissuance_gate_wired\s*\(", srv)) != 1:
         fails.append("CHECK 3: server.cpp must assert issuance_gate_wired() exactly once")
+    else:
+        run_body = _function_body(srv, r"\bvoid\s+run\s*\(\s*\)\s*override\b")
+        if run_body is None:
+            fails.append("CHECK 3: could not find ServerImpl::run() in server.cpp")
+        else:
+            wired = run_body.find("issuance_gate_wired(")
+            serve = run_body.find("start_web_server(")
+            if wired < 0:
+                fails.append("CHECK 3: the issuance_gate_wired() assertion must sit inside run()")
+            elif serve < 0 or wired > serve:
+                fails.append("CHECK 3: the issuance_gate_wired() assertion must precede "
+                             "start_web_server( in run()")
     store = live.get(STORE_CPP, "")
     for fn in ("create_token_impl", "rotate_token_impl"):
         body = _function_body(store, r"ApiTokenStore::" + fn + r"\s*\(")
@@ -205,6 +237,17 @@ def check(read=_read_disk, files=None) -> list[str]:
             fails.append(f"CHECK 4: {fn} lost the lock, the recheck, the gate or the INSERT")
         elif not (gate < lock < rech < ins):
             fails.append(f"CHECK 4: {fn} order must be gate < advisory lock < recheck < INSERT")
+
+    # CHECK 6
+    srv_live = live.get(SERVER_CPP, "")
+    for name, accessor in ISSUANCE_COUNTERS.items():
+        if len(re.findall(r'\.describe\(\s*"' + re.escape(name) + r'"', srv_live)) != 1:
+            fails.append(f"CHECK 6: server.cpp must describe {name} exactly once")
+        pub = (r'\.gauge\(\s*"' + re.escape(name) + r'"\s*\)\s*\.set\(\s*static_cast<double>\(\s*'
+               r'api_token_store_\s*->\s*' + accessor + r'\s*\(\s*\)')
+        if len(re.findall(pub, srv_live)) != 1:
+            fails.append(f"CHECK 6: server.cpp must publish {name} from api_token_store_->{accessor}() "
+                         "exactly once")
 
     # CHECK 5
     ar = code.get(AUTH_ROUTES_CPP, "")
@@ -239,8 +282,21 @@ def _selftest() -> list[str]:
          lambda s: s.replace("set_issuance_gate(", "set_issuance_gate_removed(", 1), "CHECK 3"),
         ("boot assertion removed", SERVER_CPP,
          lambda s: s.replace("issuance_gate_wired()", "true", 1), "CHECK 3"),
+        ("boot assertion runs after the web server starts", SERVER_CPP,
+         lambda s: re.sub(r"(void run\(\) override \{)", r"\1 start_web_server();", s, count=1),
+         "CHECK 3"),
+        ("SCIM-disabled null store dropped from the gate", SERVER_CPP,
+         lambda s: s.replace("cfg_.scim_enable ? scim_store_.get() : nullptr", "scim_store_.get()", 1),
+         "CHECK 3"),
         ("advisory lock removed from the issuance transaction", STORE_CPP,
          lambda s: s.replace("SELECT pg_advisory_xact_lock(hashtext($1))", "SELECT 1", 1), "CHECK 4"),
+        ("a counter is no longer published", SERVER_CPP,
+         lambda s: s.replace('metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")',
+                             'metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total_x")', 1),
+         "CHECK 6"),
+        ("a counter is published from a neighbour's accessor", SERVER_CPP,
+         lambda s: s.replace("api_token_store_->issuance_store_unavailable()",
+                             "api_token_store_->issuance_gate_unavailable()", 1), "CHECK 6"),
         ("session loses api_token_id", AUTH_ROUTES_CPP,
          lambda s: s.replace("synth.api_token_id = api_token.token_id;", "", 1), "CHECK 5"),
     ]

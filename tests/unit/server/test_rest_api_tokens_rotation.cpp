@@ -94,6 +94,8 @@ struct RestTokenRotationHarness {
     bool step_up_allow{true};
 
     std::vector<AuditRecord> audit_log;
+    // False makes audit_fn report a row that did not persist (the routes flag it on the response).
+    bool audit_persists{true};
     // Round-3 review fix: records every (securable, action) pair perm_fn was
     // actually invoked with, so a test can pin ApiToken:Write vs
     // Security:Write rather than the mock silently accepting anything.
@@ -131,7 +133,7 @@ struct RestTokenRotationHarness {
                                const std::string& result, const std::string& target_type,
                                const std::string& target_id, const std::string& detail) -> bool {
             audit_log.push_back({action, result, target_type, target_id, detail});
-            return true;
+            return audit_persists;
         };
 
         auto step_up_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -290,10 +292,82 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a revoked bearer cannot rotate 
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(res->body.find("token issuance refused") != std::string::npos);
+    // The refusal audits like create's: denied, with the bare issuance_refused detail.
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == "api_token.rotate");
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == sibling_id);
+    CHECK(h.audit_log[0].detail == "issuance_refused");
+    CHECK(h.token_store->issuance_caller_invalid() == 1);
     // Nothing was minted: the sibling still has no rotation linkage.
     auto sib = h.token_store->get_token(sibling_id).value();
     REQUIRE(sib.has_value());
     CHECK(sib->rotation_group.empty());
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a gate refusal is a 403 with the fixed message; "
+          "a lost audit row is flagged",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-key", now_epoch() + 30 * 86400);
+    h.token_store->set_issuance_gate([](const std::string&) { return IssuanceVerdict::kRefused; });
+
+    SECTION("audit persists") {
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(res->get_header_value("Retry-After").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["message"] == kIssuanceRefusedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == "issuance_refused");
+        CHECK(h.token_store->issuance_gate_refused() == 1);
+        CHECK(h.token_store->get_token(token_id).value()->rotation_group.empty());
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a transient issuance fault is a retryable 503 with "
+          "Retry-After, retry_after_ms, a fixed message and a fixed audit detail",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-key", now_epoch() + 30 * 86400);
+    h.token_store->set_issuance_gate(
+        [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+
+    SECTION("audit persists") {
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceGateUnavailableMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail == "store_unavailable");
+        CHECK(h.token_store->issuance_gate_unavailable() == 1);
+        CHECK(h.token_store->get_token(token_id).value()->rotation_group.empty());
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
 }
 
 TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a token-authenticated session with no token id "

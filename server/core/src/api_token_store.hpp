@@ -46,6 +46,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +66,7 @@
 
 // STL -> third-party -> project (docs/cpp-conventions.md) — this project
 // header sits last, below the libpq-fe.h third-party include above.
+#include "refusal_log_throttle.hpp"  // RefusalLogThrottle: bounds the issuance error/warn lines
 #include "token_issuance_caller.hpp" // IssuanceCaller, IssuanceVerdict, IssuanceGateFn
 #include <yuzu/audit_retention_rules.hpp> // Facts/Anomaly/classify — this store's rotation sweep
                                      // REUSES the shared pure decision function rather than
@@ -214,9 +216,8 @@ struct ApiToken {
     // unchanged across every rotation (the successor row is inserted with the
     // predecessor's `lifetime_origin()`, never `now`). `created_at` is NOT that
     // instant for a successor: it is the successor's own mint time, and the
-    // re-serve arm reads it as such. 0 = never stamped (a row written before v5
-    // whose lineage could not be reconstructed, an engine-arm row, or a raw-SQL
-    // fixture); read through `lifetime_origin()`, which falls back to `created_at`.
+    // re-serve arm reads it as such. 0 = never stamped: read as `created_at`,
+    // through `lifetime_origin()`.
     // Consumed by `token_lifetime_policy.hpp` (`lineage_lifetime`).
     int64_t lifetime_origin_at{0};
 
@@ -290,8 +291,11 @@ public:
 
     /// Issuance-hardening counters, published by the server's gauge loop. `caller_invalid`:
     /// an unrecognised caller, an empty bearer id, or a bearer whose row failed the under-lock
-    /// recheck. `gate_refused` / `gate_unavailable`: the pre-lock gate's verdicts.
-    /// `bearer_lifetime_refused`: a bearer rotation refused by the lifetime rule.
+    /// recheck. `gate_refused` / `gate_unavailable`: the pre-lock gate's verdicts (unavailable =
+    /// the gate could not decide: a SCIM read or pool lease failure). `bearer_lifetime_refused`:
+    /// a bearer rotation refused by the lifetime rule. `store_unavailable`: the issuance path's
+    /// own store failed (pool lease, transaction, principal lock, caller-row recheck read, or
+    /// INSERT), so the caller is told to retry.
     uint64_t issuance_caller_invalid() const noexcept {
         return issuance_caller_invalid_.load(std::memory_order_relaxed);
     }
@@ -303,6 +307,9 @@ public:
     }
     uint64_t issuance_bearer_lifetime_refused() const noexcept {
         return issuance_bearer_lifetime_refused_.load(std::memory_order_relaxed);
+    }
+    uint64_t issuance_store_unavailable() const noexcept {
+        return issuance_store_unavailable_.load(std::memory_order_relaxed);
     }
 
     /// Validate a raw Bearer token. Returns the ApiToken if valid and not expired/revoked.
@@ -374,6 +381,10 @@ public:
     ///   * `unexpected(msg)` — the write did NOT persist (lease timeout /
     ///                     query error). The caller MUST surface this
     ///                     (503 / "retry"), never audit or toast success.
+    /// Covers ONE token and takes NO principal lock for its UPDATE, so unlike
+    /// `revoke_for_principal` it does not queue behind an issuance for the same principal: a
+    /// revoke committed before an issuance's under-lock recheck read is seen by it, one
+    /// committed after that read is not (that mint has already passed its recheck).
     std::expected<bool, std::string> revoke_token(const std::string& token_id);
 
     /// Active credentials for one principal: not revoked AND (expires_at==0
@@ -1386,6 +1397,15 @@ private:
     mutable std::atomic<uint64_t> issuance_gate_refused_{0};
     mutable std::atomic<uint64_t> issuance_gate_unavailable_{0};
     mutable std::atomic<uint64_t> issuance_bearer_lifetime_refused_{0};
+    mutable std::atomic<uint64_t> issuance_store_unavailable_{0};
+    /// 60 s per-key throttle on the issuance error/warn lines (the counters and the audit rows
+    /// are never throttled; only the human-readable log line is demoted to debug).
+    mutable RefusalLogThrottle issuance_log_throttle_;
+
+    /// Counts one issuance-path store failure and logs it at error level, throttled per `site`.
+    /// `detail` is the store's own error text (never returned to a caller; log only).
+    void note_issuance_store_unavailable(std::string_view site, const std::string& principal_id,
+                                         std::string_view detail = {}) const;
 
     /// Pre-lock gate call shared by create_token_for / rotate_token_for. Returns an engaged
     /// error string to refuse, `nullopt` to proceed. Counts each outcome.

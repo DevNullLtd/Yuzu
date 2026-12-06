@@ -1060,6 +1060,56 @@ Returns `200 OK` with:
 
 Returns `404` if the token ID is not found. Returns `503 service unavailable` if the server's token store database failed to open at startup — a storage outage is never reported as `404` (see the API Tokens section of the [REST API reference](rest-api.md)).
 
+### Token issuance checks and their limits
+
+Creating a token (`POST /api/v1/tokens`, the dashboard form, MCP
+`create_api_token`) and rotating one (the rotate routes and tools) are checked
+at the moment of issuing:
+
+- When the caller is an API or MCP token, the server re-reads that token under
+  the principal's lock and refuses the issuance unless it is live (not revoked,
+  not expired, owned by the same principal). A revoke committed on another
+  replica is therefore seen at once, not after the 60 second validate cache.
+- When SCIM is enabled, an `oidc:` or `saml:` account whose linked SCIM
+  resource is deactivated, or whose link points at a resource that no longer
+  exists, is refused. With SCIM disabled the check admits.
+- A refusal is `403 token issuance refused; if this persists, ask your
+  administrator to confirm your account and the calling token are active`, the
+  same message for every cause. A check that cannot complete is a retryable
+  `503` with `Retry-After: 2`; retry. A refused or failed issuance is audited
+  (see the `api_token.create` and `api_token.rotate` rows of the
+  [audit log](audit-log.md)).
+
+Stated plainly, this does not cover:
+
+- A token can still create further tokens, and the new token's lifetime is not
+  bounded by its creator's. Revoking one token takes no principal lock and
+  covers that token only, so it does not stop a stolen bearer from minting
+  children: revoke by principal (a SCIM deprovision does this for every
+  identity linked to the user, and `DELETE /api/v1/sessions/me` does it for the
+  caller's own tokens) rather than token by token.
+- A browser (cookie, OIDC or SAML) session is not rechecked under the lock.
+  A session that another replica has just ended can still mint for about 1
+  second, and up to about 30 seconds while that replica's session-generation
+  poll is failing. A SCIM deprovision sweeps the principal's tokens a second
+  time once the account is removed and the SCIM resource is deactivated or
+  deleted, which also revokes a token minted in that
+  window by a session that was still cached. A mint that lands after that
+  second sweep, inside the same cache bound, is the residual: if a
+  deprovision completed with an error, revoke the principal's remaining
+  tokens after the window has passed (an administrator can revoke any token by
+  id with `DELETE /api/v1/tokens/{token_id}`).
+- Engine credential mint and rotate are not covered by these checks.
+- An identity-provider offboarding that is not delivered to Yuzu as a SCIM
+  deprovision is not detected.
+- The 60 second validate cache still applies to every request other than an
+  issuance: after a deprovision or revoke, an already-validated token can keep
+  passing validation for up to about 60 seconds.
+- Plain tokens (no `mcp_tier`, no `scope_service`) have no maximum lifetime
+  unless `expires_at` is set. A token with an `mcp_tier` must carry an
+  `expires_at` at most 90 days out, and a `scope_service` token must carry an
+  `expires_at`.
+
 ### Rotating a Token
 
 Rotation replaces a token's secret without a hard cutover, using the same
@@ -1260,10 +1310,14 @@ sibling.** When the caller is an API or MCP token (not a cookie session), a
 rotation of a plain sibling token (no `mcp_tier`, no `scope_service`) is
 admitted only if the caller's own lineage lifetime is no longer than the
 sibling's; otherwise the request fails with `no such token to rotate`, the
-same answer as for an unknown or foreign token id. A perpetual token therefore
-cannot be used to rotate a 30-day sibling, and a 30-day token can rotate
-itself, or a longer-lived or perpetual sibling. Dashboard and cookie sessions
-are not subject to this rule.
+same wording the authority-inheritance guard uses (the target is the caller's
+own token, so it discloses nothing about another principal's tokens). Lifetimes
+are compared in whole seconds, and "equal" means equal in seconds. A perpetual
+token therefore cannot be used to rotate a 30-day sibling, and a 30-day token
+can rotate itself, or a longer-lived or perpetual sibling. The rule keeps the
+*lineage* lifetime unchanged, not the *caller's*: a 30-day plain token that
+rotates a perpetual plain sibling receives a perpetual successor secret.
+Dashboard and cookie sessions are not subject to this rule.
 
 **Rotate is not approval-gated the way Delete is.** The caller's own
 `mcp_tier`/`scope_service` must equal the predecessor's own values, except

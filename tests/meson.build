@@ -6421,7 +6421,9 @@ test('token issuance tripwire selftest',
   _python3_test,
   args: [files('test_token_issuance_tripwire.py'), '--selftest'],
   suite: 'docs',
-  timeout: 120,
+  # One scan of the tree plus a re-scan per mutation: about 2 minutes on a loaded runner, so it
+  # carries the same bound as the owner-key selftest.
+  timeout: 300,
 )
 
 # yuzu_fleet_plugin_init_failed label catalogue: the one production set_known_plugins(...) line must

@@ -77,10 +77,15 @@ using IssuanceGateFn = std::function<IssuanceVerdict(const std::string& principa
 /// Store error strings for a refused or undecidable issuance. `engine_store_error_class.hpp`
 /// classifies on these exact substrings (refused -> a permission class, unavailable -> the
 /// retryable class), so a change here is a change there.
-inline constexpr const char* kIssuanceRefusedMsg = "token issuance refused";
+inline constexpr const char* kIssuanceRefusedMsg =
+    "token issuance refused; if this persists, ask your administrator to confirm your account "
+    "and the calling token are active";
 inline constexpr const char* kIssuanceGateUnavailableMsg =
     "token issuance check unavailable, try again";
 inline constexpr const char* kIssuanceLockUnavailableMsg =
     "token issuance lock unavailable, try again";
+/// The create path's fixed answer to a failed INSERT or a pool/transaction failure: the PG text
+/// goes to the log only (it can echo the caller's name, principal id and secret hash).
+inline constexpr const char* kIssuanceStoreFailedMsg = "token store unavailable, try again";
 
 } // namespace yuzu::server

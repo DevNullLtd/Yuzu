@@ -6392,31 +6392,38 @@ void SettingsRoutes::register_routes(
             const auto cls = detail::classify_engine_store_error(result.error());
             const bool refused = cls == detail::EngineStoreErrorClass::IssuanceRefused;
             const bool retryable = cls == detail::EngineStoreErrorClass::Transient;
+            bool audit_emitted = true;
             if (audit_store_ && (refused || retryable)) { // validation 400s are not audited
                 try {
-                    (void)audit_store_->log(
+                    audit_emitted = audit_store_->log(
                         {.principal = session->username,
                          .principal_role = auth::role_to_string(auth::effective_role(*session)),
                          .action = "api_token.create",
                          .target_type = "ApiToken",
                          .target_id = name,
-                         .detail = refused ? std::string("issuance_refused")
-                                           : "store_unavailable: " + result.error(),
+                         .detail = refused ? "issuance_refused" : "store_unavailable",
                          .source_ip = req.remote_addr,
                          .result = refused ? "denied" : "failure"});
                 } catch (...) {
                     spdlog::error("api_token.create (HTMX) audit emission threw");
+                    audit_emitted = false;
                 }
             }
-            res.status = refused ? 403 : (retryable ? 503 : 400);
+            // HTTP 200 on purpose: htmx 2 drops 4xx/5xx responses for #api-token-section, so a
+            // refusal or transient fault sent as an error status would never reach the operator.
+            // The refusal itself is carried by the rendered span, the Retry-After header (a
+            // transient fault) and the audit row.
             if (retryable)
                 res.set_header("Retry-After", "2");
-            res.set_content(std::string("<span class=\"feedback-error\">") +
-                                (refused     ? "Token issuance refused."
-                                 : retryable ? "Token store unavailable, please retry."
-                                             : html_escape(result.error())) +
-                                "</span>",
-                            "text/html; charset=utf-8");
+            if (!audit_emitted)
+                res.set_header("Sec-Audit-Failed", "true");
+            res.set_content(
+                std::string("<span class=\"feedback-error\">") +
+                    (refused     ? html_escape(kIssuanceRefusedMsg)
+                     : retryable ? "Token store unavailable, please retry."
+                                 : html_escape(result.error())) +
+                    "</span>",
+                "text/html; charset=utf-8");
             return;
         }
         if (!result) {
@@ -6471,16 +6478,11 @@ void SettingsRoutes::register_routes(
                     audit_emitted = false;
                 }
             }
-            // sre-2 (gov Gate 6, sre): the HTMX surface returns 200 by
-            // default because htmx swaps the fragment regardless of
-            // status; the operator-facing signal is the rendered error
-            // span. To stay consistent with the REST surfaces (which
-            // closes #1046) we also set status=503 + Retry-After: 5 so
-            // HTTP-level monitoring (LB 5xx rate, browser dev tools)
-            // sees the failure correctly. htmx's hx-swap-oob fallback
-            // handling continues to render the feedback span as the
-            // dashboard surface for the operator.
-            res.status = 503;
+            // sre-2 (gov Gate 6, sre): HTTP 200 on purpose. htmx 2 drops 4xx/5xx responses for
+            // #api-token-section (default responseHandling), so a 503 here never reached the
+            // operator: the rendered error span is the operator-facing signal. The failure
+            // stays machine-visible through Retry-After (a retry hint), the
+            // yuzu_secure_random_failure_total counter and the audit row.
             res.set_header("Retry-After", "5");
             if (!audit_emitted)
                 res.set_header("Sec-Audit-Failed", "true");

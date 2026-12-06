@@ -1611,8 +1611,9 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | The body is not a JSON object (truncated, empty, array, string, number, `null`), or `name`, `scope_service` or `mcp_tier` is not a string | `400`: `request body must be a JSON object` / `<field> must be a string` |
 | `expires_at` is not a JSON integer (`"7"`, `5.5`, `1e3`, `true`, `null`, `18446744073709551615`) | `400`: `expires_at must be a JSON integer (unix epoch seconds)` |
 | `expires_at` is negative, or a positive epoch that is not in the future | `400`: `expires_at must be 0 (never expires) or a unix epoch second in the future` |
-| Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused`; audited as `api_token.create` with outcome `denied` and `reason=issuance_refused` |
-| The issuance check could not complete (database, lock or SCIM read failure) | `503` with `Retry-After`: retry; audited as a failure |
+| Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active` (one message for every cause); audited as `api_token.create` with outcome `denied` and `detail=issuance_refused` |
+| The issuance check or the store write could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2` and a fixed message (no database detail): retry; audited as `api_token.create` with outcome `failure` and `detail=store_unavailable` |
+| A store-side validation error the checks above did not catch | `400` with the store's message; not audited |
 
 **Response (201):**
 
@@ -1712,8 +1713,9 @@ Self-service overlap-pair rotation of a human-owned API token (P2 #11, SOC 2 CC6
 | `overlap_secs` present in the body but not a JSON integer (a string, float, boolean, `null`, or a value above 9223372036854775807) | `400`: `overlap_secs must be an integer (seconds)` |
 | A non-blank body that is not a JSON object (truncated, array, string, number, `null`); an empty or whitespace-only body keeps the default | `400`: `request body must be a JSON object` |
 | Overlap window below the 24h floor, or above the 10-year ceiling | `400` |
-| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling) | `400`: `no such token to rotate` (identical to an unknown id) |
-| Issuance refused: the calling token has been revoked or has expired, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused` |
+| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling) | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
+| Issuance refused: the calling token has been revoked or has expired, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active`; audited as `api_token.rotate` with outcome `denied` and `detail=issuance_refused` |
+| The issuance check could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2`: retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_unavailable` |
 | Overlap window would outlive the predecessor's or the successor's own expiry — by design, a token within 24h of its own expiry cannot be rotated (rotation is lifetime-neutral, so there is no way to shrink the overlap below the 24h floor to fit); mint a new token instead | `400` |
 | The token is not a human-owned credential (an engine-principal credential somehow reached this route) | `400` — `token is not a human-owned credential` |
 | The token is revoked or already expired | `400` — `credential is not currently active — nothing to rotate` |

@@ -42,6 +42,7 @@
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_auth_db_pg_helper.hpp"   // AuthDbPg: a real AuthDB for the add-member agent-known flag
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
+#include "test_token_issuance_fault.hpp" // IssuanceStoreFault: a reversible api_tokens column rename
 #include "test_approval_manager_pg_helper.hpp" // ApprovalManagerPg — ADR-0065 PG port
 #include "test_directory_sync_pg_helper.hpp" // DirectorySyncPg — #4031 list_directory_users/get_directory_status
 #include "test_execution_tracker_pg_helper.hpp" // ExecutionTrackerPg — ADR-0065 PG port
@@ -5249,6 +5250,71 @@ TEST_CASE("MCP rotate_api_token: token issuance hardening - a revoked or id-less
     }
 }
 
+TEST_CASE("MCP rotate_api_token: an issuance refusal is permission denied and a store fault is a "
+          "retryable internal error; each writes its fixed audit row",
+          "[mcp][pg][token][rotation][issuance][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    REQUIRE(store.create_token("bearer", "alice", now + 30 * 86400, "", "operator").has_value());
+    std::string token_id;
+    for (const auto& t : store.list_tokens("alice").value())
+        if (t.name == "bearer")
+            token_id = t.token_id;
+    REQUIRE_FALSE(token_id.empty());
+
+    McpTestServer ts;
+    ts.engine_credential_store_for_test = &store;
+    ts.mock_username = "alice";
+    ts.mock_auth_source = "mcp_token";
+    ts.mock_api_token_id = token_id;
+    ts.start("operator");
+    auto rotate = [&] {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":962,)"
+                           R"("params":{"name":"rotate_api_token","arguments":{"token_id":")" +
+                           token_id + R"("}}})");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+    // The detail written with the LAST audit row for `action|result`, or "<none>".
+    auto detail_of = [&](const std::string& action_result) {
+        for (std::size_t i = ts.audit_log.size(); i-- > 0;)
+            if (ts.audit_log[i] == action_result)
+                return ts.audit_details[i];
+        return std::string("<none>");
+    };
+
+    SECTION("the issuance gate refuses: permission denied, denied/issuance_refused") {
+        store.set_issuance_gate([](const std::string&) { return yuzu::server::IssuanceVerdict::kRefused; });
+        auto body = rotate();
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceRefusedMsg);
+        CHECK(detail_of("api_token.rotate|denied") == "issuance_refused");
+        CHECK(detail_of("api_token.rotate|failure") == "<none>");
+        CHECK(store.issuance_gate_refused() == 1);
+    }
+    SECTION("the issuance gate cannot decide: internal error carrying retry_after_ms, "
+            "failure/store_unavailable") {
+        store.set_issuance_gate(
+            [](const std::string&) { return yuzu::server::IssuanceVerdict::kUnavailable; });
+        auto body = rotate();
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceGateUnavailableMsg);
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(detail_of("api_token.rotate|failure") == "store_unavailable");
+        CHECK(detail_of("api_token.rotate|denied") == "<none>");
+        CHECK(store.issuance_gate_unavailable() == 1);
+        CHECK(store.get_token(token_id).value()->rotation_group.empty());
+    }
+}
+
 TEST_CASE("MCP rotate_api_token: non-owner denied — self-service only, no admin bypass, no "
           "enumeration oracle",
           "[mcp][pg][token][rotation][owner][idor]") {
@@ -5475,6 +5541,106 @@ TEST_CASE("MCP create_api_token: happy path mints a token owned by the caller",
     REQUIRE(listing->size() == 1);
     CHECK(listing->front().name == "ci-key");
     CHECK(listing->front().principal_id == "test-user"); // always self-issued
+}
+
+TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a store fault is a "
+          "retryable internal error with a fixed message; each writes its fixed audit row",
+          "[mcp][pg][token][issuance][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    McpTestServer ts;
+    ts.engine_credential_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    ts.start("supervised"); // ApiToken:Write is approval-gated here: ticket, approve, recall
+
+    // The full ticket-then-recall round trip; returns the recall's parsed body.
+    int next_id = 1200;
+    auto create = [&](const std::string& name) {
+        const int id = next_id++;
+        auto first = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(id) +
+                             R"(,"params":{"name":"create_api_token","arguments":{"name":")" +
+                             name + R"("}}})");
+        REQUIRE(first);
+        auto first_body = nlohmann::json::parse(first->body);
+        REQUIRE(first_body.contains("error"));
+        const std::string approval_id = first_body["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(approval_id, "reviewer-bob", ""));
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(id) +
+                           R"(,"params":{"name":"create_api_token","arguments":{"name":")" + name +
+                           R"(","approval_id":")" + approval_id + R"("}}})");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+    auto detail_of = [&](const std::string& action_result) {
+        for (std::size_t i = ts.audit_log.size(); i-- > 0;)
+            if (ts.audit_log[i] == action_result)
+                return ts.audit_details[i];
+        return std::string("<none>");
+    };
+
+    SECTION("the issuance gate refuses: permission denied, fixed message, denied/issuance_refused") {
+        store.set_issuance_gate([](const std::string&) { return yuzu::server::IssuanceVerdict::kRefused; });
+        auto body = create("refused-key");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceRefusedMsg);
+        CHECK(detail_of("api_token.create|denied") == "issuance_refused");
+        CHECK(store.issuance_gate_refused() == 1);
+        CHECK(store.list_tokens("test-user")->empty());
+    }
+    SECTION("a bearer revoked on another replica is refused the same way") {
+        // The bearer is a real row the store rechecks under the principal lock; the session that
+        // still presents it is the mock. Revoking it directly models the other replica's revoke.
+        auto bearer_raw = store.create_token("bearer", "test-user", std::time(nullptr) + 3600);
+        REQUIRE(bearer_raw.has_value());
+        const auto bearer = store.validate_token(*bearer_raw);
+        REQUIRE(bearer.has_value());
+        ts.mock_auth_source = "mcp_token";
+        ts.mock_api_token_id = bearer->token_id;
+        REQUIRE(store.revoke_token(bearer->token_id).has_value());
+        auto body = create("stale-bearer-key");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceRefusedMsg);
+        CHECK(detail_of("api_token.create|denied") == "issuance_refused");
+        CHECK(store.list_tokens("test-user")->size() == 1); // only the revoked bearer itself
+    }
+    SECTION("the issuance gate cannot decide: internal error with retry_after_ms, "
+            "failure/store_unavailable") {
+        store.set_issuance_gate(
+            [](const std::string&) { return yuzu::server::IssuanceVerdict::kUnavailable; });
+        auto body = create("unavailable-key");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceGateUnavailableMsg);
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(detail_of("api_token.create|failure") == "store_unavailable");
+        CHECK(detail_of("api_token.create|denied") == "<none>");
+        CHECK(store.issuance_gate_unavailable() == 1);
+    }
+    SECTION("the store's INSERT fails: a fixed message and a fixed audit detail, never the "
+            "database's text") {
+        nlohmann::json body;
+        {
+            yuzu::test::IssuanceStoreFault fault{db.dsn()};
+            body = create("fault-key");
+        }
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceStoreFailedMsg);
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(body.dump().find("lifetime_origin_at") == std::string::npos);
+        CHECK(detail_of("api_token.create|failure") == "store_unavailable");
+        CHECK(store.issuance_store_unavailable() == 1);
+        CHECK(store.list_tokens("test-user")->empty());
+    }
 }
 
 TEST_CASE("MCP approval ticket: the bound subject never holds a raw secret argument, and the "

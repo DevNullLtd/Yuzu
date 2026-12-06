@@ -6,9 +6,13 @@
  *   - A bearer whose token another replica has revoked, but that THIS replica still holds in its
  *     60 s validate cache, cannot mint or rotate (two ApiTokenStore instances over one PgPool
  *     are two replicas with separate caches). The legacy create_token is the control.
- *   - The recheck runs UNDER the principal advisory lock: an issuance parked on the lock makes a
- *     concurrent revoke_for_principal queue behind it (observed in pg_locks), and the revoke then
- *     covers the token the issuance minted.
+ *   - The recheck runs UNDER the principal advisory lock and sees every revoke committed while the
+ *     issuance was parked, at READ COMMITTED and at a REPEATABLE READ or SERIALIZABLE database
+ *     default (the store pins READ COMMITTED as its first statement): a raw revoke committed from
+ *     a separate connection while the mint (or rotation) is parked makes it refuse and write
+ *     nothing.
+ *   - A concurrent revoke_for_principal queues behind a parked issuance (observed in pg_locks)
+ *     and then covers the token the issuance minted (lock queueing only).
  *   - The lineage lifetime (lifetime_origin_at) survives rotation, confirm and the sweep, and the
  *     bearer lifetime rule refuses a longer-lived bearer rotating a shorter-lived plain sibling.
  *   - Every degraded path (gate refusal, gate unavailable, gate throwing, caller row unreadable,
@@ -28,11 +32,14 @@
 #include "test_token_issuance_pg_helper.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <expected>
 #include <future>
 #include <latch>
 #include <optional>
@@ -195,51 +202,201 @@ TEST_CASE("issuance: a revoked bearer is not handed an in-flight successor's sec
     CHECK(again.error().find("token issuance refused") != std::string::npos);
 }
 
-TEST_CASE("issuance: the recheck runs under the principal advisory lock (revoke queues behind a "
-          "parked issuance and then covers what it minted)",
-          "[pg][token][issuance]") {
+// ── The recheck under the lock ────────────────────────────────────────────
+
+namespace {
+
+// Runs `mint` on a worker thread, parks it just after it takes the principal advisory lock
+// (before the caller recheck), runs `while_parked` on the calling thread, releases the worker
+// and returns what `mint` returned. The release guard is declared AFTER the future so that it is
+// destroyed BEFORE it: a failed REQUIRE inside `while_parked` (or a timeout waiting for the
+// park) still releases the parked worker, instead of the future's destructor blocking forever
+// on a thread nobody will wake.
+template <class Mint, class WhileParked>
+auto run_parked(ApiTokenStore& store, Mint&& mint, WhileParked&& while_parked) {
+    std::promise<void> reached;
+    std::promise<void> release;
+    auto reached_f = reached.get_future();
+    auto release_f = release.get_future().share();
+    std::atomic<bool> released{false};
+    store.test_hook_after_issuance_lock_ = [&] {
+        reached.set_value();
+        release_f.wait();
+    };
+    auto fut = std::async(std::launch::async, std::forward<Mint>(mint));
+    struct ReleaseOnExit {
+        std::promise<void>& promise;
+        std::atomic<bool>& done;
+        ~ReleaseOnExit() {
+            if (!done.exchange(true))
+                promise.set_value();
+        }
+    } guard{release, released};
+    REQUIRE(reached_f.wait_for(10s) == std::future_status::ready);
+    while_parked();
+    if (!released.exchange(true))
+        release.set_value();
+    auto result = fut.get();
+    store.test_hook_after_issuance_lock_ = nullptr;
+    return result;
+}
+
+// One autocommit statement on a connection of its own (never the store's pool), committed before
+// it returns: what another replica's revoke looks like to a transaction that is already open.
+void commit_on_separate_connection(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult r{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(r.ok());
+}
+
+// Sets the per-database default isolation level. It applies to connections opened AFTER the
+// call, so the caller builds its pool afterwards.
+void set_database_default_isolation(const std::string& dsn, const std::string& level) {
+    commit_on_separate_connection(
+        dsn, "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = "
+             "%L', current_database(), '" +
+                 level + "'); END $$");
+}
+
+std::string default_isolation_seen_by(PgPool& pool) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    PgResult r{PQexec(lease.get(), "SHOW default_transaction_isolation")};
+    REQUIRE(r.ok());
+    REQUIRE(PQntuples(r.get()) == 1);
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+} // namespace
+
+TEST_CASE("issuance: a bearer revoked while its mint is parked behind the principal lock is "
+          "refused at every default isolation level (create)",
+          "[pg][token][issuance][isolation]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
-    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    // Read committed is the control. The other two are a server, role or DSN default that would
+    // take the transaction's snapshot at the lock SELECT, before it waits, and so hide a revoke
+    // that commits while it is parked, unless the store pins READ COMMITTED first.
+    const std::string level = GENERATE(as<std::string>{}, "read committed", "repeatable read",
+                                       "serializable");
+    INFO("database default_transaction_isolation = " << level);
+    set_database_default_isolation(db.dsn(), level);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}}; // opened after the ALTER
+    REQUIRE(pool.valid());
+    REQUIRE(default_isolation_seen_by(pool) == level);
     ApiTokenStore a{pool};
     ApiTokenStore b{pool};
 
     const std::string principal = "dave-interleave";
     auto raw = a.create_token("bearer", principal, now_s() + 30 * kDay);
     REQUIRE(raw.has_value());
+    const ApiToken bearer = resolve(b, *raw); // B caches the live bearer
+    const auto before = all_rows(b, principal).size();
+
+    auto minted = run_parked(
+        b,
+        [&] {
+            return b.create_token_for(IssuanceCaller::bearer(bearer.token_id), "parked", principal,
+                                      now_s() + 30 * kDay);
+        },
+        [&] {
+            commit_on_separate_connection(
+                db.dsn(), "UPDATE api_token_store.api_tokens SET revoked = TRUE WHERE token_id = '" +
+                              bearer.token_id + "'");
+        });
+
+    REQUIRE_FALSE(minted.has_value());
+    CHECK(minted.error() == kIssuanceRefusedMsg);
+    CHECK(all_rows(b, principal).size() == before); // zero rows written for the principal
+    CHECK(b.issuance_caller_invalid() == 1);
+}
+
+TEST_CASE("issuance: a bearer revoked while its rotation is parked behind the principal lock is "
+          "refused at every default isolation level (rotate)",
+          "[pg][token][issuance][isolation][rotation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    const std::string level = GENERATE(as<std::string>{}, "read committed", "repeatable read",
+                                       "serializable");
+    INFO("database default_transaction_isolation = " << level);
+    set_database_default_isolation(db.dsn(), level);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    REQUIRE(default_isolation_seen_by(pool) == level);
+    ApiTokenStore a{pool};
+    ApiTokenStore b{pool};
+
+    const std::string principal = "dora-interleave";
+    auto bearer_raw = a.create_token("bearer", principal, now_s() + 30 * kDay);
+    auto sibling_raw = a.create_token("sibling", principal, now_s() + 30 * kDay);
+    REQUIRE(bearer_raw.has_value());
+    REQUIRE(sibling_raw.has_value());
+    const ApiToken bearer = resolve(b, *bearer_raw);
+    const ApiToken sibling = resolve(b, *sibling_raw);
+    const auto before = all_rows(b, principal).size();
+
+    auto rotated = run_parked(
+        b,
+        [&] {
+            return b.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                      7 * kDay, now_s(), principal, "", "");
+        },
+        [&] {
+            commit_on_separate_connection(
+                db.dsn(), "UPDATE api_token_store.api_tokens SET revoked = TRUE WHERE token_id = '" +
+                              bearer.token_id + "'");
+        });
+
+    REQUIRE_FALSE(rotated.has_value());
+    CHECK(rotated.error() == kIssuanceRefusedMsg);
+    CHECK(all_rows(b, principal).size() == before);
+    CHECK(row_named(b, principal, "sibling").rotation_group.empty()); // nothing was stamped
+    CHECK(b.issuance_caller_invalid() == 1);
+}
+
+TEST_CASE("issuance: a revoke_for_principal queues behind a parked issuance on the principal lock and "
+          "then covers what it minted (lock queueing only; the recheck is pinned above)",
+          "[pg][token][issuance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    ApiTokenStore a{pool};
+    ApiTokenStore b{pool};
+
+    const std::string principal = "dave-queue";
+    auto raw = a.create_token("bearer", principal, now_s() + 30 * kDay);
+    REQUIRE(raw.has_value());
     const ApiToken bearer = resolve(b, *raw);
 
-    std::promise<void> reached;
-    std::promise<void> release;
-    auto release_f = release.get_future().share();
-    b.test_hook_after_issuance_lock_ = [&] {
-        reached.set_value();
-        release_f.wait();
-    };
-
-    auto mint = std::async(std::launch::async, [&] {
-        return b.create_token_for(IssuanceCaller::bearer(bearer.token_id), "parked", principal,
-                                  now_s() + 30 * kDay);
-    });
-    REQUIRE(reached.get_future().wait_for(10s) == std::future_status::ready);
-
-    // The revoke arrives while the issuance holds the lock: it must queue, not slip past.
-    auto revoke = std::async(std::launch::async, [&] { return a.revoke_for_principal(principal); });
+    std::future<std::expected<std::size_t, std::string>> revoke;
     bool saw_waiter = false;
-    for (int i = 0; i < 100 && !saw_waiter; ++i) {
-        PgConn conn{PQconnectdb(db.dsn().c_str())};
-        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-        PgResult r{PQexec(conn.get(),
-                          "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")};
-        if (r.ok() && PQntuples(r.get()) == 1 && std::string(PQgetvalue(r.get(), 0, 0)) != "0")
-            saw_waiter = true;
-        else
-            std::this_thread::sleep_for(50ms);
-    }
+    bool still_blocked = false;
+    auto minted = run_parked(
+        b,
+        [&] {
+            return b.create_token_for(IssuanceCaller::bearer(bearer.token_id), "parked", principal,
+                                      now_s() + 30 * kDay);
+        },
+        [&] {
+            // The revoke arrives while the issuance holds the lock: it must queue, not slip past.
+            revoke = std::async(std::launch::async, [&] { return a.revoke_for_principal(principal); });
+            for (int i = 0; i < 100 && !saw_waiter; ++i) {
+                PgConn conn{PQconnectdb(db.dsn().c_str())};
+                REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+                // Scoped to THIS test database: advisory locks of other databases show in pg_locks.
+                PgResult r{PQexec(
+                    conn.get(),
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                    "AND database = (SELECT oid FROM pg_database WHERE datname = "
+                    "current_database())")};
+                if (r.ok() && PQntuples(r.get()) == 1 &&
+                    std::string(PQgetvalue(r.get(), 0, 0)) != "0")
+                    saw_waiter = true;
+                else
+                    std::this_thread::sleep_for(50ms);
+            }
+            still_blocked = revoke.wait_for(0ms) == std::future_status::timeout;
+        });
     CHECK(saw_waiter);
-    CHECK(revoke.wait_for(0ms) == std::future_status::timeout); // still blocked
-
-    release.set_value();
-    auto minted = mint.get();
+    CHECK(still_blocked);
     auto revoked = revoke.get();
     REQUIRE(minted.has_value()); // ordered before the revoke
     REQUIRE(revoked.has_value());
@@ -259,6 +416,17 @@ void age_token(PgPool& pool, const std::string& token_id, int64_t age_days, int6
              "lifetime_origin_at = $1::bigint, expires_at = $2::bigint WHERE token_id = $3",
              {std::to_string(now - age_days * kDay), std::to_string(now + remaining_days * kDay),
               token_id});
+}
+
+// Rewrites a token's three grant instants independently (age_token moves created_at and the
+// lineage origin together, which cannot tell the two apart). `origin` 0 leaves the lineage
+// unstamped; `expires` 0 is perpetual.
+void set_instants(PgPool& pool, const std::string& token_id, int64_t created, int64_t origin,
+                  int64_t expires) {
+    exec_sql(pool,
+             "UPDATE api_token_store.api_tokens SET created_at = $1::bigint, "
+             "lifetime_origin_at = $2::bigint, expires_at = $3::bigint WHERE token_id = $4",
+             {std::to_string(created), std::to_string(origin), std::to_string(expires), token_id});
 }
 
 } // namespace
@@ -439,6 +607,139 @@ TEST_CASE("issuance: a tiered sibling is exempt from the bearer lifetime rule",
     CHECK(store.issuance_bearer_lifetime_refused() == 0);
 }
 
+TEST_CASE("issuance: the bearer lifetime rule reads the LINEAGE origin, not created_at",
+          "[pg][token][issuance][rotation][lifetime]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "nina-lineage-rule";
+    const int64_t now = now_s();
+
+    SECTION("a rotation successor of a 365-day lineage may not rotate a shorter plain sibling") {
+        // A real rotation successor: created_at is its own mint instant (now) while its lineage is
+        // 365 days. Read by created_at it would look 65 days long and be admitted below.
+        auto long_raw = store.create_token("long", principal, now + 365 * kDay);
+        REQUIRE(long_raw.has_value());
+        ApiToken longt = row_named(store, principal, "long");
+        age_token(pool, longt.token_id, 300, 65);
+        longt = row_named(store, principal, "long");
+        auto succ_raw = store.rotate_token_for(IssuanceCaller::interactive(), longt.token_id,
+                                               7 * kDay, now_s(), principal, "", "");
+        REQUIRE(succ_raw.has_value());
+        const ApiToken succ = resolve(store, *succ_raw);
+        REQUIRE(succ.created_at >= now - 5);
+        REQUIRE(token_lifetime::lineage_lifetime(succ.lifetime_origin(), succ.expires_at).secs ==
+                365 * kDay);
+
+        auto other_raw = store.create_token("hundred", principal, now + 100 * kDay);
+        REQUIRE(other_raw.has_value());
+        const ApiToken other = resolve(store, *other_raw);
+
+        auto r = store.rotate_token_for(IssuanceCaller::bearer(succ.token_id), other.token_id,
+                                        7 * kDay, now_s(), principal, "", "");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "no such token to rotate");
+        CHECK(store.issuance_bearer_lifetime_refused() == 1);
+    }
+    SECTION("a plain bearer may rotate a sibling that is an aged 365-day lineage") {
+        // The sibling's own created_at is recent and its remaining life short: only its lineage
+        // origin shows it is the longer-lived credential. Read by created_at it would be
+        // refused (65 days against the bearer's 200).
+        auto bearer_raw = store.create_token("bearer", principal, now + 200 * kDay);
+        auto sibling_raw = store.create_token("aged", principal, now + 65 * kDay);
+        REQUIRE(bearer_raw.has_value());
+        REQUIRE(sibling_raw.has_value());
+        const ApiToken bearer = resolve(store, *bearer_raw);
+        const ApiToken sibling = resolve(store, *sibling_raw);
+        set_instants(pool, sibling.token_id, now - kDay, now - 300 * kDay, now + 65 * kDay);
+
+        auto r = store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                        7 * kDay, now_s(), principal, "", "");
+        CHECK(r.has_value());
+        CHECK(store.issuance_bearer_lifetime_refused() == 0);
+    }
+    SECTION("an equal-lifetime sibling is admitted (not longer, not shorter)") {
+        auto bearer_raw = store.create_token("bearer", principal, now + 30 * kDay);
+        auto sibling_raw = store.create_token("twin", principal, now + 30 * kDay);
+        REQUIRE(bearer_raw.has_value());
+        REQUIRE(sibling_raw.has_value());
+        const ApiToken bearer = resolve(store, *bearer_raw);
+        const ApiToken sibling = resolve(store, *sibling_raw);
+        const int64_t t0 = now - 3600;
+        set_instants(pool, bearer.token_id, t0, t0, t0 + 30 * kDay);
+        set_instants(pool, sibling.token_id, t0, t0, t0 + 30 * kDay);
+
+        auto r = store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                        7 * kDay, now_s(), principal, "", "");
+        CHECK(r.has_value());
+        CHECK(store.issuance_bearer_lifetime_refused() == 0);
+    }
+    SECTION("a perpetual bearer may rotate another perpetual sibling") {
+        auto bearer_raw = store.create_token("bearer", principal, 0);
+        auto sibling_raw = store.create_token("also-perpetual", principal, 0);
+        REQUIRE(bearer_raw.has_value());
+        REQUIRE(sibling_raw.has_value());
+        const ApiToken bearer = resolve(store, *bearer_raw);
+        const ApiToken sibling = resolve(store, *sibling_raw);
+
+        auto r = store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                        7 * kDay, now_s(), principal, "", "");
+        CHECK(r.has_value());
+        CHECK(store.issuance_bearer_lifetime_refused() == 0);
+    }
+    SECTION("a bearer with created_at 0 and a bounded expiry is not comparable and is refused") {
+        auto bearer_raw = store.create_token("bearer", principal, now + 30 * kDay);
+        auto sibling_raw = store.create_token("sibling", principal, now + 30 * kDay);
+        REQUIRE(bearer_raw.has_value());
+        REQUIRE(sibling_raw.has_value());
+        const ApiToken bearer = resolve(store, *bearer_raw);
+        const ApiToken sibling = resolve(store, *sibling_raw);
+        set_instants(pool, bearer.token_id, 0, 0, now + 30 * kDay);
+
+        auto r = store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                        7 * kDay, now_s(), principal, "", "");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "no such token to rotate"); // folded, no oracle
+        CHECK(store.issuance_bearer_lifetime_refused() == 1);
+        CHECK(row_named(store, principal, "sibling").rotation_group.empty());
+    }
+}
+
+TEST_CASE("issuance: an engine-principal token cannot be the calling bearer",
+          "[pg][token][issuance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oscar-engine-bearer";
+    auto raw = store.create_token("bearer", principal, now_s() + 30 * kDay);
+    REQUIRE(raw.has_value());
+    const ApiToken bearer = resolve(store, *raw);
+    // Control: as a human token the same bearer mints.
+    REQUIRE(store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "control", principal,
+                                   now_s() + 30 * kDay)
+                .has_value());
+
+    exec_sql(pool, "UPDATE api_token_store.api_tokens SET principal_kind = 'engine' WHERE token_id "
+                   "= $1",
+             {bearer.token_id});
+    const auto before = all_rows(store, principal).size();
+    auto minted = store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "x", principal,
+                                         now_s() + 30 * kDay);
+    REQUIRE_FALSE(minted.has_value());
+    CHECK(minted.error() == kIssuanceRefusedMsg);
+    auto sibling_raw = store.create_token("sibling", principal, now_s() + 30 * kDay);
+    REQUIRE(sibling_raw.has_value());
+    const ApiToken sibling = resolve(store, *sibling_raw);
+    auto rotated = store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), sibling.token_id,
+                                          7 * kDay, now_s(), principal, "", "");
+    REQUIRE_FALSE(rotated.has_value());
+    CHECK(rotated.error() == kIssuanceRefusedMsg);
+    CHECK(store.issuance_caller_invalid() == 2);
+    CHECK(all_rows(store, principal).size() == before + 1); // only the sibling created above
+}
+
 // ── Degraded paths: refuse, write nothing ─────────────────────────────────
 
 TEST_CASE("issuance: the pre-lock gate refuses, reports unavailable, or throws - never admits",
@@ -457,7 +758,7 @@ TEST_CASE("issuance: the pre-lock gate refuses, reports unavailable, or throws -
         CHECK(store.issuance_gate_wired());
         auto r = store.create_token_for(IssuanceCaller::interactive(), "t1", principal, 0);
         REQUIRE_FALSE(r.has_value());
-        CHECK(r.error() == "token issuance refused");
+        CHECK(r.error() == kIssuanceRefusedMsg);
         CHECK(store.issuance_gate_refused() == 1);
         // Rotation is gated the same way, ahead of any secret generation.
         const auto rows = all_rows(store, principal);
@@ -465,7 +766,10 @@ TEST_CASE("issuance: the pre-lock gate refuses, reports unavailable, or throws -
         auto rot = store.rotate_token_for(IssuanceCaller::interactive(), rows[0].token_id, 7 * kDay,
                                           now_s(), principal, "", "");
         REQUIRE_FALSE(rot.has_value());
-        CHECK(rot.error() == "token issuance refused");
+        CHECK(rot.error() == kIssuanceRefusedMsg);
+        CHECK(store.issuance_gate_refused() == 2); // once per refusal: the create and the rotation
+        CHECK(store.issuance_gate_unavailable() == 0);
+        CHECK(store.issuance_store_unavailable() == 0);
         CHECK(all_rows(store, principal).size() == 1);
     }
     SECTION("unavailable") {
@@ -475,6 +779,8 @@ TEST_CASE("issuance: the pre-lock gate refuses, reports unavailable, or throws -
         CHECK(detail::classify_engine_store_error(r.error()) ==
               detail::EngineStoreErrorClass::Transient);
         CHECK(store.issuance_gate_unavailable() == 1);
+        CHECK(store.issuance_gate_refused() == 0);
+        CHECK(store.issuance_store_unavailable() == 0); // a distinct counter
         CHECK(all_rows(store, principal).size() == 1);
     }
     SECTION("throwing") {
@@ -517,7 +823,7 @@ TEST_CASE("issuance: an unrecognised caller, an empty bearer id, a foreign or ex
     auto foreign = store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "x",
                                           "someone-else", 0);
     REQUIRE_FALSE(foreign.has_value());
-    CHECK(foreign.error() == "token issuance refused");
+    CHECK(foreign.error() == kIssuanceRefusedMsg);
 
     // A bearer id that names no row.
     CHECK_FALSE(store.create_token_for(IssuanceCaller::bearer("0123456789abcdef01234567"), "x",
@@ -556,8 +862,12 @@ TEST_CASE("issuance: an unreadable caller row fails retryable, never admitted; a
         exec_sql(pool, "ALTER TABLE api_token_store.api_tokens RENAME COLUMN lifetime_origin_at_x "
                        "TO lifetime_origin_at");
         REQUIRE_FALSE(r.has_value());
+        // Fail-closed AND retryable: the exact unavailable answer, not the refusal and not an admit.
+        CHECK(r.error() == kIssuanceGateUnavailableMsg);
         CHECK(detail::classify_engine_store_error(r.error()) ==
               detail::EngineStoreErrorClass::Transient);
+        CHECK(store.issuance_store_unavailable() == 1);
+        CHECK(store.issuance_caller_invalid() == 0);
         CHECK(all_rows(store, principal).size() == 1);
     }
     SECTION("pool exhausted by held leases") {
@@ -569,8 +879,10 @@ TEST_CASE("issuance: an unreadable caller row fails retryable, never admitted; a
         }
         auto r = store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "x", principal, 0);
         REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == kIssuanceStoreFailedMsg); // a fixed message, never the pool's own text
         CHECK(detail::classify_engine_store_error(r.error()) ==
               detail::EngineStoreErrorClass::Transient);
+        CHECK(store.issuance_store_unavailable() == 1);
         held.clear();
         CHECK(all_rows(store, principal).size() == 1);
     }
@@ -590,7 +902,8 @@ TEST_CASE("issuance: the v5 migration backfills lifetime_origin_at (best effort)
                              "  upgraded_at BIGINT NOT NULL)")};
         REQUIRE(meta.ok());
         REQUIRE(PgResult{PQexec(conn.get(), "CREATE SCHEMA api_token_store")}.ok());
-        // v1..v4 DDL, copied from migrations() in api_token_store.cpp (file-local there).
+        // v1..v4 DDL, copied from migrations() in api_token_store.cpp (file-local there), which is
+        // the source of truth: a column added by a migration at or below v4 must be mirrored here.
         PgResult ddl{PQexec(
             conn.get(),
             "CREATE TABLE api_token_store.api_tokens ("
@@ -608,13 +921,14 @@ TEST_CASE("issuance: the v5 migration backfills lifetime_origin_at (best effort)
             "CREATE TABLE api_token_store.rotation_retention_meta ("
             "  key TEXT PRIMARY KEY, value TEXT NOT NULL);"
             // standalone row, an unconfirmed pair (predecessor 1000, successor 5000), a row with no
-            // creation instant
+            // creation instant, and a successor whose predecessor row no longer exists
             "INSERT INTO api_token_store.api_tokens (token_id, token_hash, name, principal_id, "
             "created_at, expires_at) VALUES ('solo','h1','solo','p', 2000, 9000), "
             "('pred','h2','pred','p', 1000, 9000), ('nots','h4','nots','p', 0, 0);"
             "INSERT INTO api_token_store.api_tokens (token_id, token_hash, name, principal_id, "
             "created_at, expires_at, rotation_group, supersedes_token_id) "
-            "VALUES ('succ','h3','succ','p', 5000, 9000, 'succ', 'pred');"
+            "VALUES ('succ','h3','succ','p', 5000, 9000, 'succ', 'pred'), "
+            "('dang','h5','dang','p', 3000, 9000, 'dang', 'ghost');"
             "INSERT INTO public.schema_meta (store, version, upgraded_at) "
             "VALUES ('api_token_store', 4, extract(epoch FROM now())::bigint)")};
         REQUIRE(ddl.ok());
@@ -629,10 +943,58 @@ TEST_CASE("issuance: the v5 migration backfills lifetime_origin_at (best effort)
     auto origin_of = [&](const std::string& id) {
         const ApiToken* t = find_by_id(*rows, id);
         REQUIRE(t != nullptr);
-        return t->lifetime_origin_at;
+        return t->lifetime_origin();
     };
     CHECK(origin_of("solo") == 2000);
     CHECK(origin_of("pred") == 1000);
     CHECK(origin_of("succ") == 1000); // the unconfirmed successor takes the predecessor's mint time
     CHECK(origin_of("nots") == 0);    // nothing to backfill from; lifetime_origin() reads created_at
+    // A successor whose predecessor row is gone has nothing to take: it reads its own created_at.
+    CHECK(origin_of("dang") == 3000);
+
+    // The stored column itself: only the linked successor was stamped; the rest stay unstamped.
+    auto stored_origin = [&](const std::string& id) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        PgResult r = pg::exec_params(lease.get(),
+                                     "SELECT lifetime_origin_at FROM api_token_store.api_tokens "
+                                     "WHERE token_id = $1",
+                                     std::vector<std::string>{id});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    CHECK(stored_origin("solo") == "0");
+    CHECK(stored_origin("pred") == "0");
+    CHECK(stored_origin("succ") == "1000");
+    CHECK(stored_origin("nots") == "0");
+    CHECK(stored_origin("dang") == "0");
+}
+
+TEST_CASE("issuance: opening the store a second time leaves the v5 backfill result unchanged",
+          "[pg][token][issuance][migration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    {
+        ApiTokenStore first{pool};
+        REQUIRE(first.is_open());
+        REQUIRE(first.create_token("t", "p", now_s() + kDay).has_value());
+    }
+    // A stamped origin that differs from created_at: a second open must not run the backfill again.
+    exec_sql(pool, "UPDATE api_token_store.api_tokens SET lifetime_origin_at = 7777 WHERE "
+                   "principal_id = 'p'");
+    ApiTokenStore second{pool};
+    REQUIRE(second.is_open());
+    auto rows = second.list_tokens("p");
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].lifetime_origin_at == 7777);
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    PgResult v = pg::exec_params(lease.get(),
+                                 "SELECT version FROM public.schema_meta WHERE store = $1",
+                                 std::vector<std::string>{"api_token_store"});
+    REQUIRE(v.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(v.get()) == 1);
+    CHECK(std::atoi(PQgetvalue(v.get(), 0, 0)) >= 5);
 }

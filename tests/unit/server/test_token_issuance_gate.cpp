@@ -162,6 +162,22 @@ TEST_CASE("linked_resource_active_for_principal + decide_issuance: OIDC verdict 
         CHECK_FALSE(st.has_value());
         CHECK(decide_issuance(&scim, principal("sub-x")) == IssuanceVerdict::kUnavailable);
     }
+    SECTION("an unreadable resource table is unavailable too, for a linked and an unlinked "
+            "principal (CH-4)") {
+        auto r = scim.create_resource("u-renamed", "ext-r");
+        REQUIRE(r);
+        REQUIRE(scim.upsert_link(iss, "sub-r", r->scim_id));
+        REQUIRE(decide_issuance(&scim, principal("sub-r")) == IssuanceVerdict::kAdmit);
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        PgResult rename{PQexec(lease.get(),
+                               "ALTER TABLE scim_store.scim_resources RENAME TO scim_resources_x")};
+        REQUIRE(rename.ok());
+        CHECK(decide_issuance(&scim, principal("sub-r")) == IssuanceVerdict::kUnavailable);
+        CHECK(decide_issuance(&scim, principal("never-linked")) == IssuanceVerdict::kUnavailable);
+        // A principal that is not an SSO principal never reads the table, so it is unaffected.
+        CHECK(decide_issuance(&scim, "local-user") == IssuanceVerdict::kAdmit);
+    }
 }
 
 TEST_CASE("linked_resource_active_for_principal + decide_issuance: SAML verdict table",
@@ -214,11 +230,71 @@ TEST_CASE("the production gate refuses issuance for a deprovisioned SSO principa
     REQUIRE(scim.set_active(r->scim_id, false));
     auto refused = tokens.create_token_for(IssuanceCaller::interactive(), "t2", principal, exp);
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error() == "token issuance refused");
+    CHECK(refused.error() == kIssuanceRefusedMsg);
     CHECK(tokens.issuance_gate_refused() == 1);
+    CHECK(tokens.issuance_gate_unavailable() == 0);
     // A local account is unaffected by the SSO gate.
     CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t3", "local-user", exp).has_value());
 
     REQUIRE(scim.set_active(r->scim_id, true));
     CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t4", principal, exp).has_value());
+}
+
+TEST_CASE("the production gate with SCIM disabled (a null store) admits a principal whose SCIM "
+          "resource is deactivated; a degraded SCIM store refuses retryably, never admits",
+          "[pg][scim][token][issuance][gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ScimStore scim{pool};
+    ApiTokenStore tokens{pool};
+    REQUIRE(scim.is_open());
+    REQUIRE(tokens.is_open());
+
+    const std::string iss = "https://idp.example.com/";
+    const std::string principal = oidc::oidc_principal_id(iss, "sub-disabled");
+    auto r = scim.create_resource("disabled-user", "ext-d");
+    REQUIRE(r);
+    REQUIRE(scim.upsert_link(iss, "sub-disabled", r->scim_id));
+    REQUIRE(scim.set_active(r->scim_id, false));
+    const int64_t exp = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count() +
+                        86400;
+
+    // The shape server.cpp wires: `cfg_.scim_enable ? scim_store_.get() : nullptr`.
+    bool scim_enabled = false;
+    tokens.set_issuance_gate([&](const std::string& p) {
+        return decide_issuance(scim_enabled ? &scim : nullptr, p);
+    });
+
+    SECTION("SCIM disabled: admitted, nothing counted") {
+        CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t", principal, exp)
+                  .has_value());
+        CHECK(tokens.issuance_gate_refused() == 0);
+        CHECK(tokens.issuance_gate_unavailable() == 0);
+    }
+    SECTION("SCIM enabled: the same principal is refused") {
+        scim_enabled = true;
+        auto refused = tokens.create_token_for(IssuanceCaller::interactive(), "t", principal, exp);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == kIssuanceRefusedMsg);
+        CHECK(tokens.issuance_gate_refused() == 1);
+    }
+    SECTION("SCIM enabled and its tables unreadable: retryable, counted once, nothing minted") {
+        scim_enabled = true;
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        PgResult rename{PQexec(lease.get(),
+                               "ALTER TABLE scim_store.scim_resources RENAME TO scim_resources_x")};
+        REQUIRE(rename.ok());
+        auto unavailable =
+            tokens.create_token_for(IssuanceCaller::interactive(), "t", principal, exp);
+        REQUIRE_FALSE(unavailable.has_value());
+        CHECK(unavailable.error() == kIssuanceGateUnavailableMsg);
+        CHECK(tokens.issuance_gate_unavailable() == 1);
+        CHECK(tokens.issuance_gate_refused() == 0);
+        auto rows = tokens.list_tokens(principal);
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty());
+    }
 }

@@ -20,6 +20,7 @@
 #include "agent_registry.hpp"
 #include "api_token_store.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
+#include "test_token_issuance_fault.hpp"
 #include "audit_store.hpp"
 #include "device_token_store.hpp"
 #include "event_bus.hpp"
@@ -296,6 +297,109 @@ TEST_CASE("REST POST /api/v1/tokens: issuance is checked against the calling tok
         auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
         REQUIRE(res);
         CHECK(res->status == 403);
+    }
+}
+
+namespace {
+// The audit row for `api_token.create`, or a null pointer when none was written.
+const AuditRecord* create_audit_row(const RestTokensHarness& h) {
+    const AuditRecord* found = nullptr;
+    for (const auto& a : h.audit_log)
+        if (a.action == "api_token.create")
+            found = &a;
+    return found;
+}
+} // namespace
+
+TEST_CASE("REST POST /api/v1/tokens: an issuance refusal is a 403 with the fixed message and the "
+          "exact denied audit row; a lost audit row is flagged, never thrown",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+    h.token_store()->set_issuance_gate(
+        [](const std::string&) { return IssuanceVerdict::kRefused; });
+    auto post = [&] { return h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})"); };
+
+    SECTION("audit persists") {
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(res->get_header_value("Retry-After").empty()); // terminal: not retryable
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["message"] == kIssuanceRefusedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.create");
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == "issuance_refused");
+        CHECK(h.token_store()->issuance_gate_refused() == 1);
+        CHECK(h.token_store()->list_tokens("alice")->empty());
+    }
+    SECTION("the audit row does not persist: Sec-Audit-Failed on the 403") {
+        h.audit_should_fail = true;
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the audit pipeline throws: still a 403, flagged, nothing minted") {
+        h.audit_should_throw = true;
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.token_store()->list_tokens("alice")->empty());
+    }
+}
+
+TEST_CASE("REST POST /api/v1/tokens: a transient issuance fault is a retryable 503 with "
+          "Retry-After, retry_after_ms, a fixed message and a fixed audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    SECTION("the issuance gate cannot decide") {
+        h.token_store()->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK(body["error"]["retry_after_ms"] == 2000);
+        CHECK(body["error"]["message"] == kIssuanceGateUnavailableMsg);
+        const AuditRecord* row = create_audit_row(h);
+        REQUIRE(row != nullptr);
+        CHECK(row->result == "failure");
+        CHECK(row->detail == "store_unavailable");
+        CHECK(h.token_store()->issuance_gate_unavailable() == 1);
+        CHECK(h.token_store()->issuance_store_unavailable() == 0);
+    }
+    SECTION("the store's INSERT fails: a fixed message, never the database's own text") {
+        std::string unavailable_body;
+        {
+            yuzu::test::IssuanceStoreFault fault{h.token_store_pg->dsn()};
+            auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->get_header_value("Retry-After") == "2");
+            unavailable_body = res->body;
+            const auto body = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(body.is_discarded());
+            CHECK(body["error"]["retry_after_ms"] == 2000);
+            CHECK(body["error"]["message"] == kIssuanceStoreFailedMsg);
+        }
+        // No column, relation or SQLSTATE text from Postgres anywhere in the body.
+        CHECK(unavailable_body.find("lifetime_origin_at") == std::string::npos);
+        CHECK(unavailable_body.find("column") == std::string::npos);
+        const AuditRecord* row = create_audit_row(h);
+        REQUIRE(row != nullptr);
+        CHECK(row->result == "failure");
+        CHECK(row->detail == "store_unavailable"); // exactly: no appended store text
+        CHECK(h.token_store()->issuance_store_unavailable() == 1);
+        CHECK(h.token_store()->list_tokens("alice")->empty());
     }
 }
 

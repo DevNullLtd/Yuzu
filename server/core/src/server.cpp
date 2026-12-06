@@ -3600,8 +3600,14 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_gate_unavailable_total",
                           "Token issuances refused because the principal-state gate could not "
-                          "decide (SCIM store unreadable or the gate threw). Retryable for the "
+                          "decide (SCIM read or pool lease failure). Retryable for the "
                           "caller; non-zero means the SCIM store was degraded.",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_store_unavailable_total",
+                          "Token issuances or rotations that failed because the token store was "
+                          "unavailable (pool lease, transaction, principal lock, caller-row "
+                          "recheck read or INSERT). Retryable for the caller; non-zero means the "
+                          "api_token_store schema or its Postgres pool was degraded.",
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
                           "Bearer-token rotations refused by the lifetime rule (a longer-lived "
@@ -6597,18 +6603,18 @@ public:
         }
 
         // Token issuance gate: ApiTokenStore refuses to mint (or rotate into) a credential for a
-        // deprovisioned or orphaned SCIM-linked SSO principal. The store admits when the gate is
-        // unset, so an unwired gate is invisible at the HTTP surface: assert it here instead
-        // (also pinned lexically by tests/test_token_issuance_tripwire.py). api_token_store_ is
-        // reset BEFORE scim_store_ at shutdown, so the captured pointer outlives every call.
+        // deprovisioned or orphaned SCIM-linked SSO principal. It applies only while SCIM is
+        // enabled: with SCIM off no deprovisioning feed exists, so the gate is handed a null
+        // store and admits. The store also admits when the gate is unset, so an unwired gate is
+        // invisible at the HTTP surface: run() asserts the wiring at the serve point (just
+        // before the web server starts), and tests/test_token_issuance_tripwire.py pins it
+        // lexically. The lambda captures `this` and reads scim_store_.get() at call time;
+        // stop() resets api_token_store_ BEFORE scim_store_, so no call outlives the store.
         if (api_token_store_ && api_token_store_->is_open() && !startup_failed_) {
             api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
-                return decide_issuance(scim_store_.get(), principal_id);
+                return decide_issuance(cfg_.scim_enable ? scim_store_.get() : nullptr,
+                                       principal_id);
             });
-            if (!api_token_store_->issuance_gate_wired()) {
-                spdlog::error("[auth] Refusing to start: the token issuance gate is not wired");
-                startup_failed_ = true;
-            }
         }
 
         // PR1.5c/1.6c (p14) — PluginConfigStore + UploadGrantStore (ADR-0031
@@ -10860,6 +10866,20 @@ public:
         // fail-closed deny-at-login) even though the feature is off.
         auth_routes_->set_scim_store(cfg_.scim_enable ? scim_store_.get() : nullptr);
 
+        // Serve-point assertion for the token issuance gate (wired in the constructor): an
+        // unwired gate admits every principal, which no HTTP surface can distinguish from a
+        // working one. Checked here, not beside the wiring, so a deleted wiring block cannot
+        // take its own assertion with it. The agent/management listeners are already up, so
+        // stop() them as the post-start_web_server() recheck below does.
+        if (api_token_store_ && api_token_store_->is_open() &&
+            !api_token_store_->issuance_gate_wired()) {
+            spdlog::error("run(): refusing to serve - the token issuance gate is not wired; "
+                          "stopping the already-started agent/management gRPC listeners.");
+            startup_failed_ = true;
+            stop();
+            return;
+        }
+
         // The route sink fails closed with `std::logic_error` on: (a) a registration on a server
         // with no post-read stage installed, (b) `PostReadStageRegistry::install` misuse (an empty
         // stage, a second install, or a route already recorded), (c) a registration after the
@@ -11626,6 +11646,8 @@ public:
                         .set(static_cast<double>(api_token_store_->issuance_gate_refused()));
                     metrics_.gauge("yuzu_server_token_issuance_gate_unavailable_total")
                         .set(static_cast<double>(api_token_store_->issuance_gate_unavailable()));
+                    metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")
+                        .set(static_cast<double>(api_token_store_->issuance_store_unavailable()));
                     metrics_.gauge("yuzu_server_token_issuance_bearer_lifetime_refused_total")
                         .set(static_cast<double>(
                             api_token_store_->issuance_bearer_lifetime_refused()));

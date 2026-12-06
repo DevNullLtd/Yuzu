@@ -3648,7 +3648,11 @@ static const ToolDef kTools[] = {
      "instead. The returned token_id is "
      "the SUCCESSOR's (scoped exactly to the predecessor rotated, never any other in-flight "
      "rotation of the caller's — a caller may have several at once); overlap_expires_at is the "
-     "PREDECESSOR's own stamp (the successor row never carries one). Mirrors POST "
+     "PREDECESSOR's own stamp (the successor row never carries one). Refusals: "
+     "kPermissionDenied 'token issuance refused' when the caller (or its SCIM-linked "
+     "principal) is no longer allowed to issue credentials - terminal, ask an administrator, "
+     "never retry; and a retryable kInternalError carrying retry_after_ms when the token store is "
+     "briefly unavailable. Mirrors POST "
      "/api/v1/tokens/{id}/rotate. Destructive — requires ApiToken:Rotate.",
      R"j({"type":"object","properties":{)j"
      R"j("token_id":{"type":"string","minLength":1,"maxLength":64,"description":"The token_id of the predecessor token being rotated — must be owned by the calling principal"},)j"
@@ -3718,6 +3722,10 @@ static const ToolDef kTools[] = {
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
      "a tiered bearer token; a tierless credential is refused at /mcp/v1/ admission "
      "(kPermissionDenied, 'requires an MCP-tier bearer token'). "
+     "Refusals: kPermissionDenied 'token issuance refused' when the caller (or its SCIM-linked "
+     "principal) is no longer allowed to issue credentials - terminal, ask an administrator, "
+     "never retry; a retryable kInternalError carrying retry_after_ms when the token store is "
+     "briefly unavailable. "
      "Additive: mints a new credential, overwrites nothing (not idempotent - each call mints a "
      "distinct token).",
      R"j({"type":"object","properties":{)j"
@@ -34702,17 +34710,25 @@ McpServer::HandlerFn McpServer::build_handler(
                     token_id, overlap_secs, now_epoch(), session->username, session->mcp_tier,
                     session->token_scope_service);
                 if (!result) {
-                    const bool denied_audit_ok = audit_fn(req, "api_token.rotate", "failure",
-                                                          "ApiToken", token_id, result.error());
                     const int code = mcp_error_for_store_msg(result.error());
                     const bool retryable = code == kInternalError;
+                    const bool refused = code == kPermissionDenied;
+                    // The same two rows as create_api_token: an issuance refusal audits
+                    // `denied`/`issuance_refused`, a store fault `failure`/`store_unavailable`;
+                    // every other failure keeps its own text.
+                    const bool denied_audit_ok = audit_fn(
+                        req, "api_token.rotate", refused ? "denied" : "failure", "ApiToken",
+                        token_id,
+                        refused     ? std::string("issuance_refused")
+                        : retryable ? std::string("store_unavailable")
+                                    : result.error());
                     res.set_content(
                         a4_error(code, result.error(),
                                  retryable ? "retry the request" : std::string_view{},
                                  /*retry_after_ms=*/retryable ? mcp::kMcpStoreFaultRetryMs : -1, {},
                                  denied_audit_ok),
                         "application/json");
-                    mcp_audit("failure", result.error());
+                    mcp_audit(refused ? "denied" : "failure", result.error());
                     return;
                 }
                 // Locate the successor via the SHARED, DB-free lookup
@@ -35231,12 +35247,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     const int code = mcp_error_for_store_msg(result.error());
                     const bool retryable = code == kInternalError;
                     const bool refused = code == kPermissionDenied;
-                    const bool audit_ok = audit_fn(
-                        req, "api_token.create", refused ? "denied" : "failure", "ApiToken", name,
-                        refused ? std::string("issuance_refused")
-                                : "store_unavailable: " + result.error());
+                    // Audited only for the two arms that are security evidence (a refusal, a store
+                    // fault); a validation error the pre-checks missed is not, like the HTMX arm.
+                    bool audit_ok = true;
+                    if (refused || retryable)
+                        audit_ok = audit_fn(
+                            req, "api_token.create", refused ? "denied" : "failure", "ApiToken",
+                            name, refused ? "issuance_refused" : "store_unavailable");
                     res.set_content(
-                        a4_error(code, refused ? std::string("token issuance refused") : result.error(),
+                        a4_error(code, refused ? std::string(kIssuanceRefusedMsg) : result.error(),
                                  retryable ? "retry the request" : std::string_view{},
                                  /*retry_after_ms=*/retryable ? mcp::kMcpStoreFaultRetryMs : -1, {},
                                  audit_ok),

@@ -36,6 +36,7 @@
 #include "oidc_principal.hpp"
 #include "oidc_provider.hpp"
 #include "runtime_config_store.hpp"
+#include "secure_random.hpp"
 #include "session_store.hpp"
 #include "tag_store.hpp"
 #include "test_auth_db_pg_helper.hpp"
@@ -305,6 +306,9 @@ struct SettingsAdr2001Harness {
     std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
     std::unique_ptr<ScimStore> scim_store;
     std::unique_ptr<ApiTokenStore> token_store;
+    // Wired only on request (`SettingsAdr2001Harness{true}`): the HTMX token-create arms audit
+    // straight into the AuditStore, not through audit_fn, so a case that reads those rows needs one.
+    std::unique_ptr<AuditStore> audit_store;
     SettingsRoutes routes;
     yuzu::server::test::TestRouteSink sink;
     // #4966: wired so the last-Administrator refusal counter is observable.
@@ -365,7 +369,7 @@ struct SettingsAdr2001Harness {
         auth_mgr.set_session_store(session_store.get());
     }
 
-    SettingsAdr2001Harness() {
+    explicit SettingsAdr2001Harness(bool with_audit_store = false) {
         auth_mgr.set_auth_db(auth_db.get());
         rbac_guard = std::make_unique<yuzu::server::RbacStore>(auth_db.pool());
         REQUIRE(rbac_guard->is_open());
@@ -378,6 +382,10 @@ struct SettingsAdr2001Harness {
         token_store = std::make_unique<ApiTokenStore>(auth_db.pool());
         REQUIRE(token_store->is_open());
         routes.set_scim_store(scim_store.get());
+        if (with_audit_store) {
+            audit_store = std::make_unique<AuditStore>(auth_db.pool());
+            REQUIRE(audit_store->is_open());
+        }
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
@@ -442,8 +450,7 @@ struct SettingsAdr2001Harness {
                                /*mgmt_group_store=*/nullptr,
                                /*tag_store=*/nullptr,
                                /*update_registry=*/nullptr,
-                               /*runtime_config_store=*/nullptr,
-                               /*audit_store=*/nullptr,
+                               /*runtime_config_store=*/nullptr, audit_store.get(),
                                /*gateway_enabled=*/false, gateway_count_fn, agents_json_fn,
                                oidc_mu, oidc_provider, &metrics, step_up_fn, audit_read_fn);
     }
@@ -1364,6 +1371,77 @@ TEST_CASE("SettingsRoutes POST api-tokens: a malformed or negative ttl_hours min
         const auto listed = h.token_store->list_tokens();
         REQUIRE(listed.has_value());
         CHECK(listed->empty());
+    }
+}
+
+// ── Token issuance hardening: the refusal arms of the dashboard create form ──
+// htmx 2 drops 4xx/5xx responses for #api-token-section, so every arm answers HTTP 200 with the
+// `feedback-error` fragment (what the operator sees); the machine-visible signal is the audit row
+// (written straight to the AuditStore, not through audit_fn) and, for a retryable fault, Retry-After.
+TEST_CASE("SettingsRoutes POST api-tokens: an issuance refusal or a store fault renders the error "
+          "fragment with HTTP 200; the audit row and Retry-After carry the signal",
+          "[pg][settings][api_tokens][issuance][audit]") {
+    constexpr const char* kFormCt = "application/x-www-form-urlencoded";
+    SettingsAdr2001Harness h{/*with_audit_store=*/true};
+    h.session_source = "local"; // a cookie session: interactive, no bearer to recheck
+    auto post = [&] { return h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt); };
+    auto create_rows = [&] {
+        AuditQuery q;
+        q.action = "api_token.create";
+        auto rows = h.audit_store->query(q);
+        REQUIRE(rows.has_value());
+        return *rows;
+    };
+    auto minted = [&] {
+        const auto listed = h.token_store->list_tokens();
+        REQUIRE(listed.has_value());
+        return listed->size();
+    };
+
+    SECTION("a gate refusal: 200, the fixed refusal text, no Retry-After, denied/issuance_refused") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kRefused; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find(kIssuanceRefusedMsg) != std::string::npos);
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "denied");
+        CHECK(rows[0].detail == "issuance_refused");
+        CHECK(minted() == 0);
+    }
+    SECTION("a gate that cannot decide: 200, a retry hint, Retry-After: 2, failure/store_unavailable") {
+        h.token_store->set_issuance_gate(
+            [](const std::string&) { return IssuanceVerdict::kUnavailable; });
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("Token store unavailable, please retry.") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "2");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail == "store_unavailable");
+        CHECK(minted() == 0);
+    }
+    SECTION("a CSPRNG failure: 200, the entropy text, Retry-After: 5, a csprng_unavailable audit row") {
+        yuzu::server::test_hooks::force_next_failure_for_this_thread();
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find("feedback-error") != std::string::npos);
+        CHECK(res->body.find("CSPRNG unavailable") != std::string::npos);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "failure");
+        CHECK(rows[0].detail.find("csprng_unavailable") != std::string::npos);
+        CHECK(minted() == 0);
     }
 }
 

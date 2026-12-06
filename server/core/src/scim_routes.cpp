@@ -601,6 +601,46 @@ enum class AccountRemoval {
     Refused ///< a response (409, 500 or 503) has been sent and audited: the caller must stop
 };
 
+/// UP-3 (token issuance hardening): the SECOND credential sweep, run once the account is down AND
+/// the SCIM mirror reads inactive (or the mapping row is gone). A session still cached on another
+/// replica can mint an API token between the first credentials-first revoke and that point (the
+/// issuance gate only closes when the mirror reads inactive or the resource is missing, so the
+/// sweep is placed AFTER that write: a mint between an earlier sweep and the write would survive),
+/// and that token would otherwise outlive the deprovision for good. This goes through the SAME
+/// chokepoint (`revoke_deprovision_credentials`, ADR-2001 §3) over the SAME
+/// resolved principal set, never a second revoke path. A non-persisted sweep is loud, exactly
+/// like the first: 500 + audit `partial`, and the account IS already removed, so (like
+/// `RemovedSessionWipeFailed`) a retry is not promised to repeat it.
+AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthManager* auth_mgr,
+                                             AuditStore* audit_store, const httplib::Request& req,
+                                             httplib::Response& res, const std::string& username,
+                                             const std::string& scim_id,
+                                             const std::string& failure_audit_action,
+                                             const std::vector<std::string>& principals,
+                                             std::string& revoke_detail) {
+    DeprovisionRevokeResult sweep;
+    if (!ctx.token_store || !ctx.token_store->is_open()) {
+        sweep.api_tokens_persisted = false; // cannot revoke what we cannot reach: not persisted
+    } else {
+        sweep = revoke_deprovision_credentials(*ctx.token_store, *auth_mgr, principals);
+    }
+    revoke_detail += " post_removal_api_tokens_revoked=" + std::to_string(sweep.api_tokens_revoked);
+    if (sweep.all_persisted())
+        return AccountRemoval::Done;
+    spdlog::error("ScimRoutes: the post-removal credential sweep did not persist (api_tokens={}, "
+                  "sessions={}) for '{}' (scim_id={}); the account is already deactivated, "
+                  "answering 500 (ADR-2001 §3 fail-closed)",
+                  sweep.api_tokens_persisted, sweep.sessions_persisted,
+                  ::yuzu::log_key_token(username), scim_id);
+    send_scim_error(res, 500,
+                    "account deactivated; failed to revoke " +
+                        std::string(failed_legs_phrase(sweep)) +
+                        " minted during the deprovision");
+    audit(auth_mgr, audit_store, req, failure_audit_action, "partial", scim_id,
+          "account deactivated; post_removal_sweep_not_persisted=true; " + revoke_detail);
+    return AccountRemoval::Refused;
+}
+
 /// The guarded deactivation at one REQUESTED-deprovision site (PUT/PATCH/DELETE/POST active:false;
 /// compensation uses `compensate_created_account`). Runs AFTER the credentials-first revoke
 /// (ADR-2001), so a refusal is the LATE one and states exactly that: the linked credentials WERE
@@ -1981,6 +2021,12 @@ bool deactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
              "auth account deactivated but scim_resource mirror write failed; " + revoke_detail);
         return false;
     }
+    // UP-3: the issuance gate is closed from here, so this sweep catches every token minted in
+    // the window by a still-cached session.
+    if (post_removal_sweep_or_respond(ctx, auth_mgr, audit_store, req, res, resource.username,
+                                      resource.scim_id, audit_action, principals,
+                                      revoke_detail) == AccountRemoval::Refused)
+        return false;
     // Set-and-proceed (UP-N2): the mutation above already committed — a lost
     // audit row does not change that, and a fail-closed 500 here cannot
     // re-land it (the IdP's retry would observe active=false and take the
@@ -2684,6 +2730,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 record_request(auth_mgr, "create", 500);
                 return;
             }
+            // UP-3: the issuance gate is closed from here; sweep what a cached session minted.
+            if (post_removal_sweep_or_respond(ctx, auth_mgr, audit_store, req, res,
+                                              input.user_name, resource->scim_id,
+                                              "scim.user.provisioned", principals,
+                                              revoke_detail) == AccountRemoval::Refused) {
+                record_request(auth_mgr, "create", res.status);
+                return;
+            }
             // S-POST-REFETCH: re-fetch so the 201 body's ETag/meta.version/
             // lastModified reflect the bump set_active just made — PUT/PATCH
             // already re-fetch after their own mutations; mirror that here
@@ -3337,6 +3391,22 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                    "(concurrent/duplicate DELETE); treating as idempotent "
                                    "success",
                                    id);
+                   }
+                   // UP-3: only the branch that ran a fresh revoke sweeps again, and only
+                   // now that the mapping row is gone (the issuance gate refuses an orphaned
+                   // link). On a non-persisted sweep the best-effort erasure still runs: the
+                   // account and mapping are already deleted.
+                   const DeprovisionCtx sweep_ctx{scim_store, token_store, analytics_store};
+                   if (resource->active &&
+                       post_removal_sweep_or_respond(sweep_ctx, auth_mgr, audit_store, req, res,
+                                                     resource->username, id, "scim.user.deleted",
+                                                     erased_principals, revoke_detail) ==
+                           AccountRemoval::Refused) {
+                       if (erased_principals.empty())
+                           erased_principals.push_back(resource->username);
+                       run_deprovisioned_hook(on_deprovisioned, erased_principals);
+                       record_request(auth_mgr, "delete", res.status);
+                       return;
                    }
                    // Set-and-proceed (UP-N2) — see the matching comment in
                    // `deactivate()`. `revoke_detail` is empty for the

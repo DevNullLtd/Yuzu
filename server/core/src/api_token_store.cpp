@@ -376,16 +376,17 @@ const std::vector<pg::PgMigration>& migrations() {
         //
         // BACKFILL, best effort and stated as such: a rotation successor still linked to its
         // predecessor (`supersedes_token_id` set, i.e. the pair is unconfirmed) takes the
-        // predecessor row's `created_at`; every other row takes its own `created_at`. A
-        // lineage that already passed through a confirm or sweep (`supersedes_token_id`
-        // cleared) or through a deleted row cannot be reconstructed, so its origin is that
-        // row's own mint time: such a token's lineage reads as SHORTER than it was granted.
+        // predecessor row's `created_at`; every other row stays 0 and reads as its own
+        // `created_at` through `lifetime_origin()`, so there is no second whole-table rewrite
+        // under the ALTER's lock. A lineage that already passed through a confirm or sweep
+        // (`supersedes_token_id` cleared) or through a deleted row cannot be reconstructed, so
+        // its origin is that row's own mint time: such a token's lineage reads as SHORTER than
+        // it was granted.
         {5,
          "ALTER TABLE api_tokens ADD COLUMN lifetime_origin_at BIGINT NOT NULL DEFAULT 0;"
          "UPDATE api_tokens s SET lifetime_origin_at = p.created_at "
          "  FROM api_tokens p "
-         "  WHERE s.supersedes_token_id <> '' AND p.token_id = s.supersedes_token_id;"
-         "UPDATE api_tokens SET lifetime_origin_at = created_at WHERE lifetime_origin_at = 0;"},
+         "  WHERE s.supersedes_token_id <> '' AND p.token_id = s.supersedes_token_id;"},
     };
     return kMigrations;
 }
@@ -613,9 +614,34 @@ template <typename F> ScopeExit(F) -> ScopeExit<F>;
     return token_mcp_tier == caller_mcp_tier && token_scope_service == caller_scope_service;
 }
 
+// First statement of every issuance transaction. The under-lock caller recheck is exact only
+// at READ COMMITTED: at a higher isolation level (a server, role or DSN default) the snapshot
+// is taken by the first query, the lock SELECT, BEFORE it waits, so a revoke committed while
+// this transaction was parked behind the principal lock would stay invisible to the recheck
+// and a revoked bearer would still mint. BEGIN and SET TRANSACTION take no snapshot, so this
+// must run before anything else in the transaction.
+[[nodiscard]] bool pin_read_committed(PGconn* conn) {
+    pg::PgResult res{PQexec(conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")};
+    return res.status() == PGRES_COMMAND_OK;
+}
+
 } // namespace
 
 // ── Construction ─────────────────────────────────────────────────────────────
+
+void ApiTokenStore::note_issuance_store_unavailable(std::string_view site,
+                                                    const std::string& principal_id,
+                                                    std::string_view detail) const {
+    issuance_store_unavailable_.fetch_add(1, std::memory_order_relaxed);
+    const std::string key = "store_unavailable:" + std::string(site);
+    if (issuance_log_throttle_.should_warn(key)) {
+        spdlog::error("[{}] token issuance store failure at {} (principal {}): {}", kStoreName,
+                      site, ::yuzu::log_key_token(principal_id),
+                      ::yuzu::log_key_token(std::string(detail)));
+    } else {
+        spdlog::debug("[{}] token issuance store failure at {} (throttled)", kStoreName, site);
+    }
+}
 
 ApiTokenStore::ApiTokenStore(pg::PgPool& pool) : pool_(pool) {
     auto lease = pool_.acquire();
@@ -796,13 +822,19 @@ std::optional<std::string> ApiTokenStore::run_issuance_gate(const std::string& p
         return std::nullopt;
     case IssuanceVerdict::kRefused:
         issuance_gate_refused_.fetch_add(1, std::memory_order_relaxed);
-        spdlog::warn("[{}] token issuance refused by the principal-state gate (principal {})",
-                     kStoreName, ::yuzu::log_key_token(principal_id));
+        // The counter and the caller's audit row are per refusal; only the log line is throttled.
+        if (issuance_log_throttle_.should_warn("gate_refused:" + principal_id))
+            spdlog::warn("[{}] token issuance refused by the principal-state gate (principal {})",
+                         kStoreName, ::yuzu::log_key_token(principal_id));
         return std::string(kIssuanceRefusedMsg);
     case IssuanceVerdict::kUnavailable:
         break;
     }
     issuance_gate_unavailable_.fetch_add(1, std::memory_order_relaxed);
+    if (issuance_log_throttle_.should_warn("gate_unavailable"))
+        spdlog::error("[{}] token issuance gate could not decide (principal {}) - refusing as "
+                      "unavailable",
+                      kStoreName, ::yuzu::log_key_token(principal_id));
     return std::string(kIssuanceGateUnavailableMsg);
 }
 
@@ -817,8 +849,11 @@ ApiTokenStore::recheck_bearer_caller(PGconn* conn, const IssuanceCaller& caller,
     // already held: under READ COMMITTED this statement sees every revoke committed before it,
     // and a revoke_for_principal that starts later queues on the lock behind this transaction.
     auto lookup = read_token_by_id_on_conn(conn, caller.token_id());
-    if (!lookup.ok)
-        return std::string(kIssuanceGateUnavailableMsg); // read failure: retryable, never admit
+    if (!lookup.ok) {
+        // read failure: retryable, never admit
+        note_issuance_store_unavailable("caller_recheck_read", principal_id);
+        return std::string(kIssuanceGateUnavailableMsg);
+    }
     const auto& row = lookup.token;
     if (!row || row->revoked || (row->expires_at != 0 && now > row->expires_at) ||
         row->principal_id != principal_id || row->principal_kind != "human") {
@@ -838,10 +873,17 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         return std::unexpected("database not open");
 
     // An unrecognised caller, or a bearer whose session lost its token id, is refused before
-    // anything else: the store cannot recheck what it cannot name.
+    // anything else: the store cannot recheck what it cannot name. This is a wiring defect (a
+    // surface built the caller wrongly), not the expected revoked-bearer refusal, so it logs at
+    // error level; the under-lock revoked-bearer refusal logs nothing here.
     if (caller.kind() == IssuanceCaller::Kind::kUnrecognised ||
         (caller.kind() == IssuanceCaller::Kind::kBearer && caller.token_id().empty())) {
         issuance_caller_invalid_.fetch_add(1, std::memory_order_relaxed);
+        if (issuance_log_throttle_.should_warn("caller_unrecognised"))
+            spdlog::error("[{}] token issuance refused: unrecognised caller or empty bearer "
+                          "token id (principal {}); a surface is building its IssuanceCaller "
+                          "wrongly",
+                          kStoreName, ::yuzu::log_key_token(principal_id));
         return std::unexpected(std::string(kIssuanceRefusedMsg));
     }
 
@@ -882,8 +924,8 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
             return std::unexpected(validation.error());
     }
 
-    // Pre-lock principal-state gate: runs BEFORE the transaction and before any secret is generated (and so holds no pool lease
-    // while it reads another store, ADR-2001 §3).
+    // Pre-lock principal-state gate: runs BEFORE the transaction and before any secret is
+    // generated (and so holds no pool lease while it reads another store, ADR-2001 §3).
     if (auto refusal = run_issuance_gate(principal_id))
         return std::unexpected(*refusal);
 
@@ -902,12 +944,19 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
     // lifetime_origin_at reuses $8 (created_at): a fresh mint starts its own lineage.
     std::string error_msg;
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        // FIRST statement, before the lock SELECT: see pin_read_committed.
+        if (!pin_read_committed(conn)) {
+            note_issuance_store_unavailable("isolation_pin", principal_id, PQerrorMessage(conn));
+            error_msg = kIssuanceStoreFailedMsg;
+            return false;
+        }
         // The SAME principal-scoped advisory lock revoke_for_principal, rotate_token, confirm
         // and the rotation sweep take, so a mint and a revoke for one principal serialize.
         pg::PgResult lock_res =
             pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
                             std::vector<std::string>{principal_id});
         if (lock_res.status() != PGRES_TUPLES_OK) {
+            note_issuance_store_unavailable("lock", principal_id, PQerrorMessage(conn));
             error_msg = kIssuanceLockUnavailableMsg;
             return false;
         }
@@ -928,14 +977,22 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
                                      principal_kind, std::to_string(now),
                                      std::to_string(expires_at)});
         if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
-            error_msg = std::string("failed to create token: ") + PQerrorMessage(conn);
+            // The PG text can echo the caller's name, principal id and secret hash: log it,
+            // never return it.
+            note_issuance_store_unavailable("insert", principal_id, PQerrorMessage(conn));
+            error_msg = kIssuanceStoreFailedMsg;
             return false;
         }
         return true;
     });
-    if (!ok)
-        return std::unexpected(error_msg.empty() ? std::string("database unavailable — try again")
-                                                  : error_msg);
+    if (!ok) {
+        if (error_msg.empty()) {
+            // The lease, BEGIN or COMMIT failed outside the callback.
+            note_issuance_store_unavailable("txn", principal_id);
+            return std::unexpected(std::string(kIssuanceStoreFailedMsg));
+        }
+        return std::unexpected(error_msg);
+    }
     return raw; // Return the raw token (shown once to user)
 }
 
@@ -2132,6 +2189,12 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     if (caller.kind() == IssuanceCaller::Kind::kUnrecognised ||
         (caller.kind() == IssuanceCaller::Kind::kBearer && caller.token_id().empty())) {
         issuance_caller_invalid_.fetch_add(1, std::memory_order_relaxed);
+        // A wiring defect (see create_token_impl), not the expected revoked-bearer refusal.
+        if (issuance_log_throttle_.should_warn("caller_unrecognised"))
+            spdlog::error("[{}] token rotation refused: unrecognised caller or empty bearer "
+                          "token id (principal {}); a surface is building its IssuanceCaller "
+                          "wrongly",
+                          kStoreName, ::yuzu::log_key_token(requesting_user));
         return std::unexpected(std::string(kIssuanceRefusedMsg));
     }
     if (predecessor_token_id.empty())
@@ -2152,11 +2215,15 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     int64_t predecessor_expires_at = 0;
     {
         auto lease = pool_.try_acquire_for(kReadTimeout);
-        if (!lease)
+        if (!lease) {
+            note_issuance_store_unavailable("rotate_lease", requesting_user);
             return std::unexpected("database unavailable — try again");
+        }
         auto lookup = read_token_by_id_on_conn(lease.get(), predecessor_token_id);
-        if (!lookup.ok)
+        if (!lookup.ok) {
+            note_issuance_store_unavailable("rotate_predecessor_read", requesting_user);
             return std::unexpected("database unavailable — try again");
+        }
         // Self-service ONLY (deliberate asymmetry with the engine arm, where
         // requesting_user is a third-party admin by design): a human token's
         // raw successor secret authenticates AS that user, so a mismatch is
@@ -2286,10 +2353,18 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     // token-scoped lock, or a concurrent rotate for a DIFFERENT token owned
     // by the same principal could race this one.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        // FIRST statement, before the lock SELECT: see pin_read_committed.
+        if (!pin_read_committed(conn)) {
+            note_issuance_store_unavailable("rotate_isolation_pin", principal_id,
+                                            PQerrorMessage(conn));
+            error_msg = kIssuanceStoreFailedMsg;
+            return false;
+        }
         pg::PgResult lock_res =
             pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
                             std::vector<std::string>{principal_id});
         if (lock_res.status() != PGRES_TUPLES_OK) {
+            note_issuance_store_unavailable("rotate_lock", principal_id, PQerrorMessage(conn));
             error_msg = "failed to acquire rotation lock";
             return false;
         }
@@ -2311,6 +2386,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
             // Ambiguous with a swallowed read failure — mirrors the engine
             // arm's 0-active rejection wording, which classifies Transient
             // for exactly this reason.
+            note_issuance_store_unavailable("rotate_predecessor_reread", principal_id,
+                                            PQerrorMessage(conn));
             error_msg = "no active credential to rotate — mint one first";
             return false;
         }
@@ -2405,6 +2482,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                                          predecessor.token_id, requesting_user,
                                          std::to_string(predecessor.lifetime_origin())});
             if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) == 0) {
+                note_issuance_store_unavailable("rotate_insert", principal_id,
+                                                PQerrorMessage(conn));
                 error_msg = "failed to mint successor credential";
                 return false;
             }
@@ -2417,6 +2496,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                 std::vector<std::string>{candidate_token_id, std::to_string(now + overlap_secs),
                                          predecessor.token_id});
             if (r2.status() != PGRES_TUPLES_OK || PQntuples(r2.get()) == 0) {
+                note_issuance_store_unavailable("rotate_stamp", principal_id,
+                                                PQerrorMessage(conn));
                 error_msg = "failed to stamp predecessor overlap window";
                 return false;
             }
@@ -2512,8 +2593,11 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         return true;
     });
 
-    if (!ok)
+    if (!ok) {
+        if (error_msg.empty())
+            note_issuance_store_unavailable("rotate_txn", principal_id); // lease/BEGIN/COMMIT
         return std::unexpected(error_msg.empty() ? "rotation failed" : error_msg);
+    }
 
     // Cache the raw secret + initiating operator for the grace window AFTER
     // the mint committed — mirrors rotate_engine_credential's ordering

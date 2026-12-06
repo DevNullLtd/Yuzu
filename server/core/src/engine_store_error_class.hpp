@@ -52,8 +52,9 @@ enum class EngineStoreErrorClass {
     // the bearer caller's own token failed the under-lock recheck, or the caller was not
     // recognised). A permission outcome, not input validation and not a conflict: retrying the
     // same call cannot succeed until the principal's state changes. REST 403, MCP
-    // kPermissionDenied. Distinct from SecretMismatch (a confirm-only outcome) so the two keep
-    // their own metric labels and meanings.
+    // kPermissionDenied. Distinct from SecretMismatch (a confirm-only outcome): issuance is not
+    // a confirm outcome, so `confirm_result_label` maps it to the shared `client_error` label and
+    // the closed five-label set is unchanged (it has no label of its own).
     IssuanceRefused,
 };
 
@@ -95,7 +96,8 @@ enum class EngineStoreErrorClass {
     //     substring overlap with any key below ("token issuance refused" contains neither
     //     "unavailable" nor "rotation lock"); the retryable counterparts
     //     ("token issuance check unavailable, try again", "token issuance lock unavailable,
-    //     try again") deliberately fall to the broad "unavailable" Transient at step 5.
+    //     try again", `kIssuanceStoreFailedMsg` "token store unavailable, try again")
+    //     deliberately fall to the broad "unavailable" Transient at step 5.
     if (has("token issuance refused"))
         return EngineStoreErrorClass::IssuanceRefused;
 
