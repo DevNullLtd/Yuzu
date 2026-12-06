@@ -1,6 +1,6 @@
 # Resource Ledger - Guardian reconcile: session identity compare in the route resolver (#8906)
 
-Range: `d9782e5b5c..HEAD` (branch `fix/8906-reconcile-session-compare`; code commits `90387f7558` and `a49822e374`)
+Range: `d9782e5b5c..16d7ad114c` (branch `fix/8906-reconcile-session-compare`; code commits `90387f7558` and `a49822e374`). The pinned tip `16d7ad114c` is a merge that brought in origin/dev `8bd5d604f2`, so this range spans 401 commits; the branch-only change is `git diff 8bd5d604f2..16d7ad114c` (9 commits, `git rev-list --count 8bd5d604f2..16d7ad114c`).
 
 ## Summary
 

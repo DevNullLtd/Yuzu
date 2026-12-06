@@ -1,7 +1,12 @@
 # Mutation record - Guardian reconcile session compare (#8906)
 
-Code under test: `a49822e374` (on `90387f7558`). The commits after it change documentation and governance
-evidence only. Files mutated: `server/core/src/guardian_directory_route.hpp` (the resolver) and
+Code under test: `a49822e374` (on `90387f7558`). The commits after it are not all documentation: `fd1b947bf3`,
+`63f4254212`, `f2ecba5930` and `5dd6c789a1` change documentation and governance evidence only; `dacc034abb`
+(fix round 1) added the route cases R-7a, R-7b, R-8a and R-8b and a one-line change to the flow test file, and
+edited comments in production code; `0405d0bfc0` (fix round 2) edited the lexical gate (5 lines) and comments
+in production code. No non-comment production line changed after `a49822e374` (checked with
+`git diff -U0 a49822e374 5dd6c789a1 -- server/core/src/`, comment lines filtered out: empty). Round 4 adds R-9
+(see the table) and re-runs M12 on `16d7ad114c` plus that case. Files mutated: `server/core/src/guardian_directory_route.hpp` (the resolver) and
 `server/core/src/guardian_reconcile_flow.hpp` (the flow).
 
 **Every figure here is author-attested.** The runs were made by hand on a local working tree; no CI job or
@@ -16,12 +21,14 @@ applying the edit named in the table, rebuilding `tests/yuzu_server_tests` and r
 - Runs were made against a local PostgreSQL test database (the route cases are tagged `[pg]`). Linux debug
   build only; no Windows, macOS, sanitizer or release run.
 - Round 1 of governance added R-7a, R-7b, R-8a and R-8b and M14 (see the table). After that, the route cases
-  `guardian directory route*` pass with 215 assertions in 22 cases with a Postgres DSN (0 skipped), and 7 run and
-  15 skip without one. The flow cases are unchanged.
+  `guardian directory route*` passed with 215 assertions in 22 cases with a Postgres DSN (0 skipped), and 7 run and
+  15 skip without one. Round 4 added R-9, so the same filter now passes with 235 assertions in 23 cases with a
+  DSN (0 skipped), and 7 run and 16 skip (27 assertions) without one. The flow cases are unchanged.
 - Baseline before any mutation (the 18-case state at `a49822e374`, before round 1): the route cases `guardian directory route*` passed with 182 assertions in 18
   cases, and `GuardianReconcileFlow*` passed with 904 assertions in 52 cases.
-- Mutations M1 to M7c, M12 and M13 were run by editing and restoring the working tree at `a49822e374`. The
-  tree was verified green after the restore (see "Restored-green evidence").
+- Mutations M1 to M7c and M13 were run by editing and restoring the working tree at `a49822e374`. M12 was first
+  run there (no case went red) and was re-run in round 4 on `16d7ad114c` plus R-9 (see its row). The tree was
+  verified green after each restore (see "Restored-green evidence").
 - A mutation is "red" when at least one assertion fails in the named cases. Each row names the cases that
   went red and whether that matched the prediction made before the run.
 
@@ -46,6 +53,7 @@ and `tests/unit/server/test_guardian_reconcile_flow.cpp`):
 | R-7b | a live stream with a store wired refuses an empty expected session (added in fix round 1) |
 | R-8a | no store and a non-empty expected session is no_route for an agent with no session at all (added in fix round 1) |
 | R-8b | no store and a non-empty expected session is no_route for a registered session with no id (added in fix round 1) |
+| R-9 | a session re-registered during the directory read is no_route even when the row still names the expected session (added in fix round 4) |
 | F-1 | push carries the session id read at the start |
 | F-2 | re-registration after the pre-send check still sends, with the OLD session id |
 | F-0 | unchanged session still sends |
@@ -63,7 +71,7 @@ and `tests/unit/server/test_guardian_reconcile_flow.cpp`):
 | M7a | flow: the fourth argument becomes `agent_id` | F-1 | F-1 and F-2: 2 failed, 50 passed; 901 of 904 | DIFFERS: F-2 is also red (see below) |
 | M7b | flow: the fourth argument becomes `std::string{}` | F-1 | F-1 and F-2: 2 failed, 50 passed; 901 of 904 | DIFFERS: F-2 is also red (see below) |
 | M7c | flow: swap arguments two and four (`send_push_(agent_id, session_id_at_start, bytes, command_id)`; the types allow it and it compiles) | F-1 | F-1, F-2, and two existing cases: "a successful reconcile pushes exactly the applicable rules, labelled with the FRESH generation" and "C5, a replica restart loses the claims, and the duplicate is bounded by the budget": 4 failed, 48 passed; 898 of 904 | DIFFERS: two more cases are red (see below). All four die, so the swap is caught |
-| M12 | resolver: delete only the post-`lookup_routes` session compare | nothing red | nothing red: 182 assertions in 18 cases passed | SURVIVOR, accepted |
+| M12 | resolver: delete only the post-`lookup_routes` session compare (`if (registry.session_id_of(agent_id) != expected_session_id) return no_route;` after the directory read, two lines) | R-9 only | At `a49822e374`, before R-9 existed: nothing red, 182 assertions in 18 cases passed (a survivor). Round 4, on `16d7ad114c` plus R-9: R-9 only, 1 case failed, 22 passed; 233 of 235 assertions passed (the two failures are R-9's `kind == no_route` and `cluster_id.empty()` checks). After `git checkout --` the rebuilt `guardian directory route*` passed again, 235 assertions in 23 cases. | KILLED by R-9. Author-run, not independently re-observed |
 | M13 | resolver: change the row match from `!= expected_session_id` to `!= registry.session_id_of(agent_id)`, keeping the top statement and the post-read compare | nothing red | nothing red: 182 assertions in 18 cases passed | SURVIVOR, accepted (equivalent) |
 | M14 | resolver (fix round 1, run on the tree with R-7a, R-7b, R-8a and R-8b added): insert, ahead of the top statement, `if (store != nullptr && store->is_open() && !registry.needs_directory_consult(agent_id)) return not_needed;`, so the store-present live-stream arm skips the session gate | R-7a, R-7b only (the no-store cases keep the original order) | R-7a and R-7b: 2 failed, 20 passed; 213 of 215 assertions passed | MATCH. Author-run, not independently re-observed |
 
@@ -82,21 +90,27 @@ and `tests/unit/server/test_guardian_reconcile_flow.cpp`):
 M5's note on R-4c is not a differing prediction but is worth stating: R-4c alone does not pin the top
 statement's empty clause (M1 leaves it green); R-4b, R-5d and R-5e do, and M2 shows it.
 
+## R-9 and M12 (round 4)
+
+R-9 closes the gap the first version of this record called "defence in depth". The row match compares the
+route row to `expected_session_id`, not to the live registry. If the agent re-registers while the directory
+read is in flight and the row is still the old session, the row matches and only the post-read compare refuses
+it, so that compare is the sole guard of that window and M12 was a survivor because no test reached it, not
+because it was redundant. R-9 reaches it without a production seam: a held `LOCK TABLE ... ACCESS EXCLUSIVE`
+on `gateway_route_store.agent_routes` parks `lookup_routes` (wait event `relation`), the test re-registers the
+agent under a new session id while the read is parked, releases the lock and requires `no_route`. The lock is
+rolled back and the worker joined on every exit path (`HeldLocks` and `Workers`, `test_principal_lock_gate.hpp`).
+It passed 20 of 20 repeated runs of the single case.
+
 ## Accepted survivors
 
-- **M12, the post-read compare removed.** No seam exists in production code that lets a test change the
-  registry's session between the top statement and the return of the directory read (the read is a direct
-  PostgreSQL call inside `GatewayRouteStore`), and none is to be added for it. A test is feasible without one:
-  hold an ACCESS EXCLUSIVE lock on the route table from a raw connection so the read blocks, and re-register the
-  agent while it waits. That test is timing-sensitive and was not added. The compare is kept as defence in
-  depth. M1 and M5 show it is what keeps R-1 and R-4c green when the top statement is absent. The run result is
-  a fact; the reason it is accepted is an inference.
 - **M13, the row matched against a fresh re-read.** Equivalent once the top statement exists: the post-read
   compare has already proved the registry session equals `expected_session_id`, so a fresh re-read returns the
   same value unless a re-registration lands between that compare and the loop. That difference is the
   documented residual (that gap is not covered by one lock, and its duration has not been measured). Making a
-  test see it needs the same blocked-read approach as M12, which is timing-sensitive and was not added. Accepted
-  as an equivalent mutant.
+  test see it needs a re-registration between the post-read compare and the row loop, a window R-9's blocked-read
+  seam cannot place (R-9 parks the directory read, which is before the compare). Accepted as an equivalent
+  mutant.
 
 ## The lexical gate, M8 to M11
 
@@ -126,6 +140,8 @@ empty registry id; no such mutant was run.
 
 - After the last route-file mutation (M13) was restored, the rebuilt `guardian directory route*` cases passed
   (182 assertions in 18 cases).
+- After the round 4 M12 mutation was restored with `git checkout --`, `git diff --stat` showed only the intended
+  test change and the rebuilt `guardian directory route*` passed (235 assertions in 23 cases, 0 skipped).
 - After the last restore (M7c), the rebuilt `GuardianReconcileFlow*` cases passed (904 assertions in 52 cases)
   and `guardian directory route*` passed (182 assertions in 18 cases).
 - On the restored tree the lexical gate, `python3 -I tests/test_guardian_reconcile_wiring_lexical.py` with

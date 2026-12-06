@@ -23,6 +23,7 @@
 #include <yuzu/metrics.hpp>
 
 #include "../test_helpers.hpp"
+#include "test_principal_lock_gate.hpp" // HeldLocks, Workers, wait_for_lock_waiter
 
 #include <cstddef>
 #include <memory>
@@ -55,12 +56,13 @@ public:
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         db_.emplace(guardian_dir_route_tpl);
         REQUIRE(db_->available());
-        pool_.emplace(pg::PgPool::Options{.conninfo = db_->dsn(), .size = 2});
+        pool_.emplace(pg::PgPool::Options{.conninfo = db_->dsn(), .size = 3});
         REQUIRE(pool_->valid());
         store_ = std::make_unique<GatewayRouteStore>(*pool_);
         REQUIRE(store_->is_open());
     }
     GatewayRouteStore& store() { return *store_; }
+    pg::PgPool& pool() { return *pool_; }
     void raw_exec(const char* sql) {
         pg::PgConn conn{PQconnectdb(db_->dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
@@ -277,6 +279,41 @@ TEST_CASE("guardian directory route: a session re-registered after the flow star
     REQUIRE(rig.registry.session_id_of("agent-1") == "sess-new");
     publish(db.store(), "agent-1", "sess-new", "cluster-b");
     const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", start);
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+// The post-read compare is the SOLE guard of this window: the row match compares the row to
+// `expected_session_id`, not to the live registry, so a re-registration that lands while the
+// directory read is in flight, with the row still the OLD session, is refused only there.
+TEST_CASE("guardian directory route: a session re-registered during the directory read is no_route "
+          "even when the row still names the expected session",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-old");
+    publish(db.store(), "agent-1", "sess-old", "cluster-a");
+    const std::string start = rig.registry.session_id_of("agent-1");
+    REQUIRE(start == "sess-old");
+
+    // Declared before the Workers so the Workers release it (and join) first on every exit path.
+    yuzu::test::HeldLocks held(db.pool());
+    held.run("LOCK TABLE gateway_route_store.agent_routes IN ACCESS EXCLUSIVE MODE");
+    GuardianDirectoryRoute r;
+    yuzu::test::Workers workers([&] { held.rollback(); });
+    workers.add(
+        [&] { r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", start); });
+
+    // The resolver passed its first compare and is parked inside lookup_routes.
+    const bool parked =
+        yuzu::test::wait_for_lock_waiter(db.pool(), yuzu::test::kLockWaitDeadline, "'relation'");
+    if (parked)
+        rig.adopt("agent-1", "sess-new"); // the new session; the row stays sess-old
+    held.rollback();
+    workers.join_all();
+
+    REQUIRE(parked);
+    REQUIRE(rig.registry.session_id_of("agent-1") == "sess-new");
     CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
     CHECK(r.cluster_id.empty());
 }
