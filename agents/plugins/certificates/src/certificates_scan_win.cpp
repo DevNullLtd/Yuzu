@@ -49,25 +49,11 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return fsw::walk_path_from_native(fsw::wtf8_from_utf16(std::u16string(w.begin(), w.end())));
 }
 
-/// The no-reparse open of a root's directory. A bare drive root `X:/` is the opener's root handle (the walk path has no
-/// component below the letter for native_path_from_walk to spell); anything else opens below its root. The handle stays
-/// in the result. A path that is no walk path, or whose drive is not a fixed disk right now, makes no open and is
-/// `refused` with no handle.
-[[nodiscard]] yuzu::win::NoReparseOpenResult open_root_dir(const std::string& walk_path, const fsw::DriveClassTest& drive_class) {
-    if (!fsw::volume_is_fixed(walk_path, drive_class))
-        return {};
-    if (fsw::is_drive_root_walk_path(walk_path))
-        return yuzu::win::open_drive_root_no_reparse(static_cast<wchar_t>(*fsw::drive_of_walk_path(walk_path)));
-    const auto wide = fsw::native_path_from_walk(walk_path);
-    if (!wide)
-        return {};
-    return yuzu::win::open_dir_no_reparse(fsw::win_detail::to_wstring(*wide));
-}
-
 /// What a root is, asked of the OS without following a link: only an absent directory is `not_found`. A drive root and a
-/// root below one go through the same answer; a drive root never reads as a link.
+/// root below one go through the same answer (the shared listing open, which re-asks the drive class and opens a bare
+/// root through the opener's root handle); a drive root never reads as a link.
 [[nodiscard]] fsw::RootState root_state_of(const std::string& walk_path, const fsw::DriveClassTest& drive_class) {
-    const auto opened = open_root_dir(walk_path, drive_class);
+    const auto opened = fsw::win_detail::open_dir_for_listing(walk_path, drive_class);
     switch (opened.status) {
     case yuzu::win::NoReparseOpen::ok: return fsw::RootState::ok;
     case yuzu::win::NoReparseOpen::absent: return fsw::RootState::not_found;
