@@ -43,6 +43,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <openssl/pkcs12.h>
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
@@ -591,6 +592,104 @@ TEST_CASE("scan stop: the stop fired once at the n-th call of a run loses no cer
         CHECK(identities(cut) == identities(clean)); // each certificate once
         CHECK(cut.gaps.empty());                      // no deadline_exceeded, no no_progress
     }
+}
+
+namespace {
+
+/// A PKCS#12 file with one plain certificate safe and a MAC of `mac_iterations` derivation rounds (OpenSSL's own
+/// builder calls, test code only): a MAC count over the per-derivation bound reaches the file source as kdf_over_bound.
+std::string p12_with_mac_iterations(int mac_iterations) {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const unsigned char* in = reinterpret_cast<const unsigned char*>(der.data());
+    X509* cert = d2i_X509(nullptr, &in, static_cast<long>(der.size()));
+    REQUIRE(cert != nullptr);
+    STACK_OF(PKCS12_SAFEBAG)* bags = nullptr;
+    REQUIRE(PKCS12_add_cert(&bags, cert) != nullptr);
+    STACK_OF(PKCS7)* safes = nullptr;
+    REQUIRE(PKCS12_add_safe(&safes, bags, -1, 2048, "changeit") == 1);
+    PKCS12* p12 = PKCS12_add_safes(safes, 0);
+    REQUIRE(p12 != nullptr);
+    REQUIRE(PKCS12_set_mac(p12, "changeit", -1, nullptr, 0, mac_iterations, nullptr) == 1);
+    unsigned char* out = nullptr;
+    const int n = i2d_PKCS12(p12, &out);
+    REQUIRE(n > 0);
+    std::string bytes(reinterpret_cast<char*>(out), static_cast<std::size_t>(n));
+    OPENSSL_free(out);
+    PKCS12_free(p12);
+    sk_PKCS7_pop_free(safes, PKCS7_free);
+    sk_PKCS12_SAFEBAG_pop_free(bags, PKCS12_SAFEBAG_free);
+    X509_free(cert);
+    return bytes;
+}
+
+} // namespace
+
+TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file source as partial|kdf_over_bound",
+          "[certificates_scan][kdf_budget]") {
+    FakeTree tree;
+    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations) + 1);
+    const Walked over = walk_all(scan::scan_source({"/r", 2}, tree.leg()).read);
+    CHECK(over.items.empty()); // no derivation ran, so nothing was opened
+    REQUIRE(over.gaps.size() == 1);
+    CHECK(over.gaps[0].state == "partial");
+    CHECK(over.gaps[0].reason == "kdf_over_bound");
+    // the control: the same file at the bound's edge opens and delivers its certificate with no gap
+    FakeTree edge;
+    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations));
+    const Walked ok = walk_all(scan::scan_source({"/r", 2}, edge.leg()).read);
+    CHECK(ok.items.size() == 1);
+    CHECK(ok.gaps.empty());
+}
+
+TEST_CASE("scan kdf budget: several keystores whose derivations outlast the stop end the slice at the file that was cut",
+          "[certificates_scan][stop][kdf_budget]") {
+    // the budget is per file, so what bounds the derivations of a slice is the stop: it is asked before every
+    // derivation, a cut file is read again by the next slice, and the files after it are not opened
+    const auto tree_of = [] {
+        FakeTree tree;
+        for (const char* name : {"/r/a.p12", "/r/b.p12", "/r/c.p12"})
+            tree.files[name] = fx::kP12ModernKey;
+        return tree;
+    };
+    FakeTree whole = tree_of();
+    const Walked clean = walk_all(scan::scan_source({"/r", 2}, whole.leg()).read);
+    REQUIRE(clean.items.size() >= 3);
+    REQUIRE(clean.gaps.empty());
+
+    FakeTree tree = tree_of();
+    bool stopped = false;
+    tree.mutate = [&](const std::string& path, std::size_t, std::string&) {
+        if (path == "/r/b.p12")
+            stopped = true; // the clock runs out as the second keystore is read: its derivations come after the stop
+    };
+    cd::FileLeg leg = tree.leg();
+    leg.stop = [&] { return stopped; };
+    const auto read = scan::scan_source({"/r", 2}, leg).read;
+    std::vector<cd::Item> delivered;
+    std::string position;
+    bool cut = false;
+    for (int guard = 0; guard < 100 && !cut; ++guard) { // one slice: reads until the stop ends it
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.gaps.empty()); // never a deadline_exceeded gap, never a half-derived file
+        for (auto& item : c.items)
+            delivered.push_back(std::move(item));
+        cut = c.interrupted;
+        REQUIRE((c.finished || c.interrupted || !c.items.empty() || c.end_position != position));
+        position = c.end_position;
+    }
+    REQUIRE(cut);
+    CHECK_FALSE(tree.reads.contains("/r/c.p12")); // the keystore after the cut one is not opened in this slice
+    // the next slice has a whole clock: the rest is delivered, each certificate once
+    stopped = false;
+    tree.mutate = {};
+    const Walked rest = walk_all_from(read, position);
+    CHECK(rest.gaps.empty());
+    for (auto& item : rest.items)
+        delivered.push_back(item);
+    Walked together;
+    together.items = std::move(delivered);
+    CHECK(identities(together) == identities(clean));
 }
 
 TEST_CASE("scan stop: the third cut at one position consumes the file as deadline_exceeded and the next file is read",
