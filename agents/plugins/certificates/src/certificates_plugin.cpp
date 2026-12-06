@@ -2551,9 +2551,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
          "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
          "over scan's places and every local mount, libcrypto, the in-tree DER walk and an in-memory SQLite image",
-         "user profile directories are not read (not_attempted, user_dir_unmeasured); network and pseudo "
-         "filesystems and mounts the plan refuses are not walked (reported not_attempted); files and keystore "
-         "passwords as for scan"},
+         "a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below "
+         "/Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; "
+         "network and pseudo filesystems and mounts the plan refuses are not walked (reported not_attempted); "
+         "files and keystore passwords as for scan"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over every fixed drive after discover's and scan's places, "
