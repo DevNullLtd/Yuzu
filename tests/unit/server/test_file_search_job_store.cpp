@@ -395,7 +395,8 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
                     "AND column_name = 'canary_deadline_ms'") == "YES");
 }
 
-TEST_CASE("FileSearchJobStore migrations 3 to 5 bound a match row, drop its md5, prepare the prune",
+TEST_CASE("FileSearchJobStore migrations 3 to 5 bound a match row, keep no md5 column, "
+          "prepare the prune",
           "[pg][store][file_search_job]") {
     JobPg fx;
     CHECK(fx.scalar("SELECT count(*) FROM information_schema.columns "
