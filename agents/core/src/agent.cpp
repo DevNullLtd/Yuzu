@@ -56,6 +56,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "log_handoff.hpp"               // drain_log_bounded: breadcrumb before that hard_exit
 #include "command_dedup_decision.hpp"            // dedup claim/replay decision core (pure, unit-tested)
 #include "command_params.hpp"                    // command_params_have_nul (sg10 / UP-1)
+#include "command_secrets.hpp"                   // per-command secret delivery (ADR-3011)
 #include "command_start_gate.hpp"                // command_may_start/command_may_stagger: protective actions run at teardown
 #include "interruptible_wait.hpp"                 // sleep_interruptible: a stagger never outlives a reconnect or stop
 #include "collection_settings_agent.hpp"       // __sync__.settings decision core (pure, unit-tested)
@@ -782,9 +783,12 @@ YUZU_EXPORT const char* yuzu_ctx_get_config(YuzuPluginContext* ctx, const char* 
 }
 
 YUZU_EXPORT const char* yuzu_ctx_get_secret(YuzuPluginContext* ctx, const char* key) {
-    (void)ctx;
-    (void)key;
-    return nullptr;
+    if (!ctx || !key)
+        return nullptr;
+    auto* impl = reinterpret_cast<PluginContextImpl*>(ctx);
+    // ADR-3011: answered only for the command being executed on THIS thread, and only to the
+    // plugin it was dispatched to (a context named for another plugin gets NULL).
+    return yuzu::agent::current_command_secret(impl->plugin_name, key);
 }
 
 // ── KV Storage C ABI (ABI v2) ────────────────────────────────────────────────
@@ -968,6 +972,11 @@ public:
                           "plugin would read a truncated name); refused before the dedup claim",
                           "counter");
         metrics_.counter("yuzu_agent_commands_refused_nul_params_total");
+        metrics_.describe("yuzu_agent_commands_refused_bad_secret_total",
+                          "Commands refused because a delivered secret was malformed (NUL, empty "
+                          "key, over a size or count limit); refused before the dedup claim",
+                          "counter");
+        metrics_.counter("yuzu_agent_commands_refused_bad_secret_total");
         metrics_.describe("yuzu_agent_commands_rejected_closing_total",
                           "Ordinary commands answered REJECTED without running because the command pool "
                           "was closing for a reconnect or the agent was stopping (claim released); "
@@ -4011,12 +4020,45 @@ public:
                 // per-connection reset here.
                 pb::CommandRequest cmd;
                 while (stream->Read(&cmd)) {
+                    // ADR-3011: take any delivered secrets out of the message BEFORE anything
+                    // that can leave the iteration (the stop check, a refusal, a dedup replay, a
+                    // full queue), so a value is never left behind in the message, and wiped by
+                    // the bag's own destructor on every exit. The owner is a local until the
+                    // task is submitted: a throw while making its shared owner still wipes it.
+                    CommandSecrets taken;
+                    const bool secrets_well_formed =
+                        cmd.secrets_size() == 0 || take_command_secrets(cmd, taken);
+
                     if (stop_requested_.load(std::memory_order_acquire))
                         break;
 
                     // True only when THIS delivery's claim() succeeded — gates the
                     // queue-full release so it never deletes a concurrent owner's row.
                     bool claimed_here = false;
+
+                    // A refusal before the dedup claim: answered REJECTED, nothing claimed,
+                    // nothing dispatched.
+                    const auto refuse_unclaimed = [&](const char* output) {
+                        pb::CommandResponse refused;
+                        refused.set_command_id(cmd.command_id());
+                        refused.set_status(pb::CommandResponse::REJECTED);
+                        refused.set_output(output);
+                        refused.mutable_sent_at()->set_millis_epoch(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count());
+                        std::lock_guard lock(stream_write_mu_);
+                        stream->Write(refused, grpc::WriteOptions());
+                    };
+
+                    if (!secrets_well_formed) {
+                        spdlog::warn("Command {} refused: a delivered secret is malformed",
+                                     cmd.command_id());
+                        metrics_.counter("yuzu_agent_commands_refused_bad_secret_total")
+                            .increment();
+                        refuse_unclaimed("command refused: a delivered secret is malformed");
+                        continue;
+                    }
 
                     // sg10 / UP-1: a parameter key or value with a NUL byte would be truncated by
                     // `c_str()` and read by a plugin as a different name. Refused BEFORE the
@@ -4026,16 +4068,7 @@ public:
                                      "byte",
                                      cmd.command_id());
                         metrics_.counter("yuzu_agent_commands_refused_nul_params_total").increment();
-                        pb::CommandResponse refused;
-                        refused.set_command_id(cmd.command_id());
-                        refused.set_status(pb::CommandResponse::REJECTED);
-                        refused.set_output("command refused: a parameter holds a NUL byte");
-                        refused.mutable_sent_at()->set_millis_epoch(
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::system_clock::now().time_since_epoch())
-                                .count());
-                        std::lock_guard lock(stream_write_mu_);
-                        stream->Write(refused, grpc::WriteOptions());
+                        refuse_unclaimed("command refused: a parameter holds a NUL byte");
                         continue;
                     }
 
@@ -4323,7 +4356,12 @@ public:
                     // but never reaches the pool: it is answered inline in this loop, above.
                     const bool protective_lane =
                         yuzu::protective::is_protective_action(cmd.plugin(), cmd.action());
-                    bool submitted = thread_pool_->submit([this, target, cmd, stream, claimed_here]() {
+                    // ADR-3011: the one shared owner the task copies; null when the command
+                    // carried no secret. Made only here, so every earlier exit wipes `taken`.
+                    std::shared_ptr<CommandSecrets> secrets;
+                    if (!taken.empty())
+                        secrets = std::make_shared<CommandSecrets>(std::move(taken));
+                    bool submitted = thread_pool_->submit([this, target, cmd, stream, claimed_here, secrets]() {
                         // Outer exception firewall (#2037). The ThreadPool worker
                         // already contains any escaped exception so the agent
                         // process survives; catching here additionally lets the
@@ -4331,7 +4369,7 @@ public:
                         // its own timeout for a command whose dispatch task threw
                         // outside the plugin execute() guard.
                         try {
-                            execute_command_task(target, cmd, stream, claimed_here);
+                            execute_command_task(target, cmd, stream, claimed_here, secrets.get());
                         } catch (const std::exception& e) {
                             spdlog::error("Command {} dispatch failed outside plugin execute: {}",
                                           cmd.command_id(), e.what());
@@ -4873,7 +4911,8 @@ private:
     }
 
     void execute_command_task(const YuzuPluginDescriptor* target, const pb::CommandRequest& cmd,
-                              const std::shared_ptr<SubscribeStream>& stream, bool claimed_here) {
+                              const std::shared_ptr<SubscribeStream>& stream, bool claimed_here,
+                              CommandSecrets* secrets) {
         // A task still queued (or about to sleep) when the pool closes never starts, EXCEPT a protective
         // action (ADR-2005): a containment queued ahead of a teardown still runs, so the
         // close can never strand it (a rule push is answered inline and is never queued). The same single predicate chooses the reserved lane at submit.
@@ -4979,6 +5018,18 @@ private:
         // this catch is so the next plugin's mistake
         // doesn't have the same blast radius.
         int rc;
+        // ADR-3011: the command's secrets are readable by THIS plugin, on this thread, for the
+        // plugin call only. The scope ends (and the previous one is restored) and the owner is
+        // wiped the moment the call returns, before the output is flushed or any response is
+        // written: the wipe guard is declared first, so it runs last in this block, after the
+        // scope, and on every way out of it. The bag has been in memory since the command
+        // arrived, through any queue wait and stagger or delay (up to 600 s above): the window
+        // ends here, it does not begin here.
+        {
+        const WipeCommandSecretsOnExit wipe_secrets{secrets};
+        std::optional<ScopedCommandSecrets> secret_scope;
+        if (secrets != nullptr)
+            secret_scope.emplace(target->name, *secrets);
         try {
             rc = target->execute(raw_ctx, cmd.action().c_str(), params.data(), params.size());
         } catch (const std::exception& e) {
@@ -4993,6 +5044,7 @@ private:
                           cmd.action());
             ctx_impl.append_output("plugin threw non-std exception");
             rc = 1;
+        }
         }
 
         // Flush any buffered output before sending timing/status
