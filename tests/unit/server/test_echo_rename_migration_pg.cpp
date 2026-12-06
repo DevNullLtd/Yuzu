@@ -683,7 +683,7 @@ TEST_CASE("Echo rename: definition-id references follow in schedules and executi
                                                           // follow it
     CHECK(version_of(dsn, "approval_manager") == "4");
     CHECK(version_of(dsn, "device_token_store") == "2");
-    CHECK(version_of(dsn, "policy_store") == "5");
+    CHECK(version_of(dsn, "policy_store") == "6"); // v6 adds policy_fragments.instruction_pairs (WP06 F4)
     CHECK(version_of(dsn, "workflow_engine") == "3");
     CHECK(version_of(dsn, "response_store") == "4");
 

@@ -101,6 +101,18 @@ fuzz_targets = {
     'sources': files('fuzz_cert_der.cpp'),
     'deps': [],
   },
+  # The pure layout readers of the keystore scan (JKS, JCEKS, BKS): certificates_keystore_{java,bks}.hpp include
+  # cert_der.hpp by bare name and no OpenSSL or SQLite. Only agents/shared is needed for that (the harness includes
+  # the two readers by relative path, and bks.hpp finds java.hpp beside itself); the certificates/src path is
+  # harmless and mirrored in .clusterfuzzlite/build.sh, which no local leg can re-verify.
+  'fuzz_cert_keystore': {
+    'sources': files('fuzz_cert_keystore.cpp'),
+    'deps': [],
+    'inc': [include_directories(
+      '../../agents/shared',
+      '../../agents/plugins/certificates/src',
+    )],
+  },
 }
 
 foreach name, spec : fuzz_targets
