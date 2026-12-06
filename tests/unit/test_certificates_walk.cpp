@@ -1718,6 +1718,46 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     CHECK(std::ranges::find(open.touched, "/r/cert8.db") != open.touched.end());
 }
 
+TEST_CASE("walk acceptance: a file reached by two stages is reported by each, as two occurrences of one certificate",
+          "[certificates_walk][acceptance][stages]") {
+    // ADR-3010 D11: the scan stage walks /r/s and the disk unit walks /r, which holds /r/s: the same file is read by both
+    Rig rig;
+    rig.add("/r/s/a.pem", leaf_pem());
+    cw::WalkCtx ctx;
+    const auto stages = cw::walk_stages(
+        ctx, no_sources(),
+        [&rig] {
+            cd::FileLeg leg = rig.leg();
+            return std::vector<cd::Source>{scan::scan_source({"/r/s", 2}, leg)};
+        },
+        [] {
+            cw::WalkVolumes v;
+            v.units.push_back({"/r", "/r", {}});
+            return v;
+        },
+        [&rig](const cw::WalkUnit&, const std::function<bool()>& stop) {
+            cd::FileLeg l = rig.leg();
+            l.stop = stop;
+            return l;
+        });
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, stages), req);
+    CHECK(a.cursor().empty());
+    CHECK(coverage_ids(a) == std::vector<std::string>{"scan:/r/s", "walk:/r"});
+    CHECK(a.count("cert") == 1); // one identity
+    REQUIRE(a.count("occ") == 2); // and an occurrence from each stage
+    std::vector<std::string> occurrences;
+    for (const auto& row : a.rows)
+        if (row.starts_with("occ|"))
+            occurrences.push_back(row);
+    CHECK(occurrences[0] != occurrences[1]);
+    CHECK(occurrences[0].find("scan:/r/s") != std::string::npos);
+    CHECK(occurrences[1].find("walk:/r") != std::string::npos);
+    for (const auto& row : a.rows)
+        if (row.starts_with("coverage|"))
+            CHECK(columns(row)[5] == "objects=1"); // each stage counts the file it read
+}
+
 TEST_CASE("walk acceptance: a request that names no disk kind starts no disk read",
           "[certificates_walk][acceptance][kinds]") {
     // the runner's safety claim (source_kinds `trust`) rests on this: no leg call reaches a path

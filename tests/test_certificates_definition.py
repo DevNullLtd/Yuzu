@@ -639,7 +639,7 @@ class CertificatesWalkReadme(unittest.TestCase):
                        "a skipped directory is named"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, section)
-        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk"):
+        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk", "reported by each stage that reads it"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, section)
 
