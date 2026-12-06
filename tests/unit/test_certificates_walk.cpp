@@ -734,6 +734,41 @@ TEST_CASE("walk prune: a first page made only of pruned entries reaches the cert
     CHECK(gaps.empty()); // never dir_truncated: the empty-looking first page still had its last name
 }
 
+TEST_CASE("walk disk source: a bare drive root reaches the leg's root check, any other root with a trailing slash is a failed unit",
+          "[certificates_walk][plan]") {
+    std::vector<std::string> checked;
+    cd::FileLeg leg;
+    leg.root_state = [&](const std::string& p) {
+        checked.push_back(p);
+        return fsw::RootState::not_found;
+    };
+    for (const char* drive : {"C:/", "z:/"}) {
+        INFO(drive);
+        const cd::Source source = cw::disk_source({drive, drive, {}}, leg, true);
+        CHECK(source.id == std::string("walk:") + drive);
+        CHECK(source.kind == "disk");
+        const cd::Chunk c = source.read("", 256, 1u << 24);
+        CHECK(c.ok);
+        CHECK(c.complete_reason == "absent"); // the leg's own answer for the drive root, not the plan's refusal
+    }
+    CHECK(checked == std::vector<std::string>{"C:/", "z:/"});
+    // the controls: a root that is not a bare drive root and not a valid root opens nothing and is one failed unit
+    for (const char* bad : {"C:", "C://", "C:/Users/", "/a/b/", "C:/a/../b", "relative"}) {
+        INFO(bad);
+        const cd::Source source = cw::disk_source({bad, bad, {}}, leg, true);
+        const cd::Chunk c = source.read("", 256, 1u << 24);
+        CHECK_FALSE(c.ok);
+        CHECK(c.failure.state == "inaccessible");
+        CHECK(c.failure.reason == "read_failed");
+        CHECK(source.kind == "disk");
+    }
+    CHECK(checked.size() == 2); // no refused root reached the leg
+    CHECK(cw::is_drive_root("C:/"));
+    CHECK_FALSE(cw::is_drive_root("C:"));
+    CHECK_FALSE(cw::is_drive_root("1:/"));
+    CHECK_FALSE(cw::is_drive_root("C:/a"));
+}
+
 TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook is never a clean answer",
           "[certificates_walk][pace]") {
     Rig rig;

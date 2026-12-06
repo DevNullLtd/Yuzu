@@ -362,15 +362,19 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     return s;
 }
 
+/// A bare drive root, `C:/`: scan::valid_root refuses a trailing slash, and the root of a drive is the one root that
+/// has it.
+[[nodiscard]] constexpr bool is_drive_root(std::string_view p) noexcept {
+    return p.size() == 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+}
+
 /// One unit: the walk of its root with the scan's candidate rule, sniff, parser and integrity control, the disk depth,
-/// and paged directories (the one root that sets them). A root that is not a valid root opens nothing.
+/// and paged directories (the one root that sets them). A root that is neither a valid root nor a bare drive root opens
+/// nothing.
 [[nodiscard]] inline cd::Source disk_source(const WalkUnit& unit, const cd::FileLeg& leg, bool links_are_gaps) {
     const std::string id = "walk:" + unit.path;
-    if (!scan::valid_root(unit.walk_root)) {
-        cd::Source s = scan::status_source(id, {"inaccessible", "read_failed"});
-        s.kind = std::string(kDiskKind);
-        return s;
-    }
+    if (!is_drive_root(unit.walk_root) && !scan::valid_root(unit.walk_root))
+        return note_source({id, {"inaccessible", "read_failed"}});
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = std::string(kDiskKind);
