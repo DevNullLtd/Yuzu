@@ -110,9 +110,10 @@ enum class DecommissionOutcome {
 inline constexpr std::size_t kMaxGroupEvidenceIds = 100;
 [[nodiscard]] std::string format_group_evidence(std::vector<std::string> group_ids);
 /// Like `format_group_evidence`, for a store that knows how many groups it removed (`group_count`)
-/// but may have been unable to copy the ids (`group_ids.size() != group_count`, out of memory after
-/// the delete committed). Complete ids format as above; incomplete ones give `<group_count>:unrecorded`,
-/// so the audit row never claims a group set it does not have. Pure.
+/// and defensively checks that it also has every id (`group_ids.size() != group_count`). The
+/// membership store builds the ids inside its transaction, so a mismatch is not expected; the
+/// check stays as a guard. Complete ids format as above; incomplete ones give
+/// `<group_count>:unrecorded`, so the audit row never claims a group set it does not have. Pure.
 [[nodiscard]] std::string format_group_evidence(std::vector<std::string> group_ids,
                                                 std::size_t group_count);
 
@@ -129,8 +130,10 @@ struct DecommissionStoreResult {
     /// Distinct from a PostgreSQL fault so the operator is not sent to look for one.
     bool write_paused{false};
     /// Optional evidence the store reports about what it removed (empty = none, or, after a
-    /// committed delete, lost: the last-resort fallback when even `<n>:unrecorded` could not be built). Recorded in the
-    /// outcome audit row next to the outcome; today only `management_group_memberships` sets it, to
+    /// committed delete, lost: the last-resort fallback when even `<n>:unrecorded` could not be built).
+    /// `<n>:unrecorded` itself is defensive: reached only if the ids and the count disagree
+    /// (not expected) or building the evidence text throws after the commit (out of memory).
+    /// Recorded in the outcome audit row next to the outcome; today only `management_group_memberships` sets it, to
     /// `<n>:<group id>,<group id>,...` or `<n>:unrecorded` (see `format_group_evidence`).
     std::string detail{};
 };

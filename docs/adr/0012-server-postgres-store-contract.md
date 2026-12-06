@@ -607,7 +607,10 @@ of a management group that no longer exists. The settings store has no foreign k
 cross-schema key is banned, ADR-0024 D4), so a deleted group left its document and up to 200 history rows,
 which carry the writing user's name. The owner READS
 `management_group_store.management_groups` and DELETES from `software_collection_settings_store`, in one
-transaction of one statement on one lease (`try_acquire_for`, 1 second), after a transaction-local
+transaction with one deleting statement (the first boot pass adds a read-only count before it) on one
+pooled lease from `with_txn_for` with a 1 second nominal deadline (a saturated pool fails fast at 500 ms,
+a connect can overrun the lease, and the transaction also runs BEGIN, the transaction-local settings and
+COMMIT, so 1 second is the lease ceiling, not the worst case of a call), after a transaction-local
 `lock_timeout` of 1 second and `statement_timeout` of 5 seconds. It reads no `auth` or `rbac_store` table.
 No per-store class gained a cross-schema method, and it applies no authorization (nothing is read for a
 caller). It is correct only because `ManagementGroupStore` and `SoftwareCollectionSettingsStore` share ONE
@@ -615,13 +618,35 @@ pool/database (ADR-0006); a split fails the statement with an undefined-table er
 
 It takes no lock in `management_group_store`, so it cannot join a cycle with a group delete, update or
 membership delete; it locks the settings rows of the groups it picked ascending with `SKIP LOCKED`, so a
-row another transaction holds is skipped and kept with its history. A would-wipe guard runs first (the root
-group row must exist, and at boot at least one non-root group too), and ONE cap of 200 groups covers
-settings orphans and history-only orphans together. Callers: after a confirmed group delete (the REST route
-and the Settings page, after their audit rows), once at boot, and for one group after a settings write that
-may have landed. There is no background thread and no `background_jobs.hpp` row. Each pass counts
-`yuzu_server_collection_settings_orphan_sweep_total{trigger,result}` after the commit is acknowledged. The
-owner's banner records the lock order, the two guard variants and their residual, the single cap, the
-history arm (boot only), the id-reuse residual and the rejected alternatives. A restart reaps anything a
-crash left.
+row another transaction holds is skipped and kept with its history. Every pass first requires the root
+group row (the root-only guard); the boot pass also requires at least one non-root group (the strong
+guard), and ONE cap of 200 groups covers settings orphans and history-only orphans together. Callers: after
+a confirmed group delete (the REST route and the Settings page, after their audit rows), once at boot, for
+one group after a settings write that may have landed, and for one group when a group-delete handler
+answers 404 or `outcome_unknown` (a retried delete after a lost reply). There is no background thread and
+no `background_jobs.hpp` row. Each pass counts
+`yuzu_server_collection_settings_orphan_sweep_total{trigger,result}` after the commit is acknowledged (the
+`failed` count is published either way). The owner's banner records the lock order, the two guard variants
+and their residual, the single cap, the history arm (boot only), the id-reuse residual and the rejected
+alternatives.
 
+The reap is a convergent AFTER-COMMIT pass, not part of the group delete's transaction: the delete commits
+first and the pass removes whatever the groups table no longer lists, so a failed or skipped pass leaves
+rows that a later pass removes, and it is called from request handlers and at boot, after another store's
+commit. It writes no audit row; the group ids of a pass are in the log (the first 50) and the
+`collection_settings.update` audit rows keep each write's text.
+
+A restart reaps what a crash left only once a non-root group exists: the boot pass uses the strong guard,
+which declines when the root is the only group. A delete retried after a lost reply is covered by the
+single-group reap on the 404 and `outcome_unknown` arms, so that case is not a residual; the remaining
+residual is a crash before any reap with only the root group left.
+
+Recorded residual (accepted, with the mitigation below): a PARTIAL loss, or an older per-schema restore, of
+`management_groups` that keeps the root row makes a later pass reap the settings AND the actor-bearing
+history of every group the table no longer lists. The cap is 200 groups per pass, up to 2000 per boot per
+replica, and is not a bound across restarts or replicas; the targeted per-group statement has no cap. A
+would-wipe guard on the FIRST boot pass declines (result `would_wipe`, a WARN with both counts) when the
+orphan groups exceed `max(50, half of the distinct groups holding settings or history)`. It is a partial
+mitigation only: the request-path passes are unguarded, so each group delete after such a loss reaps up
+to 200 groups. The reap is irreversible except from a backup, so the whole database is dumped and restored
+together.

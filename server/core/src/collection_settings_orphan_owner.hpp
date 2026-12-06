@@ -13,12 +13,13 @@
 /// on two databases a statement fails with an undefined-table error and reaps nothing.
 ///
 /// No authorization is applied here and none is needed: nothing is read for a caller, and the
-/// rows removed belong to a group that is already gone. Triggers are the callers' (three, below).
+/// rows removed belong to a group that is already gone. Triggers are the callers' (four, below).
 ///
-/// ONE TRANSACTION PER CALL, ONE STATEMENT inside it, preceded only by the transaction-local
+/// ONE TRANSACTION PER CALL, ONE DELETING STATEMENT inside it, preceded by the transaction-local
 /// `set_config('lock_timeout')` / `set_config('statement_timeout')` (1000 ms and 5000 ms, reset at
-/// COMMIT or ROLLBACK, so nothing leaks to the pooled connection). One statement means one
-/// READ COMMITTED snapshot: the group table, the settings table and the history table are read
+/// COMMIT or ROLLBACK, so nothing leaks to the pooled connection) and, on the first boot pass
+/// only, by the read-only would-wipe count (below). One deleting statement means one READ
+/// COMMITTED snapshot: the group table, the settings table and the history table are read
 /// together, never in two snapshots that could disagree.
 ///
 /// LOCK ORDER (a change that inverts it can deadlock): this owner takes NO lock in `management_group_store` (the group table is read
@@ -35,25 +36,28 @@
 /// principle. It would be detected and aborted by Postgres, the cleanup would log and count
 /// `failed`, and the next restart sweeps what is left. That interleaving was not provoked.
 ///
-/// GUARD (the would-wipe check; the sweep has NO wall-clock cutoff, so the retention clock guard
-/// does not apply, see docs/clock-guarded-retention.md "Recorded dispositions"). Every pass
+/// GUARD (the root-presence check; the sweep has NO wall-clock cutoff, so the retention clock
+/// guard does not apply, see docs/clock-guarded-retention.md "Recorded dispositions"). Every pass
 /// first requires the root group to exist: the root can never be deleted, so a groups table with
 /// no root is a degraded or lost read, never "every group is gone", and the pass reaps nothing
-/// (`guard_declined`). Two variants (`Guard`):
-///  - `kRootExists` (post-delete pass and targeted cleanup): the root row exists. Used after a
-///    delete that has just emptied the tree down to the root, where the stronger guard would
-///    refuse to reap the last non-root group's settings.
-///  - `kRootAndNonRoot` (boot pass): the root exists AND at least one non-root group exists. At
-///    boot the root is recreated before the settings store is built (server.cpp, "Ensure root"),
-///    so a root-only check could not tell a wiped groups table from a fresh one; requiring a
-///    non-root group declines that case. Cost: a deployment whose only group is the root keeps
+/// (`guard_declined`). Two variants (`Guard`), named in this file the root-only guard and the
+/// strong guard:
+///  - `kRootExists`, the ROOT-ONLY guard (post-delete pass and targeted cleanup): the root row
+///    exists. Used after a delete that has just emptied the tree down to the root, where the
+///    strong guard would refuse to reap the last non-root group's settings.
+///  - `kRootAndNonRoot`, the STRONG guard (boot pass): the root exists AND at least one non-root
+///    group exists. At boot the root is recreated before the settings store is built (server.cpp,
+///    "Ensure root"), so a root-only check could not tell a wiped groups table from a fresh one;
+///    requiring a non-root group declines that case. Cost: a deployment whose only group is the root keeps
 ///    any orphans until a second group exists. Residual, recorded: a PARTIAL loss of the groups
 ///    table that keeps the root row (a total loss removes the root, so the guard declines),
-///    followed by a group delete, passes the root-only guard and reaps the settings AND the
-///    actor-bearing history of up to one cap (200 groups) per pass; the cap is per pass, not a
-///    bound on the loss (each group delete runs a pass; each boot runs up to `kBootMaxPasses`,
-///    so up to 2000 groups per boot, on every replica). The reap is irreversible except from a
-///    backup. The would-wipe guard below narrows this at boot only.
+///    followed by a group delete (the root-only guard passes) or by a restart (the strong guard
+///    passes while any non-root group survives), reaps the settings AND the actor-bearing
+///    history of up to one cap (200 groups) per pass; the cap is per pass, not a bound on the
+///    loss (each group delete runs a pass; each boot runs up to `kBootMaxPasses`, so up to 2000
+///    groups per boot, on every replica; the targeted statement has no cap and is bounded by one
+///    group's rows). The reap is irreversible except from a backup. The would-wipe guard below
+///    narrows this at boot only.
 ///
 /// WOULD-WIPE GUARD (boot, FIRST pass only): before it deletes anything, the first boot pass
 /// counts, in the same transaction and with a read-only statement, the orphan groups (the sweep's
@@ -80,11 +84,12 @@
 /// late put leaves for the put that made it; a history-only row whose targeted cleanup failed
 /// waits for the next restart's boot pass.
 ///
-/// TRIGGERS (no background thread, no `background_jobs.hpp` row):
+/// TRIGGERS (four callers; no background thread, no `background_jobs.hpp` row):
 ///  1. `sweep_after_group_delete()`: one pass, root-only guard, history arm off, called by both
 ///     group-delete handlers AFTER their audit rows, only after a delete confirmed committed. A
 ///     failure is one log line and `result="failed"`; it never changes the HTTP answer or the
-///     audit rows. A delete that ended unconfirmed triggers nothing; the next restart reaps it.
+///     audit rows. A delete that ended unconfirmed runs no general pass; it runs trigger 4
+///     below, and a restart reaps what is left once a non-root group exists.
 ///  2. `sweep_at_boot()`: synchronous, once, after the settings store opens; up to
 ///     `kBootMaxPasses` passes while `capped`, strong guard, history arm on, would-wipe guard on
 ///     the first pass; one info line at the start and one summary line (passes, groups reaped,
@@ -96,6 +101,12 @@
 ///     the row is visible. Not closed: the cleanup itself failing or timing out, a crash between
 ///     the put's COMMIT and the cleanup, and a delete that ends unconfirmed; boot is the backstop
 ///     for all three.
+///  4. `reap_group(id, kDeleteRetry)`: from both group-delete handlers on their pre-read 404,
+///     their race 404 and their unconfirmed (`outcome_unknown`) arm, so a delete retried after a
+///     lost reply, which finds the group already gone, still reaps that one group's settings and
+///     history. The statement deletes nothing unless the group is absent. It runs once the
+///     reply is set and changes neither the reply nor the audit rows; it never runs the general
+///     pass, so a 404 is not a global sweep.
 /// Starvation: more than 200 lower-sorting orphans can keep a just-deleted group out of the one
 /// post-delete pass until the next trigger or restart. No loop runs on the request thread.
 ///

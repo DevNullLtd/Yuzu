@@ -376,17 +376,22 @@ public:
     ///
     /// LOCK ORDER (what this does and does not guarantee). `delete_agent` takes `FOR KEY SHARE` on
     /// the group rows the agent belongs to, ascending by id, then deletes only the member rows of
-    /// those groups. This removes every deadlock that involves a member row: the decommission
-    /// touches member rows only under groups it holds, and the group delete's cascade cannot
-    /// reach a group while that lock is held.
+    /// those groups. This NARROWS the deadlocks that involve a member row, it does not remove
+    /// them: the decommission touches member rows only under groups it holds, and the group
+    /// delete's cascade cannot reach a group while that lock is held.
     ///
     /// It does NOT make the pair deadlock-free. Group-row locks are ordered only within one
-    /// statement. `delete_group_recording_grants` and `update_group` repeat their lock statement
-    /// (up to `kMaxSubtreeLockPasses`) and keep earlier locks, so a group that joins the subtree
+    /// statement. The cycle is with a GROUP DELETE, whose subtree lock is `FOR UPDATE` and so
+    /// conflicts with `FOR KEY SHARE`: `delete_group_recording_grants` repeats its lock statement
+    /// (up to `kMaxSubtreeLockPasses`) and keeps earlier locks, so a group that joins the subtree
     /// while a pass waits is locked out of id order, and a decommission holding that group's KEY
-    /// SHARE lock while waiting for a higher id forms a cycle. Postgres aborts one side (SQLSTATE
-    /// 40P01); both sides report a retryable fault (`deadlock`) and leave memberships and groups
-    /// consistent.
+    /// SHARE lock while waiting for a higher id forms a cycle. `update_group` locks `FOR NO KEY
+    /// UPDATE`, which is compatible with `FOR KEY SHARE` (its one exception, the moved group's own
+    /// row when the same update also changes the name, takes `FOR UPDATE`). Postgres aborts one
+    /// side (SQLSTATE 40P01) when its `deadlock_timeout` elapses before the lock timeout (2 s for
+    /// a member write, 1 s for the settings sweep); with a longer `deadlock_timeout` both sides
+    /// can instead surface as `lock_timeout`. Either way both sides report a retryable fault and
+    /// leave memberships and groups consistent.
     ///
     /// Also not ordered: the cascade's own member and role row order; `add_member`;
     /// `refresh_dynamic_membership` (no production caller; it takes member rows before the group
