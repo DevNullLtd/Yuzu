@@ -156,17 +156,20 @@ enum class KnownFolderPath {
 /// fixed drive is kept, in order; a root on a network, removable, optical or RAM drive is dropped and
 /// counted in roots_network_skipped (informational: it is not on a fixed local volume); a root whose
 /// drive type cannot be told, or that does not name a drive at all, is dropped and sets
-/// mount_table_unreadable (constraining), never an informational count. The counts and flag the
-/// candidates already carry are kept. Every dropped candidate is therefore counted or constraining: no
-/// plan answers supported with a tree it never walked and nothing said. The other Targets fields stay
-/// clear: there is no mount table here, and a mount point or junction below a root is a reparse point
-/// the walk never enters.
+/// mount_table_unreadable (constraining), never an informational count. A bare drive root is one of
+/// those: it names a whole drive, not a directory below one, so the drive is not asked about and the
+/// root is never kept (windows_candidate_roots drops it first; this is the second guard). The counts and
+/// flag the candidates already carry are kept. Every dropped candidate is therefore counted or
+/// constraining: no plan answers supported with a tree it never walked and nothing said. The other
+/// Targets fields stay clear: there is no mount table here, and a mount point or junction below a root
+/// is a reparse point the walk never enters.
 [[nodiscard]] inline Targets plan_windows_targets(const Targets& candidates, const DriveClassTest& drive_class) {
     Targets t;
     t.roots_network_skipped = candidates.roots_network_skipped;
     t.mount_table_unreadable = candidates.mount_table_unreadable;
     for (const auto& root : candidates.roots) {
-        const auto drive = drive_of_walk_path(root);
+        const auto drive =
+            win_detail::is_drive_relative_walk_path(root) ? drive_of_walk_path(root) : std::nullopt;
         switch (drive ? drive_class(*drive) : DriveClass::unknown) {
         case DriveClass::fixed:
             t.roots.push_back(root);

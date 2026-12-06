@@ -54,9 +54,11 @@ TEST_CASE("access glue: the user actions call the existing routes with encoded, 
           "'/api/settings/users'", "'/api/settings/users/' + s", "'/role'",
           "'/api/v1/sessions?username=' + encodeURIComponent(name)",
           "encodeURIComponent(s)",
-          // A dot segment is resolved away by the browser even when percent-encoded, so a
-          // value made only of dots is refused instead of encoded.
-          "/^\\.+$/.test(s)",
+          // A dot segment ("." or "..") is resolved away by the browser even when
+          // percent-encoded, so those two are refused instead of encoded; "..." and longer are
+          // ordinary segments (the server's own dot-segment rule is the same; the dashboard
+          // offers Remove only for plain ids of 64 bytes or less).
+          "/^\\.{1,2}$/.test(s)",
           // The role is checked against the only two values the route accepts.
           "role !== 'admin' && role !== 'user'",
           "r.auditFailed", "r.warning", "unknown(r)"}) {
@@ -72,8 +74,12 @@ TEST_CASE("access glue: assignments, derived cells and Your account call the exi
          {"ACTS.assign", "ACTS.unassign", "ACTS['pw-change']", "ACTS['signout-all']",
           "'/api/v1/rbac/roles/' + seg(v.role) + '/assignments'",
           "'/api/v1/rbac/roles/' + seg(role) + '/assignments/' + seg(id)", "principal_type: 'user'",
-          // Both path segments are re-checked against the route's own charset before use.
-          "var NAME = /^[A-Za-z0-9._-]+$/;", "!NAME.test(role) || !NAME.test(id)",
+          // The role is re-checked against the route's own charset before use; the id is a plain
+          // path segment or, for an oidc:/saml: id, the ?principal_id= query form.
+          "var NAME = /^[A-Za-z0-9._-]+$/;", "var SSO = /^(oidc|saml):./;",
+          "!NAME.test(role) || !seg(role) || !(NAME.test(id) || SSO.test(id))",
+          "'/assignments?principal_id=' + encodeURIComponent(id)",
+          "Username or SSO id", "A SAML id has no account record to check.",
           "roles.indexOf(v.role) >= 0",
           "'/api/v1/users/me/password'", "current_password", "new_password",
           "'/api/v1/sessions/me'", "api_tokens_db_persisted === false",
@@ -86,6 +92,33 @@ TEST_CASE("access glue: assignments, derived cells and Your account call the exi
     }
     // A 0 is written only on a full read.
     CHECK_THAT(js, ContainsSubstring("full ? String(byRole.get(td.dataset.assignedFor) || 0) : 'Not shown'"));
+}
+
+TEST_CASE("access glue: Remove routes the names . and .. to the query form, and the toasts say what "
+          "happened",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    for (const char* token :
+         {// "." and ".." are NAME-valid but not path segments (`seg` refuses them): query form.
+          "var plain = !!id && NAME.test(id) && !!seg(id);",
+          "'/assignments?principal_id=' + encodeURIComponent(id)",
+          // The idempotent no-op is reported as such, not as a removal.
+          "r.data.data.removed === false", "was not held by ' + id + ', so nothing was removed.",
+          // Assign: an inert grant (enforcement known to be Off) says so; an unknown state is
+          // silent.
+          "function enforcementOff()", "document.querySelector('#acc-enforcement input.sw')",
+          "return !!sw && !sw.checked;",
+          "(enforcementOff() ? ' Enforcement is off, so the grant has no effect until it is "
+          "enabled.' : '')",
+          // A successful enforcement change clears the page-top NOTE first (not the red audit-gap
+          // line), so a stale Assign note cannot read "Enforcement is off" above a panel that now
+          // says On. The call sits directly before the message that is queued for the redraw.
+          "function clearNote() {", "if (ok) ok.textContent = '';",
+          "clearNote(); // an earlier Assign note may say enforcement is off\n"
+          "          return sayAfterSwap('acc-enforcement', 'ok', text);"}) {
+        INFO(token);
+        CHECK_THAT(js, ContainsSubstring(token));
+    }
 }
 
 TEST_CASE("access glue: enforcement, elevation and the permission check keep their guards",
