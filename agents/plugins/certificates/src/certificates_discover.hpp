@@ -692,7 +692,7 @@ struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
-    std::uint32_t tries = 0; ///< reads of this position the action's stop has cut
+    std::uint32_t tries = 0; ///< reads of this position the action's stop cut, and listings of it that stalled or threw
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -804,7 +804,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             try {
                 root_state = leg.root_state(root.root);
             } catch (...) { // fixed text: what() of a leg can carry a path
-                spdlog::warn("certificates: a root check threw");
+                spdlog::warn("certificates: a root check ended with an exception");
             }
             switch (root_state) {
             case fsw::RootState::ok: break;
@@ -850,12 +850,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             found = std::move(g);
             return true;
         };
-        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
-        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
-        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
-        // objects or a gap).
-        // True: the walk stops at this file. The stop predicate cut its read: the next slice starts at the same
-        // position with the count raised, and the third cut consumes the file as a gap.
+        // The stop predicate cut a read of the file at this position: the next slice starts at the same position with the
+        // count raised, and the third cut consumes the file as a gap. True: the walk stops at this file.
         const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
         const auto cut = [&](const std::string& path) {
             if (tries_remain()) {
@@ -864,6 +860,10 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             return emit_gap(path, {"partial", "deadline_exceeded"});
         };
+        // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
+        // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
+        // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
+        // objects, a gap, or a cut that the next slice reads again).
         const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
@@ -963,7 +963,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             try {
                 return process(entry.name, path, admit);
             } catch (...) { // fixed text: what() of a reader or a parser can carry a path or a certificate subject
-                spdlog::warn("certificates: a file's read or parse threw");
+                spdlog::warn("certificates: a file's read or parse ended with an exception");
             }
             return emit_gap(path, {"partial", "unreadable_file"});
         };
@@ -980,7 +980,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         } catch (...) { // fixed text: what() of a listing can carry a path. A throw that repeats would hold the walk at this
                         // position for good (the same cursor goes back every time), so it is a stall: a try at the position
                         // this read started from, counted below, and what the walk had found is read again by the retry
-            spdlog::warn("certificates: a directory listing threw");
+            spdlog::warn("certificates: a directory listing ended with an exception");
             found.reset();
             res = {};
             res.stop = fsw::Stop::budget_time;

@@ -2198,8 +2198,8 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     CHECK(logged.find("secret-store") == std::string::npos);
     CHECK(logged.find("Alice Example") == std::string::npos);
     // the control: the fixed line is logged, once, and the file after the throwing one is read
-    CHECK(logged.find("a file's read or parse threw") != std::string::npos);
-    CHECK(logged.find("a file's read or parse threw") == logged.rfind("a file's read or parse threw"));
+    CHECK(logged.find("a file's read or parse ended with an exception") != std::string::npos);
+    CHECK(logged.find("a file's read or parse ended with an exception") == logged.rfind("a file's read or parse ended with an exception"));
     CHECK(any_row_has(slice, "b.pem"));
 }
 
@@ -2241,7 +2241,7 @@ TEST_CASE("scan throw: a listing that throws counts as a try, the third skips it
     const std::string logged = log.text();
     CHECK(logged.find("secret-store") == std::string::npos); // fixed text: what() reaches no log line
     CHECK(logged.find("Alice Example") == std::string::npos);
-    CHECK(logged.find("a directory listing threw") != std::string::npos);
+    CHECK(logged.find("a directory listing ended with an exception") != std::string::npos);
 
     // a throw from the root's own listing is the same count, and the third try ends the root
     StallRig top;
@@ -2280,5 +2280,5 @@ TEST_CASE("scan throw: a listing that throws once is read on the retry, and a ro
     CHECK(c.failure.state == "inaccessible");
     CHECK(c.failure.reason == "read_failed");
     CHECK(log.text().find("secret-store") == std::string::npos);
-    CHECK(log.text().find("a root check threw") != std::string::npos);
+    CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
 }
