@@ -9180,40 +9180,54 @@ struct ScratchDir {
 };
 
 /// Parks every probe whose base directory matches until release(); counts
-/// what it saw. Mirrors ProbeGate above (including the `inside` count its destructor waits
-/// on, bounded) but keyed on File's std::wstring probe_hook signature
+/// what it saw. Mirrors ProbeGate above but keyed on File's std::wstring probe_hook signature
 /// (spark_mechanism.hpp's FileMechanismTestControls).
+///
+/// LIFETIME (#8985 adversarial review B1, applied here to every case that uses this type): the
+/// hook runs on a DETACHED probe worker, and a bounded drain is not a lifetime guarantee for a
+/// detached worker (docs/testing/unit-test-conventions.md). So the state the hook touches is
+/// shared-owned: the hook captures a shared_ptr by value and never `this`, and a worker that
+/// reaches the hook after the test frame is gone finds the state open and alive. `parked`,
+/// `seen` and `inside` are references into that state, so a case still reads `gate.parked`.
 struct FileProbeGate {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool open{false};
-    std::atomic<int> parked{0};
-    std::atomic<int> seen{0};
-    std::atomic<int> inside{0};
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{false};
+        std::atomic<int> parked{0};
+        std::atomic<int> seen{0};
+        std::atomic<int> inside{0};
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+    std::atomic<int>& parked{st->parked};
+    std::atomic<int>& seen{st->seen};
+    std::atomic<int>& inside{st->inside};
+    FileProbeGate() = default;
+    FileProbeGate(const FileProbeGate&) = delete;
+    FileProbeGate& operator=(const FileProbeGate&) = delete;
     std::function<void(std::wstring_view)> hook_for(const std::filesystem::path& match_dir) {
-        const std::wstring match = match_dir.wstring();
-        return [this, match](std::wstring_view dir) {
+        return [st = st, match = match_dir.wstring()](std::wstring_view dir) {
             struct Inside {
                 std::atomic<int>& n;
                 explicit Inside(std::atomic<int>& n_) : n(n_) {
                     n.fetch_add(1, std::memory_order_acq_rel);
                 }
                 ~Inside() { n.fetch_sub(1, std::memory_order_acq_rel); }
-            } inside_scope{inside}; // declared first: destroyed last, after `lk` below
-            seen.fetch_add(1, std::memory_order_relaxed);
+            } inside_scope{st->inside}; // declared first: destroyed last, after `lk` below
+            st->seen.fetch_add(1, std::memory_order_relaxed);
             if (dir != match)
                 return;
-            parked.fetch_add(1, std::memory_order_acq_rel);
-            std::unique_lock lk(mu);
-            cv.wait(lk, [&] { return open; });
+            st->parked.fetch_add(1, std::memory_order_acq_rel);
+            std::unique_lock lk(st->mu);
+            st->cv.wait(lk, [&] { return st->open; });
         };
     }
     void release() {
         {
-            std::lock_guard lk(mu);
-            open = true;
+            std::lock_guard lk(st->mu);
+            st->open = true;
         }
-        cv.notify_all();
+        st->cv.notify_all();
     }
     ~FileProbeGate() {
         release(); // never leave a worker parked past the test
@@ -15456,8 +15470,10 @@ struct ThreadJoiner8985f {
     }
 };
 
-/// Shared-owned park state for a File probe hook (case 8). FileProbeGate (above) is a stack object
-/// whose hook captures `this`; the hook runs on a DETACHED probe worker, so a failed REQUIRE can
+/// Shared-owned park state for a File probe hook (case 8). It predates the same fix in
+/// FileProbeGate (above), which now also captures a shared_ptr and never `this`; case 8 keeps this
+/// separate type because its park-by-directory shape and its releaser were what the rig verified
+/// (adversarial review B1). The hook runs on a DETACHED probe worker, so a failed REQUIRE can
 /// unwind the test frame while a launched worker has not yet entered the hook, and a bounded drain
 /// is not a lifetime guarantee for a detached worker (docs/testing/unit-test-conventions.md). Here
 /// the hook captures a shared_ptr to this state, so the state lives as long as the hook object
