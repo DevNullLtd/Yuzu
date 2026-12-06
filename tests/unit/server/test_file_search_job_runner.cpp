@@ -871,7 +871,14 @@ TEST_CASE("FileSearchJobRunner: a claim the store cannot make sends nothing and 
     CHECK(fx.count_state(first, "pending") == 3); // nothing reverted, nothing left in flight
     CHECK(fx.count_state(second, "pending") == 3);
 
+    // The first job was first in the pass, so the pass moved on past it. The next tick reads the
+    // second job only, and the tick after reads the first.
     fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.sent.size() == 3);
+    CHECK(fx.in_flight() == 3);
+    CHECK(fx.count_state(second, "in_flight") == 3);
     fx.now += 1000;
     runner.tick();
     CHECK(fx.sent.size() == 6);
