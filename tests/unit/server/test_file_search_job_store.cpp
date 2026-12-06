@@ -331,7 +331,7 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
     JobPg fx;
     create(fx, "j1", {"a"});
     CHECK(fx.scalar("SELECT version FROM public.schema_meta "
-                    "WHERE store = 'file_search_job_store'") == "3");
+                    "WHERE store = 'file_search_job_store'") == "4");
     CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
                     "WHERE job_id = 'j1'") == "0");
     CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
@@ -339,9 +339,12 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
                     "AND column_name = 'canary_deadline_ms'") == "YES");
 }
 
-TEST_CASE("FileSearchJobStore migration 3 bounds a stored match row in the column",
+TEST_CASE("FileSearchJobStore migrations 3 and 4 bound a stored match row and drop its md5",
           "[pg][store][file_search_job]") {
     JobPg fx;
+    CHECK(fx.scalar("SELECT count(*) FROM information_schema.columns "
+                    "WHERE table_schema = 'file_search_job_store' AND table_name = 'job_match' "
+                    "AND column_name = 'row_md5'") == "0");
     CHECK(fx.scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint "
                     "WHERE conname = 'job_match_row_bytes'")
               .find(std::to_string(kMaxMatchRowBytes)) != std::string::npos);

@@ -99,6 +99,8 @@ const std::vector<pg::PgMigration>& migrations() {
         {3, "ALTER TABLE job_match DROP CONSTRAINT IF EXISTS job_match_row_bytes;"
             "ALTER TABLE job_match ADD CONSTRAINT job_match_row_bytes"
             "  CHECK (octet_length(\"row\") <= 196608);"},
+        // Migration 4: no md5 column; a match row is compared whole.
+        {4, "ALTER TABLE job_match DROP COLUMN IF EXISTS row_md5;"},
     };
     return kMigrations;
 }
@@ -636,8 +638,8 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             missed = true;
             return false;
         }
-        // (2) Rows not already held, compared by FULL text (md5 only prefilters),
-        // repeats inside the answer once, in answer order, until the device is full.
+        // (2) Rows not already held, compared by FULL text, repeats inside the answer once, in
+        // answer order, until the device is full.
         // Returns (rows now stored, new rows that did not fit).
         pg::PgResult r2 = pg::exec_params(
             conn,
@@ -648,7 +650,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             "  SELECT i.r, row_number() OVER (ORDER BY i.ord) AS n FROM incoming i "
             "  WHERE NOT EXISTS (SELECT 1 FROM file_search_job_store.job_match m "
             "    WHERE m.job_id = $1::text AND m.agent_id = $2::text "
-            "      AND m.row_md5 = md5(i.r) AND m.\"row\" = i.r)), "
+            "      AND m.\"row\" = i.r)), "
             "held AS ("
             "  SELECT count(*) AS c FROM file_search_job_store.job_match "
             "  WHERE job_id = $1::text AND agent_id = $2::text), "

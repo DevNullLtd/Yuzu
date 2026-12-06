@@ -11,7 +11,7 @@
 ///
 /// Tables: `jobs`, `job_device` (PK job_id, agent_id) and `job_match` (PK job_id,
 /// agent_id, seq). A match row can be larger than a btree entry may be, so no
-/// index or key includes it; its md5 column is a prefilter, never its identity.
+/// index or key includes it; a match row is compared whole.
 ///
 /// INVARIANT: no device of a terminal job is `pending` or `in_flight`, so a
 /// terminal job holds no admission capacity. Job status changes only in
