@@ -719,7 +719,7 @@ Both forms produce a 201 with `{"id": "<fragment-id>", "status": "created"}`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/compliance` | Fleet compliance summary (total, compliant, non_compliant, etc.). Permission: `Policy:Read`. |
-| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses. Permission: `Policy:Read`. |
+| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses, limited to the devices in the caller's scope. Permission: `Policy:Read` (fleet-read gate); audited, and refused with 503 if the audit row cannot be stored. A policy id with a control byte or over 256 bytes is refused with 400. |
 
 ### HTMX Fragments
 

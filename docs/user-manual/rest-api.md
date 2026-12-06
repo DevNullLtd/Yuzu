@@ -6427,12 +6427,17 @@ with `200`, never a 503).
 
 Per-policy compliance detail with per-agent statuses.
 
-**Permission:** `Policy:Read`
+**Permission:** `Policy:Read`, decided by the fleet-read gate (the same gate as `GET /api/v1/compliance/{id}`). A caller whose grant arrives only through a management group is admitted to its own devices: `agents` lists only those devices, and `summary` counts only those devices (never the fleet total). Its devices are the members of the groups that carry its grant and of every group beneath them. A caller with a global grant, or with RBAC off, gets every device. A service-scoped API token is refused with `403` and leaves a `compliance.fragment.access_denied` row.
+
+**Policy id check:** a policy id with a byte below `0x20` (a control character), or longer than 256 bytes, is refused with `400` before any other check in this route, read or audit row. A request without a session is answered `401` by authentication before the route runs.
+
+**Audit:** a served read writes a `compliance.agent_statuses.view` row (`detail` `agents=<n> surface=rest-legacy`). If the row cannot be stored the route answers `503` with `retry_after_ms` `5000`, the `Sec-Audit-Failed: true` header and no device data. A caller with no grant is refused with `403` and leaves an `auth.fleet_read_required` row.
 
 **Response (200):**
 
 ```json
 {
+  "policy_id": "pol-1",
   "summary": {
     "compliant": 42,
     "non_compliant": 3,
@@ -6456,8 +6461,14 @@ Per-policy compliance detail with per-agent statuses.
 
 `blocked` counts devices whose check or fix policy evaluation refused to dispatch, because the instruction names an action with an execute gate, a destructive or reserved action, or one the server cannot classify, or has an approval mode other than `auto` (see "Action approval and the `blocked` status" in the policy engine manual). It counts as failing, nothing was sent, and the other routes in this section carry the same field. For a `blocked` device `check_result` is not agent output but a JSON string the server wrote: `{"action":"execute_staged","phase":"check","plugin":"content_dist","reason":"gated","result":"blocked"}` (keys in this order; `result` is always `blocked`). `phase` is `check`, `fix` or `verify`; `reason` is one of `unclassified`, `ambiguous`, `gated`, `destructive`, `reserved`, `unwired`, `approval_required`, `dispatch_identifier_invalid`, `instruction_pair_mismatch` and `snapshot_missing`; `plugin` and `action` are `null` when the refused pair was not a well formed identifier (the reason is then `dispatch_identifier_invalid`).
 
-**Response (503):** `policy store degraded`, on either the summary or the
-per-agent-status read.
+**Response (400):** `Invalid policy id.` (the policy id check above). The message never repeats the id.
+
+**Response (503):** every `503` carries the standard error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`):
+
+- `authorization store unavailable` (`retry_after_ms` `5000`) when the RBAC store or the management group store is not open, or the RBAC store cannot be read. A caller with a global grant, or with RBAC off, gets this too; a JIT-elevated session does not.
+- `policy store degraded` (`retry_after_ms` `5000`) when the per-agent status read fails. No audit row is written.
+- the audit refusal described above (`retry_after_ms` `5000`).
+- `service unavailable` (`retry_after_ms` `null`) when the server was started without the read gate or the compliance API wired. This is a server fault; retrying does not help.
 
 ---
 

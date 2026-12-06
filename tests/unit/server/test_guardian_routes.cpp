@@ -245,6 +245,22 @@ struct Harness {
             }
             return true;
         };
+        // S3 (#4041): the guard page's read gate is the list-read gate, not perm_fn. This harness
+        // fakes it exactly as it fakes perm_fn (a mirror: one counted gate check, the same
+        // `denied` set, an unfiltered scope), so the cases here keep testing RENDERING. Confinement
+        // is NOT tested here -- test_guardian_guard_page_real_gate_authz.cpp drives the real gate.
+        auto list_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                   const std::string& securable,
+                                   const std::string& op) -> yuzu::server::ListReadGate {
+            ++perm_calls;
+            if (denied.count(securable + ":" + op)) {
+                res.status = 403; // mirror production: the gate owns the 403.
+                return {};
+            }
+            yuzu::server::ListReadGate g;
+            g.admitted = true; // scope stays nullopt: unfiltered
+            return g;
+        };
         auto audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
@@ -264,6 +280,7 @@ struct Harness {
             return push_result;
         };
 
+        routes.set_list_read_fn(list_read_fn);
         routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, store.get(),
                                baselines.get(), agents_json_fn,
                                with_push ? GuardianRoutes::PushFn{push_fn} : GuardianRoutes::PushFn{},

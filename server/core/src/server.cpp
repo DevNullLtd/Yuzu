@@ -21799,6 +21799,9 @@ private:
         // feat/guardian-mvp lands; live data is used where it already exists
         // (rule CRUD + event query on GuaranteedStateStore).
         guardian_routes_ = std::make_unique<GuardianRoutes>();
+        // S3 (#4041): the guard page's read gate is the SAME ADR-0017 list-read closure the REST and
+        // MCP twins of the guard-status read use. Must be set before register_routes.
+        guardian_routes_->set_list_read_fn(list_read_fn);
         guardian_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, audit_fn,
             [this](const std::string& event_type, const httplib::Request& req,

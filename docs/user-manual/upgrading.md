@@ -635,6 +635,27 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **Not covered.** A person whose authority is reduced after approving a fragment keeps that fragment live. `approved_by` and `approved_at` are stored in `policy_store.policy_fragments` and can be read there by SQL; no REST, MCP or dashboard surface shows them. A re-approve by a current holder that changes the pairs replaces the record; one with the same pairs changes nothing, so `approved_by` keeps the earlier approver. Re-approving authorises the actions, not the devices: a policy's scope decides where they run.
 
+## ⚠️ Breaking: the legacy per-policy compliance read and the Guardian guard page admit management-group callers, and their refusals and audit rows change (#4041)
+
+**In short.** Affected: integrations that call `GET /api/compliance/{policy_id}`, and SIEM rules or dashboards that match the audit rows of that route or of the Guardian guard page (`GET /fragments/guardian/guard/{id}/page`). To do: update rules keyed on the old denial rows (below), and treat a `503` with `retry_after_ms` from either surface as retryable. No configuration change is needed.
+
+**Who is served.** Both surfaces decide admission with the same gates as their REST and MCP twins: the fleet-read gate for the compliance route, the list-read gate for the guard page. A caller whose `Policy:Read` or `GuaranteedState:Read` grant comes only through a management group is served its own devices (the members of the groups carrying the grant and of every group beneath them), where it was refused with `403`. On the compliance route `agents` and `summary` count only those devices. The guard page for such a caller is a reduced page: the Guard id as its title, the status rows of its own devices with their tallies, and no definition, Baselines, seven-day activity, not-implemented rows or Edit, Delete and enable controls. A caller with a global grant, or with RBAC off, gets the full body and page.
+
+**What changes on `GET /api/compliance/{policy_id}`.**
+
+- A policy id with a byte below `0x20` or longer than 256 bytes is refused with `400` (`Invalid policy id.`) before any other check, read or audit row.
+- A served read writes a `compliance.agent_statuses.view` row (`detail` `agents=<n> surface=rest-legacy`). When that row cannot be stored the route answers `503` with `retry_after_ms` `5000`, `Sec-Audit-Failed: true` and no device data, as `GET /api/v1/compliance/{id}` does.
+- A caller with no grant leaves an `auth.fleet_read_required` row, where it left `auth.permission_required`.
+- A service-scoped API token is still refused with `403`, and leaves a `compliance.fragment.access_denied` row whose `detail` reads `fleet-wide compliance dashboard fragment denied to a service-scoped token (path=<path>)`, where it left an `auth.permission_required` row whose `detail` began `service-scoped token blocked:`.
+- Every `503` body is the standard error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`).
+
+**What changes on the guard page.** A caller with no grant still leaves an `auth.permission_required` row, but its `detail` reads `RBAC denied list read GuaranteedState:Read`, where it read `RBAC denied GuaranteedState:Read`: a rule anchored on `^RBAC denied [A-Za-z]+:[A-Za-z]+$` no longer matches it (see the `auth.permission_required` row of the [audit log](audit-log.md)). The view row for a reduced page has its own `detail`, ending `scope=confined agents=<n>`.
+
+**When an authorization store cannot be read.** The two surfaces differ, and a JIT-elevated session is admitted on both before any store is consulted.
+
+- `GET /api/compliance/{policy_id}` answers a retryable `503` (`retry_after_ms` `5000`) and leaves an `auth.fleet_read_required` row when the RBAC store or the management group store is not open, or when the RBAC store cannot be read. This includes a caller with a global grant and a caller with RBAC off, who got `200`, or a `403` from the permission gate, during the same outage before this change.
+- The guard page answers a retryable `503` and leaves an `auth.permission_required` row only when the RBAC store cannot be read. A caller with a global grant, or with RBAC off, is not refused because of a management group store outage alone; a caller whose grant comes through a management group is refused with `503` when that store cannot be read.
+
 ## ⚠️ Breaking: removing a user's Administrator grant ends that user's JIT elevation window, the unassign audit detail and failure modes change, and `POST /api/v1/elevate` can refuse a call that races an eligibility revoke
 
 **In short.** Affected: operators and automation that remove a user's `Administrator` RBAC grant (`DELETE /api/v1/rbac/roles/Administrator/assignments/{principal_id}` or the MCP tool `unassign_rbac_role`), and anything that parses the audit trail for those calls. To do: no configuration change is needed, but check any parser of the `rbac.role.unassigned` detail and of `role.elevation.revoked` rows (the grammar changed, see below), and any retry logic that treats an unassign `503` as "nothing was removed". Also affected: callers of `POST /api/v1/elevate`, which can now answer `403`, `503` or `500` (instead of `200` plus a standing elevation) when an eligibility revoke lands during the call, with no `role.elevation.granted` row. Elevation eligibility is untouched, and an unassign for a user who holds no `Administrator` grant ends nothing.
