@@ -1,12 +1,13 @@
 %%%-------------------------------------------------------------------
 %%% @doc Server-side TLS handshake on an accepted gen_tcp socket that leaves the
-%%% connection to kernel TLS (spike, 2026-10-28; the N1 design of the private
-%%% wiki page openssl-ktls). OpenSSL runs in the NIF over memory BIOs: this
-%%% module reads whole TLS records with gen_tcp and sends what the NIF returns.
-%%% When the handshake is done the NIF programs kTLS on the socket's fd and
-%%% frees its OpenSSL state, so the socket is then an ordinary passive gen_tcp
-%%% socket carrying plaintext, and nothing TLS-related is held per connection
-%%% except about 4 KB of kernel memory.
+%%% connection to kernel TLS: the agent listener's `tls => #{ktls => true}'
+%%% (yuzu_grpc_listener). OpenSSL runs in the NIF (yuzu_gw_ktls_nif) over memory
+%%% BIOs: this module reads whole TLS records with gen_tcp and sends what the
+%%% NIF returns. When the handshake is done the NIF programs kTLS on the
+%%% socket's fd and frees its OpenSSL state, so the socket is then an ordinary
+%%% passive gen_tcp socket carrying plaintext, and nothing TLS-related is held
+%%% per connection except about 4 KB of kernel memory (and, on a witnessing
+%%% listener, the client's leaf certificate, see yuzu_gw_ktls_transport).
 %%%
 %%% Order of the handover (both: TCP_ULP is only accepted on an ESTABLISHED
 %%% socket, and the peer may close as soon as it has our Finished):
@@ -15,15 +16,26 @@
 %%%   TLS 1.3  when our Finished has gone (tx_ready): ULP, TX; when the client's
 %%%            Finished is in: RX.
 %%% Only whole records are read, so no byte meant for the kernel is consumed.
+%%%
+%%% What differs from the OTP ssl path, by design: TLS 1.2 with the
+%%% AES-256-GCM suites only (ktls_ciphers/0; the agents' suite is
+%%% ECDHE-ECDSA-AES256-GCM-SHA384); no session resumption, tickets or
+%%% renegotiation (as on the ssl path); after the handover a TLS alert,
+%%% close_notify or renegotiation request from the peer reads as `{error, eio}'
+%%% and the connection is closed; the gateway sends no close_notify when it
+%%% closes. The server context is built once per listener start and rebuilt
+%%% when the certificate, key or CA file changes (yuzu_grpc_listener).
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_ktls).
--export([new_ctx/1, handshake/3, stats/0, ktls_ciphers/0]).
+-export([new_ctx/1, handshake/3, stats/0, ktls_ciphers/0, probe_kernel/0, files_token/1]).
 
 -define(MAX_RECORD, 16384 + 2048).
 %% A handshake is about 6 records each way; a peer that sends more is refused.
 -define(MAX_RECORDS, 32).
 -define(KTLS_CIPHERS, ["ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384"]).
+%% The agent listener is TLS 1.2 only, on both paths (yuzu_grpc_listener:ssl_opts/1).
+-define(VERSION, 12).
 %% counters: 1 ok, 2 handshake refused (TLS), 3 timeout/closed, 4 kernel install failed
 -define(STATS, {?MODULE, stats}).
 
@@ -31,26 +43,92 @@
 -spec ktls_ciphers() -> [string()].
 ktls_ciphers() -> ?KTLS_CIPHERS.
 
-%% @doc A server context for a listener's `tls' map. The suites are the map's
-%% `ciphers' (or the given defaults) that kTLS supports; none is a refusal.
--spec new_ctx(#{certfile := iodata(), keyfile := iodata(), ciphers := [string()], _ => _}) ->
+%% @doc A server context for a listener's `tls' map (its `ciphers' set, the
+%% listener's defaults applied). The suites are the map's `ciphers' that kTLS
+%% supports; none is a refusal. `witness_client_cert => true' requests a client
+%% certificate naming the CAs of `cacertfile', and never judges it.
+-spec new_ctx(#{certfile := file:filename_all(), keyfile := file:filename_all(),
+                ciphers := [string()], _ => _}) ->
           {ok, yuzu_gw_ktls_nif:ctx()} | {error, term()}.
 new_ctx(#{certfile := Cert, keyfile := Key, ciphers := Wanted} = Tls) ->
-    Version = maps:get(version, Tls, 12),
+    Witness = maps:get(witness_client_cert, Tls, false) =:= true,
+    CaCert = maps:get(cacertfile, Tls, ""),
     case yuzu_gw_ktls_nif:loaded() of
         true ->
             case [C || C <- Wanted, is_list(C), lists:member(C, ?KTLS_CIPHERS)] of
                 [] -> {error, {no_ktls_cipher, Wanted}};
                 Suites ->
                     ensure_stats(),
-                    yuzu_gw_ktls_nif:ctx_new(Cert, Key, lists:join($:, Suites), Version)
+                    case yuzu_gw_ktls_nif:ctx_new(Cert, Key, lists:join($:, Suites), ?VERSION,
+                                                  CaCert, Witness) of
+                        {ok, Ctx} -> {ok, Ctx};
+                        {error, Why} -> {error, {ktls_ctx, Why}}
+                    end
             end;
         {false, Why} ->
             {error, {ktls_nif_not_loaded, Why}}
     end.
 
+%% @doc Can this host hand a connection to kernel TLS? Sets TCP_ULP "tls" on
+%% one end of a loopback connection of its own (the same call every handshake
+%% makes), so a kernel without the tls module, or one that will not load it
+%% for this process, is found when the listener starts, not on every agent.
+-spec probe_kernel() -> ok | {error, term()}.
+probe_kernel() ->
+    case gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]) of
+        {ok, L} ->
+            try
+                {ok, Port} = inet:port(L),
+                {ok, C} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
+                try
+                    {ok, A} = gen_tcp:accept(L, 5000),
+                    try
+                        {ok, Fd} = inet:getfd(A),
+                        case yuzu_gw_ktls_nif:probe_ulp(Fd) of
+                            ok -> ok;
+                            {error, Errno} -> {error, {ktls_kernel_refused, Errno}}
+                        end
+                    after
+                        gen_tcp:close(A)
+                    end
+                after
+                    gen_tcp:close(C)
+                end
+            catch
+                error:{badmatch, {error, E}} -> {error, {ktls_probe, E}};
+                error:nif_not_loaded -> {error, ktls_nif_not_loaded}
+            after
+                gen_tcp:close(L)
+            end;
+        {error, E} ->
+            {error, {ktls_probe, E}}
+    end.
+
+%% @doc A token that changes when any of the context's files change: the
+%% SHA-256 of the bytes of certfile, keyfile and (when witnessing) cacertfile,
+%% or `unreadable' when one cannot be read now.
+-spec files_token(map()) -> binary() | unreadable.
+files_token(Tls) ->
+    Files = [maps:get(certfile, Tls), maps:get(keyfile, Tls)]
+        ++ case maps:get(witness_client_cert, Tls, false) of
+               true -> [maps:get(cacertfile, Tls)];
+               _ -> []
+           end,
+    try
+        crypto:hash_final(
+          lists:foldl(fun(F, H) ->
+                              {ok, Bin} = file:read_file(F, [raw]),
+                              crypto:hash_update(H, Bin)
+                      end, crypto:hash_init(sha256), Files))
+    catch
+        error:{badmatch, {error, _}} -> unreadable
+    end.
+
 %% @doc Run the handshake on Sock (passive, binary) and hand it to the kernel.
--spec handshake(gen_tcp:socket(), yuzu_gw_ktls_nif:ctx(), timeout()) -> ok | {error, term()}.
+%% Returns the client's leaf certificate (DER), or `undefined' when none was
+%% requested or none was presented.
+-spec handshake(gen_tcp:socket(), yuzu_gw_ktls_nif:ctx(), timeout()) ->
+          {ok, binary() | undefined} | {error, term()}.
 handshake(Sock, Ctx, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + timeout_ms(Timeout),
     Result = case {inet:getfd(Sock), yuzu_gw_ktls_nif:conn_new(Ctx)} of
@@ -90,15 +168,19 @@ next(Sock, Fd, Conn, Deadline, pending, N, {tx_ready, Out}) ->
     end;
 next(Sock, Fd, Conn, Deadline, done, N, {continue, <<>>}) ->
     loop(Sock, Fd, Conn, Deadline, done, N);
-next(Sock, Fd, Conn, _Deadline, pending, _N, {done, Out, #{version := <<"TLSv1.2">>}}) ->
+next(Sock, Fd, Conn, _Deadline, pending, _N, {done, Out, #{version := <<"TLSv1.2">>} = Info}) ->
     maybe
         ok ?= install(Conn, Fd, ulp),
         ok ?= install(Conn, Fd, rx),
         ok ?= tag(last_flight, send(Sock, Out)),
-        install(Conn, Fd, tx)
+        ok ?= install(Conn, Fd, tx),
+        {ok, maps:get(peer_cert, Info)}
     end;
-next(_Sock, Fd, Conn, _Deadline, done, _N, {done, <<>>, #{version := <<"TLSv1.3">>}}) ->
-    install(Conn, Fd, rx);
+next(_Sock, Fd, Conn, _Deadline, done, _N, {done, <<>>, #{version := <<"TLSv1.3">>} = Info}) ->
+    maybe
+        ok ?= install(Conn, Fd, rx),
+        {ok, maps:get(peer_cert, Info)}
+    end;
 next(Sock, _Fd, _Conn, _Deadline, _, _N, {error, Reason, Alert}) ->
     %% the peer is told why (handshake_failure, no_application_protocol, ...)
     _ = send(Sock, Alert),
@@ -149,7 +231,7 @@ count(Result) ->
         C -> counters:add(C, index(Result), 1)
     end.
 
-index(ok) -> 1;
+index({ok, _}) -> 1;
 index({error, {tls, _}}) -> 2;
 index({error, {install, _, _}}) -> 4;
 index({error, _}) -> 3.

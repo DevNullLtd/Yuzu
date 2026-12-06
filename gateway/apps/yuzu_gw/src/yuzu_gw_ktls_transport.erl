@@ -1,20 +1,32 @@
 %%%-------------------------------------------------------------------
-%%% @doc A Ranch transport for the kTLS agent listener (spike, 2026-10-28):
-%%% ranch_tcp, except that the handshake runs TLS in yuzu_gw_ktls and hands
-%%% the socket to kernel TLS. After it the socket is a plain gen_tcp socket,
-%%% so Cowboy runs its cleartext HTTP/2 path over it (name/0 is `tcp', and
-%%% cowboy_http2 then asks no ssl:peercert: the listener requests no client
-%%% certificate). secure/0 is true because the connection is TLS.
+%%% @doc A Ranch transport for the kTLS agent listener: ranch_tcp, except that
+%%% the handshake runs TLS in yuzu_gw_ktls and hands the socket to kernel TLS.
+%%% After it the socket is a plain gen_tcp socket, so Cowboy runs its cleartext
+%%% HTTP/2 path over it (name/0 is `tcp'). secure/0 is true because the
+%%% connection is TLS.
+%%%
+%%% The PROXY header (origin `proxy_protocol') is read by ranch_tcp before the
+%%% handshake, as on the ssl path, so a client certificate still reaches the
+%%% gateway behind a PROXY-protocol load balancer.
+%%%
+%%% The client certificate. Because name/0 is not `ssl', cowboy_http2 asks for
+%%% no peer certificate and every request's `cert' is `undefined'. On a
+%%% witnessing listener the handshake instead leaves the client's leaf (DER) in
+%%% the process dictionary of the process that ran it, which is the Cowboy
+%%% connection process (cowboy_clear calls ranch:handshake/1 itself), and
+%%% yuzu_grpc_stream_h, whose stream callbacks run in that same process, reads
+%%% it with peer_cert/0. Nothing else is kept per connection.
 %%%
 %%% The server context is one per node, set by the listener before it binds
-%%% (set_ctx/1) and read in handshake/2,3: Ranch gives a transport only the
-%%% socket there. yuzu_grpc_listener refuses a second kTLS listener.
+%%% (set_ctx/2) and replaced when its files change; it is read in handshake/2,3,
+%%% because Ranch gives a transport only the socket there. yuzu_grpc_listener
+%%% refuses a second kTLS listener.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_ktls_transport).
 -behaviour(ranch_transport).
 
--export([set_ctx/2, clear_ctx/1, owner/0]).
+-export([set_ctx/2, clear_ctx/1, owner/0, peer_cert/0]).
 -export([name/0, secure/0, messages/0, listen/1, accept/2, handshake/2, handshake/3,
          handshake_continue/2, handshake_continue/3, handshake_cancel/1, connect/3, connect/4,
          recv/3, recv_proxy_header/2, send/2, sendfile/2, sendfile/4, sendfile/5, setopts/2,
@@ -22,8 +34,10 @@
          shutdown/2, close/1, cleanup/1, format_error/1]).
 
 -define(KEY, {?MODULE, ctx}).
+-define(CERT_KEY, {?MODULE, peer_cert}).
 
-%% @doc Install the node's kTLS server context, owned by Owner (the listener).
+%% @doc Install (or replace) the node's kTLS server context, owned by Owner
+%% (the listener). A replacement applies to handshakes that start after it.
 -spec set_ctx(pid(), yuzu_gw_ktls_nif:ctx()) -> ok.
 set_ctx(Owner, Ctx) -> persistent_term:put(?KEY, {Owner, Ctx}).
 
@@ -42,6 +56,16 @@ owner() ->
         undefined -> undefined
     end.
 
+%% @doc The client certificate (DER) the kTLS handshake of THIS process's
+%% connection witnessed, or `undefined' (none requested, none presented, or
+%% this is not a kTLS connection process).
+-spec peer_cert() -> binary() | undefined.
+peer_cert() ->
+    case get(?CERT_KEY) of
+        Der when is_binary(Der) -> Der;
+        _ -> undefined
+    end.
+
 name() -> tcp.
 secure() -> true.
 messages() -> ranch_tcp:messages().
@@ -53,8 +77,13 @@ handshake(CSocket, _Opts, Timeout) ->
     case persistent_term:get(?KEY, undefined) of
         {_Owner, Ctx} ->
             case yuzu_gw_ktls:handshake(CSocket, Ctx, Timeout) of
-                ok -> {ok, CSocket};
-                {error, _} = E -> E
+                {ok, undefined} ->
+                    {ok, CSocket};
+                {ok, Der} when is_binary(Der) ->
+                    _ = put(?CERT_KEY, Der),
+                    {ok, CSocket};
+                {error, _} = E ->
+                    E
             end;
         undefined ->
             {error, no_ktls_context}
