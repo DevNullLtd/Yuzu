@@ -409,7 +409,7 @@ reached by two drive letters is walked twice. A disk unit opens the files `scan`
 name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
 `unsupported` with `format_unsupported` and is not read.
 
-**D10a holds for the walk.** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
@@ -433,7 +433,7 @@ the read of the mount table, which has no deadline of its own: `/proc/self/mount
 16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
 reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives` and `GetDriveTypeW` once
-per letter, the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. A read
+per letter, the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus and disk load are measured on the lab hosts.
 
