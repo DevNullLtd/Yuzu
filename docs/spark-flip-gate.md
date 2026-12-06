@@ -1975,7 +1975,7 @@ flip, with a red-first test each:
       evidence; the chain is on whenever an interval is set); a lane-full repair case, an everything-refused-then-recovery case and a
       case where the log hook and the failed-result hook both throw were not built (the first two are covered in
       substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
-      with the existing seams); a registry path with a leading or doubled separator is refused at that cut (`denied`, ERROR_INVALID_NAME, before the open; the model pins the cut rules), while a trailing separator is not refused and arms the watched key's own prefix as a redundant node (what Windows does with either kind of key is unmeasured); and the Linux
+      with the existing seams); a registry path with a leading or doubled separator is refused at that cut (`denied`, ERROR_INVALID_NAME, before the open; the model pins the cut rules), while a trailing separator is not refused and arms the watched key's own prefix as a redundant node (measured on one rig for the plain registry open on HKCU, author-reported: Windows itself refuses a LEADING backslash, error 161 `ERROR_BAD_PATHNAME`, and accepts a doubled and a trailing separator and the empty string, so the doubled-separator refusal is the repository's stricter rule and not an OS error; what the notification registration does with a trailing separator was not measured); and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate, the
       one-component early return, the row 7 install on a strike or an excuse, the starvation observation, the room test of the verification lane (active workers against the constant `kRegVerifyLaneCap`, in `chain_due_locked` in `spark_registry.cpp`; the model has no room test at all),
       `chain_enabled` and `want_chain_locked`, `chain_wake_locked`, or the `claim_warn` and `unclaim_warn` arithmetic (the Windows cases do; #9655). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
@@ -2303,12 +2303,20 @@ flip, with a red-first test each:
       from Idle visits: the watch must be Idle with its chain debt due at two visits at least three floors (15 s at the 5 s floor)
       apart, with no launch between them (the verification lane had no room, or the sweeper did not reach the watch in time). A
       launch the lane declines parks the watch Deferred on the 50 ms to 30 s admission back-off, and a Deferred watch returns to Idle
-      only through Pending, which ends the episode, so a persistent launch refusal, and any chain-on interval of 15 s or less under a
-      lane that stays saturated, never produce the line. They are visible only through the counters `chain_verify_refused` and
-      `verify_admission_rejected`, which are test-only until #7658, and an exported `chain_debt_starved` would read 0 for them. The
-      option the owner may choose instead: also stop clearing the episode on a Pending periodic verification of an armed watch, so a
-      refusal loop accumulates time; its cost is that the false fire returns after a periodic verification that stays in flight for
-      more than 15 s (the case the clear on Pending was added to fix). Carried while dormant on the same two grounds (author
+      only through Pending, which ends the episode, so a persistent launch refusal never produces the line, and neither does a chain-on
+      interval of 15 s or less under a lane that stays saturated (15 s is the sure-miss bound; a slightly longer interval can also miss,
+      depending on timing: at 60 s the line fires only if the watch stays Idle and due for 15 s). They are visible only through the
+      counters `chain_verify_refused` and `verify_admission_rejected`, which are test-only until #7658, and an exported
+      `chain_debt_starved` would read 0 for them. There is a design option, and the SRE reviewer's verdict is that neither it nor the
+      status quo is worth changing now: it helps only a watch whose launch is eventually admitted (such a watch bounces Idle,
+      refused, launched, Idle, so its wait accumulates), and it needs BOTH the clear when the watch is Deferred behind a refused
+      verification admission and the clear on a Pending periodic verification to go, and chain pin 15 (the clear sites) to be
+      amended. A refusal that persists forever never returns the watch to Idle, so for that case it would also need the latch
+      evaluated outside the Idle arm, which is a design change. The option concerns the periodic verification only: an EVENT
+      verification's refusal is unaffected, because launching an event verification clears the episode in the reconcile step. Even with the
+      option the line would fire only after a refusal loop ENDS, on the first Idle visit; a loop that never ends stays invisible.
+      The cost of dropping the clear on Pending is that the false fire returns after a periodic verification that stays in flight
+      for more than 15 s (the case the clear on Pending was added to fix). Carried while dormant on the same two grounds (author
       judgment); owner ruling pending. Tracker: #9651 covers only the lane half (outcomes 2 and 3); the text for a tracker comment is
       drafted in `final/issue-edits.md` (the #9651 comment, point 3) and has not been posted.
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
