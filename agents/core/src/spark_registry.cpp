@@ -4,10 +4,12 @@
  *
  * Windows: one PRIVATE threadpool wait-group (TP_WAIT, min=2/max=4) servicing
  * RegNotifyChangeKeyValue across every watched key — O(mechanism), never
- * O(rules), for its THREADS. With the ancestor chain on (see below) each watch also holds one
- * extra wait and up to K-1 ancestor key handles (K = the components of its path), so the waits
- * and handles grow with the watches, the handles with their depth too (the ADR-0021 amendment
- * is #9658). This is the #1907-spike mechanism, NOT a port of guard_registry's
+ * O(rules), in its threads, with the ancestor chain OFF. With the chain on (see below) each
+ * watch also holds one extra pool wait, one event and up to K-1 ancestor key handles (K = the
+ * components of its path): the pool waits are two per watch and the wait-servicing threads about
+ * one per 64 waits, neither depending on the path depth, while the handles grow with the watches
+ * times (K-1) (create_chain_wait; the ADR-0021 amendment is owed, #9658). This is the
+ * #1907-spike mechanism, NOT a port of guard_registry's
  * one-dedicated-thread-per-guard + 64-handle WaitForMultipleObjects model
  * (which is the O(rules)-capped ceiling the SparkEngine removes). Two spike
  * facts are load-bearing:
@@ -381,9 +383,9 @@ constexpr std::size_t kWarnKinds = 7;
 static_assert(kWarnKinds <= 8, "warned_ever is a std::uint8_t bitmask");
 constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached probe workers
 /// Concurrent detached VERIFICATION workers (periodic path checks and chain event verifications):
-/// their own lane, so a
-/// registry open that hangs in a verification pins one of these slots and never a slot an
-/// establishment, a re-arm or a retry needs (spark_file.cpp's kVerifyLaneCap, same value).
+/// their own lane, so a registry open that hangs in a verification pins one of these slots and
+/// never a slot an establishment, a re-arm or a retry needs (spark_file.cpp's kVerifyLaneCap, same
+/// value).
 constexpr std::size_t kRegVerifyLaneCap = 4;
 constexpr std::size_t kDrainLaneCap = 8;  ///< concurrent detached drain workers
 /// Retirements (drains launched or backlogged, not yet completed) past which
@@ -1448,16 +1450,23 @@ struct RegWatch {
     /// harvest (the verify resolvers) and the conversions that void its snapshot.
     registry_chain::ChainDebt chain;
     /// The starvation observation of owed chain debt, under mu_ (chain_due_locked writes it; the
-    /// launch of an event verification and a settled debt clear it). `chain_due_since` is the
-    /// first pass the debt was due and not launched (default = none); `chain_starved` is the
-    /// once-per-episode latch that counted chain_debt_starved_ after
-    /// registry_chain::kRegChainDebtStarvedFloors floors of that wait. Observation only: no
-    /// fault, no escalation, no effect on any other field.
+    /// launch of an event verification, a settled debt and any visit that finds the watch not
+    /// eligible (unarmed, an event verification outstanding, a probe in flight or waiting out a
+    /// retry) clear it). `chain_due_since` is the first pass the debt was due and not launched
+    /// (default = none); `chain_starved` is the once-per-episode latch that counted
+    /// chain_debt_starved_ after registry_chain::kRegChainDebtStarvedFloors floors of that wait.
+    /// Observation only: no fault and no escalation. It does stage the DebtStarved warn (see
+    /// `chain_starved_warned`), and a claimed warn stamps that kind's hold-off (`last_warn_at`,
+    /// `warned_ever`); it changes no other field.
     Clock::time_point chain_due_since{};
     bool chain_starved{false};
-    /// Set when the DebtStarved warn was claimed; cleared with `chain_starved` when the episode
-    /// ends (a launch or a settled debt), so one starvation episode warns once (and the hold-off
-    /// bounds a run of episodes to one line an hour).
+    /// Set when the DebtStarved warn was claimed (claim_warn, at log time) and handed back when
+    /// the log call threw; cleared with `chain_starved` when the episode ends. The staging is
+    /// level-triggered: while `chain_starved` holds and this flag is clear, chain_due_locked stages
+    /// the line again once the kind's hold-off has elapsed, so a line the hold-off refused, a
+    /// throwing log call gave back or a failed staging push lost is not lost for the episode. A
+    /// claimed line is not repeated within the episode; the hold-off bounds a run of episodes to
+    /// one line an hour per watch.
     bool chain_starved_warned{false};
     WindowsRegistryMechanism* owner{nullptr};
     /// Intrusive link while this RETIRED watch waits for a drain worker: the
@@ -1615,13 +1624,16 @@ struct SweepWork {
     /// allocation): a watch with no recorded name (a Target commit that recorded none, or a
     /// verification of such a watch; only while path verification is on), a verification that
     /// could not decide, a failed DuplicateHandle, a commit that could not be confirmed, and a
-    /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained).
+    /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained), an
+    /// installed partial ancestor chain (ChainPartial) and owed chain debt that went unlaunched for
+    /// three floors (DebtStarved): seven kinds, each with its own flag and hold-off slot.
     /// At most THREE are staged per visited watch per pass (a verification visit can stage a
     /// no-name warn and one of the undecided and constrained warns, a commit a no-name warn, a
     /// constrained one and a ChainPartial one, and a verification visit that commits likewise;
-    /// every other visit stages at most one), so the per-pass reservation of 3 * `cap` entries
-    /// bounds it; staged inside a try/catch that drops the line on an allocation failure (a lost
-    /// diagnostic, never a failed pass).
+    /// every other visit stages at most one; the Idle arm's DebtStarved comes from
+    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind), so the
+    /// per-pass reservation of 3 * `cap` entries bounds it; staged inside a try/catch that drops
+    /// the line on an allocation failure (a lost diagnostic, never a failed pass).
     /// `watch` and `serial` are the identity the claim re-checks under mu_ (the pointer is
     /// compared, never dereferenced; the serial is what makes a reused address distinct).
     struct StagedWarn {
@@ -1656,7 +1668,7 @@ struct SweepWork {
 
 /// The slot of a warn kind in the hold-off tables (RegWatch::last_warn_at, the `warned_ever`
 /// bit). The static_asserts below are the guard that ties the table to the enum and to the public
-/// StagedWarnKind (a seventh kind fails them until it is given a slot); the switch itself is not
+/// StagedWarnKind (an eighth kind fails them until it is given a slot); the switch itself is not
 /// one: MSVC does not warn about an unhandled enumerator (C4061/C4062 are off). Nothing in this
 /// file forms a kind from an integer, so control never leaves the switch: the closing
 /// `std::unreachable()` says so, the same closing statement as guardian_backend.hpp's two enum
@@ -1916,9 +1928,8 @@ public:
         discards.dead_watches.reserve(1);
         // A commit retires at most one target event and one chain event, and one chain (the chain
         // install pushes into these: on a first establishment it pushes an EMPTY chain vector,
-        // since
-        // it moves `w.chain_keys` unconditionally, and no event; the reservation is made so a push
-        // can never allocate under mu_).
+        // since it moves `w.chain_keys` unconditionally, and no event; the reservation is made so a
+        // push can never allocate under mu_).
         discards.old_events.reserve(2);
         discards.old_chains.reserve(1);
         discards.warns.reserve(3); // three per call at most (a commit's warns; never logged here)
@@ -1994,19 +2005,18 @@ public:
                 nudge_locked();
             }
         }
-        // No diagnostic is logged on this path (watch() runs under the engine's per-type
-        // lock, ADR-0021 / #4704): a warn staged into `discards` (the NameMissing of a commit
-        // that recorded no name, the CommitUnconfirmed of a deferral) is destroyed unread and
-        // its per-watch flag is never claimed (claims happen at log time), so the first
-        // sweeper pass that meets the same condition still logs it. The initial-establishment
-        // case is therefore counter-only (commit_name_missing_, commit_capture_retry_), and
-        // a watch whose FIRST commit recorded no name is announced at its first verification
-        // (resolve_verify_locked stages the no-name warn again). A ChainPartial warn staged here
-        // (the establishment's own install was partial) is destroyed unread the same way, but it
-        // is re-staged only when a LATER install is again partial: the periodic verification of
-        // a partial-chain watch re-arms the chain (periodic_wants_chain), so a persistent partial
-        // chain is logged at the first such verification, and one that has become complete by
-        // then is never logged.
+        // No diagnostic is logged on this path (watch() runs under the engine's per-type lock,
+        // ADR-0021 / #4704): a warn staged into `discards` (the NameMissing of a commit that
+        // recorded no name, the CommitUnconfirmed of a deferral) is destroyed unread and its
+        // per-watch flag is never claimed (claims happen at log time), so the first sweeper pass
+        // that meets the same condition still logs it. The initial-establishment case is therefore
+        // counter-only (commit_name_missing_, commit_capture_retry_), and a watch whose FIRST
+        // commit recorded no name is announced at its first verification (resolve_verify_locked
+        // stages the no-name warn again). A ChainPartial warn staged here (the establishment's own
+        // install was partial) is destroyed unread the same way, but it is re-staged only when a
+        // LATER install is again partial: the periodic verification of a partial-chain watch
+        // re-arms the chain (periodic_wants_chain), so a persistent partial chain is logged at the
+        // first such verification, and one that has become complete by then is never logged.
         // `discards` destroyed here, with mu_ released.
         if (error)
             return std::unexpected(std::move(*error));
@@ -2956,37 +2966,42 @@ private:
         if (registry_chain::is_partial(cause))
             // The line is claimed off-lock once per partial episode (stage_warn_locked checks the
             // flag); try-guarded inside, so a failure drops the diagnostic and never the install.
+            // A refused empty or doubled-separator cut records `denied` with ERROR_INVALID_NAME
+            // (arm_chain); the shared cause text would read as an access refusal there, so this
+            // site alone says what it is (an open that the registry itself refused as an invalid
+            // name reads the same, hence "or invalid"). The cause enum and its text are unchanged.
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::ChainPartial, w,
                               static_cast<LONG>(res.chain_err), /*win32=*/true,
-                              registry_chain::chain_cause_text(cause));
+                              (cause == ChainCause::denied &&
+                               res.chain_err == static_cast<DWORD>(ERROR_INVALID_NAME))
+                                  ? "the key path has an empty or invalid component"
+                                  : registry_chain::chain_cause_text(cause));
         else
             w.chain_partial_warned = false; // a complete (or root) chain ends the episode
         if (registry_chain::is_transient_partial(cause) && !registry_chain::is_partial(previous_cause) &&
             previous_cause != ChainCause::off && path_verify_interval().count() > 0) {
             // PROMPT REPAIR of a transient degrade (a scheduling rule beyond the debt table, which
-            // it
-            // does not touch, and beyond the rule that an installed partial chain still settles a
-            // decided harvest). A complete or root chain was just REPLACED
-            // by a partial one for a TRANSIENT cause (registry_chain::is_transient_partial: the
-            // arm's time budget, a resource error, no wait): without this the watch stays partial
-            // until its next PERIODIC verification, which can be a whole interval away (the
-            // interval is the operator's, up to 86400 s). The periodic verification already
-            // carries the chain for a partial-chain watch (periodic_wants_chain) and repairs it,
-            // so this only moves its next-due time to about one floor from now: last_verify_at is
-            // set so that `now - last_verify_at >= interval` holds after one chain floor, and
-            // next_wake_locked already reads last_verify_at, so the sweeper's existing wait
-            // computes the new wake (no new wait point). It never makes the verification due LATER
-            // than it already was, it needs a previous chain that exists (`previous_cause` is not
-            // `off`: a first install gets no pull), it launches through the ordinary staging (the
-            // verification
-            // lane's room test and the admission backoff apply unchanged), and it is used AT MOST
-            // ONCE per partial episode: it needs a NON-partial previous chain, and an episode ends
-            // only when a complete or root chain installs, so a repair that also degrades (the
-            // previous chain is then partial) falls back to the normal interval. Permanent
-            // causes (denied, vanished, too deep, ...) are never pulled: the path itself causes
-            // them, so a retry would repeat. Counted in chain_repair_pulls (test counter). The
-            // stamp itself is applied by apply_chain_repair_pull_locked, AFTER the caller's own
-            // last_verify_at stamp (commit_locked stamps at its end, past this install).
+            // it does not touch, and beyond the rule that an installed partial chain still settles
+            // a decided harvest). A complete or root chain was just REPLACED by a partial one for a
+            // TRANSIENT cause (registry_chain::is_transient_partial: the arm's time budget, a
+            // resource error, no wait): without this the watch stays partial until its next
+            // PERIODIC verification, which can be a whole interval away (the interval is the
+            // operator's, up to 86400 s). The periodic verification already carries the chain for a
+            // partial-chain watch (periodic_wants_chain) and repairs it, so this only moves its
+            // next-due time to about one floor from now: last_verify_at is set so that `now -
+            // last_verify_at >= interval` holds after one chain floor, and next_wake_locked already
+            // reads last_verify_at, so the sweeper's existing wait computes the new wake (no new
+            // wait point). It never makes the verification due LATER than it already was, it needs
+            // a previous chain that exists (`previous_cause` is not `off`: a first install gets no
+            // pull), it launches through the ordinary staging (the verification lane's room test
+            // and the admission backoff apply unchanged), and it is used AT MOST ONCE per partial
+            // episode: it needs a NON-partial previous chain, and an episode ends only when a
+            // complete or root chain installs, so a repair that also degrades (the previous chain
+            // is then partial) falls back to the normal interval. Permanent causes (denied,
+            // vanished, too deep, ...) are never pulled: the path itself causes them, so a retry
+            // would repeat. Counted in chain_repair_pulls (test counter). The stamp itself is
+            // applied by apply_chain_repair_pull_locked, AFTER the caller's own last_verify_at
+            // stamp (commit_locked stamps at its end, past this install).
             w.chain_repair_pull_pending = true;
             chain_repair_pulls_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -3145,32 +3160,29 @@ private:
     /// verdict (name_verdict_locked) is string compares and counters only (no OS call,
     /// no allocation); the failure branches reach fail_backend_locked, which logs.
     ///
-    /// A TARGET-mode watch is judged by rows 1-6 below. An ANCESTOR-mode watch (its target does
-    /// not exist; it holds the nearest existing ancestor) skips row 1 and is judged by
+    /// A TARGET-mode watch is judged by rows 1-6 below. An ANCESTOR-mode watch (its target does not
+    /// exist; it holds the nearest existing ancestor) skips row 1 and is judged by
     /// resolve_ancestor_verify_locked: the same C, H, F and the same strike rule, but a TOTAL
     /// table, registry_verdict::ancestor_verdict (held kind or proven loss x fresh class: the
-    /// target opened, a clean readable ancestor, a refused ancestor, the hive root, an
-    /// unreadable ancestor name, no result), which re-commits a better shelter (A1, A4), stages
-    /// an ordinary confirmed re-arm when the target appeared (A3), faults on a proven loss with
-    /// nothing committable or a shallower or unrelated shelter (A2, A5f), discards an unchanged
-    /// shelter (A6, A6c) and strikes on every undecided cell (A7). The verification of a
-    /// root-sheltered watch never opens, closes, duplicates, name-queries or arms the hive root
-    /// (probe_once's root outcome); a result that outcome produced for a verification a fire
-    /// converted into the re-arm is retried at once, never committed (resolve_probe_locked). A
-    /// root-sheltered watch is recovered after a hive reload by THIS sampled verification: no
-    /// notification is PROMISED to bring it back (in some runs the load's signal or an owed event
-    /// verification does, in some nothing does; the load's notification can be consumed while the
-    /// re-arm finds the path not yet openable; see the header block near :224-231, and cases W20a
-    /// and
-    /// W20b, which run a 1 s interval), and no chain signal substitutes. An EVENT verification
-    /// (staged for owed chain
+    /// target opened, a clean readable ancestor, a refused ancestor, the hive root, an unreadable
+    /// ancestor name, no result), which re-commits a better shelter (A1, A4), stages an ordinary
+    /// confirmed re-arm when the target appeared (A3), faults on a proven loss with nothing
+    /// committable or a shallower or unrelated shelter (A2, A5f), discards an unchanged shelter
+    /// (A6, A6c) and strikes on every undecided cell (A7). The verification of a root-sheltered
+    /// watch never opens, closes, duplicates, name-queries or arms the hive root (probe_once's root
+    /// outcome); a result that outcome produced for a verification a fire converted into the re-arm
+    /// is retried at once, never committed (resolve_probe_locked). A root-sheltered watch is
+    /// recovered after a hive reload by THIS sampled verification: no notification is PROMISED to
+    /// bring it back (in some runs the load's signal or an owed event verification does, in some
+    /// nothing does; the load's notification can be consumed while the re-arm finds the path not
+    /// yet openable; see the header block near :224-231, and cases W20a and W20b, which run a 1 s
+    /// interval), and no chain signal substitutes. An EVENT verification (staged for owed chain
     /// debt, `w.chain.snap != 0`) is judged by the same rows; finish_verify_locked tells the two
-    /// apart.
-    /// R-1 limit: the walk runs every sample, and its 50 ms traversal budget
-    /// (kRegProbeTraversalBudget) is not widened for verification, so a hive slow enough to
-    /// exceed it answers ERROR_TIMEOUT (a failed result, a strike): three in a row fault the
-    /// watch, and the retry re-establishes it. The strike rule on an unreadable held name is
-    /// measured only on Windows build 26100; earlier builds are not covered.
+    /// apart. R-1 limit: the walk runs every sample, and its 50 ms traversal budget
+    /// (kRegProbeTraversalBudget) is not widened for verification, so a hive slow enough to exceed
+    /// it answers ERROR_TIMEOUT (a failed result, a strike): three in a row fault the watch, and
+    /// the retry re-establishes it. The strike rule on an unreadable held name is measured only on
+    /// Windows build 26100; earlier builds are not covered.
     ///
     /// Notation (#7877 item 31, R1): C = w.committed_name, the probe-time name of
     /// the handle the watch holds; H = r->held_name, that SAME handle's name read now
@@ -3193,11 +3205,11 @@ private:
     ///      read is not recorded as C; a verification a concurrent fire converted into the
     ///      re-arm is retried so that it is confirmed too (retry_fire_converted_locked).
     ///      The window that remains is a flip between the two back-to-back reads, which the
-    ///      next verification catches. H is read once, so a rename still in effect when H was read is caught on
-    ///      the first verification after it, whether or not the path was re-created. Runs
-    ///      only for a watch whose commit RECORDED a name (commit_name_missing counts the
-    ///      ones that did not). A held name past the 64 KiB cap (raw 0x80000005) while C was
-    ///      recorded is the same verdict: C fit, H does not, so they differ. Fault: key moved.
+    ///      next verification catches. H is read once, so a rename still in effect when H was read
+    ///      is caught on the first verification after it, whether or not the path was re-created.
+    ///      Runs only for a watch whose commit RECORDED a name (commit_name_missing counts the ones
+    ///      that did not). A held name past the 64 KiB cap (raw 0x80000005) while C was recorded is
+    ///      the same verdict: C fit, H does not, so they differ. Fault: key moved.
     ///   3. STATUS_HIVE_UNLOADED (0xC0000425) on the held query: lost, fault "hive
     ///      unloaded". RACE-REACHABLE ONLY: a profile unload fires every held handle
     ///      (a standalone probe on the rig saw all four held handles answer 0xC0000425,
@@ -3771,14 +3783,34 @@ private:
         return std::chrono::milliseconds(warn_holdoff_ms_.load(std::memory_order_relaxed));
     }
 
-    /// Under mu_. Stages a per-watch diagnostic for off-lock logging, unless this watch's flag
-    /// for the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at
-    /// log time), so a staged line that is never logged (a pass that threw before
-    /// run_off_lock, or watch(), which logs nothing) does not consume the watch's warn: the
-    /// next occurrence stages it again. At most three entries per visited watch per pass (see
-    /// StagedWarn), so the per-pass reservation of 3 * cap (sweep_locked) bounds it. A failed
-    /// push_back drops the line
-    /// (a lost diagnostic, never a failed pass or commit).
+    /// Under mu_. True when `kind` was never emitted for the watch or its last emission is at
+    /// least the hold-off old: the inverse of claim_warn's refusal test, read at `now`, so a
+    /// caller that stages on it never stages a line the hold-off would refuse (and so never makes
+    /// claim_warn count one).
+    [[nodiscard]] bool warn_holdoff_elapsed_locked(const RegWatch& w,
+                                                   SweepWork::StagedWarn::Kind kind,
+                                                   Clock::time_point now) const {
+        const std::size_t idx = warn_index(kind);
+        const auto bit = static_cast<std::uint8_t>(1u << idx);
+        return (w.warned_ever & bit) == 0 || now - w.last_warn_at[idx] >= warn_holdoff();
+    }
+
+    /// Under mu_. Ends the starvation episode of owed chain debt: the anchor, the latch and the
+    /// warn claim flag (so a later episode may warn again, at most once an hour: the hold-off
+    /// stamps are untouched). Scalar writes only.
+    static void clear_chain_starvation_locked(RegWatch& w) noexcept {
+        w.chain_due_since = {};
+        w.chain_starved = false;
+        w.chain_starved_warned = false;
+    }
+
+    /// Under mu_. Stages a per-watch diagnostic for off-lock logging, unless this watch's flag for
+    /// the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at log
+    /// time), so a staged line that is never logged (a pass that threw before run_off_lock, or
+    /// watch(), which logs nothing) does not consume the watch's warn: the next occurrence stages
+    /// it again. At most three entries per visited watch per pass (see StagedWarn), so the per-pass
+    /// reservation of 3 * cap (sweep_locked) bounds it. A failed push_back drops the line (a lost
+    /// diagnostic, never a failed pass or commit).
     void stage_warn_locked(SweepWork& work, SweepWork::StagedWarn::Kind kind, RegWatch& w,
                            LONG code, bool win32, const char* what) {
         if (warned_flag(w, kind))
@@ -3789,13 +3821,13 @@ private:
         }
     }
 
-    /// Under mu_. Stages the "could not decide" warn of a blind verification, naming the step
-    /// that failed (the held name, the fresh name, the open itself, a refused ancestor of the
-    /// walk, or nothing readable). `unnamed_converted` is the unnamed-watch strike (a decided answer
-    /// of an event verification converted into a strike because the watch recorded no key name):
-    /// the names DID compare and agree there, so the generic "could not be compared" would be
-    /// wrong, and the cause named is the missing name (the staged kind and the hold-off are the
-    /// same Undecided ones).
+    /// Under mu_. Stages the "could not decide" warn of a blind verification, naming the step that
+    /// failed (the held name, the fresh name, the open itself, a refused ancestor of the walk, or
+    /// nothing readable). `unnamed_converted` is the unnamed-watch strike (a decided answer of an
+    /// event verification converted into a strike because the watch recorded no key name): the
+    /// names DID compare and agree there, so the generic "could not be compared" would be wrong,
+    /// and the cause named is the missing name (the staged kind and the hold-off are the same
+    /// Undecided ones).
     void stage_undecided_warn_locked(RegWatch& w, const DetachedResult<ProbeResult>& r,
                                      SweepWork& work, bool unnamed_converted) {
         LONG code = 0;
@@ -3843,9 +3875,11 @@ private:
     /// returns false exactly as before and counts nothing. A kind with its `warned_ever` bit set
     /// whose last emission is younger than the hold-off is REFUSED without setting the flag and
     /// counted in `warns_suppressed_holdoff`: the next occurrence after the hold-off stages and
-    /// warns again, the flag having stayed clear. A successful claim records what it replaced
-    /// (`prev_warn_at`, `prev_warned_ever`, into the staged line, which is the pass's own copy)
-    /// and stamps `now`, so unclaim_warn can give the whole claim back.
+    /// warns again, the flag having stayed clear (for DebtStarved that is the next visit of the
+    /// still-starved watch once the hold-off has elapsed, chain_due_locked staging it only then, so
+    /// one episode counts one refusal here and not one per sweep). A successful claim records what
+    /// it replaced (`prev_warn_at`, `prev_warned_ever`, into the staged line, which is the pass's
+    /// own copy) and stamps `now`, so unclaim_warn can give the whole claim back.
     [[nodiscard]] bool claim_warn(SweepWork::StagedWarn& wn) noexcept {
         try {
             std::lock_guard lk(mu_);
@@ -3878,8 +3912,8 @@ private:
 
     /// Off-lock: give the claim back after a log call that threw (an exception that escaped the
     /// logger; a sink failure the logger swallowed or handed to its async worker is not seen), so
-    /// that the next occurrence warns. The flag AND the hold-off stamp and bit are restored (a stamp
-    /// left behind would hold the kind off for the whole hold-off for a line that was never
+    /// that the next occurrence warns. The flag AND the hold-off stamp and bit are restored (a
+    /// stamp left behind would hold the kind off for the whole hold-off for a line that was never
     /// logged). Only for the very watch the line was staged for (pointer and serial), like
     /// claim_warn.
     void unclaim_warn(const SweepWork::StagedWarn& wn) noexcept {
@@ -3992,15 +4026,18 @@ private:
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
                 case SweepWork::StagedWarn::Kind::DebtStarved:
-                    spdlog::warn("spark_registry: '{}' is owed an ancestor verification that has not "
-                                 "been launched for {} floors ({}): the verification lane is "
-                                 "saturated or refusing launches, so a rename or delete of an "
-                                 "ancestor that the chain signalled is found only after the debt "
-                                 "is served; observation only, nothing is faulted; logged once for "
-                                 "this starvation episode, and a later episode at most once an "
-                                 "hour after this line",
-                                 ::yuzu::log_key_token(wn.key),
-                                 registry_chain::kRegChainDebtStarvedFloors, wn.what);
+                    spdlog::warn(
+                        "spark_registry: '{}' is owed an ancestor verification that has not "
+                        "been launched for {} s ({}), so a rename or delete of an "
+                        "ancestor that the chain signalled is found only after the debt "
+                        "is served; observation only, nothing is faulted; logged once "
+                        "for this starvation episode, and a later episode at most once an "
+                        "hour after this line",
+                        ::yuzu::log_key_token(wn.key),
+                        (registry_chain::kRegChainDebtStarvedFloors * chain_floor() +
+                         std::chrono::milliseconds(999)) /
+                            std::chrono::seconds(1),
+                        wn.what);
                     break;
                 }
                 logged = true;
@@ -4122,12 +4159,11 @@ private:
     }
 
     /// Rows 2 and 3 of the chain debt table (ROWS legend in spark_registry_chain.hpp), called from
-    /// sweep_locked's Idle
-    /// case: turn OWED chain debt into ONE event verification, at the floor. A verification
-    /// staged here is the same Deferred probe the periodic due test stages (`verify_probe`,
-    /// `probe = Deferred`, due now, grace pre-empted), carrying `snap = gen` so its harvest
-    /// settles exactly the signals that landed before it; the Deferred branch of the NEXT pass
-    /// builds its job (`want_chain` through want_chain_locked's event term) and records
+    /// sweep_locked's Idle case: turn OWED chain debt into ONE event verification, at the floor. A
+    /// verification staged here is the same Deferred probe the periodic due test stages
+    /// (`verify_probe`, `probe = Deferred`, due now, grace pre-empted), carrying `snap = gen` so
+    /// its harvest settles exactly the signals that landed before it; the Deferred branch of the
+    /// NEXT pass builds its job (`want_chain` through want_chain_locked's event term) and records
     /// `ProbeLaunch::event` from `snap != 0`. Returns true when it staged.
     ///
     /// Due test (row 2): the watch is armed, Idle, owes debt, no event verification is staged or
@@ -4148,19 +4184,30 @@ private:
     ///
     /// The starvation observation: the first pass the debt is due and not launched anchors
     /// `chain_due_since`; kRegChainDebtStarvedFloors floors later chain_debt_starved_ is counted
-    /// once per episode. A settled debt or a launched event verification clears the episode.
+    /// once per episode. A settled debt, a launched event verification and any visit that finds
+    /// the watch not eligible (unarmed, an event verification outstanding, a probe in flight)
+    /// clear the episode; a watch only sleeping until `due_at` keeps it. The DebtStarved warn is
+    /// staged when the latch sets and, while the starvation lasts and no line has been claimed,
+    /// again on a later visit once the kind's hold-off has elapsed.
     /// Defined once and inline, before next_wake_locked: the lexical gate reads the first
     /// occurrence of this header.
     bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
         // Staging is scalar (the Deferred branch of the next pass builds the job); `work` carries
         // only the starvation warn, staged through the try-guarded stage_warn_locked.
         if (!w.chain.owed()) {
-            w.chain_due_since = {};
-            w.chain_starved = false;
-            w.chain_starved_warned = false;
+            clear_chain_starvation_locked(w);
             return false;
         }
-        if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle || now < w.chain.due_at)
+        // Debt that is owed but cannot be launched BECAUSE the watch is not eligible (unarmed, an
+        // event verification outstanding, a probe in flight or a retry window) is not starvation:
+        // the episode is cleared here, so the three floors are counted from the first pass the
+        // watch is eligible again, never from a pass before the ineligible window. A watch that is
+        // only sleeping until its `due_at` keeps its anchor (the next return below).
+        if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle) {
+            clear_chain_starvation_locked(w);
+            return false;
+        }
+        if (now < w.chain.due_at)
             return false;
         if (w.chain_due_since == Clock::time_point{}) {
             w.chain_due_since = now;
@@ -4169,14 +4216,25 @@ private:
                        registry_chain::kRegChainDebtStarvedFloors * chain_floor()) {
             w.chain_starved = true;
             chain_debt_starved_.fetch_add(1, std::memory_order_relaxed);
-            // The File mechanism's sibling logs this once per episode; staged here (the log call
-            // is off-lock) through the same per-watch claim and hold-off as every other kind.
-            stage_warn_locked(work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
-                              "the verification lane has no room or refused the launch");
+            // Staged here (the log call is off-lock) through the same per-watch claim and hold-off
+            // as every other kind. A hold-off that refuses this first staging is counted once, by
+            // claim_warn.
+            stage_warn_locked(
+                work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
+                "the lane had no room, refused the launch, or the pass was cut short");
+        } else if (w.chain_starved && !w.chain_starved_warned &&
+                   warn_holdoff_elapsed_locked(w, SweepWork::StagedWarn::Kind::DebtStarved, now)) {
+            // Level-triggered: a line that was staged and never logged (the hold-off refused it, a
+            // throwing log call gave the claim back, the staging push failed) is staged again once
+            // the hold-off has elapsed, while the starvation lasts. The elapsed test keeps this
+            // from staging, and claim_warn from counting a refusal, on every sweep inside the
+            // hold-off.
+            stage_warn_locked(
+                work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
+                "the lane had no room, refused the launch, or the pass was cut short");
         }
         // The room test compares the CONSTANT kRegVerifyLaneCap, not the lane's effective cap, so
-        // the
-        // `verify_lane_cap` test control (which lowers the lane's own cap) cannot make this row
+        // the `verify_lane_cap` test control (which lowers the lane's own cap) cannot make this row
         // fire: a full lane that refuses the launch anyway is row 5's refusal instead.
         if (verify_lane_.active_workers() >= kRegVerifyLaneCap) {
             w.chain.due_at = now + sweep_cadence(); // row 3: due, no room
@@ -4285,7 +4343,9 @@ private:
         // commit's NameMissing plus ShelterConstrained plus ChainPartial, or a deferral's
         // CommitUnconfirmed, a verification's NameMissing plus one of Undecided and
         // ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a Deferred
-        // launch's DupFailed).
+        // launch's DupFailed). An Idle visit runs the one arm that stages at most one warn (the
+        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the same
+        // three.
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -4333,15 +4393,12 @@ private:
             // pass resumes AT the unprocessed watch, never one past it (ce-2).
             if (++visited > kSweepMaxItems || Clock::now() - t_start > kSweepTimeBudget) {
                 // Resume from the cursor without sleeping. NOTE (#8848, plan D12): nothing here or
-                // in the
-                // wait below rate-limits commits or re-arms; the only enforced bounds are the
-                // admission
-                // backoff (a refused launch, or a commit whose confirming read failed to confirm;
-                // an
-                // accepted commit takes none) and, for event verifications, one per watch per
-                // kRegChainFloor. A commit's own cost is a probe round trip. Adding a scheduling
-                // limit
-                // is a decision for the owner (it widens the gap between a fire and its re-arm).
+                // in the wait below rate-limits commits or re-arms; the only enforced bounds are
+                // the admission backoff (a refused launch, or a commit whose confirming read failed
+                // to confirm; an accepted commit takes none) and, for event verifications, one per
+                // watch per kRegChainFloor. A commit's own cost is a probe round trip. Adding a
+                // scheduling limit is a decision for the owner (it widens the gap between a fire
+                // and its re-arm).
                 nudged_ = true;
                 break;
             }
@@ -4364,6 +4421,11 @@ private:
                     {w.spark_key, w.incarnation, w.coverage_at, w.coverage});
                 w.coverage_report_due = false;
             }
+            // A probe in flight or waiting out a retry window is not starvation of owed chain debt
+            // (chain_due_locked is reached only for an Idle watch): end the episode here, so the
+            // floors are counted from the first Idle pass after the window, not from before it.
+            if (w.probe != ProbeState::Idle)
+                clear_chain_starvation_locked(w);
             switch (w.probe) {
             case ProbeState::Pending:
                 if (w.call) {
@@ -4721,9 +4783,7 @@ private:
                 if (pl.event) {
                     registry_chain::launched(w->chain, Clock::now());
                     chain_verify_launched_.fetch_add(1, std::memory_order_relaxed);
-                    w->chain_due_since = {};
-                    w->chain_starved = false;
-                    w->chain_starved_warned = false;
+                    clear_chain_starvation_locked(*w);
                 }
                 w->call = std::move(pl.call);
             } else {

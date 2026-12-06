@@ -45,7 +45,7 @@ agents/core/src/spark_registry.cpp:
      in-memory mutations of the self-test are the M34 family: the declaration order, the cap
      literal, and the place of the move.
 
-  4. The chain arm (#7877 R3 PR-A; lexical pins 1 to 5, 8 and 9 of this gate). The ancestor
+  4. The chain arm (#7877 R3 PR-A; lexical pins 1 to 5, 8, 9 and 12 of this gate). The ancestor
      event chain tries to hold a NAME-only notification on each configured ancestor of a watched key
      that it can open and register.
      Its arm, `void arm_chain(ProbeResult& r) noexcept`, is a body of its own (DEFINED ONCE and
@@ -70,8 +70,10 @@ agents/core/src/spark_registry.cpp:
      template argument list with a comma would be miscounted (none occurs at the sites). A site is
      `ProbeJob{`, a named brace-initialised local (`ProbeJob extra{`, `ProbeJob extra = {`,
      `ProbeJob extra={`) or the same after `emplace(`; `struct ProbeJob {` is the definition.
-     Pin 12 (g3-safe-1): arm_chain asks `if (!registry_chain::prefix_cut_usable(...))` of every cut
-     exactly once, BEFORE the node open, and the guarded block leaves the iteration (`break;`,
+     Pin 12 (g3-safe-1): arm_chain asks `if (!registry_chain::prefix_cut_usable(subkey_w, cut))` of
+     every cut exactly once (the arguments, whitespace ignored, are `subkey_w` and `cut`: a guard
+     that asks about `cut + 1` or a constant is reported), BEFORE the node open, and the guarded
+     block leaves the iteration (`break;`,
      `continue;` or `return;`): a key that starts with a backslash cuts at an EMPTY prefix, and
      `RegOpenKeyExW(root, L"")` completes every notification pending on the predefined root.
 
@@ -141,7 +143,9 @@ agents/core/src/spark_registry.cpp:
      (whitespace ignored): the fresh walk's root outcome (a result with no held key) replaces the
      chain only of a watch that itself holds the hive root, and installing it over a watch that holds
      a real ancestor replaces the live chain with an empty one that reads as `root`. A disjunction,
-     a negation, a constant in place of `held_is_hive_root(w)` or another count is reported.
+     a negation, a constant in place of `held_is_hive_root(w)`, another count or a top-level `||`
+     anywhere in the condition (`guard && x || y` keeps the guard a conjunct of only one side of the
+     disjunction) is reported.
 
   9. The order of rows 6 and 7 (g3-qe-4, M9; lexical pin 14). From `const bool decided = gate ==
      StrikeGate::Decided;` to the end of `finish_verify_locked`, every scalar write and every move
@@ -194,7 +198,7 @@ DRAIN_LANE = "SparkDetachedLane drain_lane_;"
 VERIFY_CAP = "kRegVerifyLaneCap"
 MOVE_F3 = "std::move(f3_counter)"
 DRAIN_INIT = "drain_lane_("
-# Chain pins 1 to 5, 8 and 9 (A-4).
+# Chain pins 1 to 5, 8, 9 and 12 (A-4).
 CHAIN_HEADER = "void arm_chain(ProbeResult& r) noexcept"
 CHAIN_NOTIFY = "RegNotifyChangeKeyValue("
 CHAIN_LOOP = "for (std::uint8_t k = 1;"
@@ -238,6 +242,9 @@ PROBE_LAUNCH_INITIALISERS = 7  # key, gen, job, status, call, verify, event
 # harvest's install is guarded by the root-outcome rule) and pin 14 (the order of rows 6 and 7).
 PREFIX_USABLE = "prefix_cut_usable("
 _PREFIX_USABLE_GUARD = re.compile(r"if \(!(?:registry_chain::)?prefix_cut_usable\(")
+# The arguments of that call, whitespace ignored: the watch's wide subkey and the cut being asked
+# about, so a guard that asks about another cut (`cut + 1`) or a constant is reported.
+PREFIX_USABLE_ARGS = ("subkey_w", "cut")
 FINISH_HEADER = "void finish_verify_locked("
 FINISH_TAIL_START = "const bool decided = gate == StrikeGate::Decided;"
 INSTALL_CALL = "installed = install_chain_locked("
@@ -375,6 +382,21 @@ def _split_and(cond):
         i += 1
     parts.append("".join(cur).strip())
     return parts
+
+
+def _has_top_level_or(cond):
+    """True when `cond` holds a `||` outside every ()[]{} (depth counted over those only)."""
+    depth, i = 0, 0
+    while i < len(cond):
+        ch = cond[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and cond.startswith("||", i):
+            return True
+        i += 1
+    return False
 
 
 def if_block(text, if_at):
@@ -553,6 +575,12 @@ def chain_problems(t):
                        f" EMPTY prefix, and opening it completes every notification pending on the"
                        f" predefined root (chain pin 12)")
         else:
+            pargs = tuple(re.sub(r"\s+", "", a) for a in call_args(chain, chain.find(PREFIX_USABLE)))
+            if pargs != PREFIX_USABLE_ARGS:
+                out.append(f"{SOURCE}: arm_chain's `{PREFIX_USABLE}` must be asked of the cut about to"
+                           f" be opened, with the arguments `({', '.join(PREFIX_USABLE_ARGS)})`, found"
+                           f" `({', '.join(pargs)})`: a guard that tests another cut or a constant"
+                           f" lets the empty prefix through (chain pin 12)")
             block = if_block(chain, guards[0])
             first_open = chain.find(OPEN)
             if first_open >= 0 and first_open < guards[0]:
@@ -664,6 +692,11 @@ def finish_problems(t):
     else:
         cond = close_condition(body, body.find(INSTALL_CALL))
         conjuncts = [re.sub(r"\s+", "", c) for c in _split_and(cond)] if cond is not None else []
+        if cond is not None and _has_top_level_or(cond):
+            out.append(f"{SOURCE}: the condition guarding the install call in finish_verify_locked must"
+                       f" not hold a top-level `||`: `guard && x || y` and `guard && x || (y || z)`"
+                       f" read as `(guard && x) || ...`, so the install is reachable with the"
+                       f" root-outcome rule false (chain pin 13)")
         if not any(_ROOT_ADMIT.fullmatch(c) for c in conjuncts):
             out.append(f"{SOURCE}: the install call in finish_verify_locked must sit under an `if`"
                        f" whose condition has `root_outcome_admitted(r->held_components,"
@@ -1151,7 +1184,7 @@ class RegistryRootGuardPin(unittest.TestCase):
                 self.assertNotEqual(problems(mutated), [], f"mutation not caught: {name}")
 
     def test_chain_mutations_are_caught(self):
-        # Chain pins 1 to 5, 8 and 9 (A-4): each violation planted in the stand-in, which is
+        # Chain pins 1 to 5, 8, 9 and 12 (A-4): each violation planted in the stand-in, which is
         # first shown clean (test_stand_in_is_clean). The mutation numbers (M..) are this gate's own labels.
         open_chain = "::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);"
         guard = "if (is_predefined_hkey(node.get()))\n                    continue;"
@@ -1284,6 +1317,15 @@ class RegistryRootGuardPin(unittest.TestCase):
                 }
 """, ""), "RegKeyHandle node;", """if (!registry_chain::prefix_cut_usable(subkey_w, cut)) { break; }
                 RegKeyHandle node;"""),
+            "the cut guard asked of the next cut (cut + 1)":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(subkey_w, cut + 1)) {"),
+            "the cut guard asked of a constant cut":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(subkey_w, 1)) {"),
+            "the cut guard asked of another path":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(r.key_name, cut)) {"),
             "the cut guard only in a comment":
                 mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
                        "// if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {\n                if (false) {"),
@@ -1401,6 +1443,12 @@ class RegistryRootGuardPin(unittest.TestCase):
             'the cut guard that does not leave the iteration':
                 'chain pin 12',
             'the cut guard placed after the node open':
+                'chain pin 12',
+            'the cut guard asked of the next cut (cut + 1)':
+                'chain pin 12',
+            'the cut guard asked of a constant cut':
+                'chain pin 12',
+            'the cut guard asked of another path':
                 'chain pin 12',
             'the cut guard only in a comment':
                 'chain pin 12',
@@ -1708,6 +1756,12 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the root-outcome guard made a disjunction":
                 (mutate(GOOD, guard, "(registry_chain::root_outcome_admitted(r->held_components, "
                                      "held_is_hive_root(w)) || decided) &&\n            "), "chain pin 13"),
+            "the root-outcome guard kept as a conjunct under a trailing disjunction":
+                (mutate(GOOD, "(decided || r->chain_result == registry_chain::ChainResult::Attempted))\n"
+                              "            installed = install_chain_locked(",
+                        "(decided || r->chain_result == registry_chain::ChainResult::Attempted) ||\n"
+                        "            (decided || r->chain_result == registry_chain::ChainResult::Attempted))\n"
+                        "            installed = install_chain_locked("), "chain pin 13"),
             "the root-outcome guard made vacuous":
                 (mutate(GOOD, "root_outcome_admitted(r->held_components, held_is_hive_root(w))",
                         "root_outcome_admitted(r->held_components, true)"), "chain pin 13"),
@@ -1890,6 +1944,10 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the cut guard removed from the real arm_chain":
                 (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {", "if (false) {"),
                  "chain pin 12"),
+            "the cut guard asked of the next cut in the real arm_chain":
+                (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                        "if (!registry_chain::prefix_cut_usable(subkey_w, cut + 1)) {"),
+                 "chain pin 12"),
             "the cut guard that no longer leaves the iteration":
                 (mutate(src, "degrade(registry_chain::ChainCause::denied, ERROR_INVALID_NAME);\n"
                              "                    cut_short = true;\n                    break;",
@@ -1898,6 +1956,12 @@ class RegistryRootGuardPin(unittest.TestCase):
             # Pin 13 (g4-up-1), planted in the real harvest.
             "the root-outcome rule removed from the real harvest install":
                 (mutate(src, "registry_chain::root_outcome_admitted(r->held_components, held_is_hive_root(w)) &&\n            ", ""),
+                 "chain pin 13"),
+            "a trailing disjunction on the real harvest install":
+                (mutate(src, "(decided || r->chain_result == registry_chain::ChainResult::Attempted))\n"
+                             "            installed = install_chain_locked(",
+                        "(decided || r->chain_result == registry_chain::ChainResult::Attempted) ||\n"
+                        "            decided)\n            installed = install_chain_locked("),
                  "chain pin 13"),
             "the root-outcome rule made vacuous in the real harvest install":
                 (mutate(src, "root_outcome_admitted(r->held_components, held_is_hive_root(w))",

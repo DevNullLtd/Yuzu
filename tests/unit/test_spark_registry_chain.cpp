@@ -12,12 +12,12 @@
 // header's five debt transitions and the fire-converted helper through a small test-local model of
 // the rows (the ROWS legend in the header); the model owns every field the header does not (probe
 // state, the staged purpose, the retry deadline, the counters), and the header owns the five debt
-// scalars. The model pins the TABLE; it cannot see
-// statement order or call guards inside spark_registry.cpp, which the real-mechanism Windows cases
-// prove. It also ABSTRACTS retry timing: its row 5 retries at now plus a fixed seed where production
-// doubles the admission backoff, its fault restamp (row 9) uses the seed where production's
-// fail_backend_locked uses the 30 s doubling ladder, and its row 10d assumes the converted job
-// attempted a chain; the real timings are the Windows cases' to prove.
+// scalars. The model pins the TABLE; it cannot see statement order or call guards inside
+// spark_registry.cpp, which the real-mechanism Windows cases prove. It also ABSTRACTS retry timing:
+// its row 5 retries at now plus a fixed seed where production doubles the admission backoff, its
+// fault restamp (row 9) uses the seed where production's fail_backend_locked uses the 30 s doubling
+// ladder, and its row 10d assumes the converted job attempted a chain; the real timings are the
+// Windows cases' to prove.
 //
 // Each case names the mutation that would break it.
 
@@ -353,6 +353,10 @@ TEST_CASE("Registry chain L7: an empty prefix or an empty component is not a usa
         CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, kPrefixNone));
         CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 0));
         CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 100));
+        // A cut equal to the size is past the last character: no such cut (an `<=` would read
+        // path[2] here and answer usable).
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 3));
+        CHECK_FALSE(prefix_cut_usable(std::string_view{"A\\B"}, 3));
     }
 }
 
@@ -639,15 +643,16 @@ TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r
 // L1: the chain-debt table (the ROWS legend in spark_registry_chain.hpp)
 // ---------------------------------------------------------------------------------------------
 //
-// The model below is test code. It restates the rows of the transition table (the ROWS legend in the
-// header) as functions over a `Watch` that holds a ChainDebt plus the fields a row reads or writes
-// around it. Every write of a debt scalar goes through the header's functions (the production rule);
-// everything else is the model's. Two limits, stated once: (1) it checks the table, not the
-// statements in spark_registry.cpp, so a mutation of a production call site or of statement order is
-// not caught here (that is review-only; the call sites are proven by the real-mechanism Windows
-// cases); (2) the row 5c field order below is the model's own declared order. Two behaviours are
-// modelled as the code has them: a conversion resets verify_admission_attempts, and every
-// snapshot-consuming conversion goes through fire_converted_void.
+// The model below is test code. It restates the rows of the transition table (the ROWS legend in
+// the header) as functions over a `Watch` that holds a ChainDebt plus the fields a row reads or
+// writes around it. Every write of a debt scalar goes through the header's functions (the
+// production rule); everything else is the model's. Two limits, stated once: (1) it checks the
+// table, not the statements in spark_registry.cpp, so a mutation of a production call site or of
+// statement order is not caught here (that is review-only; the call sites are proven by the
+// real-mechanism Windows cases); (2) the row 5c field order below is the model's own declared
+// order. Two behaviours are modelled as the code has them: a conversion resets
+// verify_admission_attempts, and every snapshot-consuming conversion goes through
+// fire_converted_void.
 
 namespace { // the L1 model: test-local helpers, internal linkage
 
@@ -840,8 +845,8 @@ void on_fire(Watch& w, ChainTime now) {
     }
 }
 
-/// The install (6.2): REPLACE on an attempted chain, KEEP otherwise, with the row-11 tripwire in the
-/// KEEP branch.
+/// The install (6.2): REPLACE on an attempted chain, KEEP otherwise, with the row-11 tripwire in
+/// the KEEP branch.
 void install_result(Watch& w, bool attempted, std::uint8_t held) {
     if (attempted) {
         w.chain_nodes = expected_nodes(held);
@@ -906,8 +911,8 @@ bool run_row6(Watch& w, ChainTime now, const std::vector<Step>& order, bool inst
               bool throw_at_push) {
     (void)begin_harvest(w);
     const bool event = w.d.snap != 0; // read at the harvest's entry
-    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a Target:
-    // the push below is that harvest's own, never a `needs_resync` restored by an earlier
+    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a
+    // Target: the push below is that harvest's own, never a `needs_resync` restored by an earlier
     // Emit whose submit threw (that debt belongs to the Idle block and its backoff).
     const bool stage_resync = event && target;
     bool pushed = false;
@@ -1091,10 +1096,10 @@ TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
 
 // A watch that never launched an event verification (last_launch_at is the clock's epoch) is due at
 // `now` even inside the first floor after the epoch (a steady_clock epoch is boot): without the
-// never-launched guard in floor_due the anchor plus the floor sits in the future, so the first event
-// verification after boot would wait up to a floor. The File mechanism's floored() has the same
-// guard. Positive control: once a launch is recorded, the floor holds again. Mutation: remove the
-// guard (due_at becomes epoch + floor), and the first check goes red.
+// never-launched guard in floor_due the anchor plus the floor sits in the future, so the first
+// event verification after boot would wait up to a floor. The File mechanism's floored() has the
+// same guard. Positive control: once a launch is recorded, the floor holds again. Mutation: remove
+// the guard (due_at becomes epoch + floor), and the first check goes red.
 TEST_CASE("Registry chain L1: a never-launched watch is due at once inside the first floor after the "
           "epoch (floor_due)",
           "[spark][mechanism][7877][r3chain]") {
@@ -1471,8 +1476,9 @@ TEST_CASE("Registry chain L1 scenario 11: the staged-Pending conversion",
     CHECK(w.chain_verify_refused == 2);
     CHECK(w.probe == Probe::Deferred);
     CHECK(w.d.owed());
-    // Restamped from the anchor (t(10), which this job never advanced): the conversion happens after
-    // the anchor's floor has passed, so the restamp is `now`, and last_launch_at is unchanged.
+    // Restamped from the anchor (t(10), which this job never advanced): the conversion happens
+    // after the anchor's floor has passed, so the restamp is `now`, and last_launch_at is
+    // unchanged.
     CHECK(w.d.last_launch_at == t(10));
     CHECK(w.d.due_at == std::max(now, t(10) + kFloor));
     check_invariants(w);
@@ -1712,11 +1718,11 @@ TEST_CASE("Registry chain L1 scenario 19: a Deferred periodic verification with 
 TEST_CASE("Registry chain L1 scenario 20: a periodic Same with a restored resync pending "
           "pushes no Emit",
           "[spark][mechanism][7877][r3chain]") {
-    // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`), never
-    // a restored `needs_resync` left by an earlier Emit whose submit threw (A0-1): that debt belongs
-    // to the Idle block and its own backoff, and a periodic Same (snap == 0) does (i), (ii) and (iv)
-    // only. Mutation: the push condition dropped back to `needs_resync` alone, or the `event` term
-    // removed from the staging condition, turns every section red.
+    // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`),
+    // never a restored `needs_resync` left by an earlier Emit whose submit threw (A0-1): that debt
+    // belongs to the Idle block and its own backoff, and a periodic Same (snap == 0) does (i), (ii)
+    // and (iv) only. Mutation: the push condition dropped back to `needs_resync` alone, or the
+    // `event` term removed from the staging condition, turns every section red.
     SECTION("a Target periodic Same, restored resync pending") {
         Watch w = after_one_cycle();
         row1_signal(w, t(30)); // owed debt that is not yet due: the next verification is periodic

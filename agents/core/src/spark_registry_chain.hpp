@@ -14,11 +14,9 @@
  *
  * THE DEBT HALF. The record of "an ancestor signalled and no decided verification has looked since"
  * (`ChainDebt`) and the five transitions that are the ONLY writers of its scalars live here as
- * well,
- * because they are functions of plain values and Linux CI can then drive every row of the
- * transition
- * table through them (the ROWS legend below). The verdict header promises no state transitions
- * (its banner), which is why the chain is a header of its own.
+ * well, because they are functions of plain values and Linux CI can then drive every row of the
+ * transition table through them (the ROWS legend below). The verdict header promises no state
+ * transitions (its banner), which is why the chain is a header of its own.
  *
  * ROWS. The numbered rows in comments here and in spark_registry.cpp name the transitions of the
  * chain debt (a row in a function that has its own table, such as resolve_verify_locked's verdict
@@ -56,10 +54,9 @@
  * 10e follow it).
  *
  * WHAT IT IS NOT. Nothing here decides a verdict, arms a handle, takes a lock or touches a
- * RegWatch:
- * spark_registry.cpp does that under its lock and calls these functions for the arithmetic. The
- * transitions take `now` and the floor as parameters and read no clock. Everything here is private
- * to agents/core/src.
+ * RegWatch: spark_registry.cpp does that under its lock and calls these functions for the
+ * arithmetic. The transitions take `now` and the floor as parameters and read no clock. Everything
+ * here is private to agents/core/src.
  *
  * Counts. A "component" is one backslash-separated part of a configured key path. A path of K
  * components has K-1 candidate chain nodes (its ancestors; the watched key's own handle already
@@ -121,18 +118,19 @@ enum class ChainResult : std::uint8_t { NotAttempted, Attempted };
 /// Why an installed chain is, or is not, complete. A closed set: counters and gauges are indexed by
 /// it, so a value is never added, removed or moved without every consumer.
 ///   off              no chain by design (HKCR, an empty subkey, interval 0, the control off), and
-///   the
-///                    value of a watch that never installed one
+///                    the value of a watch that never installed one
 ///   complete         every candidate node armed, nothing degraded, and a wait to deliver the
-///   signals
-///                    (a Target at depth 1 has no candidate and needs none)
+///                    signals (a Target at depth 1 has no candidate and needs none)
 ///   root             a root-held Ancestor result: zero nodes, complete for its depth
-///   denied ...       the causes arm_chain or chain_observable can record: the degrades arm_chain
-///                    makes in the order it makes them (denied, vanished, notify_failed, budget,
-///                    exhausted, too_deep, no_wait), and, from the chain_observable refinement at
-///                    the
-///                    end of arm_chain (never a degrade of the arm itself), denied_pair and
-///                    top_unreadable (a node with no armed neighbour above it)
+///   denied ...       the causes arm_chain or chain_observable can record. arm_chain records, in
+///                    code order, too_deep (before it reserves anything), then exhausted (the
+///                    reservation or the event), no_wait (the wait), and then per node, in turn:
+///                    budget, exhausted (a short path table or resources), denied (an unusable
+///                    cut, ERROR_INVALID_NAME), vanished or denied (the open), and notify_failed
+///                    or exhausted (the registration). The FIRST cause recorded stays. The
+///                    chain_observable refinement at the end of arm_chain, never a degrade of the
+///                    arm itself, can replace it with denied_pair or top_unreadable (a node with
+///                    no armed neighbour above it)
 ///   install_failed   the install degraded at its own entry
 ///   stale            a KEPT chain whose node count no longer matches the new held depth
 enum class ChainCause : std::uint8_t {
@@ -170,29 +168,25 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
 
 /// Whether a PARTIAL cause is TRANSIENT: a failure that a second arm is likely to get past, as
 /// opposed to one the watched path itself causes (so it would repeat). Used by exactly one rule:
-/// when
-/// an install replaces a complete (or root) chain with a partial one whose cause is transient, the
-/// watch's next periodic verification, which carries and repairs a partial chain, is pulled forward
-/// to about one floor from now instead of waiting the whole interval (once per partial episode; see
-/// install_chain_locked). It is a switch with no default over every cause, and the model test pins
-/// the whole table, so a new cause forces a decision here.
-///   transient  budget (the arm's time budget ran out), exhausted (a resource error, an allocation
-///              failure or an unexpected throw), no_wait (the thread-pool wait could not be
-///              created)
+/// when an install replaces a complete (or root) chain with a partial one whose cause is transient,
+/// the watch's next periodic verification, which carries and repairs a partial chain, is pulled
+/// forward to about one floor from now instead of waiting the whole interval (once per partial
+/// episode; see install_chain_locked). It is a switch with no default over every cause, and the
+/// model test pins the whole table, so a new cause forces a decision here.
+///   transient  budget (the arm's time budget ran out), exhausted (a resource error, an
+///              allocation failure or an unexpected throw), no_wait (the thread-pool wait could
+///              not be created)
 ///   permanent  denied, denied_pair, top_unreadable (an access refusal), vanished (the ancestor was
 ///              absent), too_deep (the path is deeper than the chain), notify_failed (a
-///              registration
-///              error that is NOT a resource error: resource errors are `exhausted`, so what is
-///              left
-///              cannot be told from a persistent refusal), install_failed and stale (not an arm
-///              failure: the install did not run, or the kept chain no longer fits the depth)
+///              registration error that is NOT a resource error: resource errors are `exhausted`,
+///              so what is left cannot be told from a persistent refusal), install_failed and
+///              stale (not an arm failure: the install did not run, or the kept chain no longer
+///              fits the depth)
 /// What reaches `exhausted` in arm_chain: an open or notify answering ERROR_NO_SYSTEM_RESOURCES or
 /// ERROR_NOT_ENOUGH_MEMORY; any failure to reserve the node vector or to create the chain event
-/// (the
-/// test-hook injections at those stages and a CreateEventW failure); an allocation failure or any
-/// throw out of the arm; and the deterministic ERROR_INVALID_DATA of a prefix that cannot be cut.
-/// Any
-/// other resource-like code is `denied` (an open) or `notify_failed` (a registration). The
+/// (the test-hook injections at those stages and a CreateEventW failure); an allocation failure or
+/// any throw out of the arm; and the deterministic ERROR_INVALID_DATA of a prefix that cannot be
+/// cut. Any other resource-like code is `denied` (an open) or `notify_failed` (a registration). The
 /// deterministic ERROR_INVALID_DATA case is harmless here: a permanent cause cannot have a complete
 /// predecessor, and the pull needs one.
 ///   not partial  off, complete, root
@@ -345,8 +339,8 @@ struct ChainObservability {
 /// The observability rule over the ARMED mask (bit k-1 = node k armed) of a chain of `node_count`
 /// nodes: node k must be armed OR node k-1 armed (a parent handle sees its child's rename, and a
 /// handle sees its own key's); node 1 has no node above it, so it must be armed.
-///   - node 1 unarmed                 -> not observable, `top_unreadable` (reported first when
-///                                       node 2 is unarmed too)
+///   - node 1 unarmed                 -> not observable, `top_unreadable` (reported first when node
+///                                       2 is unarmed too)
 ///   - two consecutive nodes unarmed  -> not observable, `denied_pair`
 ///   - any single unarmed node        -> observable and partial, `denied`
 ///   - every node armed, or none      -> observable, `complete`
@@ -436,12 +430,11 @@ inline constexpr std::size_t kPrefixNone = static_cast<std::size_t>(-1);
 }
 
 /// The k-th cut (k from 1): the index of the k-th separator, so `path.substr(0, prefix_end(path,
-/// k))`
-/// is the configured prefix `arm_chain` opens as node k. kPrefixNone for k = 0, for k at or past
-/// the
-/// component count, and for fewer than k separators. A doubled or leading separator makes the cut
-/// whatever the k-th separator yields (an EMPTY prefix at index 0, or a prefix that ends in a
-/// separator): `prefix_cut_usable` is the question arm_chain asks of every cut before it opens it.
+/// k))` is the configured prefix `arm_chain` opens as node k. kPrefixNone for k = 0, for k at or
+/// past the component count, and for fewer than k separators. A doubled or leading separator makes
+/// the cut whatever the k-th separator yields (an EMPTY prefix at index 0, or a prefix that ends in
+/// a separator): `prefix_cut_usable` is the question arm_chain asks of every cut before it opens
+/// it.
 [[nodiscard]] constexpr std::size_t prefix_end(std::wstring_view path, std::size_t k) noexcept {
     return detail::prefix_end_impl(path, k);
 }
@@ -459,8 +452,11 @@ inline constexpr std::size_t kPrefixNone = static_cast<std::size_t>(-1);
 /// separator, refused the same way. A refused cut is a `denied` degrade with ERROR_INVALID_NAME
 /// and stops the arm; the nodes before it stay armed and the cause is partial, so `expected_nodes`
 /// (which counts every configured cut) is never read as complete against fewer nodes. The last
-/// component of a path is the watched key's own and is never a node, so a trailing separator
-/// (`A\B\`) adds no unusable cut.
+/// component of a path is the watched key's own and is never a node. A TRAILING separator is not
+/// refused: for `A\B\` the cuts are `A` and `A\B`, and the last one names the watched key itself,
+/// so it is armed as a redundant node: a name-only notification on the watched key itself, which
+/// adds signals for changes among that key's own children (extra, harmless verifications). What
+/// Windows does with a key path spelled with a trailing separator is not measured.
 [[nodiscard]] constexpr bool prefix_cut_usable(std::wstring_view path, std::size_t cut) noexcept {
     return detail::prefix_cut_usable_impl(path, cut);
 }
@@ -482,12 +478,10 @@ using ChainTime = ChainClock::time_point;
 /// Every write of a debt scalar goes through the functions below, except one: the sweeper's "due,
 /// no lane room" row writes `due_at = now + sweep_cadence()` directly (row 3 of the ROWS legend).
 ///
-/// Invariants the transitions keep (and the L1 cases assert): `settled <= gen`;
-/// `snap == 0 || (settled < snap && snap <= gen)`; `owed() == (gen != settled)`; `settled` and
-/// `gen`
-/// never decrease. The fourth, `snap != 0` implies an event verification is staged or outstanding,
-/// is the caller's: a snapshot-consuming site that clears the purpose flag must also consume
-/// `snap`.
+/// Invariants the transitions keep (and the L1 cases assert): `settled <= gen`; `snap == 0 ||
+/// (settled < snap && snap <= gen)`; `owed() == (gen != settled)`; `settled` and `gen` never
+/// decrease. The fourth, `snap != 0` implies an event verification is staged or outstanding, is the
+/// caller's: a snapshot-consuming site that clears the purpose flag must also consume `snap`.
 struct ChainDebt {
     std::uint64_t gen{0};     ///< bumped by every signal
     std::uint64_t settled{0}; ///< highest gen covered by a DECIDED harvest of an event verification
@@ -521,8 +515,7 @@ namespace detail {
 
 /// Row 1, a signal (an ancestor's name notification): `++gen`, and when the watch was not already
 /// owing, `due_at = max(now, last_launch_at + floor)`. A signal while debt is owed restamps
-/// nothing:
-/// the standing `due_at` already covers it. Touches no other field.
+/// nothing: the standing `due_at` already covers it. Touches no other field.
 constexpr void note_signal(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
     const bool owed_before = d.owed();
     ++d.gen;
@@ -543,13 +536,12 @@ constexpr void launched(ChainDebt& d, ChainTime now) noexcept {
     d.last_launch_at = now;
 }
 
-/// The snapshot is void: no decided harvest will consume it. `snap = 0` and
-/// `due_at = max(now, last_launch_at + floor)`. The restamp is what keeps the floor across a
-/// strike, a worker exception, a recommit, a fault and a fire-converted cycle: row 2 pre-wrote
-/// `due_at = now + seed` and row 1 does not restamp while debt is owed, so a bare `snap = 0` would
-/// let the next commit be followed by an immediate restage. `gen` and `settled` are untouched, so
-/// the
-/// debt stays owed. The caller guards on `snap != 0` (rows 7 to 9; row 6 when its install failed).
+/// The snapshot is void: no decided harvest will consume it. `snap = 0` and `due_at = max(now,
+/// last_launch_at + floor)`. The restamp is what keeps the floor across a strike, a worker
+/// exception, a recommit, a fault and a fire-converted cycle: row 2 pre-wrote `due_at = now + seed`
+/// and row 1 does not restamp while debt is owed, so a bare `snap = 0` would let the next commit be
+/// followed by an immediate restage. `gen` and `settled` are untouched, so the debt stays owed. The
+/// caller guards on `snap != 0` (rows 7 to 9; row 6 when its install failed).
 constexpr void void_snapshot(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
     d.snap = 0;
     d.due_at = detail::floor_due(d, now, floor);
@@ -557,11 +549,9 @@ constexpr void void_snapshot(ChainDebt& d, ChainTime now, std::chrono::milliseco
 
 /// Row 6 (iii) and (vi), a DECIDED harvest of an event verification whose install installed:
 /// `settled = max(settled, snap)` (never lower it), `snap = 0`, and when a trailing signal left
-/// debt
-/// owed, `due_at = max(now, last_launch_at + floor)`. The caller guards on `snap != 0`: a periodic
-/// harvest settles nothing. A decided harvest whose install FAILED calls `void_snapshot` instead,
-/// so
-/// the debt stays owed over a chain that may be deaf.
+/// debt owed, `due_at = max(now, last_launch_at + floor)`. The caller guards on `snap != 0`: a
+/// periodic harvest settles nothing. A decided harvest whose install FAILED calls `void_snapshot`
+/// instead, so the debt stays owed over a chain that may be deaf.
 constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
     d.settled = d.settled > d.snap ? d.settled : d.snap;
     d.snap = 0;
@@ -572,8 +562,7 @@ constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::millisec
 /// The snapshot-consuming step of a FIRE-CONVERTED job: the target fired while a verification was
 /// staged or outstanding, so the job is the watch's re-arm and is never judged as a verification.
 /// `void_snapshot` guarded on `snap != 0`: a converted PERIODIC job (`snap == 0`) owed nothing, so
-/// it
-/// must leave EVERY debt scalar untouched, `due_at` included (an unguarded restamp would move a
+/// it must leave EVERY debt scalar untouched, `due_at` included (an unguarded restamp would move a
 /// standing `due_at` for a job that never advanced the launch anchor).
 ///
 /// Called by the three snapshot-consuming sites, so the guard is one copy that Linux tests and each
@@ -581,8 +570,7 @@ constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::millisec
 /// exchanged, for all of 10a to 10e), row 5b (the `!armed && verify_probe` conversion in
 /// `reconcile_probe_launches_locked`, through the shared refusal helper) and row 5c (`on_fire`'s
 /// Deferred arm). All three sites call it (spark_registry.cpp: resolve_probe_locked, the refusal
-/// helper of
-/// reconcile_probe_launches_locked, and on_fire's Deferred arm).
+/// helper of reconcile_probe_launches_locked, and on_fire's Deferred arm).
 constexpr void fire_converted_void(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
     if (d.snap != 0)
         void_snapshot(d, now, floor);
