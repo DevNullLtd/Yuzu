@@ -2761,7 +2761,8 @@ public:
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
                           "File search job store writes that could not run (create_job, "
                           "claim_for_dispatch, revert_claim, advance_job, finish_job, "
-                          "record_answer), by reason (store_not_open/pool_acquire_timeout/"
+                          "record_answer, run_retention_prune), by reason "
+                          "(store_not_open/pool_acquire_timeout/"
                           "query_error); a guarded miss is not a degrade",
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
@@ -6278,6 +6279,10 @@ public:
                               "(database reachable but the file_search_job_store schema could not "
                               "be created/opened)");
                 startup_failed_ = true;
+            } else if (cfg_.file_search_job_retention_disable) {
+                spdlog::warn("file search job retention is disabled "
+                             "(--file-search-job-retention-disable): job rows are kept "
+                             "indefinitely");
             }
         }
 
@@ -20617,6 +20622,38 @@ private:
                                       e.what());
                     } catch (...) {
                         spdlog::error("device removal feed prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
+                // File search job rows (90 days after a device settled), on the same hourly
+                // cadence and its own tick constant. The drain stops at the first pass that did not
+                // delete a device row: the cap of a pass can be below kPruneCapPerPass (a failed
+                // pass lowers it, a completed one doubles it back), so the drain does not compare
+                // against the constant, and one empty pass ends it. ReplicaSafe, no leader_gate call:
+                // the guard's advisory lock lets one replica win a tick. The kill switch turns it off.
+                constexpr int kFileSearchJobPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (file_search_job_store_ && file_search_job_store_->is_open() &&
+                    !cfg_.file_search_job_retention_disable &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kFileSearchJobPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("file_search_job_store.run_retention_prune");
+                        for (int drain = 0;
+                             drain < 12 && !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = file_search_job_store_->run_retention_prune();
+                            if (pruned < 0)
+                                spdlog::warn("file search job prune did not run (store not open "
+                                             "or the pass failed with nothing deleted); retrying "
+                                             "next hour");
+                            if (pruned <= 0)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("file search job prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("file search job prune threw unknown exception; "
                                       "continuing");
                     }
                 }

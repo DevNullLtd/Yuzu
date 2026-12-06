@@ -27,7 +27,9 @@ of an `if (... && tick % kSoftwareLedgerPruneEveryNTicks == 1)`. Each cadence co
 `constexpr int <name> = 60;`, and the condition must end the `if` exactly (`== 10` and
 `== 1 || true` fail) in a head with no `||`, so a dead `(void)(cond);` ahead of an ungated call, or a
 call moved out of the block, fails too. The device removal feed prune is pinned the same way, with
-`device_inventory_store_->run_retention_prune_removals()` and `kDeviceRemovalPruneEveryNTicks`.
+`device_inventory_store_->run_retention_prune_removals()` and `kDeviceRemovalPruneEveryNTicks`; the
+file search job prune likewise, with `file_search_job_store_->run_retention_prune()` and
+`kFileSearchJobPruneEveryNTicks`.
 
 Plus the plugin-absence confirmation wiring (#5685 follow-up): in server.cpp the registry's confirmation
 reader must be bound exactly once, to `make_route_session_confirmer(*gateway_route_store_)` behind a
@@ -104,6 +106,9 @@ PRUNES = (
     ("device_inventory_store_->run_retention_prune_removals()",
      "tick % kDeviceRemovalPruneEveryNTicks == 1", "device removal feed prune",
      "kDeviceRemovalPruneEveryNTicks"),
+    ("file_search_job_store_->run_retention_prune()",
+     "tick % kFileSearchJobPruneEveryNTicks == 1", "file search job prune",
+     "kFileSearchJobPruneEveryNTicks"),
 )
 PRUNE_START = "preflight_runner_thread_ = std::thread("
 PRUNE_END = '"Pre-flight runner thread stopped"'
