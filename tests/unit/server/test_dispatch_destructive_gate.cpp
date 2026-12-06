@@ -704,7 +704,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
           "[server][dispatch][security]") {
     namespace capdecls = yuzu::server::capdecls;
 
-    const std::array<std::span<const CommandCapability>, 31> sources{{
+    const auto sources = std::to_array<std::span<const CommandCapability>>({
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
         capdecls::plugin_action_catalogue_b(),
@@ -737,7 +737,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_certificates(),
         capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
-    }};
+    });
 
     std::size_t destructive_count = 0;
     std::size_t destructive_execution_securable_count = 0;
