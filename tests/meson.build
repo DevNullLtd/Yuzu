@@ -4855,6 +4855,17 @@ if _bash_test.found()
       suite: 'docs',
       timeout: 60,
     )
+    # #8231: the weekly test-database sweep against a fake psql that answers with
+    # CRLF rows, as Windows psql.exe does: every listed name is dropped, and a name
+    # the bash guard refuses turns the run red. The CRLF comes from the fake, so
+    # Linux covers the logic; it was also run once under MSYS2 bash on a Windows
+    # host. Needs python3 for a throwaway TCP listener (skips without it).
+    test('db sweep CRLF psql output (#8231)',
+      _bash_test,
+      args: [files('shell/test_sweep_test_databases_crlf.sh')],
+      suite: 'docs',
+      timeout: 60,
+    )
     # Gateway distribution-cookie policy (F24): the real container entrypoint and the real
     # systemd ExecStartPre string under bash, dash and busybox sh. Exit 77 (skip) when one
     # of the three shells is missing; CI's own step sets YUZU_REQUIRE_ALL_SHELLS=1.
