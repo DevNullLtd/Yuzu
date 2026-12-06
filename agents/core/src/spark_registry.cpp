@@ -1037,7 +1037,11 @@ struct ProbeJob {
             }
         } catch (...) { // bad_alloc, a throwing hook: some nodes may be armed, the rest are not
             r.chain_nodes = static_cast<std::uint8_t>(r.chain_keys.size());
-            r.chain_cause = registry_chain::ChainCause::exhausted;
+            // A throw is a degrade like any other: the FIRST cause recorded stays, with its own
+            // status. A wait that could not be created (no_wait) followed by a throw at the path
+            // copy keeps no_wait and its error code; only an arm with no cause yet becomes
+            // exhausted, and then with the memory status a bad_alloc stands for.
+            degrade(registry_chain::ChainCause::exhausted, ERROR_NOT_ENOUGH_MEMORY);
         }
     }
 
@@ -3839,7 +3843,9 @@ private:
         }
     }
 
-    /// Off-lock: give the claim back after a log call that threw, so the next occurrence warns:
+    /// Off-lock: give the claim back after a log call that threw (an exception that escaped the logger;
+    /// a sink failure the logger swallowed or handed to its async worker is not seen), so the next
+    /// occurrence warns:
     /// the flag AND the hold-off stamp and bit are restored (a stamp left behind would hold the
     /// kind off for the whole hold-off for a line that was never logged). Only for the very watch
     /// the line was staged for (pointer and serial), like claim_warn.
@@ -5101,7 +5107,8 @@ private:
     /// Test seam, under mu_ (failed-result diagnostic): runs inside the contained failed-result diagnostic.
     std::shared_ptr<const std::function<void()>> failed_result_hook_;
     SparkDetachedLane probe_lane_;
-    /// Periodic path verifications only. DECLARED BEFORE drain_lane_ (see the constructor).
+    /// Periodic path checks and chain event verifications. DECLARED BEFORE drain_lane_ (see the
+    /// constructor).
     SparkDetachedLane verify_lane_;
     SparkDetachedLane drain_lane_;
 

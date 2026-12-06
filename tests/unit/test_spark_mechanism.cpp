@@ -32671,6 +32671,23 @@ TEST_CASE("Registry chain (real mechanism): an exhausted chain is installed with
         CHECK(chain_partial_sum(c) == 1);
         h.engine.stop();
     }
+    SECTION("a wait that could not be created, then a throw: the first cause stays") {
+        // The wait degrade records no_wait; the throw at the first open then reaches the catch of
+        // arm_chain. The catch keeps the first cause (it used to replace it with exhausted).
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
+        st->throw_at(RegistryChainStage::open);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::no_wait) == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 0);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
     SECTION("chain_hook(install) throws: not installed") {
         auto st = std::make_shared<ChainHookState>();
         st->throw_at(RegistryChainStage::install);
@@ -35562,7 +35579,10 @@ constexpr auto kNeverElapses = std::chrono::hours{24 * 365 * 10}; // far past an
 // gives one claim per episode. Section (b): the first warning on a fresh watch is NOT suppressed, even
 // with a hold-off no box's uptime could exceed (the never-emitted state is explicit, not a zero stamp),
 // and the second failing sample IS held off. Section (c): a log call that throws gives the claim back
-// (counter, flag AND stamp), so the next failing sample warns.
+// (counter, flag AND stamp), so the next failing sample warns. Limit: the throw comes from log_hook,
+// before the logger call. A sink that fails after the logger accepted the line (spdlog hands that to
+// its error handler and returns, and the production logger is asynchronous) is not seen here or by the
+// production code, so that line is lost and its hold-off stands; the docs say so.
 // Mutations pinned: M28 (the hold-off removed: section a), M36 (the never-emitted bit ignored: section
 // b), M37 (unclaim_warn not restoring the stamp: section c). Production wiring.
 TEST_CASE("Registry chain (real mechanism): a per-watch warning is held off inside the hold-off, "
