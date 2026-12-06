@@ -20917,6 +20917,7 @@ private:
                                       "pass continues",
                                       ::yuzu::log_token(job_id), ::yuzu::log_token(what));
                     },
+                .mono_ms = {},
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
