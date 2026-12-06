@@ -372,6 +372,7 @@ RUN_WALK_PINS = (
     (re.compile(r"\bplatform\.stop\s*=\s*stop\b"), "the stop handed to the file legs (platform.stop = stop)"),
     (re.compile(r"\benv\.stop\s*=\s*stop\b"), "the stop handed to the driver (env.stop = stop)"),
     (re.compile(r"\bplatform\.pace\s*=[^;]*\bgovernor\.pace\s*\("), "the pace hook taken from the governor"),
+    (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
     (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcw::walk_busy\s*\("), "the busy answer before any plan (busy_reason = walk_busy)"),
     (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
     (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
@@ -919,6 +920,7 @@ def self_check() -> list[str]:
         "    walk.platform = slice_platform(governor.deadline());\n"
         "    walk.platform.stop = stop;\n"
         "    walk.platform.pace = [&governor] { governor.pace(); };\n"
+        "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
         "    env.cursor = cw::kWalkCursor;\n"
         "    env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };\n"

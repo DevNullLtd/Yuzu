@@ -981,6 +981,30 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     CHECK(fine_answer.trailer().find("coverage=complete") != std::string::npos);
 }
 
+TEST_CASE("walk links: a link the walk skips makes its unit partial|reparse_point_not_read when the shell says so, and the file beside it is read",
+          "[certificates_walk][links]") {
+    const auto walk = [](bool links_are_gaps) {
+        Rig rig;
+        rig.mem.add_link("/r/l");
+        rig.add("/r/a.pem", leaf_pem());
+        cw::WalkCtx ctx;
+        ctx.links_are_gaps = links_are_gaps;
+        const auto req = request_of();
+        const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+        std::string unit_state;
+        for (const auto& row : a.rows)
+            if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
+                unit_state = columns(row)[3] + "|" + columns(row)[4];
+        return std::pair{a.count("cert"), unit_state};
+    };
+    const auto on = walk(true);
+    CHECK(on.first == 1); // the certificate beside the link is delivered
+    CHECK(on.second == "partial|reparse_point_not_read");
+    const auto off = walk(false); // the control: the same tree, and a link is not a gap on a POSIX shell
+    CHECK(off.first == 1);
+    CHECK(off.second.starts_with("complete"));
+}
+
 namespace {
 
 /// A certificate PEM followed by comment lines up to `size` bytes: one certificate in a file of several chunk calls.
