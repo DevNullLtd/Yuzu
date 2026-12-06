@@ -34,6 +34,8 @@
 # report), and the logs on the runner are redacted of input bytes. A failure
 # says only that fuzzing failed; reproduce locally with
 # scripts/ci/gateway-ktls-fuzz.sh (it prints the reports when run by hand).
+# That a failure exists (a red run, the issue below) stays public: accepted
+# risk, owner Nathan, 2026-12-06 (docs/ci-architecture.md).
 #
 # Not a required status check.
 

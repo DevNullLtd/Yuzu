@@ -2473,9 +2473,11 @@ turns it on.
 **Support status: experimental, opt-in, container images only.** The NIF is built
 into the gateway images; the release tarball and the `.deb`/`.rpm` packages do not
 carry it, so `ktls => true` on a package install refuses to start
-(`ktls_nif_not_loaded`). Keep pilots and production on OTP `ssl` until this mode
-is declared supported. TLS 1.3 and a post-quantum key exchange are planned for it
-separately; today it is TLS 1.2 only, like the `ssl` path.
+(`ktls_nif_not_loaded`); carrying the NIF in the packages is planned, not done. Keep
+pilots and production on OTP `ssl` until this mode is declared supported. A stricter
+agent-listener posture (TLS 1.3 only, a hybrid post-quantum key exchange, a required
+client certificate, ML-DSA certificates) is planned as a separate later change, not
+part of this mode; today it is TLS 1.2 only, like the `ssl` path.
 
 What it requires, all checked when the listener starts (the gateway refuses to boot
 rather than fall back to OTP `ssl`):
