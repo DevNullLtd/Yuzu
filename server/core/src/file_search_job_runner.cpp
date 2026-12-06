@@ -31,6 +31,14 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
             .busy = d.busy};
 }
 
+/// A creator's authority as a tick came to know it: definite answers only. An answer that could
+/// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
+struct Authority {
+    bool granted{false};       ///< global Forensics:Read
+    bool administrator{false}; ///< asked only after a grant
+    authz::VisibleSet visible; ///< what the stored-answer read goes through: nullopt for a grant
+};
+
 } // namespace
 
 /// What one tick carries from job to job.
@@ -41,6 +49,9 @@ struct FileSearchJobRunner::Pass {
     bool halted{false};
     /// An authority that could not answer holds this job and every later one this tick.
     bool authority_unavailable{false};
+    /// Each creator's authority, asked once per tick however many of its jobs are active. It
+    /// lives for one tick, so a revocation is seen at the next.
+    std::unordered_map<std::string, Authority> authority;
 };
 
 std::optional<ChunkRead>
@@ -187,29 +198,38 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     guarded(job.job_id, [&] {
         if (pass.authority_unavailable)
             return; // held: an authority that could not answer is not asked again this tick
-        const ForensicsVisibility visible = d_.forensics_for(job.created_by);
-        if (!visible) {
-            pass.authority_unavailable = true;
-            return;
+        auto known = pass.authority.find(job.created_by);
+        if (known == pass.authority.end()) {
+            const ForensicsVisibility visible = d_.forensics_for(job.created_by);
+            if (!visible) {
+                pass.authority_unavailable = true;
+                return;
+            }
+            Authority fresh{.granted = !visible->has_value(), .visible = *visible};
+            if (fresh.granted) { // the administrator check follows a Forensics grant
+                const auto admin = d_.admin_for(job.created_by);
+                if (!admin) {
+                    pass.authority_unavailable = true;
+                    return;
+                }
+                fresh.administrator = *admin;
+            }
+            known = pass.authority.emplace(job.created_by, std::move(fresh)).first;
         }
-        if (visible->has_value()) {
+        const Authority& authority = known->second;
+        if (!authority.granted) {
             d_.store->finish_job(job.job_id, job.status, "failed", "forensics_read_denied",
                                  pass.now);
             ended = true;
             return;
         }
-        const auto admin = d_.admin_for(job.created_by);
-        if (!admin) {
-            pass.authority_unavailable = true;
-            return;
-        }
-        if (!*admin) {
+        if (!authority.administrator) {
             d_.store->finish_job(job.job_id, job.status, "failed", "creator_not_administrator",
                                  pass.now);
             ended = true;
             return;
         }
-        if (!collect(job, *visible, pass) || spent(pass)) {
+        if (!collect(job, authority.visible, pass) || spent(pass)) {
             cut = true; // a part-collected job gets no verdict
             return;
         }

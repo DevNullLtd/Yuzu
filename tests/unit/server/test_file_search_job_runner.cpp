@@ -588,6 +588,45 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     CHECK(fx.job(first).status == "running");
 }
 
+TEST_CASE("FileSearchJobRunner: a creator's authority is asked once per tick, however many jobs",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(2, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(2, "b-"), "alice");
+    fx.now += 1;
+    const auto third = fx.create(runner, agents(2, "c-"), "bob");
+    fx.resolver_asked.clear(); // create() asked the resolver; only the tick is under test
+    fx.admin_asked.clear();
+    const std::vector<std::string> once_each{"alice", "bob"};
+
+    SECTION("a grant") {
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == once_each);
+        CHECK(fx.sent.size() == 6); // every job still had its turn
+
+        // The answer lives for one tick: the next asks again, so a revocation is seen.
+        fx.resolver_asked.clear();
+        fx.admin_asked.clear();
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == once_each);
+    }
+    SECTION("a refusal ends every job of that creator from one answer") {
+        fx.visibility.insert_or_assign("alice", denied());
+        runner.tick();
+        CHECK(fx.resolver_asked == once_each);
+        CHECK(fx.admin_asked == std::vector<std::string>{"bob"}); // not asked of a refused one
+        CHECK(fx.job(first).reason == "forensics_read_denied");
+        CHECK(fx.job(second).reason == "forensics_read_denied");
+        CHECK(fx.job(third, "bob").status == "running");
+        CHECK(fx.sent.size() == 2);
+    }
+}
+
 TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and is counted, not thrown",
           "[pg][file_search_job]") {
     RunnerPg fx;
