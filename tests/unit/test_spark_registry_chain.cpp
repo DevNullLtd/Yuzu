@@ -275,6 +275,87 @@ TEST_CASE("Registry chain L7: the narrow and wide overloads agree on every input
     }
 }
 
+TEST_CASE("Registry chain L7: a wide unit whose low byte is a backslash is not a separator",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M65: the separator test narrowed to the low byte, `(unit & 0xFF) == 0x5C`, in
+    // held_components_impl or prefix_end_impl or prefix_cut_usable_impl. Every other wide input of
+    // this file is an ASCII widen, which a narrowed compare reads exactly as the full one.
+    // U+015C (S with circumflex) is 0x015C: its low byte is 0x5C, a backslash.
+    const std::wstring lookalike = L"A\u015CB";
+    REQUIRE(lookalike.size() == 3);
+    CHECK(held_components(std::wstring_view{lookalike}) == 1);
+    CHECK(prefix_end(std::wstring_view{lookalike}, 1) == kPrefixNone);
+    // One real separator and one look-alike: two components, one cut, at the real one.
+    const std::wstring mixed = L"A\u015CB\\C";
+    REQUIRE(mixed.size() == 5);
+    CHECK(held_components(std::wstring_view{mixed}) == 2);
+    CHECK(prefix_end(std::wstring_view{mixed}, 1) == 3);
+    CHECK(prefix_end(std::wstring_view{mixed}, 2) == kPrefixNone);
+    CHECK(prefix_cut_usable(std::wstring_view{mixed}, 3));
+    // The look-alike right before a real separator is a component, not an empty one.
+    const std::wstring before = L"\u015C\\B";
+    CHECK(held_components(std::wstring_view{before}) == 2);
+    CHECK(prefix_end(std::wstring_view{before}, 1) == 1);
+    CHECK(prefix_cut_usable(std::wstring_view{before}, 1));
+}
+
+TEST_CASE("Registry chain L7: an empty prefix or an empty component is not a usable cut",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation M66: prefix_cut_usable answering true for every existing cut (or arm_chain not
+    // asking it). Cut 0 is the EMPTY prefix of a key that starts with a backslash: opening it,
+    // RegOpenKeyExW(root, L""), completes every notification pending on the predefined root. A
+    // doubled separator cuts at a prefix that ends in a separator. expected_nodes counts every cut
+    // held_components implies, so a refused cut leaves fewer armed nodes and a partial cause.
+    const auto usable = [](std::wstring_view p, std::size_t k) {
+        return prefix_cut_usable(p, prefix_end(p, k));
+    };
+    SECTION("a leading separator: the first cut is the empty prefix") {
+        const std::wstring p = L"\\A\\B";
+        CHECK(held_components(std::wstring_view{p}) == 3);
+        CHECK(expected_nodes(held_components(std::wstring_view{p})) == 2);
+        CHECK(prefix_end(std::wstring_view{p}, 1) == 0);
+        CHECK_FALSE(usable(p, 1));
+        CHECK(prefix_end(std::wstring_view{p}, 2) == 2);
+        CHECK(usable(p, 2)); // the cut after `\A` is a plain one: arm_chain stops at the first bad cut
+    }
+    SECTION("a doubled separator: the cut after it ends in a separator") {
+        const std::wstring p = L"A\\\\B\\C";
+        CHECK(held_components(std::wstring_view{p}) == 4);
+        CHECK(prefix_end(std::wstring_view{p}, 1) == 1);
+        CHECK(usable(p, 1));
+        CHECK(prefix_end(std::wstring_view{p}, 2) == 2);
+        CHECK_FALSE(usable(p, 2)); // the prefix is `A\`
+        CHECK(prefix_end(std::wstring_view{p}, 3) == 4);
+        CHECK(usable(p, 3));
+    }
+    SECTION("a trailing separator adds no unusable cut: the last component is never a node") {
+        const std::wstring p = L"A\\B\\";
+        CHECK(held_components(std::wstring_view{p}) == 3);
+        CHECK(expected_nodes(held_components(std::wstring_view{p})) == 2);
+        CHECK(usable(p, 1));
+        CHECK(usable(p, 2));
+        CHECK(prefix_end(std::wstring_view{p}, 3) == kPrefixNone);
+        CHECK_FALSE(usable(p, 3));
+    }
+    SECTION("a plain path: every cut is usable, in both widths") {
+        const std::wstring w = L"A\\B\\C\\D";
+        const std::string n = "A\\B\\C\\D";
+        for (std::size_t k = 1; k <= 3; ++k) {
+            CHECK(usable(w, k));
+            CHECK(prefix_cut_usable(std::string_view{n}, prefix_end(std::string_view{n}, k)));
+        }
+    }
+    SECTION("the empty string and the no-cut answer") {
+        const std::wstring e;
+        CHECK(held_components(std::wstring_view{e}) == 0);
+        CHECK(prefix_end(std::wstring_view{e}, 1) == kPrefixNone);
+        CHECK_FALSE(usable(e, 1));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, kPrefixNone));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 0));
+        CHECK_FALSE(prefix_cut_usable(std::wstring_view{L"A\\B"}, 100));
+    }
+}
+
 TEST_CASE("Registry chain L7: prefix_end is the k-th cut", "[spark][mechanism][7877][r3chain]") {
     const std::string p = "A\\B\\C";
     SECTION("the k-th prefix is the text before the k-th separator") {
@@ -774,6 +855,21 @@ void install_result(Watch& w, bool attempted, std::uint8_t held) {
     }
 }
 
+/// Whether finish_verify_locked hands a harvested result to the install (rows 6 and 7), as its
+/// guard reads: the result is `ok`, its root outcome is admitted for this watch
+/// (`root_outcome_admitted`), and it either DECIDED or attempted a chain.
+bool harvest_installs(bool ok, bool decided, bool attempted, std::uint8_t held, bool watch_root_held) {
+    return ok && root_outcome_admitted(held, watch_root_held) && (decided || attempted);
+}
+
+/// The install of a harvested result, behind the guard above (a result that does not pass it
+/// leaves the watch's chain exactly as it was).
+void install_harvest(Watch& w, bool ok, bool decided, bool attempted, std::uint8_t held,
+                     bool watch_root_held) {
+    if (harvest_installs(ok, decided, attempted, held, watch_root_held))
+        install_result(w, attempted, held);
+}
+
 /// Row 11: `commit_locked`. No debt scalar is written.
 void row11_commit(Watch& w, bool attempted, std::uint8_t held) {
     install_result(w, attempted, held);
@@ -1189,7 +1285,8 @@ TEST_CASE("Registry chain L1 scenario 7: row 6's order under a throw at the Emit
     // The step sequence is data. After a throw at (v) the planned order leaves: probe Idle,
     // needs_resync set, settled advanced, snap zero. No order in which Idle or the settle follows
     // the push leaves that state. (The model pins the table's order; M9, the production statement
-    // order, is not claimed here.)
+    // order of finish_verify_locked, is held by chain pin 14 of
+    // tests/test_registry_root_guard_lexical.py, a lexical pin, not by this model.)
     auto good_after_throw = [](const std::vector<Step>& order) {
         Watch w;
         row1_signal(w, t(0));
@@ -1663,6 +1760,60 @@ TEST_CASE("Registry chain L1 scenario 20: a periodic Same with a restored resync
         CHECK_FALSE(w.needs_resync); // set by (iii), pushed by (v), cleared
         CHECK(w.synthetic_fires == fires0 + 1);
         check_invariants(w);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 21: a root outcome installs only for a watch that holds the "
+          "root", "[spark][mechanism][7877][r3chain]") {
+    // Mutation M64: root_outcome_admitted answering true for every watch (the guard dropped, the
+    // finding g4-up-1). Without it a strike or an excused delete whose fresh walk reached the hive
+    // root (a zero-node result, cause `root`) replaces the chain of a watch that holds a real
+    // ancestor with an empty chain that reads as complete for its depth.
+    SECTION("a watch holding a real ancestor keeps its chain over a root outcome") {
+        Watch w;
+        row11_commit(w, true, 4); // a complete chain of 3 nodes
+        REQUIRE(w.chain_cause == ChainCause::complete);
+        REQUIRE(w.chain_nodes == 3);
+        // The strike and the excused delete (both undecided) that attempted a chain: held == 0.
+        install_harvest(w, /*ok=*/true, /*decided=*/false, /*attempted=*/true, /*held=*/0,
+                        /*watch_root_held=*/false);
+        CHECK(w.chain_cause == ChainCause::complete);
+        CHECK(w.chain_nodes == 3);
+        CHECK(w.chain_kept_stale == 0);
+        // Not even a decided harvest of a root outcome is admitted for such a watch.
+        install_harvest(w, true, /*decided=*/true, /*attempted=*/true, 0, false);
+        CHECK(w.chain_cause == ChainCause::complete);
+        CHECK(w.chain_nodes == 3);
+    }
+    SECTION("a watch holding the hive root installs the root outcome") {
+        Watch w;
+        install_harvest(w, true, /*decided=*/true, /*attempted=*/true, 0, /*watch_root_held=*/true);
+        CHECK(w.chain_cause == ChainCause::root);
+        CHECK(w.chain_nodes == 0);
+        // And an undecided result that attempted one, the same.
+        Watch u;
+        install_harvest(u, true, /*decided=*/false, true, 0, true);
+        CHECK(u.chain_cause == ChainCause::root);
+    }
+    SECTION("a result that holds a key is admitted for either kind of watch") {
+        for (const bool root_held : {false, true}) {
+            INFO("root_held " << root_held);
+            Watch w;
+            install_harvest(w, true, /*decided=*/false, /*attempted=*/true, /*held=*/3, root_held);
+            CHECK(w.chain_nodes == 2);
+            CHECK(w.chain_cause == ChainCause::complete);
+        }
+    }
+    SECTION("the rest of the guard is unchanged") {
+        // An undecided result that attempted nothing is not installed; a decided one is (a KEEP);
+        // a result that is not ok never is.
+        CHECK_FALSE(harvest_installs(true, false, false, 3, false));
+        CHECK(harvest_installs(true, true, false, 3, false));
+        CHECK_FALSE(harvest_installs(false, true, true, 3, true));
+        CHECK(root_outcome_admitted(1, false));
+        CHECK(root_outcome_admitted(255, false));
+        CHECK_FALSE(root_outcome_admitted(0, false));
+        CHECK(root_outcome_admitted(0, true));
     }
 }
 

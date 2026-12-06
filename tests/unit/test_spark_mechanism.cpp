@@ -661,6 +661,7 @@ TEST_CASE("Registry chain test surface: controls unset, counters zero, one slot 
     CHECK(zero.chain_verify_refused == 0);
     CHECK(zero.chain_same_resync == 0);
     CHECK(zero.chain_debt_starved == 0);
+    CHECK(zero.warns_claimed_chain_debt_starved == 0);
 
     FakeMechanism fake;
     CHECK_FALSE(registry_chain_callbacks_entered_for_test(fake).has_value());
@@ -24641,7 +24642,9 @@ namespace {
 /// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only means
 /// something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a property of
 /// the host, not a privilege a CI leg is required to hold); skip_hive_case() (a scratch-hive case
-/// whose token cannot enable SeBackupPrivilege or SeRestorePrivilege, which CI may never prove);
+/// whose token cannot enable SeBackupPrivilege or SeRestorePrivilege: the CI account holds both,
+/// since W20b, W20a and W9c ran for real on PR #9660's CI run 47676308782 (head 8a85db83ed), so
+/// the skip is for an account without them, not a standing gap in what CI proves);
 /// and chain_inconclusive_skip() (a chain case that could not reach its assertion, a FAILURE when
 /// YUZU_R3_REQUIRE_QUIET is set). docs/ci-architecture.md names each class.
 void skip_or_fail_registry(const std::string& why) {
@@ -32734,11 +32737,18 @@ struct ChainRig : SaltedHkcuTree {
     [[nodiscard]] bool write_target(DWORD v) const { return write(rel, v); }
 };
 
+/// A process handle count reading: `settled` is false when the count never read the same value for
+/// the quiet window within the bound, and `count` is then the last reading taken.
+struct HandleReading {
+    DWORD count{0};
+    bool settled{false};
+};
+
 /// The process handle count once it has read the same value for `quiet` (bounded by `bound`): a
 /// reading taken while an earlier mechanism's detached worker or a lazily opened handle is still
 /// settling is off by a few and makes a before/after difference wrong by exactly that much.
-[[nodiscard]] DWORD stable_handle_count(std::chrono::milliseconds quiet = 400ms,
-                                        std::chrono::milliseconds bound = 5s) {
+[[nodiscard]] HandleReading settled_handle_reading(std::chrono::milliseconds quiet = 400ms,
+                                                   std::chrono::milliseconds bound = 5s) {
     DWORD last = process_handle_count();
     auto since = std::chrono::steady_clock::now();
     const auto until = since + bound;
@@ -32750,12 +32760,21 @@ struct ChainRig : SaltedHkcuTree {
             last = cur;
             since = now;
         } else if (now - since >= quiet) {
-            return last;
+            return {last, true};
         }
     }
-    WARN("stable_handle_count: the process handle count never settled within the bound ("
-         << bound.count() << " ms); the reading is the last one taken");
-    return last;
+    return {last, false};
+}
+
+/// settled_handle_reading for a caller that has no inconclusive path of its own: an unsettled count
+/// warns and the last reading is returned.
+[[nodiscard]] DWORD stable_handle_count(std::chrono::milliseconds quiet = 400ms,
+                                        std::chrono::milliseconds bound = 5s) {
+    const HandleReading r = settled_handle_reading(quiet, bound);
+    if (!r.settled)
+        WARN("stable_handle_count: the process handle count never settled within the bound ("
+             << bound.count() << " ms); the reading is the last one taken");
+    return r.count;
 }
 
 /// The handles the process gains while ONE watch is established under `ctl` and settled: a
@@ -32790,7 +32809,10 @@ void check_establishment_stands(RegVerifyHarness& h) {
 /// in a quiet window, a premise the box did not meet, a slow box). A case that cannot assert says so
 /// by SKIP, which the runner reports as skipped, instead of returning green: a deaf-but-healthy
 /// negative that never ran its check must not read as a pass. The tally is process-wide and relaxed
-/// and is reported by the last case of the file.
+/// and is reported by the "tally" case below, which reports the count SO FAR: Catch2 3.16 runs the
+/// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
+/// "Randomness seeded to" line), so that case is not last. The complete figure is Catch2's own
+/// skipped total in the run summary.
 std::atomic<int> g_chain_inconclusive{0};
 
 /// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
@@ -33093,12 +33115,16 @@ TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unw
     const auto run = [&](bool explicit_unwatch) {
         for (int i = 0; i < 2; ++i) // warm up: lazily created process-wide state is not a leak
             cycle(explicit_unwatch);
-        const DWORD before = stable_handle_count();
+        const HandleReading before = settled_handle_reading();
         for (int i = 0; i < 12; ++i)
             cycle(explicit_unwatch);
-        const DWORD after = stable_handle_count();
-        INFO("process handles before " << before << ", after " << after);
-        CHECK(after <= before + 2); // a leaked chain of the twelve cycles would be 12 or more
+        const HandleReading after = settled_handle_reading();
+        // A count that never settles within its bound (a slow box, a sibling shard) proves nothing
+        // either way: the case is inconclusive, as W10's is, never red on a drifting reading.
+        if (!before.settled || !after.settled)
+            chain_inconclusive_skip("W14: the process handle count never settled within its bound");
+        INFO("process handles before " << before.count << ", after " << after.count);
+        CHECK(after.count <= before.count + 2); // a leaked chain of the twelve cycles would be 12 or more
     };
     SECTION("unwatch, then stop") { run(true); }
     SECTION("stop with the partial watch still live") { run(false); }
@@ -33736,9 +33762,11 @@ TEST_CASE("Registry chain (real mechanism): every armed node under a registry li
 // (E4-1). MOVED TO A-6b because each needs an event verification (a snapshot): E4-2 sides 1 and 2
 // on the real harvest (install_failed versus exhausted settling or voiding the debt), the debt
 // settlement cases, W17, W36 and the M4, M5, M9, M43 (the fire-converted EVENT half), M50, M52 and
-// M55 mutations. The debt scalars (`snap`, `due_at`, the floor anchor) have no counter: the only
-// rig-visible debt observable is the `chain_debt_owed_now` gauge, so the row-10 case asserts that
-// and says so.
+// M55 mutations. (M9, the statement order of row 6 in finish_verify_locked, has no Windows case: it
+// is held by the lexical gate, chain pin 14 of tests/test_registry_root_guard_lexical.py, and its
+// self-test mutations.) The debt scalars (`snap`, `due_at`, the floor anchor) have no counter: the
+// only rig-visible debt observable is the `chain_debt_owed_now` gauge, so the row-10 case asserts
+// that and says so.
 namespace {
 
 /// The failed-result seam: counts every call, and throws bad_alloc while `throw_now` is set (a
@@ -35413,6 +35441,8 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
     const auto fill_lane_and_starve = [&](int episode) {
         INFO("episode " << episode);
         const int parked0 = gate->parked.load();
+        const auto suppressed0 = h.counters().warns_suppressed_holdoff;
+        const auto claimed0 = h.counters().warns_claimed_chain_debt_starved;
         {
             std::lock_guard lk(gate->mu);
             gate->open = false;
@@ -35424,6 +35454,12 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         REQUIRE(eventually([&] { return h.counters().chain_debt_starved > starved0; }, kDeafBound));
         std::this_thread::sleep_for(500ms);
         CHECK(h.counters().chain_debt_starved == starved0 + 1); // once per episode
+        // The DebtStarved warn goes through the per-watch claim and the hour hold-off (the default
+        // here): episode 1 logs it, episode 2 on the same watch is held off, so the claimed count
+        // does not move and the suppressed count rises.
+        CHECK(h.counters().warns_claimed_chain_debt_starved == claimed0 + (episode == 1 ? 1u : 0u));
+        if (episode == 2)
+            CHECK(h.counters().warns_suppressed_holdoff > suppressed0);
         CHECK(h.counters().chain_debt_owed_now >= 1);
         {
             std::lock_guard lk(gate->mu);
@@ -35904,15 +35940,16 @@ struct ScratchHive {
 
 /// A scratch-hive case whose hive could not be made or loaded. When the cause is a token that cannot
 /// enable SeBackupPrivilege or SeRestorePrivilege the case is a BARE SKIP, even when
-/// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set: the CI leg's account is not known to hold those
-/// privileges (it is NOT LocalSystem, and the token is unmeasured), so requiring them would turn an
-/// unmeasured premise into a red job. These cases are proven on the rig (an elevated Administrator,
-/// and NT AUTHORITY\SYSTEM), not by CI; docs/ci-architecture.md names this exception class. Any other
-/// cause (a failed save or load, a source key that could not be made) still goes through
-/// skip_or_fail_registry.
+/// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set: the privilege is a property of the account the run
+/// uses, not of the leg, so requiring it would turn an account without it into a red job. The CI
+/// account holds both (W20b, W20a and W9c ran for real on PR #9660's CI run 47676308782, head
+/// 8a85db83ed), so these cases are proven on CI as well as on the rig (an elevated Administrator,
+/// and NT AUTHORITY\SYSTEM); the skip stays correct for an account that lacks them.
+/// docs/ci-architecture.md names this exception class. Any other cause (a failed save or load, a
+/// source key that could not be made) still goes through skip_or_fail_registry.
 void skip_hive_case(const ScratchHive& hive) {
     if (hive.privilege_missing)
-        SKIP(hive.why << " (no SeBackupPrivilege/SeRestorePrivilege: these cases are not proven by CI)");
+        SKIP(hive.why << " (no SeBackupPrivilege/SeRestorePrivilege: these cases cannot run on this account)");
     skip_or_fail_registry(hive.why);
 }
 
@@ -36564,6 +36601,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     const bool unnamed = GENERATE(true, false);
     INFO((unnamed ? "no name recorded at commit" : "control: a name recorded"));
+    RegLogCapture cap; // before the rig and the harness (see its doc)
     EvRig rig("chain_ch5");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -36604,6 +36642,15 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
         CHECK(c.verify_name_lost + c.chain_verify_lost >= 1);
     }
     h.engine.stop();
+    if (unnamed) {
+        // The strike's warn names its real cause, the missing name; the names DID compare and
+        // agree, so "could not be compared" would send an operator after the wrong thing (g6-sre-1).
+        if (cap.hits() == 0)
+            skip_or_fail_registry("the default-logger swap did not reach the mechanism's logging, so "
+                                  "the warn text cannot be asserted");
+        CHECK_FALSE(cap.find("the watch recorded no key name").empty());
+        CHECK(cap.find("the names could not be compared").empty());
+    }
 }
 
 // The periodic (snap == 0) verification of a watch with no recorded name is UNCHANGED by the
@@ -36944,15 +36991,19 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
         chain_inconclusive_skip("stop with a blocked callback: the stale callback never reached the lock (a shared-node signal took the wait)");
 }
 
-// The last chain case of the file: reports how many chain runs of this process were inconclusive (a
-// shared-node signal in a quiet window, a premise the box did not meet, a slow box). With
-// YUZU_R3_REQUIRE_QUIET set those runs already failed where they happened; this line is the summary.
+// Reports how many chain runs of this process were inconclusive SO FAR (a shared-node signal in a
+// quiet window, a premise the box did not meet, a slow box). It is not the last case: Catch2 3.16
+// orders the cases randomly by default and the shards pass no `--order`, so a run that executes it
+// early reports a smaller count. The complete figure is Catch2's own skipped total in the run summary,
+// since every inconclusive run is a SKIP. With YUZU_R3_REQUIRE_QUIET set those runs already failed
+// where they happened.
 TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this process (report)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     const int n = g_chain_inconclusive.load(std::memory_order_relaxed);
     INFO("inconclusive chain runs in this process: " << n);
     if (n != 0)
-        WARN("chain runs that were inconclusive in this process: " << n);
+        WARN("chain runs that were inconclusive so far in this process: " << n
+             << " (the complete figure is the run's skipped total)");
     SUCCEED("tally reported");
 }
 

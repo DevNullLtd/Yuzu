@@ -1335,7 +1335,7 @@ endif
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
 # runs in D, which has almost no headroom. F holds the 62 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 40 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 43 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -1344,9 +1344,9 @@ endif
 # F IS ONE SHARD ON PURPOSE. A split into two concurrent chain shards was tried and reverted: the
 # Windows chain cases write under the shared node HKCU\Software, and two shards doing so at the same
 # time broke each other's exact-count checks. PR-B TRIGGER (a named precondition of PR-B): split F
-# when a typical passing run exceeds 120 s (it is about 117 s now; one passing run took 146.8 s, a
-# single outlier recorded in docs/ci-architecture.md), or before PR-B adds cases; a split must keep
-# the cases that write under that node in one shard, or give each shard its own sub-key.
+# when a typical passing run exceeds 120 s (docs/ci-architecture.md holds the figures, including
+# the one outlier of 146.8 s), or before PR-B adds cases; a split must keep the cases that write
+# under that node in one shard, or give each shard its own sub-key.
 #
 # SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
 # (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about

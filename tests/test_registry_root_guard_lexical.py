@@ -3,12 +3,13 @@
 (#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record), the verification
 lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
 
-Numbering. The numbered paragraphs below (1 to 7) are this docstring's own. The chain's pins carry
+Numbering. The numbered paragraphs below (1 to 9) are this docstring's own. The chain's pins carry
 this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
-1 to 5, 8 and 9 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
-notify flags, the native view and the ProbeJob initialiser count), paragraph 5 holds pin 10 (the install's
-order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called) and paragraph 7
-holds pin 11 (the ProbeLaunch initialiser count).
+1 to 5, 8, 9 and 12 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
+notify flags, the native view, the ProbeJob initialiser count and the empty-prefix guard), paragraph 5 holds
+pin 10 (the install's order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are
+called), paragraph 7 holds pin 11 (the ProbeLaunch initialiser count), paragraph 8 holds pin 13 (the
+harvest's install guard) and paragraph 9 holds pin 14 (the order of rows 6 and 7).
 
 On Windows a predefined root (HKEY_CURRENT_USER and its siblings) is ONE shared pseudo-handle for
 the whole process. Opening it with a null subkey signals every notification pending on it, and
@@ -66,7 +67,13 @@ agents/core/src/spark_registry.cpp:
      value of `want_chain` at each site (the one predicate `want_chain_locked`) is not pinned
      here: pin 9 counts
      initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
-     template argument list with a comma would be miscounted (none occurs at the sites).
+     template argument list with a comma would be miscounted (none occurs at the sites). A site is
+     `ProbeJob{`, a named brace-initialised local (`ProbeJob extra{`, `ProbeJob extra = {`,
+     `ProbeJob extra={`) or the same after `emplace(`; `struct ProbeJob {` is the definition.
+     Pin 12 (g3-safe-1): arm_chain asks `if (!registry_chain::prefix_cut_usable(...))` of every cut
+     exactly once, BEFORE the node open, and the guarded block leaves the iteration (`break;`,
+     `continue;` or `return;`): a key that starts with a backslash cuts at an EMPTY prefix, and
+     `RegOpenKeyExW(root, L"")` completes every notification pending on the predefined root.
 
   5. The chain install (#7877 R3 PR-A; lexical pin 10 of this gate). The one function that
      touches a watch's installed chain, `bool install_chain_locked(RegWatch& w, ProbeResult& res,
@@ -122,7 +129,27 @@ agents/core/src/spark_registry.cpp:
      never held). The pin counts `probe_launches.push_back({` sites (exactly 1: a second is a new
      construction site to review) and the top-level initialisers of each (exactly 7). The value
      of `event` is not pinned (the runtime net is W3: `verify_launched == 0` with
-     `chain_verify_launched >= 1`).
+     `chain_verify_launched >= 1`). A site is `probe_launches.push_back({`, `probe_launches.
+     emplace_back({`, `probe_launches.emplace_back(a, b, ...)` (counted on its call arguments),
+     `ProbeLaunch{` or a named `ProbeLaunch x{` / `ProbeLaunch x = {`; `struct ProbeLaunch {` is the
+     definition.
+
+  8. The harvest's install guard (#7877 R3 PR-A, Gate 8 round 5, g4-up-1; lexical pin 13).
+     `finish_verify_locked` is DEFINED ONCE and inline and holds exactly ONE `installed =
+     install_chain_locked(` call, whose governing `if` has `registry_chain::root_outcome_admitted(
+     r->held_components, held_is_hive_root(w))` as a top-level `&&` conjunct, argument for argument
+     (whitespace ignored): the fresh walk's root outcome (a result with no held key) replaces the
+     chain only of a watch that itself holds the hive root, and installing it over a watch that holds
+     a real ancestor replaces the live chain with an empty one that reads as `root`. A disjunction,
+     a negation, a constant in place of `held_is_hive_root(w)` or another count is reported.
+
+  9. The order of rows 6 and 7 (g3-qe-4, M9; lexical pin 14). From `const bool decided = gate ==
+     StrikeGate::Decided;` to the end of `finish_verify_locked`, every scalar write and every move
+     that cannot throw comes BEFORE the one allocating push (`work.actions.push_back(`, exactly one):
+     `w.probe = ProbeState::Idle;`, the settle and the void (`settle_decided(`, `void_snapshot(`),
+     `w.needs_resync = true;` and `w.resync_epoch = ++resync_epoch_;` must each be present and none
+     may occur after the push, so a throw at the push leaves an Idle watch with its debt converted
+     and never a Pending watch with no call.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -130,7 +157,11 @@ collapsed, so a commented-out guard cannot satisfy a pin. Lexical only. Stated l
 root (`HKEY r = root; RegOpenKeyExW(r, ...)`) still passes the subkey test because the test is on
 the subkey argument, and a null subkey written through a named constant or a helper call evades
 it; a guard that is present but not reached (dead branch) is not seen. Known survivors, also
-not seen: a double negation `!!is_predefined_hkey(h_)` (it still contains the negated call), a
+not seen: a construction by parenthesised aggregate initialisation or `emplace(a, b, ...)` of a
+`ProbeJob` (pin 9 counts brace sites only; pin 11 does count `emplace_back(a, b, ...)`), members
+assigned after a default construction, the guard of pin 12 or 13 satisfied by a call whose result
+is ignored or whose block is dead, and the order of pin 14 defeated by a helper that hides a write
+(it reads the spelled statements); a double negation `!!is_predefined_hkey(h_)` (it still contains the negated call), a
 vacuous ternary such as `!is_predefined_hkey(h_) ? true : true` in the condition, `#if 0` around
 only the operand (the `//` and `/* */` blanking does not model the preprocessor), and a replaced
 body of `is_predefined_hkey` itself: no unit test covers the predicate on any OS (rig cases N15 and
@@ -188,12 +219,38 @@ SWEEP_PERIODIC_GUARD = "path_verify_interval().count() > 0"
 WAKE_PERIODIC_GUARD = "verify_interval.count() > 0"
 _INTERVAL_NAMES = re.compile(r"verify_interval|path_verify_ms_|chain_enabled\(")
 _WOW64 = re.compile(r"KEY_WOW64_(?:32|64)KEY")
-_PROBE_JOB_SITE = re.compile(r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob ?\{")
+# A construction site is `ProbeJob{`, `ProbeJob extra{`, `ProbeJob extra = {` or `ProbeJob extra={` (a
+# named local brace-initialised the same way); `struct ProbeJob {` is the definition, not a site.
+_PROBE_JOB_SITE = re.compile(
+    r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob(?: [A-Za-z_][A-Za-z0-9_]*)?(?: ?=)? ?\{")
 PROBE_JOB_SITES = 3
 PROBE_JOB_INITIALISERS = 16  # the 12 of the job, then want_chain, create_chain_wait, chain_budget, chain_hook
-_PROBE_LAUNCH_SITE = re.compile(r"probe_launches\.push_back\(\s*\{")
+# A ProbeLaunch site is `probe_launches.push_back({`, `probe_launches.emplace_back({`, `ProbeLaunch{`,
+# `ProbeLaunch x{` / `ProbeLaunch x = {` (brace forms, the brace is the match end), or
+# `probe_launches.emplace_back(a, b, ...)` (the parenthesised form, counted on its call arguments).
+_PROBE_LAUNCH_BRACE_SITE = re.compile(
+    r"probe_launches\.(?:push_back|emplace_back)\(\s*\{|"
+    r"(?<![A-Za-z0-9_])(?<!struct )ProbeLaunch(?: [A-Za-z_][A-Za-z0-9_]*)?(?: ?=)? ?\{")
+_PROBE_LAUNCH_PAREN_SITE = re.compile(r"probe_launches\.emplace_back\(\s*(?![{)\s])")
 PROBE_LAUNCH_SITES = 1
 PROBE_LAUNCH_INITIALISERS = 7  # key, gen, job, status, call, verify, event
+# Chain pin 12 (arm_chain refuses an empty prefix or an empty component before the open), pin 13 (the
+# harvest's install is guarded by the root-outcome rule) and pin 14 (the order of rows 6 and 7).
+PREFIX_USABLE = "prefix_cut_usable("
+_PREFIX_USABLE_GUARD = re.compile(r"if \(!(?:registry_chain::)?prefix_cut_usable\(")
+FINISH_HEADER = "void finish_verify_locked("
+FINISH_TAIL_START = "const bool decided = gate == StrikeGate::Decided;"
+INSTALL_CALL = "installed = install_chain_locked("
+_ROOT_ADMIT = re.compile(
+    r"(?:registry_chain::)?root_outcome_admitted\(r->held_components,held_is_hive_root\(w\)\)")
+ROW6_PUSH = "work.actions.push_back("
+ROW6_BEFORE_PUSH = (
+    "w.probe = ProbeState::Idle;",
+    "settle_decided(",
+    "void_snapshot(",
+    "w.needs_resync = true;",
+    "w.resync_epoch = ++resync_epoch_;",
+)
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -300,6 +357,42 @@ def close_condition(body, close_idx):
     return body[paren + 1:end - 1]
 
 
+def _split_and(cond):
+    """Split `cond` at its top-level `&&` (depth counted over ()[]{} only)."""
+    parts, depth, cur, i = [], 0, [], 0
+    while i < len(cond):
+        ch = cond[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth == 0 and cond.startswith("&&", i):
+            parts.append("".join(cur).strip())
+            cur = []
+            i += 2
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur).strip())
+    return parts
+
+
+def if_block(text, if_at):
+    """The statement an `if (...)` starting at text[if_at] governs: the `{...}` block, or the single
+    statement up to its `;`; None when it cannot be read."""
+    paren = text.find("(", if_at)
+    end = matching(text, paren, "(", ")") if paren >= 0 else -1
+    if end < 0:
+        return None
+    rest = text[end:].lstrip()
+    start = len(text) - len(rest)
+    if rest.startswith("{"):
+        stop = matching(text, start, "{", "}")
+        return None if stop < 0 else text[start:stop]
+    semi = text.find(";", start)
+    return None if semi < 0 else text[start:semi + 1]
+
+
 def problems(src):
     t = normalise(src)
     out = []
@@ -397,6 +490,7 @@ def problems(src):
     out.extend(chain_problems(t))
     out.extend(install_problems(t))
     out.extend(consumer_problems(t))
+    out.extend(finish_problems(t))
     return out
 
 
@@ -452,6 +546,22 @@ def chain_problems(t):
         if "LAST_SET" in chain:
             out.append(f"{SOURCE}: arm_chain must not name LAST_SET: the chain is NAME-only (a"
                        f" value write on an ancestor is not a rename) (chain pin 5)")
+        guards = [m.start() for m in _PREFIX_USABLE_GUARD.finditer(chain)]
+        if chain.count(PREFIX_USABLE) != 1 or len(guards) != 1:
+            out.append(f"{SOURCE}: arm_chain must ask `if (!...{PREFIX_USABLE}...)` of every cut exactly"
+                       f" once, before the node open: a key that starts with a backslash cuts at an"
+                       f" EMPTY prefix, and opening it completes every notification pending on the"
+                       f" predefined root (chain pin 12)")
+        else:
+            block = if_block(chain, guards[0])
+            first_open = chain.find(OPEN)
+            if first_open >= 0 and first_open < guards[0]:
+                out.append(f"{SOURCE}: arm_chain's `{PREFIX_USABLE}` guard must PRECEDE the node"
+                           f" open (chain pin 12)")
+            if block is None or not re.search(r"\b(?:break|return|continue);", block):
+                out.append(f"{SOURCE}: the `{PREFIX_USABLE}` guard in arm_chain must leave the"
+                           f" iteration (`break;`, `continue;` or `return;`) without opening the"
+                           f" cut (chain pin 12)")
         if CHAIN_LOOP not in chain:
             out.append(f"{SOURCE}: arm_chain's node loop must start at component one,"
                        f" `{CHAIN_LOOP}`: the hive root is never a node (chain pin 3)")
@@ -480,13 +590,14 @@ def chain_problems(t):
                        f" expected {PROBE_JOB_INITIALISERS}: an omitted trailing member"
                        f" (want_chain) value-initialises to false SILENTLY (chain pin 9)")
 
-    launch_sites = [m.end() - 1 for m in _PROBE_LAUNCH_SITE.finditer(t)]
+    launch_sites = [brace_args(t, m.end() - 1) for m in _PROBE_LAUNCH_BRACE_SITE.finditer(t)]
+    launch_sites += [call_args(t, m.start()) for m in _PROBE_LAUNCH_PAREN_SITE.finditer(t)]
     if len(launch_sites) != PROBE_LAUNCH_SITES:
-        out.append(f"{SOURCE}: expected exactly {PROBE_LAUNCH_SITES} `probe_launches.push_back({{`"
-                   f" construction site of ProbeLaunch, found {len(launch_sites)}: a new site is one"
-                   f" to review, then update this pin (chain pin 11)")
-    for i, brace in enumerate(launch_sites, 1):
-        args = brace_args(t, brace)
+        out.append(f"{SOURCE}: expected exactly {PROBE_LAUNCH_SITES} construction site of ProbeLaunch"
+                   f" (`probe_launches.push_back({{`, `emplace_back`, `ProbeLaunch{{` or a named"
+                   f" `ProbeLaunch x{{`), found {len(launch_sites)}: a new site is one to review,"
+                   f" then update this pin (chain pin 11)")
+    for i, args in enumerate(launch_sites, 1):
         if args is None or len(args) != PROBE_LAUNCH_INITIALISERS:
             out.append(f"{SOURCE}: the ProbeLaunch site {i} has"
                        f" {'unbalanced braces' if args is None else len(args)} initialisers,"
@@ -529,6 +640,58 @@ def install_problems(t):
                    f" precede the first retire statement (closing a key signals the event it was"
                    f" registered on, and a closed event must never be a live wait's target)"
                    f" (chain pin 10)")
+    return out
+
+
+def finish_problems(t):
+    """Chain pin 13 (the harvest's install is guarded by the root-outcome rule) and pin 14 (rows 6
+    and 7 write every scalar before the one allocating push), over normalised text `t`."""
+    out = []
+    found = _defined_once(t, FINISH_HEADER, "chain pin 13")
+    out.extend(found)
+    if found:
+        return out
+    body = body_of(t, FINISH_HEADER)
+    if body is None:
+        out.append(f"{SOURCE}: cannot find the body of `{FINISH_HEADER}...)` (chain pin 13)")
+        return out
+    # Pin 13: the ONE install call of the harvest sits under a condition with the root-outcome rule
+    # as a top-level conjunct, argument for argument.
+    calls = body.count(INSTALL_CALL)
+    if calls != 1:
+        out.append(f"{SOURCE}: finish_verify_locked must make exactly 1 `{INSTALL_CALL}...)` call,"
+                   f" found {calls} (chain pin 13)")
+    else:
+        cond = close_condition(body, body.find(INSTALL_CALL))
+        conjuncts = [re.sub(r"\s+", "", c) for c in _split_and(cond)] if cond is not None else []
+        if not any(_ROOT_ADMIT.fullmatch(c) for c in conjuncts):
+            out.append(f"{SOURCE}: the install call in finish_verify_locked must sit under an `if`"
+                       f" whose condition has `root_outcome_admitted(r->held_components,"
+                       f" held_is_hive_root(w))` as a top-level `&&` conjunct: a root outcome (a"
+                       f" fresh walk that reached the hive root) replaces the chain only of a watch"
+                       f" that itself holds the root (chain pin 13)")
+    # Pin 14: from `decided` on, every scalar write and every move that cannot throw precedes the
+    # one allocating push (the Emit's key copy), so a throw there leaves an Idle watch with its debt
+    # converted, never a Pending watch with no call.
+    tail_at = body.find(FINISH_TAIL_START)
+    if tail_at < 0:
+        out.append(f"{SOURCE}: cannot find `{FINISH_TAIL_START}` in finish_verify_locked (chain pin 14)")
+        return out
+    tail = body[tail_at:]
+    pushes = tail.count(ROW6_PUSH)
+    if pushes != 1:
+        out.append(f"{SOURCE}: rows 6 and 7 of finish_verify_locked must hold exactly 1"
+                   f" `{ROW6_PUSH}` (the one allocating step, last), found {pushes} (chain pin 14)")
+        return out
+    push_at = tail.find(ROW6_PUSH)
+    for token in ROW6_BEFORE_PUSH:
+        if token not in tail:
+            out.append(f"{SOURCE}: rows 6 and 7 of finish_verify_locked must hold `{token}` before"
+                       f" the allocating push (chain pin 14)")
+        elif tail.rfind(token) > push_at:
+            out.append(f"{SOURCE}: `{token}` appears AFTER the allocating `{ROW6_PUSH}` in rows 6 and"
+                       f" 7 of finish_verify_locked: a throw at the push would leave a Pending watch"
+                       f" with no call instead of an Idle one with its debt converted (chain pin 14)")
     return out
 
 
@@ -670,6 +833,11 @@ struct ProbeJob {
         try {
             std::wstring path = subkey_w;
             for (std::uint8_t k = 1; k <= last; ++k) {
+                const std::size_t cut = registry_chain::prefix_end(subkey_w, k);
+                if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {
+                    degrade(ChainCause::denied, ERROR_INVALID_NAME);
+                    break; // an empty prefix is never opened
+                }
                 HKEY h = nullptr;
                 const LONG orc = ::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);
                 RegKeyHandle node;
@@ -723,6 +891,39 @@ public:
                       /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_},
              DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
              /*event=*/w.verify_probe && w.chain.snap != 0});
+    }
+    // The harvest tail (chain pins 13 and 14): the install sits under the root-outcome rule, and the
+    // Idle write, the settle and the resync flag precede the one allocating push.
+    void finish_verify_locked(RegWatch& w, DetachedResult<ProbeResult>& r, SweepWork& work,
+                              StrikeGate gate, bool name_undecided, bool path_undecided) {
+        const bool decided = gate == StrikeGate::Decided;
+        bool installed = false;
+        if (r.has_value() && r->ok &&
+            registry_chain::root_outcome_admitted(r->held_components, held_is_hive_root(w)) &&
+            (decided || r->chain_result == registry_chain::ChainResult::Attempted))
+            installed = install_chain_locked(w, *r, work);
+        w.probe = ProbeState::Idle;
+        const bool stage_resync = event && decided && w.mode == WatchMode::Target;
+        if (event) {
+            if (decided) {
+                if (installed)
+                    registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());
+                else
+                    registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());
+            } else {
+                registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());
+            }
+        }
+        if (stage_resync) {
+            w.needs_resync = true;
+            w.resync_epoch = ++resync_epoch_;
+        }
+        if (r.has_value())
+            work.dead_results.push_back(std::move(*r));
+        if (stage_resync) {
+            work.actions.push_back({SweepWork::Action::Kind::Emit, w.spark_key, false, "", w.resync_epoch});
+            w.needs_resync = false;
+        }
     }
     // The chain install (chain pin 10): defined once, inline. The wait is repointed or disarmed
     // BEFORE the superseded chain is retired, in both branches; the result-side disposal of the
@@ -1037,6 +1238,13 @@ class RegistryRootGuardPin(unittest.TestCase):
                 GOOD + "\nvoid x() { ProbeJob {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
             "a ProbeJob site removed":
                 mutate(GOOD, "job.emplace(ProbeJob{root, std::move(subkey_w)", "job.emplace(ProbeJobX{root, std::move(subkey_w)"),
+            # Pin 9, the evasive spellings of a site (g3-qe-2): a named local, with and without `=`.
+            "a fourth ProbeJob site, a named local with 15 initialisers":
+                GOOD + "\nvoid x() { ProbeJob extra{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}; }\n",
+            "a fourth ProbeJob site, a named local with = and 15 initialisers":
+                GOOD + "\nvoid x() { ProbeJob extra = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}; }\n",
+            "a fourth ProbeJob site, a named local with = and no space":
+                GOOD + "\nvoid x() { ProbeJob extra={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
             # pin 11: the ProbeLaunch initialiser count
             "the ProbeLaunch site with 6 initialisers (the event dropped)":
                 mutate(GOOD, "/*event=*/w.verify_probe && w.chain.snap != 0}", "}"),
@@ -1045,7 +1253,45 @@ class RegistryRootGuardPin(unittest.TestCase):
             "a second ProbeLaunch site":
                 GOOD + "\nvoid x() { work.probe_launches.push_back({1,2,3,4,5,6,7}); }\n",
             "the ProbeLaunch site removed":
-                mutate(GOOD, "work.probe_launches.push_back(", "work.probe_launches.emplace_back("),
+                mutate(GOOD, "work.probe_launches.push_back(", "work.probe_launches.append("),
+            # Pin 11, the evasive spellings of a site (g3-qe-2): emplace_back, a named local, a
+            # temporary, each with a wrong initialiser count.
+            "a second ProbeLaunch site through emplace_back(args)":
+                GOOD + "\nvoid x() { work.probe_launches.emplace_back(1,2,3,4,5,6); }\n",
+            "a second ProbeLaunch site through emplace_back({...})":
+                GOOD + "\nvoid x() { work.probe_launches.emplace_back({1,2,3,4,5,6}); }\n",
+            "a second ProbeLaunch site, a named local":
+                GOOD + "\nvoid x() { ProbeLaunch extra{1,2,3,4,5,6}; keep(extra); }\n",
+            "a second ProbeLaunch site, a named local with =":
+                GOOD + "\nvoid x() { ProbeLaunch extra = {1,2,3,4,5,6,7}; keep(extra); }\n",
+            "a second ProbeLaunch site, a temporary":
+                GOOD + "\nvoid x() { work.probe_launches.push_back(ProbeLaunch{1,2,3,4,5,6,7}); }\n",
+            "the ProbeLaunch site rewritten as emplace_back(args) with 6":
+                mutate(mutate(GOOD, "work.probe_launches.push_back(\n            {w.spark_key,",
+                              "work.probe_launches.emplace_back(\n            w.spark_key,"),
+                       ",\n             /*event=*/w.verify_probe && w.chain.snap != 0});", ");"),
+            # Pin 12: the empty-prefix guard.
+            "the cut guard removed from arm_chain":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {", "if (false) {"),
+            "the cut guard polarity inverted":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(", "if (registry_chain::prefix_cut_usable("),
+            "the cut guard that does not leave the iteration":
+                mutate(GOOD, "break; // an empty prefix is never opened", "// an empty prefix is opened anyway"),
+            "the cut guard placed after the node open":
+                mutate(mutate(GOOD, """                if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {
+                    degrade(ChainCause::denied, ERROR_INVALID_NAME);
+                    break; // an empty prefix is never opened
+                }
+""", ""), "RegKeyHandle node;", """if (!registry_chain::prefix_cut_usable(subkey_w, cut)) { break; }
+                RegKeyHandle node;"""),
+            "the cut guard only in a comment":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "// if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {\n                if (false) {"),
+            "a second cut guard":
+                mutate(GOOD, "break; // an empty prefix is never opened", """break; // an empty prefix is never opened
+                }
+                if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {
+                    break;"""),
             # the body lookup itself
             "arm_chain renamed away": mutate(GOOD, CHAIN_HEADER, "void arm_it(ProbeResult& r) noexcept"),
             "arm_chain forward-declared before its definition":
@@ -1130,6 +1376,36 @@ class RegistryRootGuardPin(unittest.TestCase):
                 'chain pin 11',
             'the ProbeLaunch site removed':
                 'chain pin 11',
+            'a fourth ProbeJob site, a named local with 15 initialisers':
+                'chain pin 9',
+            'a fourth ProbeJob site, a named local with = and 15 initialisers':
+                'chain pin 9',
+            'a fourth ProbeJob site, a named local with = and no space':
+                'chain pin 9',
+            'a second ProbeLaunch site through emplace_back(args)':
+                'chain pin 11',
+            'a second ProbeLaunch site through emplace_back({...})':
+                'chain pin 11',
+            'a second ProbeLaunch site, a named local':
+                'chain pin 11',
+            'a second ProbeLaunch site, a named local with =':
+                'chain pin 11',
+            'a second ProbeLaunch site, a temporary':
+                'chain pin 11',
+            'the ProbeLaunch site rewritten as emplace_back(args) with 6':
+                'chain pin 11',
+            'the cut guard removed from arm_chain':
+                'chain pin 12',
+            'the cut guard polarity inverted':
+                'chain pin 12',
+            'the cut guard that does not leave the iteration':
+                'chain pin 12',
+            'the cut guard placed after the node open':
+                'chain pin 12',
+            'the cut guard only in a comment':
+                'chain pin 12',
+            'a second cut guard':
+                'chain pin 12',
             'arm_chain renamed away':
                 'chain pin 1',
             'arm_chain forward-declared before its definition':
@@ -1406,6 +1682,80 @@ class RegistryRootGuardPin(unittest.TestCase):
                        "                const bool chain_staged = chain_due_locked(w, work, now);")
         self.assertEqual(problems(decoy), [])
 
+    def test_construction_spellings_that_conform_stay_clean(self):
+        # The widened site patterns must not flag a conforming site spelled another way: the
+        # one ProbeLaunch site as emplace_back({...}) or as a temporary, and the type's own
+        # definition (`struct ProbeJob {`, `struct ProbeLaunch {`) is not a construction site.
+        brace = "work.probe_launches.push_back(\n            {w.spark_key,"
+        self.assertEqual(problems(mutate(GOOD, brace, "work.probe_launches.emplace_back(\n            {w.spark_key,")), [])
+        self.assertEqual(problems(mutate(GOOD, brace, "work.probe_launches.push_back(\n            ProbeLaunch{w.spark_key,")), [])
+        self.assertEqual(problems(mutate(GOOD, "struct ProbeJob {", "struct ProbeJob {\n    ProbeJob() = default;\n")), [])
+        self.assertEqual(problems(GOOD + "\nstruct ProbeLaunch { int a; };\nstd::vector<ProbeLaunch> v;\n"), [])
+
+    def test_finish_mutations_are_caught(self):
+        # Chain pins 13 and 14 (g4-up-1, g3-qe-4), each violation planted in the stand-in (first
+        # shown clean by test_stand_in_is_clean). The expected text names the pin that must catch it.
+        guard = "registry_chain::root_outcome_admitted(r->held_components, held_is_hive_root(w)) &&\n            "
+        idle = "        w.probe = ProbeState::Idle;\n"
+        push = ('work.actions.push_back({SweepWork::Action::Kind::Emit, w.spark_key, false, "", '
+                'w.resync_epoch});')
+        cases = {
+            "the root-outcome guard removed":
+                (mutate(GOOD, guard, ""), "chain pin 13"),
+            "the root-outcome guard negated":
+                (mutate(GOOD, "registry_chain::root_outcome_admitted(", "!registry_chain::root_outcome_admitted("),
+                 "chain pin 13"),
+            "the root-outcome guard made a disjunction":
+                (mutate(GOOD, guard, "(registry_chain::root_outcome_admitted(r->held_components, "
+                                     "held_is_hive_root(w)) || decided) &&\n            "), "chain pin 13"),
+            "the root-outcome guard made vacuous":
+                (mutate(GOOD, "root_outcome_admitted(r->held_components, held_is_hive_root(w))",
+                        "root_outcome_admitted(r->held_components, true)"), "chain pin 13"),
+            "the root-outcome guard on another count":
+                (mutate(GOOD, "root_outcome_admitted(r->held_components,", "root_outcome_admitted(1,"),
+                 "chain pin 13"),
+            "the root-outcome guard only in a comment":
+                (mutate(GOOD, guard, "/* " + guard.strip().rstrip("&").strip() + " */ "), "chain pin 13"),
+            "a second, unguarded install call":
+                (mutate(GOOD, idle, "        installed = install_chain_locked(w, *r, work);\n" + idle),
+                 "chain pin 13"),
+            "the install call removed":
+                (mutate(GOOD, "installed = install_chain_locked(w, *r, work);", "installed = true;"),
+                 "chain pin 13"),
+            "finish_verify_locked forward-declared":
+                (mutate(GOOD, "struct ProbeJob {", "struct ProbeJob {\n    " + FINISH_HEADER
+                        + "RegWatch& w);"), "chain pin 13"),
+            "finish_verify_locked renamed away":
+                (mutate(GOOD, "void finish_verify_locked(", "void finish_it_locked("), "chain pin 13"),
+            # Pin 14, M9: every scalar write and non-throwing move precedes the allocating push.
+            "the Idle write moved after the allocating push":
+                (mutate(mutate(GOOD, idle, ""), push, push + " w.probe = ProbeState::Idle;"),
+                 "chain pin 14"),
+            "the settle moved after the allocating push":
+                (mutate(mutate(GOOD, "registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());", ""),
+                        push, push + " registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());"),
+                 "chain pin 14"),
+            "the void moved after the allocating push":
+                (mutate(mutate(GOOD, "registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());", "", "last"),
+                        push, push + " registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());"),
+                 "chain pin 14"),
+            "the resync flag moved after the allocating push":
+                (mutate(mutate(GOOD, "            w.needs_resync = true;\n", ""), push,
+                        push + " w.needs_resync = true;"), "chain pin 14"),
+            "the resync epoch moved after the allocating push":
+                (mutate(mutate(GOOD, "            w.resync_epoch = ++resync_epoch_;\n", ""), push,
+                        push + " w.resync_epoch = ++resync_epoch_;"), "chain pin 14"),
+            "the Idle write removed":
+                (mutate(GOOD, idle, ""), "chain pin 14"),
+            "a second allocating push":
+                (mutate(GOOD, push, push + " " + push), "chain pin 14"),
+        }
+        for name, (mutated, pin) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                self.assertIn(pin, " ".join(found), f"caught by the wrong pin: {name}")
+
     def test_chain_allowed_shapes_stay_clean(self):
         # Things the chain pins must NOT flag: a READ of r.key, `r.key == x`, a name that only
         # begins like a result field, chain_err/chain_* fields, literals and comments.
@@ -1536,6 +1886,36 @@ class RegistryRootGuardPin(unittest.TestCase):
                 (mutate(src, "class WindowsRegistryMechanism final : public ISparkMechanism {",
                         INSTALL_HEADER + ";\nclass WindowsRegistryMechanism final : public ISparkMechanism {"),
                  "chain pin 10"),
+            # Pin 12 (g3-safe-1), planted in the real arm.
+            "the cut guard removed from the real arm_chain":
+                (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {", "if (false) {"),
+                 "chain pin 12"),
+            "the cut guard that no longer leaves the iteration":
+                (mutate(src, "degrade(registry_chain::ChainCause::denied, ERROR_INVALID_NAME);\n"
+                             "                    cut_short = true;\n                    break;",
+                        "degrade(registry_chain::ChainCause::denied, ERROR_INVALID_NAME);"),
+                 "chain pin 12"),
+            # Pin 13 (g4-up-1), planted in the real harvest.
+            "the root-outcome rule removed from the real harvest install":
+                (mutate(src, "registry_chain::root_outcome_admitted(r->held_components, held_is_hive_root(w)) &&\n            ", ""),
+                 "chain pin 13"),
+            "the root-outcome rule made vacuous in the real harvest install":
+                (mutate(src, "root_outcome_admitted(r->held_components, held_is_hive_root(w))",
+                        "root_outcome_admitted(r->held_components, true)"), "chain pin 13"),
+            # Pin 14 (g3-qe-4, M9), planted in the real harvest.
+            "the Idle write moved after the real allocating push":
+                (mutate(mutate(src, "        w.probe = ProbeState::Idle;\n        w.grace_counted = false; // as after a commit\n", ""),
+                        "w.needs_resync = false; // submitted below; restored only if the submit throws",
+                        "w.needs_resync = false; w.probe = ProbeState::Idle;"), "chain pin 14"),
+            "the settle moved after the real allocating push":
+                (mutate(mutate(src, "                    registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());\n", ""),
+                        "w.needs_resync = false; // submitted below; restored only if the submit throws",
+                        "w.needs_resync = false; registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());"),
+                 "chain pin 14"),
+            "the resync flag moved after the real allocating push":
+                (mutate(mutate(src, "            w.needs_resync = true;\n            w.resync_epoch = ++resync_epoch_;\n        }\n        // (iv)", "        }\n        // (iv)"),
+                        "w.needs_resync = false; // submitted below; restored only if the submit throws",
+                        "w.needs_resync = false; w.needs_resync = true;"), "chain pin 14"),
         }
         for name, (mutated, pin) in cases.items():
             with self.subTest(mutation=name):

@@ -1065,7 +1065,8 @@ enum class RegistryChainStage : std::uint8_t {
 };
 
 /// The per-watch diagnostics the Registry mechanism logs off-lock, one value per kind of warning
-/// (#7877 R3 PR-A, #8848). Mirrors the mechanism's own staged-warning kinds one for one, in the same
+/// (#7877 R3 PR-A, #8848). Mirrors the mechanism's own staged-warning kinds one for one, in the
+/// same
 /// order; a test sees it through `RegistryMechanismTestControls::log_hook`.
 enum class StagedWarnKind : std::uint8_t {
     NameMissing,
@@ -1074,6 +1075,7 @@ enum class StagedWarnKind : std::uint8_t {
     CommitUnconfirmed,
     ShelterConstrained,
     ChainPartial,
+    DebtStarved,
 };
 
 /// The chain test hook: called with the stage and, for `open` and `notify`, the level (the node's
@@ -1174,7 +1176,8 @@ struct RegistryMechanismTestControls {
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
     /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
-    /// of a path check (periodic or chain event), counted in `verify_admission_rejected`; establishments,
+    /// of a path check (periodic or chain event), counted in `verify_admission_rejected`;
+    /// establishments,
     /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
     /// unchanged") on every control call, so a later call clears it.
     bool verify_lane_fail_launch{false};
@@ -1343,7 +1346,8 @@ struct RegistryMechanismDebugCounters {
     /// fire whose handler threw on an allocation failure before that point.
     std::uint64_t notifications_consumed{0};
     /// Registry ancestor event chain (#7877 R3 PR-A), all test-only like the rest; they stay zero
-    /// while no chain is armed (an interval of 0 arms none). Gauges: nodes armed across live watches; watches whose installed chain
+    /// while no chain is armed (an interval of 0 arms none). Gauges: nodes armed across live
+    /// watches; watches whose installed chain
     /// is partial (is_partial(cause): neither complete, root nor off); watches with unsettled
     /// event debt.
     std::uint64_t chain_nodes_live{0};
@@ -1353,6 +1357,9 @@ struct RegistryMechanismDebugCounters {
     /// same meaning as the other `warns_claimed_*`: a line is counted when claimed and logged, and
     /// the counter cannot see whether the sink wrote it).
     std::uint64_t warns_claimed_chain_partial{0};
+    /// The same, for the DebtStarved warn (owed chain debt unlaunched for three floors, once per
+    /// starvation episode; its trigger also counts `chain_debt_starved`).
+    std::uint64_t warns_claimed_chain_debt_starved{0};
     /// Per-watch warnings that were due (their episode flag was clear) but held off because the
     /// same kind had been emitted on the same watch inside the hold-off (#8848). Each is a line
     /// not logged; the flag stays clear, so the next occurrence after the hold-off warns.
@@ -1391,7 +1398,8 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t chain_verify_refused{0};
     std::uint64_t chain_same_resync{0};  ///< resyncs staged from a Same verdict after a signal
     std::uint64_t chain_debt_starved{0}; ///< owed debt due and unlaunched for three floors, once per episode
-                                         ///< (counted at the sweeper's Idle visits only; observation, no fault)
+                                         ///< (counted at the sweeper's Idle visits only;
+                                         ///observation, no fault)
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
