@@ -3829,7 +3829,7 @@ TEST_CASE("MCP assign_rbac_role/unassign_rbac_role: an over-length principal id 
     }
 
     // The invalid_role_name row runs after the id validator, so its id is one the validator
-    // admitted. This pins that the row exists and carries the neutralised target; it does not
+    // admitted. This pins that the row exists with that target and detail; it does not
     // distinguish the shared helper from a plain neutralisation for an id this short.
     h.audit_log.clear();
     auto badrole = h.mcp_call_tool_approved("unassign_rbac_role",
