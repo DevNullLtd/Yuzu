@@ -9,7 +9,8 @@ this gate's own pin numbers and are named in the failure text as "chain pin N": 
 notify flags, the native view, the ProbeJob initialiser count and the empty-prefix guard), paragraph 5 holds
 pin 10 (the install's order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are
 called), paragraph 7 holds pin 11 (the ProbeLaunch initialiser count), paragraph 8 holds pin 13 (the
-harvest's install guard) and paragraph 9 holds pin 14 (the order of rows 6 and 7).
+harvest's install guard), paragraph 9 holds pin 14 (the order of rows 6 and 7) and paragraph 10
+holds pin 15 (the clear sites of the starvation episode).
 
 On Windows a predefined root (HKEY_CURRENT_USER and its siblings) is ONE shared pseudo-handle for
 the whole process. Opening it with a null subkey signals every notification pending on it, and
@@ -155,6 +156,22 @@ agents/core/src/spark_registry.cpp:
      may occur after the push, so a throw at the push leaves an Idle watch with its debt converted
      and never a Pending watch with no call.
 
+ 10. The starvation episode's clear sites (#7877 R3 PR-A, Gate 8 round 7, g8f-up-2 and g8f-qe-2;
+     lexical pin 15). `clear_chain_starvation_locked` is DEFINED ONCE and CALLED at exactly four
+     sites, each pinned by its text (whitespace ignored): `chain_due_locked`'s `!w.chain.owed()`
+     return and its `!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle` return (two
+     calls in that body, and `if (now < w.chain.due_at) return false;` does NOT clear: a watch
+     only sleeping until its due time keeps its anchor), `sweep_locked`'s
+     `if (w.probe != ProbeState::Idle) clear_chain_starvation_locked(w);` immediately before the
+     `switch (w.probe) {` (one call in that body, so the Deferred arm, the arm where a refused
+     launch waits out its admission backoff, never clears), and the `if (pl.event) {...}` block of
+     `reconcile_probe_launches_locked` after `registry_chain::launched(`. Deleting a clear lets a
+     stale anchor make the first Idle pass after an ineligible window fire the starvation line at
+     once and blame the lane; a clear added elsewhere ends an episode the pin does not expect.
+     The pin states where the episode ends today, not that this set is the right one: a change of
+     the set (for instance not clearing while a launch is refused) is a design change that
+     updates this pin deliberately.
+
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
 collapsed, so a commented-out guard cannot satisfy a pin. Lexical only. Stated limits: an aliased
@@ -217,6 +234,22 @@ RETIRE_EVENT = "old_events.push_back(std::move(w.chain_event))"
 CHAIN_DUE_HEADER = "bool chain_due_locked("
 CHAIN_WAKE_HEADER = "void chain_wake_locked("
 SWEEP_HEADER = "void sweep_locked(SweepWork& work)"
+CLEAR_DEF = "static void clear_chain_starvation_locked(RegWatch& w) noexcept {"
+CLEAR_CALL = "clear_chain_starvation_locked("
+CLEAR_CALL_SITES = 4  # chain_due_locked x2, sweep_locked x1, reconcile_probe_launches_locked x1
+RECONCILE_HEADER = "void reconcile_probe_launches_locked(SweepWork& work) noexcept"
+CLEAR_DUE_RETURNS = (
+    "if(!w.chain.owed()){clear_chain_starvation_locked(w);returnfalse;}",
+    "if(!w.armed||w.chain.snap!=0||w.probe!=ProbeState::Idle)"
+    "{clear_chain_starvation_locked(w);returnfalse;}",
+)
+SLEEP_RETURN = "if(now<w.chain.due_at)returnfalse;"
+CLEAR_SWEEP = "if(w.probe!=ProbeState::Idle)clear_chain_starvation_locked(w);switch(w.probe){"
+CLEAR_RECONCILE = (
+    "if(pl.event){registry_chain::launched(w->chain,Clock::now());"
+    "chain_verify_launched_.fetch_add(1,std::memory_order_relaxed);"
+    "clear_chain_starvation_locked(*w);}"
+)
 NEXT_WAKE_HEADER = "Clock::time_point next_wake_locked(Clock::time_point now) const"
 IDLE_CASE = "case ProbeState::Idle:"
 SWEEP_PERIODIC_GUARD = "path_verify_interval().count() > 0"
@@ -513,6 +546,7 @@ def problems(src):
     out.extend(install_problems(t))
     out.extend(consumer_problems(t))
     out.extend(finish_problems(t))
+    out.extend(starvation_problems(t))
     return out
 
 
@@ -581,6 +615,16 @@ def chain_problems(t):
                            f" be opened, with the arguments `({', '.join(PREFIX_USABLE_ARGS)})`, found"
                            f" `({', '.join(pargs)})`: a guard that tests another cut or a constant"
                            f" lets the empty prefix through (chain pin 12)")
+            # The WHOLE guard condition, whitespace ignored: a conjunct (`&& false`, `&& cut > 5`)
+            # or a disjunct added to the guard changes which cuts it refuses, and the arguments
+            # check above reads only the call.
+            paren = chain.find("(", guards[0])
+            cend = matching(chain, paren, "(", ")")
+            cond = re.sub(r"\s+", "", chain[paren + 1:cend - 1]) if cend > 0 else ""
+            if cond.removeprefix("!registry_chain::").removeprefix("!") != "prefix_cut_usable(subkey_w,cut)":
+                out.append(f"{SOURCE}: arm_chain's `{PREFIX_USABLE}` guard condition must be exactly"
+                           f" `!registry_chain::prefix_cut_usable(subkey_w, cut)`, found `{cond}`: an"
+                           f" extra conjunct or disjunct changes which cuts it refuses (chain pin 12)")
             block = if_block(chain, guards[0])
             first_open = chain.find(OPEN)
             if first_open >= 0 and first_open < guards[0]:
@@ -725,6 +769,54 @@ def finish_problems(t):
             out.append(f"{SOURCE}: `{token}` appears AFTER the allocating `{ROW6_PUSH}` in rows 6 and"
                        f" 7 of finish_verify_locked: a throw at the push would leave a Pending watch"
                        f" with no call instead of an Idle one with its debt converted (chain pin 14)")
+    return out
+
+
+def starvation_problems(t):
+    """Chain pin 15: where the starvation episode ends (the clear sites), over normalised text
+    `t`. Whitespace is ignored inside each pinned statement."""
+    out = []
+    pin = "chain pin 15"
+    found = _defined_once(t, CLEAR_DEF, pin)
+    out.extend(found)
+    if found:
+        return out
+    calls = t.count(CLEAR_CALL) - 1  # the definition carries the token too
+    if calls != CLEAR_CALL_SITES:
+        out.append(f"{SOURCE}: expected exactly {CLEAR_CALL_SITES} calls of `{CLEAR_CALL}...)`"
+                   f" (chain_due_locked twice, sweep_locked once for a watch that is not Idle,"
+                   f" reconcile_probe_launches_locked once for a launched event verification),"
+                   f" found {calls}: a clear on another path (the Deferred admission backoff, a"
+                   f" sleep until due_at) ends an episode this pin does not expect ({pin})")
+    for header, name in ((CHAIN_DUE_HEADER, "chain_due_locked"), (SWEEP_HEADER, "sweep_locked"),
+                         (RECONCILE_HEADER, "reconcile_probe_launches_locked")):
+        body = body_of(t, header)
+        if body is None:
+            out.append(f"{SOURCE}: cannot find the body of `{header}` ({pin})")
+            continue
+        flat = re.sub(r"\s+", "", body)
+        n = flat.count(CLEAR_CALL)
+        want = 2 if name == "chain_due_locked" else 1
+        if n != want:
+            out.append(f"{SOURCE}: `{name}` must call `{CLEAR_CALL}...)` exactly {want} time(s), found"
+                       f" {n} ({pin})")
+        if name == "chain_due_locked":
+            for text in CLEAR_DUE_RETURNS:
+                if text not in flat:
+                    out.append(f"{SOURCE}: chain_due_locked must end the episode in the early return"
+                               f" `{text}` ({pin})")
+            if SLEEP_RETURN not in flat:
+                out.append(f"{SOURCE}: chain_due_locked must keep `{SLEEP_RETURN}` WITHOUT a clear: a"
+                           f" watch only sleeping until its due time keeps its anchor ({pin})")
+        elif name == "sweep_locked":
+            if flat.count(CLEAR_SWEEP) != 1:
+                out.append(f"{SOURCE}: sweep_locked must hold `{CLEAR_SWEEP}` exactly once, directly"
+                           f" before the switch over the probe state, so a watch that is not Idle"
+                           f" ends its episode and no switch arm (the Deferred admission backoff"
+                           f" included) does ({pin})")
+        elif CLEAR_RECONCILE not in flat:
+            out.append(f"{SOURCE}: reconcile_probe_launches_locked must end the episode when an"
+                       f" event verification launched: `{CLEAR_RECONCILE}` ({pin})")
     return out
 
 
@@ -994,9 +1086,21 @@ public:
     // The chain consumer (chain pins 6a and 6b): two helpers, each defined once and inline, neither
     // naming an interval or the enablement predicate; each CALLED before the periodic guard of its
     // Idle case, so neither can sit inside the `interval > 0` test.
+    static void clear_chain_starvation_locked(RegWatch& w) noexcept {
+        w.chain_due_since = {};
+        w.chain_starved = false;
+        w.chain_starved_warned = false;
+    }
     bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
-        if (!w.chain.owed() || !w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle ||
-            now < w.chain.due_at)
+        if (!w.chain.owed()) {
+            clear_chain_starvation_locked(w);
+            return false;
+        }
+        if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle) {
+            clear_chain_starvation_locked(w);
+            return false;
+        }
+        if (now < w.chain.due_at)
             return false;
         if (verify_lane_.active_workers() >= kRegVerifyLaneCap) {
             w.chain.due_at = now + sweep_cadence();
@@ -1030,11 +1134,25 @@ public:
         }
         return wake;
     }
+    void reconcile_probe_launches_locked(SweepWork& work) noexcept {
+        for (auto& pl : work.probe_launches) {
+            RegWatch* w = nullptr;
+            if (pl.event) {
+                registry_chain::launched(w->chain, Clock::now());
+                chain_verify_launched_.fetch_add(1, std::memory_order_relaxed);
+                clear_chain_starvation_locked(*w);
+            }
+        }
+    }
     void sweep_locked(SweepWork& work) {
         for (auto& [k, wp] : watches_) {
             RegWatch& w = *wp;
+            if (w.probe != ProbeState::Idle)
+                clear_chain_starvation_locked(w);
             switch (w.probe) {
             case ProbeState::Pending:
+                break;
+            case ProbeState::Deferred:
                 break;
             case ProbeState::Idle: {
                 if (w.armed && w.needs_resync && now >= w.resync_retry_at)
@@ -1326,6 +1444,15 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the cut guard asked of another path":
                 mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
                        "if (!registry_chain::prefix_cut_usable(r.key_name, cut)) {"),
+            "the cut guard with an extra conjunct (&& false)":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(subkey_w, cut) && false) {"),
+            "the cut guard with an extra conjunct (&& cut > 5)":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(subkey_w, cut) && cut > 5) {"),
+            "the cut guard extended with a disjunct":
+                mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                       "if (!registry_chain::prefix_cut_usable(subkey_w, cut) || cut == 1) {"),
             "the cut guard only in a comment":
                 mutate(GOOD, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
                        "// if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {\n                if (false) {"),
@@ -1449,6 +1576,12 @@ class RegistryRootGuardPin(unittest.TestCase):
             'the cut guard asked of a constant cut':
                 'chain pin 12',
             'the cut guard asked of another path':
+                'chain pin 12',
+            'the cut guard with an extra conjunct (&& false)':
+                'chain pin 12',
+            'the cut guard with an extra conjunct (&& cut > 5)':
+                'chain pin 12',
+            'the cut guard extended with a disjunct':
                 'chain pin 12',
             'the cut guard only in a comment':
                 'chain pin 12',
@@ -1582,7 +1715,7 @@ class RegistryRootGuardPin(unittest.TestCase):
         wake_guard = "if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)"
         due_def = "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {"
         wake_def = "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
-        due_test = "if (!w.chain.owed() || !w.armed"
+        due_test = "if (!w.chain.owed()) {"
         wake_test = "if (w.armed && w.chain.owed() && w.chain.snap == 0)"
         no_stage = "const bool chain_staged = false;"
         sweep_def = "void sweep_locked(SweepWork& work) {"
@@ -1630,16 +1763,16 @@ class RegistryRootGuardPin(unittest.TestCase):
                 (mutate(GOOD, sweep_guard, "if (w.armed && interval_on(w)) {"), "cannot find the periodic guard"),
             # 6a, M11: the helper bodies name an interval or the enablement predicate
             "the due test reading path_verify_interval (6a)":
-                (mutate(GOOD, due_test, "if (path_verify_interval().count() <= 0 || !w.chain.owed() || !w.armed"),
+                (mutate(GOOD, due_test, "if (path_verify_interval().count() <= 0 || !w.chain.owed()) {"),
                  "the body of `bool chain_due_locked(` names `verify_interval`"),
             "the due test reading verify_interval (6a)":
-                (mutate(GOOD, due_test, "if (verify_interval.count() <= 0 || !w.chain.owed() || !w.armed"),
+                (mutate(GOOD, due_test, "if (verify_interval.count() <= 0 || !w.chain.owed()) {"),
                  "the body of `bool chain_due_locked(` names `verify_interval`"),
             "the due test reading path_verify_ms_ (6a)":
-                (mutate(GOOD, due_test, "if (path_verify_ms_.load() <= 0 || !w.chain.owed() || !w.armed"),
+                (mutate(GOOD, due_test, "if (path_verify_ms_.load() <= 0 || !w.chain.owed()) {"),
                  "the body of `bool chain_due_locked(` names `path_verify_ms_`"),
             "the due test consulting chain_enabled (6a)":
-                (mutate(GOOD, due_test, "if (!chain_enabled(w) || !w.chain.owed() || !w.armed"),
+                (mutate(GOOD, due_test, "if (!chain_enabled(w) || !w.chain.owed()) {"),
                  "the body of `bool chain_due_locked(` names `chain_enabled(`"),
             "the wake reading verify_interval (6a)":
                 (mutate(GOOD, wake_test, "if (verify_interval_ms() > 0 && w.armed && w.chain.owed() && w.chain.snap == 0)"),
@@ -1948,6 +2081,14 @@ class RegistryRootGuardPin(unittest.TestCase):
                 (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
                         "if (!registry_chain::prefix_cut_usable(subkey_w, cut + 1)) {"),
                  "chain pin 12"),
+            "the cut guard with an extra conjunct in the real arm_chain":
+                (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                        "if (!registry_chain::prefix_cut_usable(subkey_w, cut) && false) {"),
+                 "chain pin 12"),
+            "the cut guard extended with a disjunct in the real arm_chain":
+                (mutate(src, "if (!registry_chain::prefix_cut_usable(subkey_w, cut)) {",
+                        "if (!registry_chain::prefix_cut_usable(subkey_w, cut) || cut == 1) {"),
+                 "chain pin 12"),
             "the cut guard that no longer leaves the iteration":
                 (mutate(src, "degrade(registry_chain::ChainCause::denied, ERROR_INVALID_NAME);\n"
                              "                    cut_short = true;\n                    break;",
@@ -2052,6 +2193,61 @@ class RegistryRootGuardPin(unittest.TestCase):
                 found = problems(mutated)
                 self.assertNotEqual(found, [], f"mutation not caught: {name}")
                 self.assertIn(pin, " ".join(found), f"caught by the wrong pin: {name}")
+
+    def test_starvation_clear_site_mutations_are_caught(self):
+        # Chain pin 15 (g8f-up-2, g8f-qe-2): each clear site deleted, and a clear added where the
+        # episode must survive (a sleep until due_at, the Deferred admission backoff), planted in
+        # the stand-in and in memory in the real file (the file on disk is never touched).
+        call = "clear_chain_starvation_locked(w);"
+        for label, src, due_clear, due_clear2, sweep_stub, reconcile_call in (
+            ("stand-in", GOOD,
+             "if (!w.chain.owed()) {\n            clear_chain_starvation_locked(w);\n            return false;",
+             "if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle) {\n"
+             "            clear_chain_starvation_locked(w);\n            return false;",
+             "case ProbeState::Deferred:\n                break;",
+             "clear_chain_starvation_locked(*w);"),
+            ("real source", (ROOT / SOURCE).read_text(encoding="utf-8"),
+             "if (!w.chain.owed()) {\n            clear_chain_starvation_locked(w);\n            return false;",
+             "if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle) {\n"
+             "            clear_chain_starvation_locked(w);\n            return false;",
+             "case ProbeState::Deferred:\n                if (now >= w.next_retry_at) {",
+             "clear_chain_starvation_locked(*w);"),
+        ):
+            self.assertEqual(problems(src), [], HINT)
+            sweep_clear = "if (w.probe != ProbeState::Idle)\n                clear_chain_starvation_locked(w);\n            switch (w.probe) {"
+            cases = {
+                "the clear removed from the not-owed return":
+                    mutate(src, due_clear, due_clear.replace(call, "")),
+                "the clear removed from the not-eligible return":
+                    mutate(src, due_clear2, due_clear2.replace(call, "")),
+                "a clear added to the sleep until due_at":
+                    mutate(src, "if (now < w.chain.due_at)\n            return false;" if label == "stand-in"
+                           else "if (now < w.chain.due_at)\n            return false;",
+                           "if (now < w.chain.due_at) {\n            clear_chain_starvation_locked(w);\n"
+                           "            return false;\n        }"),
+                "the sweep's clear removed":
+                    mutate(src, sweep_clear, "switch (w.probe) {"),
+                "the sweep's clear moved into the Deferred arm":
+                    mutate(mutate(src, sweep_clear, "switch (w.probe) {"), sweep_stub,
+                           sweep_stub.replace(":\n", ":\n                clear_chain_starvation_locked(w);\n", 1)),
+                "the sweep's clear restricted to a Pending watch":
+                    mutate(src, sweep_clear, sweep_clear.replace("w.probe != ProbeState::Idle",
+                                                                 "w.probe == ProbeState::Pending")),
+                "the launch's clear removed":
+                    mutate(src, reconcile_call, ""),
+                "a clear on another path":
+                    mutate(src, "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {",
+                           "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
+                           " clear_chain_starvation_locked(const_cast<RegWatch&>(w));"),
+                "the clear helper renamed away":
+                    mutate(src, "static void clear_chain_starvation_locked(RegWatch& w) noexcept {",
+                           "static void end_starvation_locked(RegWatch& w) noexcept {"),
+            }
+            for name, mutated in cases.items():
+                with self.subTest(source=label, mutation=name):
+                    found = problems(mutated)
+                    self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                    self.assertIn("chain pin 15", " ".join(found), f"caught by the wrong pin: {name}")
 
     def test_literals_and_comments_do_not_count(self):
         noisy = GOOD + '\nconst char* s = "RegCloseKey( RegOpenKeyExW(root, nullptr";\n// RegCloseKey(\n'

@@ -213,8 +213,7 @@
  *     (registry_chain::ChainCause names the cause). A persistent change in an unwatched part is
  *     found by the next sample, while a rename away and back through it inside one interval is
  *     found by neither an event nor a sample. The wait is ONE-SHOT: it is armed only by an install
- *     (a
- *     commit or a verification harvest), so after a signal the chain is deaf until the
+ *     (a commit or a verification harvest), so after a signal the chain is deaf until the
  *     verification that answers it installs again, and a verification that cannot decide strikes
  *     (the third consecutive strike faults the watch, about three floors, 15 s, from the signal).
  *     The interval is the one enable switch: 0 means no chain and no extra open, and a positive
@@ -610,11 +609,11 @@ using NtQueryKeyFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 /// (kStatusNameMalformed, a local sentinel: the kernel's own 0xC0000023 stays 0xC0000023),
 /// an allocation failure. A name past the stack buffer (4096 bytes including the 4-byte
 /// header, so about 4092 bytes of name, 2046 UTF-16 units, fit one call) is answered once
-/// more into a
-/// worker-local heap buffer sized from the length the kernel reported (STATUS_BUFFER_OVERFLOW
-/// carries it), up to kMaxKeyNameInfoBytes; past that cap the RAW 0x80000005 is returned. A
-/// second overflow whose reported size is within the cap means the name changed length
-/// between the two calls (kStatusNameUnstable: undecided, the next verification re-reads).
+/// more into a worker-local heap buffer sized from the length the kernel reported
+/// (STATUS_BUFFER_OVERFLOW carries it), up to kMaxKeyNameInfoBytes; past that cap the RAW
+/// 0x80000005 is returned. A second overflow whose reported size is within the cap means the
+/// name changed length between the two calls (kStatusNameUnstable: undecided, the next
+/// verification re-reads).
 /// noexcept with an internal catch: this runs on the probe worker for EVERY establishment
 /// and re-arm, so nothing in it may turn into WorkerThrew; the heap allocation sits inside
 /// the try.
@@ -783,7 +782,7 @@ struct ProbeResult {
     std::uint8_t chain_nodes{0};       ///< the number of armed nodes (== chain_keys.size())
     registry_chain::ChainResult chain_result{registry_chain::ChainResult::NotAttempted};
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
-    DWORD chain_err{0}; ///< the Win32 status of the last degrade
+    DWORD chain_err{0}; ///< the Win32 status of the first degrade (kept with its cause)
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 
@@ -1464,9 +1463,9 @@ struct RegWatch {
     /// the log call threw; cleared with `chain_starved` when the episode ends. The staging is
     /// level-triggered: while `chain_starved` holds and this flag is clear, chain_due_locked stages
     /// the line again once the kind's hold-off has elapsed, so a line the hold-off refused, a
-    /// throwing log call gave back or a failed staging push lost is not lost for the episode. A
-    /// claimed line is not repeated within the episode; the hold-off bounds a run of episodes to
-    /// one line an hour per watch.
+    /// throwing log call gave back or a failed staging push lost is retried after the hold-off
+    /// within the episode. A claimed line is not repeated within the episode; the hold-off bounds
+    /// a run of episodes to one line an hour per watch.
     bool chain_starved_warned{false};
     WindowsRegistryMechanism* owner{nullptr};
     /// Intrusive link while this RETIRED watch waits for a drain worker: the
@@ -2864,10 +2863,12 @@ private:
     /// chain cause of a live watch (`w.chain_keys`, `w.chain_event`, `w.chain_wait`,
     /// `w.chain_cause`, the node scalars; drain_watch closes the handles at teardown), and the only
     /// place the chain wait is armed (the twin of the target wait's arm in commit_locked). Other
-    /// `w.chain*` fields are written elsewhere: `chain_due_since` and
-    /// `chain_starved(_warned)` by chain_due_locked and the launch, `chain_partial_warned` by the
-    /// warn claim and the install of a complete chain, `chain_repair_pull_pending` by this function
-    /// and apply_chain_repair_pull_locked.
+    /// `w.chain*` fields are written elsewhere: `chain_due_since` and `chain_starved` by
+    /// chain_due_locked and clear_chain_starvation_locked (called from chain_due_locked, from the
+    /// sweep for a watch that is not Idle and from the launch of an event verification),
+    /// `chain_starved_warned` also by the warn claim and its give-back, `chain_partial_warned` by
+    /// the warn claim and the install of a complete chain, `chain_repair_pull_pending` by this
+    /// function and apply_chain_repair_pull_locked.
     /// Returns whether it installed (or, by rule 1, kept the watch's chain): false ONLY when it
     /// degraded at its entry (cause `install_failed`). An installed partial or empty chain,
     /// `exhausted`, `too_deep`, `budget` and `no_wait` included, returns true. Under mu_, called
@@ -4028,11 +4029,12 @@ private:
                 case SweepWork::StagedWarn::Kind::DebtStarved:
                     spdlog::warn(
                         "spark_registry: '{}' is owed an ancestor verification that has not "
-                        "been launched for {} s ({}), so a rename or delete of an "
+                        "been launched for at least {} s ({}), so a rename or delete of an "
                         "ancestor that the chain signalled is found only after the debt "
-                        "is served; observation only, nothing is faulted; logged once "
-                        "for this starvation episode, and a later episode at most once an "
-                        "hour after this line",
+                        "is served; observation only, nothing is faulted; this line is not "
+                        "repeated within a starvation episode and is logged at most once an "
+                        "hour for a watch, and one that was held off or lost is tried again "
+                        "after that hour while the starvation lasts",
                         ::yuzu::log_key_token(wn.key),
                         (registry_chain::kRegChainDebtStarvedFloors * chain_floor() +
                          std::chrono::milliseconds(999)) /
@@ -4188,7 +4190,13 @@ private:
     /// the watch not eligible (unarmed, an event verification outstanding, a probe in flight)
     /// clear the episode; a watch only sleeping until `due_at` keeps it. The DebtStarved warn is
     /// staged when the latch sets and, while the starvation lasts and no line has been claimed,
-    /// again on a later visit once the kind's hold-off has elapsed.
+    /// again on a later visit once the kind's hold-off has elapsed. A claimed line is not repeated
+    /// within an episode, and the hold-off bounds a run of episodes to one line an hour per watch.
+    /// Only a watch that is Idle at two visits at least `kRegChainDebtStarvedFloors` floors apart
+    /// with the debt due and no launch between them can latch: the verification lane had no room
+    /// for it, or the sweeper did not reach it in that time. A watch whose launch is refused is
+    /// Deferred, not Idle, at the next visit, and that visit clears the episode (see the sweep):
+    /// a refusal loop is seen in `chain_verify_refused` and `verify_admission_rejected`, not here.
     /// Defined once and inline, before next_wake_locked: the lexical gate reads the first
     /// occurrence of this header.
     bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
@@ -4219,9 +4227,9 @@ private:
             // Staged here (the log call is off-lock) through the same per-watch claim and hold-off
             // as every other kind. A hold-off that refuses this first staging is counted once, by
             // claim_warn.
-            stage_warn_locked(
-                work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
-                "the lane had no room, refused the launch, or the pass was cut short");
+            stage_warn_locked(work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
+                              "the verification lane had no room, or the sweeper did not reach the "
+                              "watch in time");
         } else if (w.chain_starved && !w.chain_starved_warned &&
                    warn_holdoff_elapsed_locked(w, SweepWork::StagedWarn::Kind::DebtStarved, now)) {
             // Level-triggered: a line that was staged and never logged (the hold-off refused it, a
@@ -4229,9 +4237,9 @@ private:
             // the hold-off has elapsed, while the starvation lasts. The elapsed test keeps this
             // from staging, and claim_warn from counting a refusal, on every sweep inside the
             // hold-off.
-            stage_warn_locked(
-                work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
-                "the lane had no room, refused the launch, or the pass was cut short");
+            stage_warn_locked(work, SweepWork::StagedWarn::Kind::DebtStarved, w, 0, /*win32=*/false,
+                              "the verification lane had no room, or the sweeper did not reach the "
+                              "watch in time");
         }
         // The room test compares the CONSTANT kRegVerifyLaneCap, not the lane's effective cap, so
         // the `verify_lane_cap` test control (which lowers the lane's own cap) cannot make this row
@@ -4344,8 +4352,8 @@ private:
         // CommitUnconfirmed, a verification's NameMissing plus one of Undecided and
         // ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a Deferred
         // launch's DupFailed). An Idle visit runs the one arm that stages at most one warn (the
-        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the same
-        // three.
+        // DebtStarved of chain_due_locked, once per visit), so the Idle arm stays under the
+        // same three.
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);

@@ -277,8 +277,8 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
     return kept_chain_stale(installed, nodes, held) && installed != ChainCause::stale;
 }
 
-/// The cause the install records for a result that attempted a chain, by PRECEDENCE, never by the
-/// count first:
+/// The cause the install records for a result that attempted a chain, by PRECEDENCE, never by
+/// the count first:
 ///   1. a degrade `arm_chain` recorded (`first_degrade` is any partial cause) always wins;
 ///   2. `root` for a root outcome that armed no node;
 ///   3. `no_wait` when nodes exist and the watch has no wait to deliver them (the one case where

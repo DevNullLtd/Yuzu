@@ -35407,9 +35407,14 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // ends); the lane is filled again and a second starvation is counted. The warn is level-triggered:
 // in episode 2 the hour hold-off refuses the line (counted once, not per sweep), and once the
 // hold-off is shrunk to elapsed, the SAME episode logs it. A starvation observation that is cleared
-// when the watch is not eligible (unarmed, an event verification outstanding, a probe in flight)
-// has no deterministic seam here: it needs a probe state reached with debt owed and the lane full,
-// which this choreography cannot hold, so it is reasoned from chain_due_locked and not asserted.
+// when the watch is not eligible (unarmed, an event verification outstanding, a probe in flight or
+// waiting out a retry) or is parked Deferred behind a refused launch has no deterministic seam in
+// THIS choreography: it needs a probe state reached with debt owed and the lane full. A refused
+// launch is reachable with the `verify_lane_cap` control (it lowers only the lane's own cap, which
+// the room test ignores, as the other lane-cap cases use it), but that visit clears the
+// episode today and no line is asserted for it (a recorded residual: a refused-launch loop is seen
+// in chain_verify_refused and verify_admission_rejected, not in this line). Where the episode ends
+// is pinned on source text instead (lexical pin 15, tests/test_registry_root_guard_lexical.py).
 // Recorded: the part 1 mutation "a launch does not end the starvation episode" is EQUIVALENT in
 // this choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it
 // when nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer
@@ -35508,11 +35513,22 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         const auto fill_lane_and_starve = [&](int episode) {
             INFO("episode " << episode);
             const Baseline base = starve(episode);
-            std::this_thread::sleep_for(500ms);
-            CHECK(h.counters().chain_debt_starved == base.starved0 + 1); // once per episode
             // The DebtStarved warn goes through the per-watch claim and the hour hold-off (the
             // default here): episode 1 logs it, episode 2 on the same watch is held off, so the
-            // claimed count does not move and the suppressed count rises.
+            // claimed count does not move and the suppressed count rises. The positive outcome
+            // is waited for; the "nothing more happens" windows below are bounded waits.
+            if (episode == 1)
+                REQUIRE(eventually(
+                    [&] {
+                        return h.counters().warns_claimed_chain_debt_starved == base.claimed0 + 1;
+                    },
+                    kDeafBound));
+            else
+                REQUIRE(eventually(
+                    [&] { return h.counters().warns_suppressed_holdoff > base.suppressed0; },
+                    kDeafBound));
+            std::this_thread::sleep_for(500ms); // bounded window: no second count in the episode
+            CHECK(h.counters().chain_debt_starved == base.starved0 + 1); // once per episode
             CHECK(h.counters().warns_claimed_chain_debt_starved ==
                   base.claimed0 + (episode == 1 ? 1u : 0u));
             if (episode == 2) {
@@ -35520,7 +35536,7 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
                 // The refusal is counted once for the episode, not on every sweep inside the
                 // hold-off (the line is staged again only once the hold-off has elapsed).
                 const auto held = h.counters().warns_suppressed_holdoff;
-                std::this_thread::sleep_for(500ms);
+                std::this_thread::sleep_for(500ms); // bounded window: the count must not climb
                 CHECK(h.counters().warns_suppressed_holdoff == held);
                 CHECK(h.counters().warns_claimed_chain_debt_starved == base.claimed0);
                 // Level-triggered (g8e-up-1): the same episode, the hold-off now elapsed (the
@@ -36511,29 +36527,53 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
     ChainRig rig("chain_a8_stamps");
     REQUIRE(rig.ok);
     EvenFailHook names;
-    auto st = std::make_shared<ChainHookState>();
-    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
-    const auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = chain_controls(verify, st);
-        c.name_hook = names.hook();
-        c.warn_holdoff = kNeverElapses;
-        return c;
-    };
-    RegVerifyHarness h({rig.path}, ctl(60s));
-    REQUIRE(quiesced(h));
-    h.apply(ctl(200ms));
-    REQUIRE(eventually([&] { return names.reads.load() >= 6; }, 15s));
-    REQUIRE(eventually([&] {
+    SECTION("two kinds hold distinct stamps") {
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st);
+            c.name_hook = names.hook();
+            c.warn_holdoff = kNeverElapses;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(60s));
+        REQUIRE(quiesced(h));
+        h.apply(ctl(200ms));
+        REQUIRE(eventually([&] { return names.reads.load() >= 6; }, 15s));
+        REQUIRE(eventually([&] {
+            const auto c = h.counters();
+            return c.warns_claimed_chain_partial >= 1 && c.warns_claimed_undecided >= 1;
+        }, 15s));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
         const auto c = h.counters();
-        return c.warns_claimed_chain_partial >= 1 && c.warns_claimed_undecided >= 1;
-    }, 15s));
-    h.apply(ctl(60s));
-    REQUIRE(quiesced(h));
-    const auto c = h.counters();
-    CHECK(c.warns_claimed_chain_partial == 1); // once, whatever the other kind did
-    CHECK(c.warns_claimed_undecided == 1);
-    CHECK(c.warns_suppressed_holdoff >= 1);    // and later samples were held off
-    h.engine.stop();
+        CHECK(c.warns_claimed_chain_partial == 1); // once, whatever the other kind did
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(c.warns_suppressed_holdoff >= 1);    // and later samples were held off
+        h.engine.stop();
+    }
+    // g8f-qe-2: the ChainPartial text of an open that the registry refused as an invalid name
+    // (an empty or doubled-separator component, ERROR_INVALID_NAME = Win32 error 123): the staging
+    // site names what it is, never the shared access-refusal wording of `denied`. The capture is
+    // declared before this section's harness, so the sweeper is joined before the logger returns.
+    SECTION("a refused invalid component is named as such in the ChainPartial line") {
+        RegLogCapture cap;
+        auto st_invalid = std::make_shared<ChainHookState>();
+        st_invalid->inject_code(RegistryChainStage::open, 2, ERROR_INVALID_NAME);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st_invalid));
+        REQUIRE(
+            eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::denied) >= 1);
+        h.engine.stop();
+        if (cap.hits() == 0)
+            skip_or_fail_registry(
+                "the default-logger swap did not reach the mechanism's logging, so "
+                "the warn text cannot be asserted");
+        const std::string line = cap.find("the ancestor chain for");
+        REQUIRE_FALSE(line.empty());
+        CHECK(line.find("the key path has an empty or invalid component") != std::string::npos);
+        CHECK(line.find("Win32 error 123") != std::string::npos);
+    }
 }
 
 // The handle-cycle pin. Twenty fire / re-arm / retire cycles of one watch's chain (a value write on
