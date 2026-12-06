@@ -431,8 +431,8 @@ struct CanaryVerdict {
 ///   5. the window has passed and none has answered: fail, canary_no_answer;
 ///   6. otherwise hold.
 ///
-/// Owner ruling 2026-12-06 (#9235): `root_not_found` is a fact of one device, since a mixed fleet
-/// has a path on some devices and not on others. It fails that device only, and the trial goes on
+/// Owner ruling 2026-12-06 (#9235): `root_not_found` is a fact of one device, since a path can
+/// exist on some devices and not on others. It fails that device only, and the trial goes on
 /// with the devices that answered; the job fails with `root_not_found` only when every trial device
 /// has it. Every other `invalid` answer still fails the job at once, since the ruling names only
 /// this one: the plugin refused the request before it searched anything. A device that failed this
