@@ -4003,42 +4003,44 @@ test('server feature option lint',
 # costliest first, each into the cheapest shard so far), not every third case by name, which put the
 # costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
 # on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# 60 s, not 30: with four CI jobs on the Windows runner at once, three of the six ran past 30 s
+# (2026-12-06, about 18 times the idle cost; owner waiver of #8371's keep-30 s acceptance).
 # A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 2 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 3 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '2/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 4 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '3/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 5 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '4/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 6 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 
 # scripts/deploy_build_dlls.py (the Windows build's DLL deploy step) fails on
