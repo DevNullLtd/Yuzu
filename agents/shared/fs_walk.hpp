@@ -67,10 +67,21 @@ struct ListResult {
     bool error{false};                // the directory could not be listed
     ListError cause{ListError::none}; // meaningful only when `error`; none reads as unreadable
     bool truncated{false};            // the listing was cut at the cap the caller passed
+    // A paged read (FsOps::list_page) stopped part-way because its stop hook said so: no entries, no error, no
+    // identity. Never set by list().
+    bool interrupted{false};
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
 };
+
+// The page a stop hook cut: no entries, no error, no identity, `interrupted` set. Built field by field so the
+// aggregate needs no designated initialiser (-Wmissing-field-initializers, warning_level=3).
+inline ListResult interrupted_page() {
+    ListResult r;
+    r.interrupted = true;
+    return r;
+}
 
 struct FileView {
     std::uint64_t size{0};
@@ -123,8 +134,11 @@ struct FsOps {
     /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
     /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
     /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
-    /// `list` apply unchanged.
-    std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap)> list_page;
+    /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; true abandons it as an
+    /// `interrupted` page (see PAGED DIRECTORIES on walk_ordered, and each leg for how often it asks).
+    std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                             const std::function<bool()>& stop)>
+        list_page;
     // nullopt = not opened: a link, not a regular file, refused or gone.
     std::function<std::optional<FileView>(const std::string& path)> open_file;
     std::function<std::chrono::steady_clock::time_point()> now;
@@ -491,16 +505,34 @@ private:
 
     /// walk_dir over FsOps::list_page (WalkLimits::paged_dirs): the same checks, over sorted pages of at most
     /// max_dir_entries names above a floor, one page held at a time. Every page is a fresh listing; the Position
-    /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. A page
-    /// ends the slice only between two pages, at the position of the last completed entry.
+    /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. The slice
+    /// ends before a page (a budget is spent) or, when the leg's stop hook fires while it reads the page, in the
+    /// middle of one (the page is dropped unused); either way at the position of the last completed entry.
     bool walk_dir_paged(const std::string& path, std::size_t depth, const fsr::Frame* recorded) {
         ListFloor floor = resume_floor(depth, recorded);
         bool first = true;           // the page to fetch is the first of this directory (or of its restart)
         bool on_path = false;        // only the first page can still be on the resume path
         std::uint64_t dev0 = 0;      // the identity the first page reported
         std::uint64_t id0 = 0;
+        bool listed = false;         // a page has been asked for: every pass after that is a further page
         for (;;) {
-            ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries);
+            // Before every page: the entry budget, so a directory entered with the budget already spent (its own
+            // entry took the last of it) reads no page. Before every page but the first (walk_dir checked the
+            // deadline and the row cap for that one, and never the entry budget): the deadline and the row cap too.
+            // This is the one place a restart (a directory replaced between pages) and the move to the next page
+            // both pass, so a directory replaced on every page ends at the deadline instead of being listed again
+            // for ever. The position already names the last completed entry (or the directory's start).
+            if (listed && time_up())
+                return stop(Stop::budget_time);
+            if (out_.stats.entries >= limits_.max_entries)
+                return stop(Stop::budget_entries);
+            if (listed && rows_capped())
+                return stop(Stop::section_rows);
+            listed = true;
+            ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
+                                          [this] { return time_up() || rows_capped(); });
+            if (lr.interrupted) // cut by the deadline or the row cap part-way through the page: nothing of it was used
+                return stop(time_up() ? Stop::budget_time : Stop::section_rows);
             if (lr.error)
                 return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
                                       : lr.cause == ListError::dataless        ? Cause::dataless
@@ -568,11 +600,7 @@ private:
             if (!lr.truncated)
                 return true; // the last page: the directory is complete
 
-            // More follows. The slice may end here: the position already names the last completed entry.
-            if (time_up())
-                return stop(Stop::budget_time);
-            if (rows_capped())
-                return stop(Stop::section_rows);
+            // More follows: the next pass checks the budgets before it asks for the page (top of the loop).
             floor = {last, false};
             on_path = false;
         }
@@ -734,8 +762,12 @@ private:
  * BUDGETS. fs.now() >= deadline is checked before every listing AND before every entry's visit (one
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice
  * past its deadline): Stop::budget_time. stats.entries >= limits.max_entries is checked before each new
- * entry: Stop::budget_entries. rows reaching limits.max_rows ends the slice immediately after the visit
- * that produced the last row: Stop::section_rows. `rows_full`, when set, is a second row cap the caller
+ * entry: Stop::budget_entries. In the paged mode the entry budget is also checked before every page, the first
+ * included (a spent budget ends the slice before the next page even when that page holds nothing walkable),
+ * and the deadline and the row cap before every page after the first, a restart included; the leg checks
+ * the deadline and the row cap again while it reads a page (see PAGED DIRECTORIES). rows reaching
+ * limits.max_rows ends the slice immediately after the visit that produced the last row: Stop::section_rows.
+ * `rows_full`, when set, is a second row cap the caller
  * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
  * before every listing, before every new entry and after every visit; once true the slice ends with that
  * stop at the position it has reached (while a resume path is being re-read: `resume` itself, advanced
@@ -749,9 +781,10 @@ private:
  * completed by their own step; an entered directory is completed only when its whole subtree is. So a
  * slice that ends after a directory's own visit and before its entries are consumed (the row cap on the
  * directory's own row, the deadline before its listing, the deadline or the entry budget before its
- * first entry) returns a position INSIDE that directory at its start: a Frame with its name, `after`
- * empty, and identity 0/0 when it has not been listed yet (unknown, so a resume can never report a false
- * restart). A slice that ends before any step completed returns `resume` itself.
+ * first entry, and in the paged mode the entry budget before its first page) returns a position INSIDE that
+ * directory at its start: a Frame with its name, `after` empty, and identity 0/0 when it has not been listed
+ * yet (unknown, so a resume can never report a false restart). A slice that ends before any step completed
+ * returns `resume` itself.
  *
  * RESUME. (In the paged mode the first page of a resumed directory starts at the frame name, or above `after`,
  * rather than at the start; the rest is unchanged.) Frames are matched by name against the sorted real
@@ -793,7 +826,14 @@ private:
  * reports a gap (the restart test compares only (device, file id); the NOT DETECTED paragraph above says the same
  * of resumed slices). The Position is unchanged: its `after` and frame names are the floor, so there is no cursor
  * or wire change. A slice may end between two pages, at
- * the position of the last completed entry; the next slice resumes above it. A page that does not fit
+ * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
+ * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
+ * or not; Windows: before each 64 KiB directory batch, so at most one batch, about 600 records at the smallest
+ * record size, is read after it turns true) and answers `interrupted` with no entries. The walk then drops the
+ * page, visits none of it, records no gap and ends the slice at the last completed entry: Stop::budget_time when
+ * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice re-reads that page. A
+ * single call already in flight (one readdir or stat, one batch read) is never interrupted, and a leg given an
+ * empty hook is never cut part-way. A page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
  * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the
@@ -806,9 +846,14 @@ private:
  * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
  * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
  * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
- * million-entry directory is twenty passes): bounded, never silent. A run of more than max_dir_entries consecutive
- * entries whose names a Position cannot hold (valid_component false), met with a deadline shorter than one pass,
- * makes no progress and is reported by the caller's stall governor; no paging leg produces such names.
+ * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it
+ * reads, before it has entered a directory, completed an entry or restarted, returns `resume`
+ * itself with advanced false and restarted false, which the caller's stall governor counts: a
+ * deadline or row cap that falls inside one pass over that page does this, and so does a run of
+ * more than max_dir_entries consecutive entries whose names a Position cannot hold
+ * (valid_component false) met with a deadline shorter than one pass; no paging leg produces such
+ * names. A cut inside a directory the slice entered, or in the re-listing after a restart,
+ * reports advanced or restarted true.
  *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
