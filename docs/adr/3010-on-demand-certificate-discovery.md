@@ -361,7 +361,7 @@ request.
 - A reader of stored certificates results who does not hold global `Forensics:Read` loses the
   read; `docs/user-manual/upgrading.md` records it.
 - A later reader of the daily sync can reuse the extractor without a second decoder.
-- `walk` opens files on every local disk, is gated like `scan` at a higher risk and is covered by one approval over raw MCP; its limits (the mounts it refuses, the user directories of Windows and macOS, one walk at a time, the formats `scan` does not read) are stated in the README and named by coverage rows.
+- `walk` opens files on every local disk, is gated like `scan` at a higher risk and is covered by one approval over raw MCP; its limits (the mounts it refuses, the user directories of Windows and macOS, one walk at a time, the formats `scan` does not read) are stated in the README, and the mounts it refuses and the user directories it leaves are named by coverage rows.
 - `scan` opens files on the device that an operator did not name: it is gated (D10), restricted like every other
   certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
   legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.
