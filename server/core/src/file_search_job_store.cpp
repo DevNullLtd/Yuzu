@@ -740,8 +740,9 @@ int FileSearchJobStore::run_retention_prune() {
     //    timeout. The cap is a ceiling: a failed pass lowers the next to kPruneCapFloor device rows
     //    (about 94 MiB at the largest rows) and each completed pass doubles it back up to
     //    kPruneCapPerPass, so a batch that cannot be deleted in one statement is never retried at
-    //    the same size. At most 60,000 device rows an hour through the 12-pass drain. The cap and
-    //    floor are reasoned; the PR records two timed sizes.
+    //    the same size. At most 60,000 device rows an hour per replica through the 12-pass drain
+    //    (the advisory lock serialises overlapping passes only, so staggered replicas each run
+    //    their own). The cap and floor are reasoned; the PR records two timed sizes.
     //  - Clock: the column is stamped by the runner's wall clock and the cutoff is the database
     //    clock, read in SQL by the guard. Skew moves an expiry by the skew and no more, against a
     //    90-day window; the same split clock domain the software change ledger prune accepts.
