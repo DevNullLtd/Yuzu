@@ -288,6 +288,43 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a definition
     CHECK(marked->dump().find("cursor") == std::string::npos);
 }
 
+// The protocols action pages under its own sealed cursor (`cp1`), named exactly `cursor`: the server erases it by
+// that key name in every shape, and every slice binds one approval subject while `family` stays.
+TEST_CASE("redact_tool_args_for_ticket erases the protocols cursor from a direct call, a bundle step and a definition run",
+          "[server][sensitive_params]") {
+    const nlohmann::json first = {{"plugin", "certificates"},
+                                  {"action", "protocols"},
+                                  {"params", {{"family", "tls"}, {"cursor", "cp1.sealed-token-a.mac"}}}};
+    nlohmann::json second = first;
+    second["params"]["cursor"] = "cp1.sealed-token-b.mac";
+    nlohmann::json none = first;
+    none["params"].erase("cursor");
+    const auto direct = redact_tool_args_for_ticket(first);
+    REQUIRE(direct.has_value());
+    CHECK(direct->dump().find("sealed-token") == std::string::npos);
+    CHECK(direct->dump().find("cursor") == std::string::npos);
+    CHECK(direct->at("params").at("family") == "tls"); // the rest of the request is kept
+    CHECK(direct->dump() == redact_tool_args_for_ticket(second)->dump()); // every slice binds one subject
+    CHECK(direct->dump() == redact_tool_args_for_ticket(none)->dump());
+
+    const nlohmann::json bundle = {
+        {"steps", nlohmann::json::array({{{"plugin", "certificates"},
+                                          {"action", "protocols"},
+                                          {"params", {{"cursor", "cp1.sealed-token-step.mac"}, {"family", "ssh"}}}}})}};
+    const auto step = redact_tool_args_for_ticket(bundle);
+    REQUIRE(step.has_value());
+    CHECK(step->dump().find("sealed-token") == std::string::npos);
+    CHECK(step->at("steps").at(0).at("params").at("family") == "ssh");
+
+    const nlohmann::json run = {{"definition_id", "security.certificates.protocols"},
+                                {"params", {{"cursor", "cp1.sealed-token-run.mac"}, {"family", "ipsec"}}},
+                                {"approval_id", "unused"}};
+    const auto def = redact_tool_args_for_ticket(run);
+    REQUIRE(def.has_value());
+    CHECK(def->dump().find("sealed-token") == std::string::npos);
+    CHECK(def->at("params").at("family") == "ipsec");
+}
+
 // `certificates.scan` is gated AdminOrApproval, so approvals ARE minted for it: its sealed cursor must reach none of
 // them, in each of the three shapes (the approvals read returns `scope_expression` to every reader).
 TEST_CASE("certificates.scan approvals hold no cursor: a direct call, a bundle step and a definition run",
