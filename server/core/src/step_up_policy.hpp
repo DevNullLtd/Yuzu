@@ -122,8 +122,23 @@ inline constexpr std::string_view kLifecycleRules =
     "imported software lifecycle rules (replace and clear): not credentials, identity or "
     "authority, but they steer the lifecycle state shown fleet-wide; audited ahead of the write; "
     "whether it needs MFA step-up awaits an owner ruling";
+/// Policy lifecycle routes. There is NO approval step on these routes or in policy evaluation:
+/// what they rest on is the Policy securable, the audit row, and the dispatch gate that refuses
+/// every approval-gated, destructive or reserved pair at each policy dispatch. Do not reword this
+/// into a claim of approval.
 inline constexpr std::string_view kPolicyLifecycle =
-    "policy lifecycle: governed by the Policy securable and approval";
+    "policy lifecycle: governed by the Policy securable and audited; policy evaluation has no "
+    "approval step and dispatches only pairs the dispatch gate allows (no approval-gated, "
+    "destructive or reserved pair)";
+/// Two of the three routes that store a policy fragment's authorised-pair snapshot: fragment create
+/// and re-approve (`POST /api/product-packs`, the third, is `kContentAuthoring`). Their own class,
+/// so the decision to exempt them is recorded where it was made and moves only by a new ruling. Each needs Policy:Write AND the caller authorised, through the
+/// dispatch dry run, for every instruction the fragment names; the dispatch gate still refuses
+/// every approval-gated, destructive or reserved pair at each policy dispatch.
+inline constexpr std::string_view kPolicySnapshotApproval =
+    "stores a policy fragment's authorised-pair snapshot: needs Policy:Write and the caller "
+    "authorised for every instruction the fragment names; exempt by owner ruling, jcass931, "
+    "2026-12-02";
 inline constexpr std::string_view kEvidenceCapture = "evidence capture under its own securable";
 /// A cancel that only closes a record. It marks a pending tracker or pipeline record cancelled and
 /// sends NOTHING to any device: it does not stop, recall or undo a command a device has already
@@ -334,8 +349,9 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::pending("PUT",   R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     step_up_detail::pending("DELETE",R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     // policy_admin_routes.cpp
-    step_up_detail::exempt("POST",  R"(/api/policy-fragments)",                                                   step_up_detail::kPolicyLifecycle),
+    step_up_detail::exempt("POST",  R"(/api/policy-fragments)",                                                   step_up_detail::kPolicySnapshotApproval),
     step_up_detail::exempt("DELETE",R"(/api/policy-fragments/([^/]+))",                                           step_up_detail::kPolicyLifecycle),
+    step_up_detail::exempt("POST",  R"(/api/policy-fragments/([^/]+)/reapprove)",                                 step_up_detail::kPolicySnapshotApproval),
     step_up_detail::exempt("POST",  R"(/api/policies)",                                                           step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("DELETE",R"(/api/policies/([^/]+))",                                                   step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("POST",  R"(/api/policies/([^/]+)/enable)",                                            step_up_detail::kPolicyLifecycle),

@@ -298,7 +298,7 @@ TEST_CASE("RestApiV1::register_routes vs openapi_spec_json(): every registered "
                                      const std::string&, const std::string&) { return true; };
 
     // Every store/engine dependency nullptr/{} - see file header SCOPE note.
-    // This is the shortest legal call: everything from `service_group_fn`
+    // This is the shortest legal call: everything from `tag_push_fn`
     // onward in rest_api_v1.hpp's sink-based register_routes overload is
     // trailing-optional.
     api.register_routes(sink, auth_fn, perm_fn, audit_fn,
@@ -1848,7 +1848,7 @@ std::set<std::pair<std::string, std::string>> registered_routes(bool wire_unavai
                         /*response_store=*/nullptr, /*instruction_store=*/nullptr,
                         /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
                         /*approval_manager=*/nullptr, /*tag_store=*/nullptr,
-                        /*audit_store=*/nullptr, /*service_group_fn=*/{}, /*tag_push_fn=*/{},
+                        /*audit_store=*/nullptr, /*tag_push_fn=*/{},
                         /*inventory_store=*/nullptr, /*product_pack_store=*/nullptr, sw, dt, lic);
     std::set<std::pair<std::string, std::string>> out;
     for (const auto& [method, pattern] : sink.registered_routes()) {

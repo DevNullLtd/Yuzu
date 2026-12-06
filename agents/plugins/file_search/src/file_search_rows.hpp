@@ -9,7 +9,7 @@
  *   version|<dev:id>|<source>|<version|->|<product version|->|<product name|->|signature=not_checked
  *                                                        (only with a version or product filter, after the
  *                                                        match and extents rows of the file it names)
- *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
+ *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>[,source=<..>]   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
  *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>|load_busy=<set>
@@ -33,6 +33,7 @@
 #include <file_search_cursor.hpp>
 #include <file_search_names.hpp>
 #include <file_search_position.hpp>
+#include <file_search_volume_plan.hpp>
 
 #include <array>
 #include <chrono>
@@ -48,8 +49,18 @@ namespace yuzu::file_search {
 
 namespace fsr = yuzu::shared::file_search;
 
-/// The platform a leg runs on; it picks the name rule, the user-directory rule and the mount rules.
-enum class Os { linux_os, macos, windows };
+// The platform enum, the volume caps and the path rules are agents/shared/file_search_volume_plan.hpp's; the plugin
+// spells them as it always has.
+using yuzu::shared::file_search::Os;
+using yuzu::shared::file_search::ascii_ieq;
+using yuzu::shared::file_search::ascii_lower;
+using yuzu::shared::file_search::is_user_profile_path;
+using yuzu::shared::file_search::is_windows_user_profile_path;
+using yuzu::shared::file_search::kMaxFstypeBytes;
+using yuzu::shared::file_search::kMaxVolumePathBytes;
+using yuzu::shared::file_search::kMaxVolumes;
+using yuzu::shared::file_search::under;
+using yuzu::shared::file_search::under_user_root;
 
 // ---- named budgets (code and tests only: the README names a budget, never its figure) ----
 
@@ -58,8 +69,6 @@ inline constexpr std::uint64_t kMaxSlices = 5'000;
 /// How long past the slice time (and the load check's measuring window, when there is one, and one header read's
 /// time limit when the search carries a filter) the pool thread waits for the worker before it abandons it.
 inline constexpr std::chrono::milliseconds kSliceGrace{5'000};
-/// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
-inline constexpr std::size_t kMaxVolumes = 64;
 /// The whole answer of one slice.
 inline constexpr std::size_t kSliceRowBytes = 8u * 1024 * 1024;
 /// A gap path longer than this is counted in gaps_dropped, never emitted.
@@ -67,10 +76,8 @@ inline constexpr std::size_t kMaxGapPathBytes = 1'024;
 /// Matches reported per directory per slice; the next one is a match_cap gap.
 inline constexpr std::size_t kMaxMatchesPerDirectory = 500;
 
-/// Bounds on what a row can name: a root (the request parser) and a mount point (the plan).
+/// Bounds on what a row can name: a root (the request parser). A mount point and a filesystem type are bounded by the plan.
 inline constexpr std::size_t kMaxRootBytes = 4'096;
-inline constexpr std::size_t kMaxVolumePathBytes = 4'096;
-inline constexpr std::size_t kMaxFstypeBytes = 64;
 
 /// The most bytes one match row or one extents row can take: an encoded path of a root plus the deepest
 /// position, three bytes per byte at worst, plus the other columns.
@@ -108,92 +115,6 @@ enum class Scope { system, user };
 }
 
 // ---- path tests ----
-
-/// `path` is `prefix` or below it, on a component boundary. Both are absolute and have no trailing slash
-/// ("/" is the prefix of everything). The ONE component-boundary test every path rule here uses.
-[[nodiscard]] constexpr bool under(std::string_view path, std::string_view prefix) noexcept {
-    if (prefix == "/")
-        return !path.empty() && path.front() == '/';
-    return path.size() >= prefix.size() && path.substr(0, prefix.size()) == prefix &&
-           (path.size() == prefix.size() || path[prefix.size()] == '/');
-}
-
-// ASCII-only case folding: a Windows label compares `Users` and the volume's profile names this way and no
-// further (the rule is a path rule, not a lookup). user_profile_model.hpp's iequals_ascii is not reused: it goes
-// through std::tolower (locale-dependent, not constexpr) and the label rules here are constexpr.
-[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
-    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-[[nodiscard]] constexpr bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (ascii_lower(a[i]) != ascii_lower(b[i]))
-            return false;
-    return true;
-}
-
-/// A Windows label `/<volume>/Users/<name>[/...]`: <volume> is the label's first component in either form
-/// (`C:` or `Volume{guid}`), `Users` and the excluded names compare ASCII-case-insensitively, and the
-/// shared profile directories (Public, Default, Default User, All Users) are system.
-[[nodiscard]] constexpr bool is_windows_user_profile_path(std::string_view path) noexcept {
-    if (path.empty() || path.front() != '/')
-        return false;
-    path.remove_prefix(1);
-    const auto component = [&path](std::string_view& out) {
-        if (path.empty())
-            return false;
-        const std::size_t slash = path.find('/');
-        out = path.substr(0, slash);
-        path = slash == std::string_view::npos ? std::string_view{} : path.substr(slash + 1);
-        return true;
-    };
-    std::string_view volume, users, name;
-    if (!component(volume) || volume.empty() || !component(users) || !ascii_ieq(users, "Users") ||
-        !component(name) || name.empty())
-        return false;
-    for (const std::string_view shared : {"Public", "Default", "Default User", "All Users"})
-        if (ascii_ieq(name, shared))
-            return false;
-    return true;
-}
-
-/// A user profile directory or anything below one. Linux: /home/<name> and /root, and the same layout's
-/// spellings /var/home/<name> and /var/roothome (on an ostree-based system /home is a link the walk never
-/// follows, so every home is reached as /var/home/<name>). macOS: /Users/<name> except /Users/Shared, and
-/// /private/var/root (/var is a link there, so /var/root is never walked into and is not tagged); a path
-/// below /System/Volumes/Data (the root of a complete data-volume search) is read without that prefix. A
-/// home relocated elsewhere, or spelled in another case, is NOT tagged: the tag is a path rule, not a lookup.
-/// Windows: /<volume>/Users/<name> (is_windows_user_profile_path), in either label form; a profile kept
-/// elsewhere is reached through the unit's user roots (under_user_root).
-[[nodiscard]] constexpr bool is_user_profile_path(std::string_view path, Os os) noexcept {
-    if (os == Os::windows)
-        return is_windows_user_profile_path(path);
-    if (os == Os::linux_os)
-        return (path.size() > 6 && path.substr(0, 6) == "/home/") || (path.size() > 10 && path.substr(0, 10) == "/var/home/") ||
-               under(path, "/root") || under(path, "/var/roothome");
-    constexpr std::string_view kDataVolume = "/System/Volumes/Data";
-    if (under(path, kDataVolume))
-        path.remove_prefix(kDataVolume.size());
-    if (under(path, "/private/var/root"))
-        return true;
-    return path.size() > 7 && path.substr(0, 7) == "/Users/" && !under(path, "/Users/Shared");
-}
-
-/// `path` is one of `roots`, or below one, on a component boundary. `roots` are labels in the walked
-/// unit's own namespace, and only the Windows shell supplies any (the POSIX one returns none), so the
-/// comparison is the Windows label rule: ASCII-folded, on a component boundary.
-[[nodiscard]] inline bool under_user_root(std::string_view path, std::span<const std::string> roots) noexcept {
-    for (const std::string& root : roots) {
-        if (root.empty())
-            continue; // an empty prefix would read every path as user
-        if (path.size() >= root.size() && ascii_ieq(path.substr(0, root.size()), root) &&
-            (path.size() == root.size() || path[root.size()] == '/'))
-            return true;
-    }
-    return false;
-}
 
 /// A gap path that may be emitted; a longer one is counted in gaps_dropped.
 [[nodiscard]] constexpr bool gap_path_fits(std::string_view path) noexcept {

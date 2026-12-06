@@ -23,10 +23,10 @@
 /// filter and every sink with no per-consumer code: fail closed, by the existing mechanism.
 ///
 /// What this does NOT prove (do not oversell it in docs or reviews): the record proves "the server
-/// minted this command id for this plugin". An endpoint that was legitimately sent a command (or
-/// was inside a broadcast of it) can still replay that id on a frame of its own and so label that
-/// frame with that command's plugin. The record is not bound to the endpoint (a per-target row
-/// would be needed) and the output's semantic content is not validated.
+/// minted this command id for this plugin and action". An endpoint that was legitimately sent a
+/// command (or was inside a broadcast of it) can still replay that id on a frame of its own and
+/// so label that frame with that command's plugin. The record is not bound to the endpoint (a
+/// per-target row would be needed) and the output's semantic content is not validated.
 ///
 /// Header-only and dependency-free so it is unit-testable over a fake lookup.
 
@@ -49,6 +49,11 @@ inline constexpr std::string_view kUnverifiedProvenanceLabel = "~unverified";
 struct CommandRecord {
     std::string plugin;       ///< the dispatched plugin (the capability row's plugin); never empty
     std::string execution_id; ///< the tracked-execution / correlation id, or empty when none
+    /// The dispatched action as the server recorded it (first writer wins, like `plugin`); empty
+    /// when unknown (a record written before the column existed, or dispatched with no action).
+    /// Declared LAST so every existing `CommandRecord{plugin, execution_id}` aggregate keeps its
+    /// meaning. `resolve_response_provenance` does not read it.
+    std::string action{};
 };
 
 /// One lookup of a command record. Returns nullopt for "no record" AND for a degraded read; the

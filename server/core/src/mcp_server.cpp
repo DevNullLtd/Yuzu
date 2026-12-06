@@ -75,6 +75,7 @@
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_error.hpp"            // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_limits.hpp"           // name / group id bounds and the clean-text rule (REST, MCP, Settings)
+#include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows (REST and MCP)
 #include "rbac_text.hpp"                  // rbac_text_is_clean — identifier check shared with the owner
 #include "service_scope_policy.hpp"       // authz::kServiceScopeGlobalSafe (#2298 PR 3 §3c boot cross-check)
 // ADR-0031 operator surface (PR1.6c, p14) — mint/list/revoke_upload_grant.
@@ -2872,7 +2873,8 @@ static const ToolDef kTools[] = {
      "schema: each kind has its own grant, data class and retry class). agent_id comes from "
      "list_agents; for many devices use execute_instruction, not a loop of this "
      "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
-     "hashes every running executable on the endpoint and COSTS DEVICE CPU: do not poll it), writes "
+     "and 'process_tree' hash every running executable on the endpoint and COST DEVICE CPU: do "
+     "not poll them), writes "
      "audit rows, and the result is stored in the response store for the retention period (90 days by "
      "default). SYNCHRONOUS: "
      "blocks until the device answers (about 20 seconds, never past the 25 second deadline plus one "
@@ -16352,8 +16354,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     // retry-hint-exempt: this write path stays on the fail-soft
                     // get_group() (unlike get_management_group above, which
                     // moved to get_group_checked for #1762) — a collapsed
-                    // not-found/degrade nullopt, mirroring REST's PUT route's
-                    // own flat 404 exactly (also still on get_group()).
+                    // not-found/degrade nullopt answered as a flat
+                    // "group not found". REST's PUT route differs: it reads
+                    // through get_group_checked and answers a failed read as
+                    // a store fault (503), only an authoritative absence as
+                    // 404.
                     mcp_audit("denied", "group not found");
                     res.set_content(a4_error(kInvalidParams, "group not found"), "application/json");
                     return;
@@ -16407,20 +16412,78 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                 }
 
+                // Audit-first (ADR-0033 section 9, "no audit row, no mutation"); the REST twin is
+                // PUT /api/v1/management-groups/{id} and the rows, tokens and posture are the
+                // same: a re-parent changes the reach every role granted on an ancestor group
+                // extends to. The key every row carries is the group name the update leaves
+                // (`(not recordable)` when the audit trail cannot carry it); the store's own
+                // fault text (libpq output) is never returned or audited.
+                // Only the `attempted` row and the `session_revoked` / `permission_revoked` rows
+                // carry the name key; the `success` row and the failure rows written after the
+                // store call carry the change key (what changed, old to new). The old values are
+                // the ones read before the `attempted` row. Same builders as the REST twin
+                // (mgmt_group_update_detail.hpp).
+                const std::string update_key = mgmt_group_update_name_key(updated.name);
+                const std::string change_key = mgmt_group_update_change_key(*existing, updated);
+                if (!mcp_audit_attempted_or_refuse("management_group.update", group_id,
+                                                   update_key,
+                                                   "audit unavailable; group not updated"))
+                    return;
+                // The attempted row can wait on the audit pool: authenticate and authorise
+                // again, so a credential revoked or a grant removed meanwhile changes nothing.
+                // `auth_fn` / `perm_fn` write their own 401 / 403 into `res`.
+                const auto fresh = auth_fn(req, res);
+                if (!fresh || fresh->username != session->username) {
+                    (void)mg_audit_bound("management_group.update", "failure", group_id,
+                                         mgmt_group_failure_detail("session_revoked", update_key));
+                    if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                        res.status = 401;
+                        res.set_content(a4_error(kPermissionDenied, "authentication required",
+                                                 "authenticate again and retry the call"),
+                                        "application/json");
+                    }
+                    return;
+                }
+                if (!perm_fn(req, res, "ManagementGroup", "Write")) {
+                    (void)mg_audit_bound(
+                        "management_group.update", "failure", group_id,
+                        mgmt_group_failure_detail("permission_revoked", update_key));
+                    return;
+                }
+
                 auto result = mgmt_store->update_group(updated);
                 if (!result) {
+                    // The attempted row is stored, so it gets an outcome with a FIXED token.
+                    const bool gone = result.error() == "group not found";
+                    const auto token = gone ? std::string_view("group_not_found")
+                                            : create_failure_token(result.error());
+                    const bool fault = !gone && token == kMgmtGroupTokenStoreError;
+                    const bool audit_ok =
+                        mg_audit_bound("management_group.update", "failure", group_id,
+                                       mgmt_group_failure_detail(token, change_key));
+                    mcp_audit("failure", fault ? std::string(kMgmtGroupTokenStoreError)
+                                               : result.error());
+                    if (fault) {
+                        // The cause is logged (sanitised), never returned to the caller or audited.
+                        spdlog::warn("management_group.update store failure: {}",
+                                     ::yuzu::log_key_token(result.error()));
+                        res.set_content(
+                            a4_error(kInternalError, "Management group store unavailable",
+                                     "retry the request",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
+                        return;
+                    }
+                    // A name conflict, a missing group or a validation literal: closed text.
                     const auto info = classify_mgmt_group_error(result.error());
-                    const bool audit_ok = audit_fn(req, "management_group.update", "failure",
-                                                   "ManagementGroup", group_id, result.error());
                     res.set_content(
                         a4_error(info.code, result.error(), {}, /*retry_after_ms=*/info.retry_after_ms,
                                  {}, audit_ok),
                         "application/json");
-                    mcp_audit("failure", result.error());
                     return;
                 }
-                const bool audit_ok = audit_fn(req, "management_group.update", "success",
-                                               "ManagementGroup", group_id, updated.name);
+                const bool audit_ok = mg_audit_bound("management_group.update", "success",
+                                                     group_id, change_key);
                 mcp_audit("success", group_id);
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // PUT /api/v1/management-groups/{id} calls the SAME function
@@ -23244,7 +23307,17 @@ McpServer::HandlerFn McpServer::build_handler(
                             // An unwired function (or a kind with no pair in the table) is a
                             // permanent misconfiguration, not an outage: the same non-retryable
                             // answer an unwired scope gate gives. A ceiling that could not be READ
-                            // stays a retryable store fault.
+                            // stays a retryable store fault. The refusal writes no audit row, so
+                            // this counter is its only trace (surface label only).
+                            if (metrics != nullptr) {
+                                try {
+                                    metrics
+                                        ->counter(live::kLiveCeilingNoVerdictMetric,
+                                                  {{"surface", "mcp"}})
+                                        .increment();
+                                } catch (...) { // NOLINT(bugprone-empty-catch) must not fail a call
+                                }
+                            }
                             outcome = live::LiveOutcome::kNotConfigured;
                             res.set_content(a4_error(kInternalError,
                                                      "service-token ceiling not configured", {}, -1,
@@ -23416,6 +23489,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         const std::string withheld(live::to_token(*outcome));
                         const bool row_ok = domain_row("failure", withheld);
                         res.status = 200;
+                        if (ceiling_redecision.result ==
+                            live::LiveCeilingDecision::Result::kNoVerdict) {
+                            if (metrics != nullptr) {
+                                try {
+                                    metrics
+                                        ->counter(live::kLiveCeilingNoVerdictMetric,
+                                                  {{"surface", "mcp"}})
+                                        .increment();
+                                } catch (...) { // NOLINT(bugprone-empty-catch) must not fail a call
+                                }
+                            }
+                        }
                         if (*outcome == live::LiveOutcome::kNotConfigured) {
                             // Unwired (a permanent misconfiguration): not retryable, and no
                             // `reason` on the wire (`not_configured` carries none on either

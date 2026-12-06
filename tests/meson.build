@@ -113,6 +113,18 @@ if host_machine.system() == 'darwin'
   # shared ES client in a later slice) compiles the same way core itself does.
   agent_test_native_deps += endpoint_security_deps
   agent_test_native_args += endpoint_security_args
+elif host_machine.system() == 'linux'
+  # test_spark_mechanism.cpp's private-bus harness (#8985) calls the real sd-bus API
+  # directly (a fake org.freedesktop.systemd1 owner and its parent-side probe), under
+  # the same YUZU_HAVE_LIBSYSTEMD gate that agent_platform_args carries. The yuzu_agent_core_dep
+  # above declares no `dependencies:`, so libsystemd never propagates to this exe either.
+  # Same shape as the echo tests' probe below and agents/core/meson.build: honours
+  # systemd_guard, so a build without libsystemd still configures when it is auto/disabled.
+  libsystemd_agent_test_dep = dependency('libsystemd', required: get_option('systemd_guard'),
+                                         include_type: 'system')
+  if libsystemd_agent_test_dep.found()
+    agent_test_native_deps += libsystemd_agent_test_dep
+  endif
 elif host_machine.system() == 'windows'
   # test_icmp_probe.cpp (Wave 2 WP-0): ws2_32 for WSAStartup/getaddrinfo/
   # htons, iphlpapi for IcmpCreateFile/IcmpCloseHandle -- icmp_probe.hpp's
@@ -351,6 +363,7 @@ agent_test_exe = executable(
     'unit/test_spark_mechanism.cpp',
     'unit/test_spark_registry_verdict.cpp', # #7877 R2: the pure verdict classifier (spark_registry_verdict.hpp), every platform
     'unit/test_spark_file_sentinel.cpp', # #7877 F2: the pure half of the File parent-directory watch (spark_file_sentinel.hpp), every platform
+    'unit/test_spark_worker_pulse.cpp', # #8985: SparkWorkerPulse (spark_worker_pulse.hpp), the one definition of "inside a pass", every platform
     'unit/test_guardian_spark_bridge.cpp',
     'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
@@ -510,7 +523,11 @@ agent_test_exe = executable(
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
-    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover and scan: the real plugin via LocalDispatcher, real init (cursor key); discover's real per-OS plan on the build host, scan's descriptor and refusals (never its real plan: it would walk the build host)
+    'unit/test_certificates_keystore_java.cpp',  # cert scan: the JKS, JCEKS and BKS readers against files written by keytool and BouncyCastle (integrity values, bounds, key entries skipped)
+    'unit/test_certificates_keystore_misc.cpp',  # cert scan: the NSS cert9 reader (a database written by NSS, deserialized in memory) and the formats recognised by name only
+    'unit/test_certificates_keystore_pkcs.cpp',  # cert scan: the PKCS#12 reader (real openssl fixtures, built safes) and the key-derivation work budget it spends
+    'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
@@ -573,6 +590,7 @@ agent_test_exe = executable(
     'unit/test_rpmdb_parsers.cpp',            # SAM-45: rpm header blob + ndb + Berkeley DB hash readers (agents/shared/rpmdb_parsers.hpp) over real captures, [rpmdb][pkgdb], portable
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
+    'unit/test_pkgdb_files_read.cpp',         # read_package_files_bounded over its _for_test seam: the single-flight bound around read_package_files (agents/core/include/yuzu/agent/pkgdb_files_read.hpp)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -709,6 +727,12 @@ agent_test_exe = executable(
     'unit/test_remote_access_audit_legs.cpp',            # remote_access_audit: OS-free list_posix decision seam over injected fakes; portable
     'unit/test_remote_access_audit_posix_fs.cpp',        # remote_access_audit: the real POSIX fs binding under a TempDir (symlink/FIFO/cap/dirfd/mountinfo); body #if !defined(_WIN32)
     'unit/test_remote_access_audit_local_dispatcher.cpp',  # remote_access_audit: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_sshd_config_lex.cpp',                     # shared sshd_config lexer + IncludeContext (Linux/macOS/Windows bases); pure, portable
+    'unit/test_protocols_parsers_tls.cpp',               # certificates protocols: row model, value bound, sink stop rule + OS-level TLS parsers over labelled fixtures; pure, portable
+    'unit/test_protocols_parsers_servers.cpp',           # certificates protocols: nginx/Apache/IIS(libxml2)/HTTP.sys/RDP/WinRM/SQL Server parsers over labelled fixtures; pure, portable
+    'unit/test_protocols_parsers_ssh.cpp',               # certificates protocols: sshd_config/ssh_config parser on the shared lexer (Match/Host scopes, first value wins, references); pure, portable
+    'unit/test_protocols_parsers_ipsec.cpp',             # certificates protocols: swanctl/ipsec.conf/OpenVPN/NetworkManager/wpa_supplicant/WLAN XML/macOS plist parsers + the secret non-disclosure checks; pure, portable
+    'unit/test_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/command/clock boundaries; pure, portable
     'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
     'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
     'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS
@@ -753,8 +777,10 @@ agent_test_exe = executable(
     'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_fs_read.cpp',                     # walker seam: the pure bounded content reader (agents/shared/fs_read.hpp) over a fake chunk function and clock, pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
-    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
+    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan (agents/shared/file_search_volume_plan.hpp, re-exported by the plugin header), units and refused rows, fsv1 cursor and its transition rule, portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
+    'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
+    'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
     'unit/test_file_search_rows.cpp',            # file search plugin: row arity, budgets, extents model and the user-directory tag (agents/plugins/file_search/src), portable
     'unit/test_file_search_win_rules.cpp',       # file search plugin: every pure Windows decision -- root normaliser, label, entry classifier, extents decision and mapper, id policy, volume tokens (agents/plugins/file_search/src/file_search_win_rules.hpp), portable
     'unit/test_file_search_win_shell.cpp',       # file search plugin: the Windows shell over a salted temp tree -- listing, root check, facts and the two ioctls, volume reader, name rule, key, profile roots (body Windows-only)
@@ -1043,9 +1069,13 @@ agent_test_exe = executable(
                 file_search_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
                 ],
 )
-# ONE agent test is [tsan-heavy] as of #4153 (down from three): the #3848 concurrency soak
-# against a BLOCKING Spark backend/send callback ("...TSan checkpoint, #3848)"). It is
-# SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
+# TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark
+# backend/send callback ("...TSan checkpoint, #3848)"; the only one as of #4153, down from
+# three), and the #5766 S1 race of stop() against the drain worker's orphan probe with traffic
+# on both lanes (test_guardian_outbox_drain_worker.cpp; a race test with no mutant, and a plain
+# build has no instrumentation to find a race with, so it gains nothing from it there). The rest
+# of this paragraph is about #3848.
+# It is SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
 # contention-dominated in the same way its two former siblings were - a real 60ms backend
 # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms) - ~4-15s under TSan, and the
 # reason it stays out of the plain/coverage suite: a PLAIN build has no instrumentation to
@@ -1071,7 +1101,7 @@ agent_test_exe = executable(
 # sanitizer ones.
 # #2373 (the split that first isolated [tsan-heavy] into its own budgeted entry, keeping a
 # stall here from timing out the fast suite) is superseded for those two tests by #4153's
-# redesign above; it remains the reason the sole survivor still gets its own entry. A
+# redesign above; it remains the reason the #3848 survivor still gets its own entry. A
 # wall-clock cap inside these tests was tried and backed out before either fix (a busy main
 # thread starving the workers it waited on) - #4153's fixed iteration counts are a different
 # shape, not a revival of that approach.
@@ -1218,14 +1248,16 @@ endif
 # reference spec carry the same `~[.]` explicitly. An exclusion-only spec drops
 # hidden `[.]` cases by Catch2's own rule (Linux-verified), but an inclusion term does NOT, so
 # without the suffix a carved tag pulls in cases the old single entry never ran.
-# Linux, 2026-10-01: the one `[tsan-heavy]` case (test_guardian_spark_runtime.cpp
-# ~2721, tagged [runtime][liveness], both carved here) would run twice, here and in
-# 'agent tsan-heavy checkpoints'. On Windows the
+# Linux, 2026-10-01: the one `[tsan-heavy]` case (the #3848 soak in
+# test_guardian_spark_runtime.cpp, tagged [runtime][liveness], both carved here) would run
+# twice, here and in 'agent tsan-heavy checkpoints'. On Windows the
 # `[.][flaky-4086][guardian][guard]...` case (test_guard_file.cpp ~1110, under
 # #ifdef _WIN32) carries [guard], which shard A carves, so there the suffix is what
 # keeps it out; that Windows leak was reasoned from the tags, NOT observed. The
 # `~[.]` on the complement is explicit because the exclusion-only hidden-case rule
 # was not reliably observed on real Windows hardware (comment below).
+# The #5766 S1 case, tagged [drain], is now a second [tsan-heavy] case (the sentence above
+# describes the one case that existed on 2026-10-01) and takes the same path.
 #
 # EXACTNESS IS PROVEN, BALANCE IS NOT: 'agent shard partition invariant' (below)
 # lists every shard with `--list-tests` against the real binary and fails on a
@@ -1332,7 +1364,7 @@ endif
 #
 # [tsan-heavy] is ALWAYS excluded from the shards (previously only in a plain build) - see
 # the #2373/#4153 split comment above and the dedicated 'agent tsan-heavy checkpoints' entry
-# below, which is the only place a sanitizer build runs the sole survivor now.
+# below, which is the only place a sanitizer build runs the two [tsan-heavy] cases now.
 #
 # [flaky-4086] is excluded the same way: a single quarantined case (test_guard_file.cpp,
 # "FileGuard rename: the compliant edge cache...") with a measured 9/10 standalone failure
@@ -1460,9 +1492,12 @@ test('agent shard partition invariant',
 )
 
 if get_option('b_sanitize') != 'none'
-  # #2373's split (below) still applies to the ONE remaining [tsan-heavy] case (#3848, a
-  # BLOCKING-backend soak, SQLite-free but genuinely contention-dominated: a real 60ms backend
-  # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended).
+  # #2373's split (below) still applies to the [tsan-heavy] cases: #3848 (a BLOCKING-backend
+  # soak, SQLite-free but genuinely contention-dominated: a real 60ms backend deadline, 30s
+  # watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended) and the later
+  # #5766 S1 (stop() against the orphan probe with traffic on both lanes; 10 iterations of about
+  # 0.21 s; its fixture opens an on-disk KvStore but every wait is bounded and a watchdog covers
+  # each iteration).
   # CORRECTION (#4153 round 3, governance-caught): #2345's ~8-minute Big Tam stall and #4018's
   # Wee Tam/Windows ASan recurrence were NEVER #3848 - #3848 wasn't added until 2026-09-04, six
   # weeks after #2345 merged, so it cannot have caused an incident that predates it. Both
@@ -1474,11 +1509,17 @@ if get_option('b_sanitize') != 'none'
   # (an in-memory FakeJournalStore) and off the unbounded stop-flag race that caused #2345/
   # #4018's stalls - they moved to [tsan] and now run in the fast shards above, in every build.
   # 600s here was ORIGINALLY sized off the measured ~480s (8-minute) stall when this entry held
-  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone now
+  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone then
   # runs against this budget with generous headroom (measured ~3s uncontended, within the ~4-15s
   # range above once real contention is added, both well under 600s) -
-  # left unchanged rather than tightened, since a single-test entry has no other case to protect
-  # from a stall's blast radius, and #3848's own 30s watchdogs already bound its own worst case.
+  # left unchanged rather than tightened. The entry is no longer a single-test entry: #5766 S1
+  # shares it, and S1's watchdog (yuzu::test::must_return_within, test_bounded_return.hpp) ENDS
+  # THE WHOLE PROCESS on a hang, so a hang in either case loses the other's result for that run
+  # (one blast radius, not two). S1's whole-iteration bound is 60s x kSpinScale (360s under a
+  # sanitizer), below this 600s, so a hang is reported by name rather than by this timeout.
+  # Measured under TSan, uncontended: both cases together 4.9s wall; the retained S1 timings are
+  # its TSan iterations of 0.207 to 0.213s each (about 2.1s for ten), so no per-case split of
+  # the 4.9s is stated. 4.9s is far below half of this 600s budget (300s). #3848's own 30s watchdogs still bound its own worst case.
   # Not the fast shards' budget above; nightly's own --timeout-multiplier 2
   # (Linux legs) / the windows-asan job's now-added multiplier scale 600s to 1200s under
   # sanitizer instrumentation plus contention. Do NOT replace this with a wall-clock cap inside
@@ -1744,6 +1785,7 @@ if build_server
       'unit/server/test_route_inventory.cpp', # HttplibRouteSink records registrations in RouteInventory (bare httplib::Server, no listen)
       'unit/server/test_step_up_wiring.cpp', # step-up chokepoint wired as the post-read stage (registry + HttplibRouteSink wrapper), over a real httplib::Server (no PG)
       'unit/server/test_post_read_stage.cpp', # PostReadStageRegistry + HttplibRouteSink handler wrapper: order, short-circuit, install guards, unwrapped servers (no PG)
+      'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -4969,6 +5011,16 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
   timeout: 30,
 )
 
+# #8209: every httplib client built under server/core/src goes through harden_outbound_client
+# (outbound_http_client.hpp), the one place decompression, Accept-Encoding and the response cap are
+# set. Lexical; carries its own mutation self-test and imports the agent gate's blank()/sites().
+test('server httplib clients use harden_outbound_client lexical gate (#8209)',
+  _python3_test,
+  args: [files('test_server_http_no_decompress_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared
 # destination guard, or intentionally fixed/local with a reason), guarded files call the guard, and
 # content_dist's clients never follow redirects. Lexical; carries its own mutation self-test.
@@ -4989,9 +5041,19 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
-# ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
-# plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
-# may spell. Lexical; the second entry runs its own mutation self-test.
+# #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
+# YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
+# its own mutation self-test.
+test('spark test-control export lexical gate (#8985)',
+  _python3_test,
+  args: [files('test_spark_test_control_export_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-3008: the NTFS volume reads are agent-core code, outside the file_search plugin tripwire's scope (that
+# tripwire pins only the plugin's calls to them). This pins the control codes, the two path opens and the rights
+# win_ntfs_enum.cpp may spell. Lexical; the second entry runs its own mutation self-test.
 test('agent-core NTFS volume read lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_win_ntfs_enum_lexical.py')],
@@ -5058,6 +5120,17 @@ test('live service ceiling wiring lexical gate (#2146)',
 test('bundle service ceiling wiring lexical gate (#9162)',
   _python3_test,
   args: [files('test_bundle_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
+# #9193: every DispatchCaller construction site under server/core/src is a recorded decision, stamped
+# with `service_scoped` or knowingly not. A new site (or a half-stamped one, or a stale row) fails, so
+# a hand-built caller cannot silently skip the service-token ceiling. Own in-memory mutation
+# self-test, no build.
+test('dispatch caller stamping sites lexical gate (#9193)',
+  _python3_test,
+  args: [files('test_dispatch_caller_stamping_sites_lexical.py')],
   suite: 'docs',
   timeout: 90,
 )
@@ -5472,6 +5545,15 @@ test('same-site gate production wiring lexical gate',
   args: [files('test_same_site_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+# ManagementGroupStore::set_commit_fault_for_test is a test-only fault injection into the group
+# delete transaction: nothing outside tests/ may call it (source-text only, so Python; carries its
+# own self-test).
+test('management group commit fault hook has no production caller lexical gate',
+  _python3_test,
+  args: [files('test_commit_fault_hook_callers_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 # The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
@@ -6252,6 +6334,16 @@ test('policy dispatch wiring lexical',
 test('policy dispatch wiring lexical selftest',
   _python3_test,
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty
+# snapshot literal, policy_fragments has only the known writers, and server.cpp still hands the one
+# authoriser closure to the fragment route and to pack install. Lexical gate; runs without a build.
+test('policy snapshot wiring lexical',
+  _python3_test,
+  args: [files('test_policy_snapshot_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

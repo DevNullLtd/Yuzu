@@ -112,8 +112,9 @@ cd::FileLeg real_leg() {
     const auto posix = std::make_shared<const fsw::PosixFs>();
     cd::FileLeg leg;
     leg.fs.list = [posix](const std::string& dir, std::size_t cap) { return posix->list(dir, cap); };
-    leg.fs.list_page = [posix](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap) {
-        return posix->list_page(dir, floor, cap);
+    leg.fs.list_page = [posix](const std::string& dir, const fsw::ListFloor& floor, std::size_t cap,
+                               const std::function<bool()>& stop) {
+        return posix->list_page(dir, floor, cap, stop);
     };
     leg.fs.open_file = [posix](const std::string& path) { return posix->open_file(path); };
     leg.fs.now = [] { return std::chrono::steady_clock::now(); };
@@ -691,7 +692,7 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
         r.truncated = true;
         return r;
     };
-    leg.fs.list_page = [&](const std::string&, const cd::fsw::ListFloor&, std::size_t) {
+    leg.fs.list_page = [&](const std::string&, const cd::fsw::ListFloor&, std::size_t, const std::function<bool()>&) {
         ++pages;
         return cd::fsw::ListResult{};
     };
