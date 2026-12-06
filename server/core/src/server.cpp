@@ -2724,6 +2724,16 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // A management-group delete whose COMMIT the database did not acknowledge, by how it was
+        // settled (pg_xact_status): `unknown` is the one that needs an operator. Pre-seeded so the
+        // family and its HELP/TYPE exist before the first event and absent()/increase() work.
+        metrics_.describe("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                          "Management-group deletes whose COMMIT was not acknowledged, by how the "
+                          "outcome was settled (committed/rolled_back/unknown)",
+                          "counter");
+        for (const auto outcome : {"committed", "rolled_back", "unknown"})
+            metrics_.counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                             {{"outcome", outcome}});
         // Fleet file search job store (ADR-0006). Every read or write that could not answer,
         // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
         // the series exist before the first fault.
@@ -14884,6 +14894,80 @@ private:
         return yuzu::server::authz::compose_exec_visible(facts);
     }
 
+    /// WP06 F4: whether the RBAC reads `derive_exec_visible` depends on for `sess` can be
+    /// answered now. `derive_exec_visible` narrows a failed read to "nothing visible" (fail
+    /// closed); a caller that must tell an outage from a definite "none" asks this first. It
+    /// makes the same reads, not the decision: a service-scoped session's tag read, the
+    /// enforcement state (`rbac_enforcement_in_effect`), the global Execution:Execute grant and
+    /// the scoped visible set.
+    /// Residual: a read that degrades between this probe and `derive_exec_visible` still yields
+    /// an empty set, so the route then answers "outside your visible device scope".
+    [[nodiscard]] bool exec_visible_reads_available(const auth::Session& sess) {
+        if (!sess.token_scope_service.empty()) {
+            if (!tag_store_)
+                return false;
+            return tag_store_
+                ->agents_with_tag(std::string(authz::kServiceTagKey), sess.token_scope_service)
+                .has_value();
+        }
+        // Routed A2/A1 clause 4: never the cached enforcement label; the same reads
+        // derive_exec_visible makes, through the one pure decision.
+        ExecVisibleReads r;
+        r.enforcement_in_effect = rbac_enforcement_in_effect(rbac_store_.get());
+        r.store_open = rbac_store_ && rbac_store_->is_open();
+        r.engine = sess.is_engine();
+        r.elevated = auth::is_elevated(sess);
+        r.global_grant = [&]() -> std::optional<bool> {
+            auto g = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
+            if (!g)
+                return std::nullopt;
+            return *g;
+        };
+        r.scoped_read_ok = [&] {
+            return rbac_store_
+                ->visible_agents_for_permission(sess.username, "Execution", "Execute",
+                                                mgmt_group_store_.get())
+                .has_value();
+        };
+        return decide_exec_visible_reads_available(r);
+    }
+
+    /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that
+    /// could not be answered: the RBAC store is missing or closed, or the checked read of the
+    /// securable the denial names failed. Residual (stated in policy-engine.md): this is a SECOND
+    /// read, after `dispatch_permission` collapsed its own failed read to `false`; a failure of
+    /// that first read which has cleared by this one is reported as a refusal (fail closed). The
+    /// single typed admit/deny/degraded read from the dispatch seam is tracked as a follow-up.
+    [[nodiscard]] bool rbac_read_unavailable(const std::string& principal,
+                                             const std::string& securable,
+                                             yuzu::server::authz::Operation op) const {
+        // Routed A2/A1 clause 4: never the cached enforcement label; a closed store or a failed
+        // checked read of the named grant is the outage.
+        return decide_rbac_read_unavailable(
+            rbac_store_ && rbac_store_->is_open(), !securable.empty(), [&] {
+                return rbac_store_
+                    ->check_permission_checked(principal, securable,
+                                               std::string(yuzu::server::authz::to_string(op)))
+                    .has_value();
+            });
+    }
+
+    /// WP06 F4: whether a `kill_switched` dispatch dry run rests on a kill-switch read that
+    /// failed. The shared gate reads a degraded config store as "switched off"; this re-reads the
+    /// switch and calls it unavailable only when the store is closed or that read fails too. A
+    /// read that succeeds is taken as the answer, whatever it says, because "switched off for
+    /// every OS" also reaches the gate as a refusal with the base switch on. Residual: a
+    /// transient failure of the gate's read that has cleared by this one is reported as a
+    /// refusal (fail closed).
+    [[nodiscard]] bool kill_switch_read_unavailable(const std::string& plugin,
+                                                    const std::string& action) const {
+        if (!plugin_config_store_)
+            return false; // unwired gate is legacy-open; a kill_switched answer did not come from it
+        if (!plugin_config_store_->is_open())
+            return true;
+        return !plugin_config_store_->get_kill_switch(plugin, action).has_value();
+    }
+
     /// PLAN-006: wraps `derive_exec_visible` with the caller's IDENTITY, so a
     /// dispatch surface with a live Session can hand `dispatch_confined` a
     /// principal to work with, not only a visibility filter. Pure plumbing —
@@ -16116,55 +16200,6 @@ private:
     nlohmann::json get_visible_agents_json(const std::string& username) {
         return yuzu::server::visibility::visible_agents_json(
             registry_.to_json_obj(), rbac_store_.get(), mgmt_group_store_.get(), username);
-    }
-
-    /// Auto-create a dynamic management group for a service tag value. Membership is a
-    /// SNAPSHOT taken once, when the group is created: if the group already exists this returns
-    /// early, so a later `service` tag write never adds or removes members.
-    void ensure_service_management_group(const std::string& service_value) {
-        if (!mgmt_group_store_ || service_value.empty())
-            return;
-
-        std::string group_name = "Service: " + service_value;
-        auto existing = mgmt_group_store_->find_group_by_name(group_name);
-        if (existing)
-            return;
-
-        ManagementGroup g;
-        g.name = group_name;
-        g.description = "Auto-created for IT service: " + service_value;
-        g.membership_type = "dynamic";
-        g.scope_expression = "tag:service == \"" + service_value + "\"";
-        g.created_by = "system";
-
-        auto result = mgmt_group_store_->create_group(g);
-        if (result) {
-            // Populate with agents that have this service tag. Degrade
-            // fails CLOSED: dynamic-group membership is confinement input,
-            // so a degraded tag read must never refresh the group to empty.
-            // Prior membership is retained; there is NO automatic
-            // repopulation pass (governance UP-5 — an earlier comment here
-            // claimed one), and this is the ONLY call to
-            // refresh_dynamic_membership: the helper returns early once the
-            // group exists, so a skipped refresh here leaves the group
-            // without those members until an operator adds them with
-            // POST /api/v1/management-groups/{id}/members, or the group is
-            // deleted and re-created. There is no dedicated recovery
-            // runbook for this; a degraded tag store is a
-            // `TagStore::agents_with_tag` failure, diagnosed the same way as
-            // any other store-degrade log line.
-            if (tag_store_) {
-                if (auto agents = tag_store_->agents_with_tag("service", service_value)) {
-                    mgmt_group_store_->refresh_dynamic_membership(*result, *agents);
-                } else {
-                    spdlog::error("Auto-group '{}': tag store degraded resolving service '{}' — "
-                                  "skipping membership refresh (fail-closed)",
-                                  group_name, service_value);
-                }
-            }
-            spdlog::info("Auto-created management group '{}' for service '{}'", group_name,
-                         service_value);
-        }
     }
 
     /// #4672: apply a terminal FAILURE `CommandResponse` (built by
@@ -19588,12 +19623,6 @@ private:
             return auth_routes_->deny_service_scoped_service_tag_mutation(req, res, action,
                                                                            agent_id, key);
         };
-        // #2542 PR-11: wraps ServerImpl::ensure_service_management_group —
-        // POST /api/tags/set's side effect when the `service` tag changes.
-        // Only tag_routes.cpp calls this today.
-        auto ensure_service_management_group_fn = [this](const std::string& service_value) {
-            ensure_service_management_group(service_value);
-        };
         // #2542 PR-11: wraps ServerImpl::push_asset_tags_to_agent — POST
         // /api/tags/set's side effect when a structured category tag
         // changes. Only tag_routes.cpp calls this today.
@@ -19603,7 +19632,7 @@ private:
 
         // #2542 PR-11: the 4-route Tags API (/api/tags[/set|/delete|/query]),
         // extracted onto the same inline_sink seam. Needs
-        // scoped_perm_fn/auth_fn (defined above) plus the three
+        // scoped_perm_fn/auth_fn (defined above) plus the two
         // just-defined closures.
         yuzu::server::tag::register_tag_routes(
             inline_sink, yuzu::server::tag::Deps{
@@ -19613,8 +19642,6 @@ private:
                              .deny_service_scoped_tag_mutation_fn =
                                  deny_service_scoped_tag_mutation_fn,
                              .audit_fn = audit_fn,
-                             .ensure_service_management_group_fn =
-                                 ensure_service_management_group_fn,
                              .push_asset_tags_to_agent_fn = push_asset_tags_to_agent_fn,
                              .store = tag_store_.get(),
                          });
@@ -24131,6 +24158,103 @@ private:
         wf_deps.workflow_run = workflow_run_fn; // same closure MCP execute_workflow gets
         wf_deps.workflow_idempotency_lookup = workflow_idempotency_lookup_fn; // and the same lookup
         wf_deps.authorize_dispatch = authorize_dispatch; // the step-pair dry run (sec-4)
+        // WP06 F4 (#6065 owns the dispatch-identity change and is NOT touched here): a policy
+        // fragment's check/postCheck/fix instruction later runs as the SYSTEM caller: at fire time
+        // the dispatch gate (G01) refuses every approval-gated, Destructive or reserved pair, but
+        // nobody's per-action RBAC or device visibility is consulted. Authorize the AUTHOR
+        // (fragment create) for each instruction's (plugin, action) NOW, through the SAME
+        // `authorize_dispatch` closure MCP and the workflow execute twins share, as a non-system
+        // caller. A degraded instruction read refuses (503), never admits. An instruction that does
+        // not exist, or has no plugin or action, is a 400. The pair comes back as two fields.
+        // Residual (comp-4, recorded in policy-engine.md): a principal demoted or removed AFTER
+        // approving keeps the stored fragment live. The approver is stored
+        // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
+        // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
+        const AuthorizeInstructionFn authorize_instruction =
+            [this, authorize_dispatch](const httplib::Request& req,
+                                       const std::string& instruction_id) -> InstructionAuthority {
+            InstructionAuthority out;
+            auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
+            if (!sess) {
+                out.status = 401;
+                out.message = "authentication required";
+                return out;
+            }
+            if (!instruction_store_) {
+                out.status = 503;
+                out.message = "instruction store unavailable";
+                return out;
+            }
+            auto def = instruction_store_->get_definition(instruction_id);
+            if (!def) {
+                out.status = 503;
+                out.message = "instruction store degraded — try again";
+                return out;
+            }
+            if (!*def || (*def)->plugin.empty() || (*def)->action.empty()) {
+                out.status = 400;
+                out.message = "unknown instruction (or one with no plugin.action): " +
+                              ::yuzu::log_token(instruction_id);
+                return out;
+            }
+            const auto caller = derive_dispatch_caller(*sess);
+            auto decision = authorize_dispatch(caller, (*def)->plugin, (*def)->action);
+            if (!decision) {
+                const auto& denial = decision.error();
+                // An outage is never a denial: a `forbidden` answer whose RBAC read could not be
+                // confirmed, or a `kill_switched` answer whose kill-switch read failed, is 503.
+                const bool outage = yuzu::server::dispatch_denial_is_outage(
+                    denial.reason,
+                    denial.reason == yuzu::server::detail::DispatchDenialReason::Forbidden &&
+                        rbac_read_unavailable(sess->username, denial.securable, denial.operation),
+                    denial.reason == yuzu::server::detail::DispatchDenialReason::KillSwitched &&
+                        kill_switch_read_unavailable((*def)->plugin, (*def)->action));
+                if (outage) {
+                    out.status = 503;
+                    out.message = "instruction " + ::yuzu::log_token(instruction_id) +
+                                  ": authorization could not be checked, try again";
+                    return out;
+                }
+                const auto text = yuzu::server::describe_dispatch_denial(
+                    denial.reason, (*def)->plugin, (*def)->action, denial,
+                    yuzu::server::DenialSurface::kRest);
+                out.status = 403;
+                out.denial_reason = std::string(yuzu::server::detail::to_string(denial.reason));
+                out.message = "instruction " + ::yuzu::log_token(instruction_id) + " (" +
+                              (*def)->plugin + "." + (*def)->action + "): " + text.message;
+                return out;
+            }
+            out.ok = true;
+            out.status = 200;
+            out.plugin = (*def)->plugin;
+            out.action = (*def)->action;
+            return out;
+        };
+        // ONE closure, every storing surface (policy fragments AND product packs).
+        wf_deps.authorize_instruction_fn = authorize_instruction;
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
+        // The operator of a manual remediation reaches only the devices they may execute on: the
+        // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
+        // disagree about who the operator is. No session means no devices (never unfiltered).
+        // An RBAC read that failed is reported as unavailable (503 on the route), never as an
+        // empty visible set that would read "outside your visible device scope".
+        const CallerVisibleFn caller_visible =
+            [this](const httplib::Request& req) -> CallerVisibility {
+            CallerVisibility out;
+            auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
+            if (!sess) {
+                out.available = true; // no principal: a definite "none"
+                return out;
+            }
+            if (!exec_visible_reads_available(*sess))
+                return out; // available=false, visible=deny-all
+            out.available = true;
+            out.visible = derive_dispatch_caller(*sess).exec_visible;
+            return out;
+        };
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_caller_visible_fn(caller_visible);
         // The per-step credential liveness check of the v1 execute run: the SAME function MCP's
         // held-open streams re-validate through (tri-state; an engine principal's Active check
         // included), asked authoritatively: the API-token row and an engine principal are read
@@ -25285,9 +25409,6 @@ private:
             quarantine_store_.get(), response_store_.get(), instruction_store_.get(),
             execution_tracker_.get(), schedule_engine_.get(), approval_manager_.get(),
             tag_store_.get(), audit_store_.get(),
-            [this](const std::string& service_value) {
-                ensure_service_management_group(service_value);
-            },
             [this](const std::string& agent_id, const std::string& key) {
                 // Push asset tags to agent when a structured category changes
                 // Case-insensitive match: API may receive "Role" but kCategoryKeys are lowercase

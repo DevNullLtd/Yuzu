@@ -523,7 +523,11 @@ agent_test_exe = executable(
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
-    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover and scan: the real plugin via LocalDispatcher, real init (cursor key); discover's real per-OS plan on the build host, scan's descriptor and refusals (never its real plan: it would walk the build host)
+    'unit/test_certificates_keystore_java.cpp',  # cert scan: the JKS, JCEKS and BKS readers against files written by keytool and BouncyCastle (integrity values, bounds, key entries skipped)
+    'unit/test_certificates_keystore_misc.cpp',  # cert scan: the NSS cert9 reader (a database written by NSS, deserialized in memory) and the formats recognised by name only
+    'unit/test_certificates_keystore_pkcs.cpp',  # cert scan: the PKCS#12 reader (real openssl fixtures, built safes) and the key-derivation work budget it spends
+    'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
@@ -773,7 +777,7 @@ agent_test_exe = executable(
     'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_fs_read.cpp',                     # walker seam: the pure bounded content reader (agents/shared/fs_read.hpp) over a fake chunk function and clock, pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
-    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
+    'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan (agents/shared/file_search_volume_plan.hpp, re-exported by the plugin header), units and refused rows, fsv1 cursor and its transition rule, portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
     'unit/test_file_search_ntfs_source.cpp',     # file search plugin: one slice over a volume's NTFS file records -- selection of names, resume position, timeouts and budgets, over fake pages, fake names and a fake clock (file_search_ntfs_source.hpp), portable
     'unit/test_file_search_package.cpp',         # file search plugin: the package_files request, path rules and one-call slice over fakes (agents/plugins/file_search/src/file_search_package.hpp)
@@ -1781,6 +1785,7 @@ if build_server
       'unit/server/test_route_inventory.cpp', # HttplibRouteSink records registrations in RouteInventory (bare httplib::Server, no listen)
       'unit/server/test_step_up_wiring.cpp', # step-up chokepoint wired as the post-read stage (registry + HttplibRouteSink wrapper), over a real httplib::Server (no PG)
       'unit/server/test_post_read_stage.cpp', # PostReadStageRegistry + HttplibRouteSink handler wrapper: order, short-circuit, install guards, unwrapped servers (no PG)
+      'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
@@ -5005,6 +5010,16 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
   timeout: 30,
 )
 
+# #8209: every httplib client built under server/core/src goes through harden_outbound_client
+# (outbound_http_client.hpp), the one place decompression, Accept-Encoding and the response cap are
+# set. Lexical; carries its own mutation self-test and imports the agent gate's blank()/sites().
+test('server httplib clients use harden_outbound_client lexical gate (#8209)',
+  _python3_test,
+  args: [files('test_server_http_no_decompress_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared
 # destination guard, or intentionally fixed/local with a reason), guarded files call the guard, and
 # content_dist's clients never follow redirects. Lexical; carries its own mutation self-test.
@@ -5529,6 +5544,15 @@ test('same-site gate production wiring lexical gate',
   args: [files('test_same_site_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+# ManagementGroupStore::set_commit_fault_for_test is a test-only fault injection into the group
+# delete transaction: nothing outside tests/ may call it (source-text only, so Python; carries its
+# own self-test).
+test('management group commit fault hook has no production caller lexical gate',
+  _python3_test,
+  args: [files('test_commit_fault_hook_callers_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 # The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
@@ -6309,6 +6333,16 @@ test('policy dispatch wiring lexical',
 test('policy dispatch wiring lexical selftest',
   _python3_test,
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty
+# snapshot literal, policy_fragments has only the known writers, and server.cpp still hands the one
+# authoriser closure to the fragment route and to pack install. Lexical gate; runs without a build.
+test('policy snapshot wiring lexical',
+  _python3_test,
+  args: [files('test_policy_snapshot_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

@@ -184,14 +184,15 @@ client compiled with `CPPHTTPLIB_BROTLI_SUPPORT` unless that client calls `set_d
 This applies whatever the request's `Accept-Encoding` header said, because the peer chooses the
 encoding.
 
-- **Server.** Every `server/core` source is compiled with `CPPHTTPLIB_BROTLI_SUPPORT`, and no server
-  client disables decompression. The decoder therefore runs on responses from:
-  - the OIDC provider: discovery, JWKS and token endpoint (`oidc_provider.cpp`);
-  - the NVD feed (`nvd_client.cpp`);
-  - webhook targets (`webhook_store.cpp`) and offload targets (`offload_target_store.cpp`);
-  - the directory-sync provider (`directory_sync.cpp`);
-  - analytics sinks (`analytics_sinks.cpp`);
-  - health-check targets (`healthcheck_probe.cpp`).
+- **Server.** Every `server/core` source is compiled with `CPPHTTPLIB_BROTLI_SUPPORT`. Each
+  outbound client (the OIDC provider, the NVD feed, webhook and offload targets, directory sync,
+  analytics sinks and the health-check probe) is passed to `harden_outbound_client`
+  (`server/core/src/outbound_http_client.hpp`) right after construction. The helper calls
+  `set_decompress(false)`, sets `Accept-Encoding: identity` (httplib otherwise adds `br` itself) and
+  bounds the response body with a named `OutboundBodyCap`. A consumer that reads the body refuses a
+  non-identity `Content-Encoding` before using it. `tests/test_server_http_no_decompress_lexical.py`
+  requires the helper for every client under `server/core/src` and bans `set_decompress(`,
+  `set_default_headers(` and a client `set_payload_max_length(` outside it.
 
   Inbound requests do not reach the decoder. The pre-routing body-cap gate refuses any
   non-identity `Content-Encoding` with 415 before the body is read (`evaluate_body_cap` in
