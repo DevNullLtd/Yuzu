@@ -1358,7 +1358,7 @@ A read that is answered in slices, each slice a call that carries the agent's re
 otherwise need a fresh approval for every slice, because a ticket is spent once per exact call. A
 catalogue row can declare the request parameter that carries the token (its *continuation
 parameter*); the server then lets ONE approval cover the whole read. Only a read gated `None` or
-`AdminOrApproval` can declare one, and today `file_search.search` and `certificates.walk` do, each with `cursor`. For any
+`AdminOrApproval` can declare one, and `file_search.search` and `certificates.walk` do, each with `cursor`. For any
 other tool or action nothing below applies: one approval, one call.
 
 - **What the ticket is bound to.** For such a row the ticket's recorded arguments are the call's
