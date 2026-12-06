@@ -11,6 +11,8 @@
 // ResponseStore, ExecutionTracker, notification and analytics store, and reads the result back the
 // way each kind of reader would. Every PG case runs the same expectations through both paths: the
 // two paths share one function, and a divergence is the defect.
+#include <algorithm>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -850,6 +852,22 @@ TEST_CASE("numbered plugin output matching control text survives both ingest pat
         CHECK(row.response_frame_position == (row.output == "__keepalive__" ? 1 : 2));
         CHECK((row.output == "__keepalive__" || row.output == "__timing__|10"));
     }
+}
+
+TEST_CASE("the Echo console reports partial coverage on a successful terminal",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = "echo-1ee70006";
+    h.dispatched(id, "echo");
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_CONSTRAINED);
+    h.ingest(terminal);
+    std::lock_guard lock(h.bus_mu);
+    CHECK(std::ranges::any_of(h.seen, [](const auto& event) {
+        return event.event_type == "command-status" && event.data.find(">PARTIAL</span>") != std::string::npos;
+    }));
 }
 
 TEST_CASE("unindexed plugin output retains its reserved text when the dispatched action is present",

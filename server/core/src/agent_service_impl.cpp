@@ -10,6 +10,7 @@
 #include "ota_transfer_rules.hpp"
 
 #include <algorithm>
+#include <format>
 #include <string_view>
 
 #include <grpc/grpc_security_constants.h>
@@ -71,6 +72,18 @@ namespace yuzu::server::detail {
 using yuzu::server::html_escape;
 
 namespace {
+// Command progress and data coverage are distinct. The shared console has only
+// this terminal badge, so surface the Echo declaration without displaying agent text.
+void publish_command_status(EventBus& bus, const std::string& plugin, const pb::CommandResponse& response) {
+    const bool success = response.status() == pb::CommandResponse::SUCCESS;
+    const bool partial = success && plugin == "echo" &&
+        (response.plugin_result_status() == pb::CommandResponse::PLUGIN_RESULT_CONSTRAINED ||
+         response.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL);
+    const char* css = partial ? "badge-warning" : success ? "badge-done" : "badge-error";
+    const char* label = partial ? "PARTIAL" : success ? "DONE" : "ERROR";
+    bus.publish("command-status", std::format("<span id=\"status-badge\" class=\"{}\" hx-swap-oob=\"outerHTML\">{}</span>", css, label));
+}
+
 bool lacks_frame_provenance(const pb::CommandResponse& resp) {
     return !resp.response_frame_repaired() && resp.response_attempt_id().empty() && resp.response_frame_position() == 0 &&
            resp.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
@@ -1938,13 +1951,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             std::string status_str =
                 (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
             metrics_.counter("yuzu_commands_completed_total", {{"status", status_str}}).increment();
-            {
-                std::string badge_cls = (status_str == "done") ? "badge-done" : "badge-error";
-                std::string badge_text = (status_str == "done") ? "DONE" : "ERROR";
-                bus_.publish("command-status", "<span id=\"status-badge\" class=\"" + badge_cls +
-                                                   "\" hx-swap-oob=\"outerHTML\">" + badge_text +
-                                                   "</span>");
-            }
+            publish_command_status(bus_, prov.plugin, resp);
 
             if (auto analytics_store = analytics_store_.lock()) {
                 AnalyticsEvent ae;
@@ -2349,13 +2356,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
 
         std::string status_str = (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
         metrics_.counter("yuzu_commands_completed_total", {{"status", status_str}}).increment();
-        {
-            std::string badge_cls = (status_str == "done") ? "badge-done" : "badge-error";
-            std::string badge_text = (status_str == "done") ? "DONE" : "ERROR";
-            bus_.publish("command-status", "<span id=\"status-badge\" class=\"" + badge_cls +
-                                               "\" hx-swap-oob=\"outerHTML\">" + badge_text +
-                                               "</span>");
-        }
+        publish_command_status(bus_, prov.plugin, resp);
 
         if (auto analytics_store = analytics_store_.lock()) {
             AnalyticsEvent ae;
