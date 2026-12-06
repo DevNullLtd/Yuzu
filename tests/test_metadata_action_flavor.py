@@ -109,11 +109,13 @@ What it pins in those files:
   such as `id: true`, is refused by name), and its `run` reads `$TAGS` and
   does not write TAGS itself (an assignment such as `TAGS=`, `TAGS+=` or
   `TAGS[0]=`, with or without `export`, `local` or `declare`, or `read`,
-  `mapfile`, `readarray`, `unset` or `printf -v` naming it). This fails
-  closed: any `TAGS=` text counts, even in quotes or an echo, and so does a
-  bare TAGS word anywhere on a line (joined across backslash-newlines) that
-  runs one of those builtins. A tag list typed by hand into TAGS would skip
-  the flavor pin.
+  `mapfile`, `readarray`, `unset`, `printf -v`, `declare -n` or `for` naming
+  it). The rule is a whitelist, so it fails closed: every mention of the name
+  TAGS in the script must be a plain read, `$TAGS`, `${TAGS}`, or `${TAGS`
+  followed by `:-`, `-`, `:?`, `?`, `:+` or `+`. Any other mention, an echo or
+  a comment included, is refused, as is a longer name ending in TAGS after a
+  letter (`XTAGS`). A tag list typed by hand into TAGS would skip the flavor
+  pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs;
 - any job in any workflow whose step runs `image-publish.sh tag` is one of
@@ -140,8 +142,9 @@ one; a reference whose `@` comes from an expression placed straight after the
 name (`docker/metadata-action${{ env.AT_REF }}`); a wrapper given the
 owner and the repository as separate inputs; a Tag step whose script reads
 `$TAGS` but also, or instead, passes a hand-typed tag, or writes TAGS in a
-form the check does not spell (`eval`, a nameref, a sourced script, a
-`${TAGS:=...}` expansion, a `BASH_ENV` or a `shell:` override on the step)
+form that does not spell the name (`eval`, a computed nameref, a quoting split
+such as `T''AGS`, a sourced script, a `BASH_ENV` or a `shell:` override on the
+step)
 (image-publish.sh's distinct-tags check refuses a second `:latest` on a stable
 release only; on a prerelease a hand-typed `:latest` is the only one, and it
 is accepted: #9638); a tag mover not spelled `image-publish.sh tag`, in a new
@@ -230,25 +233,24 @@ ASCII_WHITESPACE = " \t\n\r\f\v"  # what re.ASCII's \s matches
 TAG_RUN_RE = re.compile(r"image-publish\.sh\s+tag(?![A-Za-z0-9_-])")
 TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE | re.ASCII)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
-# The script must not replace TAGS before reading it: an assignment (`TAGS=`, `TAGS+=`,
-# `TAGS[0]=`, after `export`, `local` or `declare`), or a builtin that writes the variable.
-# Both fail closed (see the module docstring). tags_write() checks a builtin line in two linear
-# steps, so a long line cannot make the scan quadratic; the index is bounded for the same reason.
-TAGS_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_${])TAGS(?:\[[^\]\n]{0,256}\])?\+?=")
-TAGS_BUILTIN_RE = re.compile(r"\b(?:read|mapfile|readarray|unset|printf[ \t]+-v)\b")
-TAGS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_${])TAGS(?![A-Za-z0-9_])")
+# The script must not replace TAGS before reading it. Rather than list the ways bash can write a
+# variable, tags_write() admits only reads: every mention of the name must be `$TAGS`, `${TAGS}`
+# or `${TAGS` followed by one of TAGS_READ_AFTER (see the module docstring). One linear scan.
+# A letter may precede the name (an option cluster such as `printf -vTAGS` or `read -raTAGS`), so only
+# `_` and digits end the match on the left; a longer name such as XTAGS is refused too (fails closed).
+TAGS_NAME_RE = re.compile(r"(?<![0-9_])TAGS(?![A-Za-z0-9_])")
+TAGS_READ_AFTER = ("}", ":-", "-", ":?", "?", ":+", "+")
 
 
 def tags_write(run):
-    """The text by which a Tag step's run writes TAGS, or None."""
-    text = re.sub(r"\\\r?\n", " ", run)  # a backslash-newline continues the line
-    m = TAGS_ASSIGN_RE.search(text)
-    if m:
-        return m.group(0)
-    for line in text.splitlines():
-        b = TAGS_BUILTIN_RE.search(line)
-        if b and TAGS_WORD_RE.search(line, b.end()):
-            return line.strip()
+    """The script text around the first mention of TAGS in run that is not a plain read, or None."""
+    for m in TAGS_NAME_RE.finditer(run):
+        i, j = m.start(), m.end()
+        if run[i - 1:i] == "$" and i > 0:
+            continue
+        if i > 1 and run[i - 2:i] == "${" and run.startswith(TAGS_READ_AFTER, j):
+            continue
+        return run[max(0, i - 40):j + 40].strip()
     return None
 
 
@@ -884,7 +886,15 @@ class SelfTest(unittest.TestCase):
                             "TAGS read with a quoted & delimiter": "read -r -d '&' TAGS <<< 'x:latest&'",
                             "TAGS read after a line continuation": "read -r \\\n            TAGS <<< x:latest",
                             "TAGS unset after a line continuation": "unset -v \\\n            TAGS",
-                            "TAGS from printf -v after a continuation": "printf -v \\\n            TAGS '%s' x:latest"}.items():
+                            "TAGS from printf -v after a continuation": "printf -v \\\n            TAGS '%s' x:latest",
+                            "TAGS from printf -v with the name attached": "printf -vTAGS '%s' x:latest",
+                            "TAGS read with the name attached": "read -raTAGS <<< x:latest",
+                            "TAGS element with ] in its index": "TAGS[${a[0]}]=x:latest",
+                            "TAGS element with a long index": "TAGS[" + "0+" * 200 + "0]=x:latest",
+                            "TAGS defaulted by expansion": ': "${TAGS:=x:latest}"',
+                            "TAGS as a nameref target": "declare -n T=TAGS",
+                            "TAGS as a loop variable": "for TAGS in x:latest; do :; done",
+                            "TAGS named in a comment": "# TAGS is set below"}.items():
             cases[label] = (r.replace("        run: |\n          mapfile", f"        run: |\n          {line}\n          mapfile", 1),
                             "job docker-publish: the Tag step's run writes TAGS itself")
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
@@ -938,14 +948,20 @@ class SelfTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.check(label, self.release(FIXTURE, **files), expect)
 
-    def test_tags_write_scan_is_linear(self):
-        """A long run line is scanned in linear time (a quadratic scan took seconds per 100 KB)."""
-        for unit in ("read ", "printf -v ", "unset ", "TAGS[", "mapfile x "):
-            line = unit * (300_000 // len(unit))
+    def test_tags_write_reads_only(self):
+        """Only plain reads of TAGS pass, whatever separates the words; a long script is scanned linearly."""
+        for read in ('"$TAGS"', "${TAGS}", "${TAGS:-x}", "${TAGS-x}", "${TAGS:?x}", "${TAGS?x}", "${TAGS:+x}",
+                     "${TAGS+x}", "$TAGS_COUNT", "MY_TAGS=1", "X1_TAGS=1", "tags=1"):
+            self.assertIsNone(tags_write(f"echo {read}\n"), read)
+        # bash ends a line only at \n, so no other line break may hide a write.
+        for sep in ("\f", "\v", "\r", "\x1c", "\x85", "\u2028"):
+            self.assertIsNotNone(tags_write(f"read -r -d '{sep}' TAGS"), repr(sep))
+        for unit in ("read ", "printf -v ", '"$TAGS" ', "${TAGS} "):
+            text = unit * (300_000 // len(unit))
             start = time.monotonic()
-            self.assertIsNone(tags_write(line))
+            self.assertIsNone(tags_write(text))
             self.assertLess(time.monotonic() - start, 3, unit)
-        self.assertEqual(tags_write("read -r x\nTAGS=y"), "TAGS=")
+        self.assertEqual(tags_write("read -r x\nTAGS=y"), "read -r x\nTAGS=y")
 
     def test_loader_fault_is_named_as_such(self):
         text = "name: loader fault probe\n"
