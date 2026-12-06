@@ -7590,14 +7590,14 @@ public:
                 // not operator instruction dispatch - deliberately NOT
                 // quarantine-gated (see dispatch_confined_arms.hpp).
                 .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                    const std::string& push_bytes)
+                                    const std::string& push_bytes, const std::string& session_id)
                     -> yuzu::server::GuardianPushSend {
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
                         command_id, /*parameters=*/{}, push_bytes);
                     if (!classified)
                         return {.outcome = GuardianPushOutcome::undelivered};
-                    return send_guardian_push(agent_id, *classified);
+                    return send_guardian_push(agent_id, session_id, *classified);
                 },
                 .audit = [this](const AuditEvent& ev) {
                     if (audit_store_ && audit_store_->is_open())
@@ -15241,14 +15241,27 @@ private:
     /// push for the cluster that owns it. Every guard fails CLOSED:
     ///  - a degraded directory read sends nothing (`route_unreadable`);
     ///  - the row must be `routable` (session present, lease live, cluster set);
-    ///  - the row's `session_id` must equal this replica's session id for the agent, or the
-    ///    push would go to a superseded registration's cluster. The session id is read
-    ///    before the directory read and re-checked after it (a change during the read is
-    ///    `no_route`), and the flow withholds the push if the session changed since it
-    ///    started. A re-registration after that, before the send, can still queue rules built
-    ///    for the old session for the old cluster; they carry the same generation, so no
-    ///    later heartbeat repairs it until the generation moves (accepted). If a
-    ///    CONNECTED lands in that gap `send_via_directory` hands the push to `send_to`, and
+    ///  - the row's `session_id` must equal `session_id`, the session id the reconcile started
+    ///    with (the session the rules were built for), or the push would go to a superseded
+    ///    registration's cluster. The resolver refuses first, on every arm (this replica's
+    ///    registry only; on the not_needed arm a re-registration served by another replica is
+    ///    not seen) and with or without a store, when `session_id` is empty or the registry no
+    ///    longer holds it, and compares again after the directory read. A refusal is `no_route`,
+    ///    counted `undelivered`, and the reconcile is retried (its claim is kept, then admitted
+    ///    again; after a re-registration served by another replica the directory arm repeats the
+    ///    refusal each slot until this replica's entry is dropped or reaped). That closes a
+    ///    re-registration completing before the resolver's compare,
+    ///    including across the dispatch-record write in `build_classified_command`. It does not
+    ///    close the gap between the last compare and the registry's own lookup at send time
+    ///    (`send_via_directory`'s or `send_to`'s `agents_.find`), which is not covered by one
+    ///    lock, and its duration has not been measured. For a gateway agent no server-side
+    ///    compare can bind delivery to a session, since the queue entry is
+    ///    `{agent_id, wire, cluster_id}` and `forward_gateway_pending` forwards by agent id; an
+    ///    `AgentRegistry::send_to` overload taking an expected session id is the known next step,
+    ///    for direct streams only. In that gap rules built for the old session can reach the new
+    ///    one under the same generation, so no later heartbeat repairs it; the effect needs the
+    ///    two sessions to differ in what the push was filtered on (scope tags, hostname or OS).
+    ///    If a CONNECTED lands in that gap `send_via_directory` hands the push to `send_to`, and
     ///    the outcome is still labelled `sent_remote`.
     /// A direct-connected agent never has a route row, so it stays `undelivered` here exactly
     /// as before. This path does not repeat `send_to`'s gateway-capability check (the session
@@ -15257,6 +15270,7 @@ private:
     /// is exempt and nothing is ever withheld here: do not count on a kill switch to stop this
     /// push. Both replicas may push one agent: the claim and budget are per replica.
     [[nodiscard]] GuardianPushSend send_guardian_push(const std::string& agent_id,
+                                                      const std::string& session_id,
                                                       const detail::ClassifiedCommand& cmd) {
         constexpr auto kPush = yuzu::server::SystemReservedPush::guardian_push_rules;
         auto count = [&](const char* result) {
@@ -15269,9 +15283,8 @@ private:
         // Only the send to the agent is timed, on either path. The route-directory read and the
         // gateway forward are not part of it.
         std::chrono::nanoseconds in_send{0};
-        const auto route =
-            yuzu::server::resolve_guardian_directory_route(registry_, gateway_route_store_.get(),
-                                                           agent_id);
+        const auto route = yuzu::server::resolve_guardian_directory_route(
+            registry_, gateway_route_store_.get(), agent_id, session_id);
         switch (route.kind) {
         case yuzu::server::GuardianDirectoryRoute::Kind::not_needed: {
             const auto send_started = std::chrono::steady_clock::now();
