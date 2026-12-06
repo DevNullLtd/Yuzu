@@ -15103,15 +15103,17 @@ private:
     ///  - the row must be `routable` (session present, lease live, cluster set);
     ///  - the row's `session_id` must equal `session_id`, the session id the reconcile started
     ///    with (the session the rules were built for), or the push would go to a superseded
-    ///    registration's cluster. The resolver refuses first, on every arm and with or without a
-    ///    store, when `session_id` is empty or the registry no longer holds it, and compares
-    ///    again after the directory read. A refusal is `no_route`, counted `undelivered`, and the
-    ///    reconcile is retried (its claim is kept, then admitted again). That closes a
-    ///    re-registration completing before the resolver's compare, including across the
-    ///    dispatch-record write in `build_classified_command`. It does not close the gap between
-    ///    the last compare and the registry's own lookup at send time (`send_via_directory`'s or
-    ///    `send_to`'s `agents_.find`), which is lock-free and short. For a gateway agent no
-    ///    server-side compare can bind delivery to a session, since the queue entry is
+    ///    registration's cluster. The resolver refuses first, on every arm (this replica's
+    ///    registry only; on the not_needed arm a re-registration served by another replica is
+    ///    not seen) and with or without a store, when `session_id` is empty or the registry no
+    ///    longer holds it, and compares again after the directory read. A refusal is `no_route`,
+    ///    counted `undelivered`, and the reconcile is retried (its claim is kept, then admitted
+    ///    again). That closes a re-registration completing before the resolver's compare,
+    ///    including across the dispatch-record write in `build_classified_command`. It does not
+    ///    close the gap between the last compare and the registry's own lookup at send time
+    ///    (`send_via_directory`'s or `send_to`'s `agents_.find`), which is not covered by one
+    ///    lock, and its duration has not been measured. For a gateway agent no server-side
+    ///    compare can bind delivery to a session, since the queue entry is
     ///    `{agent_id, wire, cluster_id}` and `forward_gateway_pending` forwards by agent id; an
     ///    `AgentRegistry::send_to` overload taking an expected session id is the known next step,
     ///    for direct streams only. In that gap rules built for the old session can reach the new

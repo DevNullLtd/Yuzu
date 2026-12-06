@@ -713,6 +713,7 @@ TEST_CASE("GuardianReconcileFlow: the push carries the session id read at the st
           "[guardian][reconcile_flow]") {
     // The 4th send_push argument is what the route resolver will compare against. Asserting the
     // agent id beside it means a swapped argument order fails here.
+    // Regression pin, green by design at the C1 stub: it guards behaviour that must not change.
     Rig rig;
     rig.run("agent-under-test", 3);
     REQUIRE(rig.sent.size() == 1);

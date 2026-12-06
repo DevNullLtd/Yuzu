@@ -21,7 +21,10 @@
 /// This file also gates SESSION IDENTITY for every arm, the `not_needed` one and the no-store case
 /// included: the flow builds a push for the session it started with, and the push is sent by agent
 /// id to whatever session exists at send time, so the caller hands in that starting session id
-/// (`expected_session_id`) and the first thing decided here is whether the registry still holds it.
+/// (`expected_session_id`) and the first thing decided here is whether the registry still holds it
+/// (this replica's registry only: `session_id_of` reads the local agent map, so on the `not_needed`
+/// arm a re-registration served by another replica is not seen, because this replica's own entry is
+/// unchanged until its disconnect or reap; on the directory arm the row's session id sees it).
 ///
 /// Every refusal fails CLOSED, and each is a distinct, tested outcome:
 ///  - `unreadable`: the directory read degraded. Nothing may be sent; the caller aborts the
@@ -38,7 +41,8 @@
 ///    never has a route row.
 ///
 /// What this does not close: a re-registration that lands after the final compare here and before
-/// the registry's own lookup at send time. That gap is lock-free and short; no duration has been measured.
+/// the registry's own lookup at send time. That gap is not covered by one lock, and its duration
+/// has not been measured.
 /// For a gateway agent no server-side compare can bind delivery to a session, because the send
 /// queues `{agent_id, wire, cluster_id}` by agent id and `forward_gateway_pending` forwards by
 /// agent id. An `AgentRegistry::send_to` overload taking an expected session id is the known next

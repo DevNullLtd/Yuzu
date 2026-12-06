@@ -114,8 +114,8 @@ struct GuardianReconcileFlowDeps {
     /// The agent's session OS token; `nullopt` = no session. (`registry_.get_session`.)
     std::function<std::optional<std::string>(const std::string& agent_id)> session_os;
     /// The agent's current session id ("" = no session). (`registry_.session_id_of`.) Read at
-    /// the start of `run()` and again just before the send: a different value means the agent
-    /// re-registered while the push was being prepared, and the push (built for the old
+    /// the start of `run()` and again before the send is prepared: a different value means the
+    /// agent re-registered while the push was being prepared, and the push (built for the old
     /// session's OS and attributes) is withheld. The id read at the start is also handed to
     /// `send_push`, whose route resolver compares it with the registry once more (see there).
     std::function<std::string(const std::string& agent_id)> session_id;
@@ -131,8 +131,10 @@ struct GuardianReconcileFlowDeps {
     /// `in_send` is the time inside the send to the agent only. `session_id_at_start` is the
     /// session id the flow read when the run started, the session the push was built for: the
     /// resolver (`guardian_directory_route.hpp`) refuses an empty id, or one the registry no
-    /// longer holds, on every arm: the outcome is `undelivered` and the reconcile is retried. A
-    /// re-registration after that compare and before the send is not closed (see that header).
+    /// longer holds, on every arm (this replica's registry only; on the not_needed arm a
+    /// re-registration served by another replica is not seen): the outcome is `undelivered` and
+    /// the reconcile is retried. A re-registration after that compare and before the send is not
+    /// closed (see that header).
     std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
                                    const std::string& push_bytes,
                                    const std::string& session_id_at_start)>
