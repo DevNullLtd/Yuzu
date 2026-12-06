@@ -256,7 +256,7 @@ struct ProfileListFacts {
     if (!drive)
         return std::nullopt;
     for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
-        const std::size_t end = std::min(label.find('/', at), label.size());
+        const std::size_t end = (std::min)(label.find('/', at), label.size());
         const std::string_view part = std::string_view(label).substr(at, end - at);
         if (part.empty() || part == "." || part == "..")
             return std::nullopt;
