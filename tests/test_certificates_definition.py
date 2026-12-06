@@ -544,7 +544,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
             "no private key is parsed or returned", "are wiped when the parse ends", "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
-            "then the disks", "never silent", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+            "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
