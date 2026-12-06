@@ -708,6 +708,15 @@ class CertificatesScanDefinition(unittest.TestCase):
             self.assertIn(fmt, scan)
         self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=scan", scan)
         self.assertIn("AdminOrApproval", scan)
+        # the keystore password is read by reference (ADR-3010 D10c, ADR-3011): the reference, the escalation, the token,
+        # the refusal when nothing is delivered and the route that configures the secret are stated
+        for phrase in (SECRET_PARAM, "PluginSecret:Read", "operator_password", "secret_not_delivered",
+                       "PUT /api/v1/plugin-config/certificates/<key>/secret", "never a value"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, scan)
+        for stale in ("No password parameter exists", "no secret is fetched", "later change on the secret plane"):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, scan)
 
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
