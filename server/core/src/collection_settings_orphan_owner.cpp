@@ -299,8 +299,9 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 // deployment holding many orphans stays the normal, unalerted decline (the
                 // decline line carries the orphan count). The decision is made ONCE, here, on the
                 // count's snapshot: the sweep statement would re-evaluate the guard on a second
-                // snapshot, and a non-root group committed in the gap would let it delete with no
-                // would-wipe check. Nothing was deleted; the read-only transaction commits.
+                // snapshot, and a non-root group committed in the gap could make the pass run under
+                // a different guard verdict than the counts logged here. Nothing was deleted; the
+                // read-only transaction commits.
                 if (!guard_ok) {
                     staged.outcome = Outcome::kGuardDeclined;
                     body_done = true;

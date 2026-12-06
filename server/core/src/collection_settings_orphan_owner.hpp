@@ -104,7 +104,8 @@
 /// writer's per-group trim (200) and the statement timeout; no row-count promise is made.
 ///
 /// HISTORY ARM: on at boot, off on request-path passes. The arm reads the whole history table's
-/// group ids; the cost measured in the scratch run was about 1.0 s against about 0.06 s with the
+/// group ids; the cost measured in the scratch run (BEFORE the would-wipe `wipe` CTE was added to
+/// the statement, which reads the same union a second time; NOT re-measured) was about 1.0 s against about 0.06 s with the
 /// arm off at 4,000,000 history rows (warm cache, both figures include ~0.05 s of client
 /// start-up), too much for a request thread. The targeted statement removes the history row a
 /// late put leaves for the put that made it; a history-only row whose targeted cleanup failed

@@ -642,8 +642,8 @@ TEST_CASE("orphan owner: a deployment holding only the root group is the guard's
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 60);
     // The decline is decided once, on the count statement's snapshot: the sweep statement is never
     // issued (it would re-evaluate the guard on a second snapshot, so a non-root group committed
-    // in the gap would let it delete with no would-wipe check). The counter is a deterministic
-    // proof of that, with no timing race.
+    // in the gap could make the pass run under a different guard verdict than the logged counts).
+    // The counter is a deterministic proof of that, with no timing race.
     CHECK(r.owner.sweep_statements_run_for_test() == 0);
     CHECK(boot.count_known);
     CHECK(boot.count_orphans == 60);

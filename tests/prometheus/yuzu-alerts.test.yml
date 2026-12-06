@@ -13013,10 +13013,12 @@ tests:
   # runtime rule is increase() >= 3 over 1d per (instance, trigger). Mutation-checked with
   # promtool 3.2.1 and 3.13.1: four mutants each turned at least one case red: the boot rule
   # as increase(...[1h]) in place of the raw value, `> 0` in place of `>= 3` in the runtime rule,
-  # and a `[1d]` window of [1441m] and of [1439m] in the runtime rule. Two more mutants were run
-  # with promtool 3.13.1 only (not 3.2.1) against cases 4 to 7 after the group_delete would_wipe
-  # branch was added: dropping that branch reddened case 7, and widening it from group_delete to
-  # all three request-path triggers reddened case 7 (its put_recheck series fired the alert).
+  # and a `[1d]` window of [1441m] and of [1439m] in the runtime rule. Those four were run against
+  # the runtime rule as it was BEFORE the group_delete would_wipe branch was added and were NOT
+  # re-run against the rewritten `... or ...` expression. Two mutants of the new branch were run
+  # with promtool 3.13.1 only (not 3.2.1) against cases 1 to 7: dropping the branch reddened case 7,
+  # and widening it from group_delete to all three request-path triggers reddened cases 6 and 7
+  # (their put_recheck would_wipe series fired the alert).
   # There is NO rule for yuzu_server_mgmt_group_member_write_fault_total: its reasons flip
   # within one incident and the substrate alerts cover Postgres (docs/observability-conventions.md).
 
