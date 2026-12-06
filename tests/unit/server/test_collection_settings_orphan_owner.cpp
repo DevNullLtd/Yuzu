@@ -13,9 +13,11 @@
  *    arm off, boot passes);
  *  - `SKIP LOCKED` (a held orphan row is skipped, not waited on, and its history is kept);
  *  - the targeted statement (live group, root, orphan, history-only, no root, lock wait bound);
- *  - the would-wipe guard (boot, first pass only: declines over the threshold, not below it, not
- *    on the request path, so a 250-group subtree delete still reaps; never evaluated for a
- *    deployment holding only the root, which is the guard's own `guard_declined`);
+ *  - the would-wipe guard (EVERY general pass, inside the sweep statement: boot and the post-delete
+ *    pass decline over the threshold and not below it, both limbs at the boundary; a 250-group
+ *    subtree delete still reaps while enough groups stay alive; the request path counts settings
+ *    groups only; never evaluated for a deployment holding only the root, which is the guard's own
+ *    `guard_declined`);
  *  - the root-only boot decline is decided once on the count's snapshot: the sweep statement is
  *    never issued (a test-only counter), and the guard_declined line carries the orphan count
  *    (WARN above the would-wipe floor, with the restore advice);
@@ -578,17 +580,27 @@ TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and 
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history") ==
           61);
 
-    SECTION("a pass that does not ask for the check reaps the same set: only the first boot pass "
-            "evaluates it") {
+    SECTION("a pass that does not ask for the count is still blocked by the statement's own "
+            "verdict") {
         const auto pass = r.owner.sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot, true, 200);
-        CHECK(pass.outcome == Outcome::kOk);
-        CHECK(pass.groups == 60);
+        CHECK(pass.outcome == Outcome::kWouldWipe);
+        CHECK(pass.groups == 0);
+        CHECK(pass.wipe_orphans == 60);
+        CHECK(pass.wipe_total == 61);
+        CHECK(r.owner.sweep_statements_run_for_test() == 1); // the statement ran and deleted nothing
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 61);
     }
-    SECTION("the request-path pass reaps the same set (200 per pass): the guard is boot only") {
+    SECTION("the request-path pass is blocked too (60 orphans of 61 settings groups)") {
         const auto pass = r.owner.sweep_after_group_delete();
-        CHECK(pass.outcome == Outcome::kOk);
-        CHECK(pass.groups == 60);
-        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+        CHECK(pass.outcome == Outcome::kWouldWipe);
+        CHECK(pass.groups == 0);
+        CHECK(pass.wipe_orphans == 60);
+        CHECK(pass.wipe_total == 61);
+        CHECK(r.counter("group_delete", "would_wipe") == 1.0);
+        CHECK(r.counter("group_delete", "ok") == 0.0);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 61);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history") ==
+              61);
     }
     SECTION("the WARN tells the operator to restore the whole database and not to delete groups") {
         yuzu::test::LogCapture cap(spdlog::level::warn);
@@ -777,7 +789,7 @@ TEST_CASE("orphan owner: no would-wipe decline below the threshold (#7274)",
 }
 
 TEST_CASE("orphan owner: a legitimate delete of a 250-group subtree still reaps on the request "
-          "path, 200 then 51 (#7274)",
+          "path, 200 then 51, while enough groups stay alive (#7274)",
           "[pg][orphan_owner][7274]") {
     YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
     Rig r{db.dsn()};
@@ -792,6 +804,14 @@ TEST_CASE("orphan owner: a legitimate delete of a 250-group subtree still reaps 
         r.seed(id, 1);
     }
     REQUIRE(r.groups.delete_group_recording_grants(kParent, 100).has_value());
+    // 260 LIVE groups holding settings keep the would-wipe verdict quiet (251 orphans of 511
+    // settings groups is below half): a subtree delete larger than the threshold with nothing
+    // else alive is declined, which the request-path cases below pin.
+    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
+           "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, 260) g");
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 260) g");
 
     const auto first = r.owner.sweep_after_group_delete();
     CHECK(first.outcome == Outcome::kCapped);
@@ -800,9 +820,173 @@ TEST_CASE("orphan owner: a legitimate delete of a 250-group subtree still reaps 
     CHECK(second.outcome == Outcome::kOk);
     CHECK(second.groups == 51); // the other 50 children and the parent
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
-                   "group_id <> $1", {kLive}) == 0);
+                   "group_id NOT LIKE 'l%'") == 0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
+                   "group_id LIKE 'l%'") == 260);
     CHECK(r.counter("group_delete", "would_wipe") == 0.0);
     CHECK(r.counter("group_delete", "capped") == 1.0);
+}
+
+namespace {
+
+// `n` groups with a settings row and NO group row (orphans) / `n` LIVE groups (a group row and a
+// settings row), ids prefixed so the two sets never collide.
+void insert_orphan_settings(Rig& r, int n) {
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
+           {std::to_string(n)});
+}
+void insert_live_settings(Rig& r, int n) {
+    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
+           "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, $1::int) g",
+           {std::to_string(n)});
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
+           {std::to_string(n)});
+}
+
+} // namespace
+
+TEST_CASE("orphan owner: the request-path pass declines a would-wipe set on the statement's own "
+          "snapshot and deletes nothing (UP-4)",
+          "[pg][orphan_owner][7274][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.make_group(kParent, kRoot);
+    r.seed(kLive, 2);
+    r.seed(kParent, 2);
+    insert_orphan_settings(r, 60); // a partial loss of the groups table, the root surviving
+
+    yuzu::test::LogCapture cap(spdlog::level::warn);
+    const auto res = r.owner.sweep_after_group_delete();
+    cap.stop();
+    CHECK(res.outcome == Outcome::kWouldWipe);
+    CHECK(res.groups == 0);
+    CHECK(res.settings_rows == 0);
+    CHECK(res.history_rows == 0);
+    CHECK(res.wipe_orphans == 60);
+    CHECK(res.wipe_total == 62);
+    CHECK(res.count_known);
+    CHECK(res.count_orphans == 60);
+    CHECK(res.count_total == 62);
+    CHECK(r.counter("group_delete", "would_wipe") == 1.0);
+    CHECK(r.counter("group_delete", "ok") == 0.0);
+    CHECK(r.counter("group_delete", "failed") == 0.0);
+    CHECK(r.reaped() == 0.0);
+    CHECK(r.owner.sweep_statements_run_for_test() == 1); // ONE statement: verdict and delete together
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 62);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history") == 4);
+
+    // The WARN is truthful for a request path: it states both counts and that nothing was deleted,
+    // names the restore advice, and never tells the operator to restart.
+    const std::string text = cap.text();
+    CHECK(text.find("group_delete pass DECLINED (would wipe): 60 of 62") != std::string::npos);
+    CHECK(text.find("nothing was deleted") != std::string::npos);
+    CHECK(text.find("restore the whole database from one dump with the server stopped") !=
+          std::string::npos);
+    CHECK(text.find("do not delete groups until the groups are verified") != std::string::npos);
+    CHECK(text.find("restart") == std::string::npos);
+
+    // Each further delete repeats the verdict, never the reap.
+    const auto again = r.owner.sweep_after_group_delete();
+    CHECK(again.outcome == Outcome::kWouldWipe);
+    CHECK(r.counter("group_delete", "would_wipe") == 2.0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 62);
+
+    // The targeted single-group statement is one named group and has no verdict: it still reaps.
+    CHECK(r.owner.reap_group("w00001", Trigger::kDeleteRetry).groups == 1);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 61);
+}
+
+TEST_CASE("orphan owner: the request-path would-wipe boundary, both limbs, and the legitimate "
+          "small case (UP-4)",
+          "[pg][orphan_owner][7274][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+
+    SECTION("a legitimate small delete (3 orphans) reaps") {
+        insert_orphan_settings(r, 3);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 3);
+        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+    }
+    SECTION("the floor limb: 50 orphans of 50 reap, 51 of 51 decline") {
+        insert_orphan_settings(r, 50);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 50);
+    }
+    SECTION("the floor limb: 51 orphans of 51 decline") {
+        insert_orphan_settings(r, 51);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_orphans == 51);
+        CHECK(res.wipe_total == 51);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 51);
+    }
+    SECTION("the fraction limb: 60 orphans of 130 (over the floor, under half) reap") {
+        insert_orphan_settings(r, 60);
+        insert_live_settings(r, 70);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 60);
+        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+    }
+    SECTION("the fraction limb: exactly half (60 of 120) is not more than half and reaps") {
+        insert_orphan_settings(r, 60);
+        insert_live_settings(r, 60);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 60);
+    }
+    SECTION("the fraction limb: half plus one (61 of 121) declines") {
+        insert_orphan_settings(r, 61);
+        insert_live_settings(r, 60);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_orphans == 61);
+        CHECK(res.wipe_total == 121);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 121);
+    }
+}
+
+TEST_CASE("orphan owner: the request-path verdict counts settings groups only, the boot verdict "
+          "counts history too (UP-4)",
+          "[pg][orphan_owner][7274][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.seed(kLive, 1);
+    insert_orphan_settings(r, 3);
+    // 60 history-only orphan groups (what late puts that lost a race leave): they are not candidates
+    // of a request-path pass, so they must count toward neither of its numbers.
+    r.exec("INSERT INTO software_collection_settings_store.settings_history (group_id, after_json, "
+           "actor, at) SELECT 'h' || lpad(g::text, 5, '0'), '{}', 'someone', 1 FROM "
+           "generate_series(1, 60) g");
+
+    SECTION("the request-path pass sees 3 orphans of 4 settings groups and reaps them") {
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 3);
+        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history "
+                       "WHERE group_id LIKE 'h%'") == 60);
+    }
+    SECTION("the boot pass sees 63 orphans of 64 groups and declines") {
+        const auto res = r.owner.sweep_at_boot();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_orphans == 63);
+        CHECK(res.wipe_total == 64);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 4);
+    }
 }
 
 TEST_CASE("orphan owner: the single-group reap on a delete retry counts its own trigger (#7274)",
@@ -873,6 +1057,12 @@ TEST_CASE("orphan owner: two sweeps racing on two threads reap every group exact
     r.exec("INSERT INTO software_collection_settings_store.settings_history (group_id, after_json, "
            "actor, at) SELECT 'r' || lpad(g::text, 5, '0'), '{}', 'someone', 1 FROM "
            "generate_series(1, 120) g");
+    // 130 live groups holding settings keep the would-wipe verdict quiet for both passes.
+    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
+           "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, 130) g");
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 130) g");
     r.owner.set_timeouts_for_test(std::chrono::seconds(10), std::chrono::seconds(20));
 
     std::atomic<bool> go{false};

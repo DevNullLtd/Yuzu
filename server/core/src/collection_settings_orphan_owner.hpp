@@ -18,7 +18,8 @@
 /// ONE TRANSACTION PER CALL, ONE DELETING STATEMENT inside it, preceded by the transaction-local
 /// `set_config('lock_timeout')` / `set_config('statement_timeout')` (1000 ms and 5000 ms, reset at
 /// COMMIT or ROLLBACK, so nothing leaks to the pooled connection) and, on the first boot pass
-/// only, by the read-only would-wipe count (below). One deleting statement means one READ
+/// only, by the read-only would-wipe count (below). The would-wipe verdict that gates the delete is
+/// inside that one statement. One deleting statement means one READ
 /// COMMITTED snapshot: the group table, the settings table and the history table are read
 /// together, never in two snapshots that could disagree.
 ///
@@ -54,33 +55,47 @@
 ///    table that keeps the root row (a total loss removes the root, so the guard declines),
 ///    followed by a group delete (the root-only guard passes) or by a restart (the strong guard
 ///    passes while any non-root group survives), reaps the settings AND the actor-bearing
-///    history of up to one cap (200 groups) per pass; the cap is per pass, not a bound on the
-///    loss (each group delete runs a pass; each boot runs up to `kBootMaxPasses`, so up to 2000
-///    groups per boot, on every replica; the targeted statement has no cap and is bounded by one
-///    group's rows). The reap is irreversible except from a backup. The would-wipe guard below
-///    narrows this at boot only.
+///    history of up to one cap (200 groups) per pass, but only while the would-wipe guard below
+///    does not decline it. The residual after that guard: an orphan set of at most
+///    `max(kWouldWipeMinOrphans, kWouldWipeMaxFraction * the settings groups)` groups is reaped in
+///    full (200 groups per pass), which neither the root-only nor the strong guard prevents, so a
+///    partial loss up to that size is still lost; the cap is per pass, not a bound
+///    on the loss (each group delete runs a pass; each boot runs up to `kBootMaxPasses`, so up to
+///    2000 groups per boot, on every replica, each pass judged on its own snapshot; the targeted
+///    statement has no cap, no would-wipe check, and is bounded by one group's rows). The reap is
+///    irreversible except from a backup.
 ///
-/// WOULD-WIPE GUARD (boot, FIRST pass only): before it deletes anything, the first boot pass
-/// counts, in the same transaction and with a read-only statement, the orphan groups (the sweep's
-/// own predicate: a group id in the settings or history table and absent from the groups table)
-/// and the distinct groups in those two tables. It DECLINES (deletes nothing, counts result
-/// `would_wipe`, logs a WARN with both counts) when the orphans exceed
-/// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`, and only when the strong guard
-/// would NOT decline (the root exists and a non-root group exists): a deployment holding only the
-/// root gets `guard_declined` however many orphans it holds, never `would_wipe`. The verdict,
-/// including that decline, is decided ONCE, on the count statement's snapshot: when the count says
-/// the strong guard declines, the pass commits its empty transaction and does NOT run the sweep
-/// statement (which would re-evaluate the guard on a second READ COMMITTED snapshot, so a non-root
-/// group committed in the gap between the two statements would let the sweep delete with no
-/// would-wipe check, and the later boot passes have none either). The other direction (the count
-/// says the guard passes, the sweep's own snapshot says it declines) only makes the sweep decline,
-/// which is safe. That decline logs the orphan count at boot (WARN above `kWouldWipeMinOrphans`: a
-/// groups table that was lost or restored to the root alone with settings still present).
-/// A restore of the groups table from an old backup, or a partial loss, looks exactly like that,
-/// and a genuine mass delete of that size is then reaped by later request-path passes (200
-/// groups per delete) rather than lost. It is not evaluated on later boot passes (the orphan
-/// count shrinks as the sweep drains it) and not on request-path passes: a partial mitigation
-/// only, the 200-groups-per-delete amplification on the request path is unchanged.
+/// WOULD-WIPE GUARD (EVERY general pass: boot passes and the post-delete pass). The verdict is
+/// computed INSIDE the general sweep statement (`wipe` in `kSweepSql`), over that pass's own
+/// candidate universe: the orphan groups (a group id in the settings table, or when the history arm
+/// is on in the history table, and absent from the groups table) and the distinct groups in the
+/// same tables. The verdict and the delete are ONE statement on ONE READ COMMITTED snapshot, never a
+/// verdict on one snapshot and a delete on another. The pass DECLINES (the statement's candidate
+/// list is empty, so it deletes nothing; `Outcome::kWouldWipe`, result `would_wipe` on that
+/// pass's trigger, a WARN with both counts) when the orphans exceed
+/// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`, and only when the guard would NOT
+/// decline: a pass the guard declines is `guard_declined`, never `would_wipe`. The numbers are
+/// passed to the statement as parameters from the constants below, so there is ONE definition.
+/// The targeted statement (`reap_group`) names ONE group and has no would-wipe check.
+///
+/// At boot the FIRST pass also runs a separate read-only COUNT in the same transaction before the
+/// sweep statement. It supplies the logged counts and decides the root-only boot decline ONCE, on
+/// its own snapshot: when the count says the strong guard declines, the pass commits its empty
+/// transaction and does NOT run the sweep statement (which would re-evaluate the guard on a second
+/// READ COMMITTED snapshot, so a non-root group committed in the gap between the two statements
+/// could otherwise have made the sweep run on a different guard verdict). The statement's own
+/// verdict is a second check over the same formula: when the count says "fine" but the sweep's
+/// snapshot says "wipe", the pass declines safely. Passes 1..9 of a boot cannot be blocked by
+/// arithmetic once pass 0 passed (see `sweep_at_boot`). A decline at boot logs the orphan count
+/// (WARN above `kWouldWipeMinOrphans`: a groups table that was lost or restored to the root alone
+/// with settings still present). A restore of the groups table from an old backup, or a partial
+/// loss, looks exactly like that.
+///
+/// A genuine delete of a very large subtree (more orphans than the threshold) is declined by the
+/// same rule on the request path and at boot (each over its own universe): its settings and history stay, no flag overrides the
+/// verdict, and no other pass reaps them in bulk (only the per-group targeted statement, one group
+/// at a time). The request path is judged on the settings table alone (history arm off), so a
+/// history-only orphan group counts toward neither number.
 ///
 /// ONE CAP, ONE ORDERED CANDIDATE LIST: the cap counts GROUPS (200 per pass). Candidates are the
 /// distinct group ids of the settings table plus, when the history arm is on, of the history
@@ -96,14 +111,15 @@
 /// waits for the next restart's boot pass once a non-root group exists.
 ///
 /// TRIGGERS (four callers; no background thread, no `background_jobs.hpp` row):
-///  1. `sweep_after_group_delete()`: one pass, root-only guard, history arm off, called by both
-///     group-delete handlers AFTER their audit rows, only after a delete confirmed committed. A
+///  1. `sweep_after_group_delete()`: one pass, root-only guard, history arm off, would-wipe guard
+///     on, called by both group-delete handlers AFTER their audit rows, only after a delete
+///     confirmed committed. A
 ///     failure is one log line and `result="failed"`; it never changes the HTTP answer or the
 ///     audit rows. A delete that ended unconfirmed runs no general pass; it runs trigger 4
 ///     below, and a restart reaps what is left once a non-root group exists.
 ///  2. `sweep_at_boot()`: synchronous, once, after the settings store opens; up to
-///     `kBootMaxPasses` passes while `capped`, strong guard, history arm on, would-wipe guard on
-///     the first pass; one info line at the start and one summary line (passes, groups reaped,
+///     `kBootMaxPasses` passes while `capped`, strong guard, history arm on, would-wipe count on
+///     the first pass (the statement's own would-wipe verdict on every pass); one info line at the start and one summary line (passes, groups reaped,
 ///     result) at the end. A failure logs and boot continues. A restart reaps what a crash left
 ///     once a non-root group exists (the strong guard).
 ///  3. `reap_group(id)`: after a settings put that may have landed (success or an unconfirmed
@@ -179,8 +195,8 @@ public:
                                                                "put_recheck", "delete_retry"};
 
     /// What one pass did; the closed `result` label of the sweep counter.
-    /// `kWouldWipe` is the boot pass's first-pass refusal to reap a suspiciously large orphan
-    /// set (see "WOULD-WIPE GUARD" in the banner): nothing was deleted.
+    /// `kWouldWipe` is a general pass's refusal to reap a suspiciously large orphan set (boot or
+    /// the post-delete pass; see "WOULD-WIPE GUARD" in the banner): nothing was deleted.
     enum class Outcome { kOk, kCapped, kGuardDeclined, kFailed, kWouldWipe };
     static constexpr std::array<std::string_view, 5> kResults{"ok", "capped", "guard_declined",
                                                               "failed", "would_wipe"};
@@ -196,7 +212,8 @@ public:
         std::int64_t skipped_locked{0}; ///< picked groups left because another transaction held the row
         std::int64_t wipe_orphans{0};   ///< `kWouldWipe` only: orphan groups counted
         std::int64_t wipe_total{0};     ///< `kWouldWipe` only: distinct groups counted
-        /// The would-wipe count ran (boot's first pass only) and succeeded, whatever the verdict.
+        /// The orphan and total counts are known: the boot first-pass count ran and succeeded
+        /// (whatever the verdict), or a general pass's statement returned `kWouldWipe`.
         bool count_known{false};
         std::int64_t count_orphans{0}; ///< `count_known` only: orphan groups counted
         std::int64_t count_total{0};   ///< `count_known` only: distinct groups counted
@@ -210,8 +227,9 @@ public:
     /// A pass that reaps at least this many groups logs at WARN (an operator who did not delete
     /// that many should restore the whole database from one dump).
     static constexpr std::int64_t kReapWarnGroups = 50;
-    /// Would-wipe guard (boot, first pass only): decline when the orphan groups exceed
-    /// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`.
+    /// Would-wipe guard (every general pass): decline when the orphan groups exceed
+    /// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`. The sweep statement receives
+    /// these two numbers as parameters, so this is their one definition.
     static constexpr std::int64_t kWouldWipeMinOrphans = 50;
     static constexpr double kWouldWipeMaxFraction = 0.5;
     [[nodiscard]] static constexpr bool would_wipe(std::int64_t orphans,
@@ -235,9 +253,9 @@ public:
     CollectionSettingsOrphanOwner(const CollectionSettingsOrphanOwner&) = delete;
     CollectionSettingsOrphanOwner& operator=(const CollectionSettingsOrphanOwner&) = delete;
 
-    /// One general pass (banner). `cap` is clamped to [1, `kMaxCapGroups`]. `would_wipe_check`
-    /// (boot's first pass only) runs the read-only would-wipe count first, in the same
-    /// transaction. Never throws.
+    /// One general pass (banner), always with the statement's own would-wipe verdict. `cap` is
+    /// clamped to [1, `kMaxCapGroups`]. `would_wipe_check` (boot's first pass only) additionally
+    /// runs the read-only would-wipe count first, in the same transaction. Never throws.
     [[nodiscard]] PassResult sweep_pass(Trigger trigger, Guard guard, bool history_arm, int cap,
                                         bool would_wipe_check = false) const noexcept;
 
@@ -245,7 +263,8 @@ public:
     /// passes; its outcome is the last pass's (`capped` means the backlog outlasted the passes).
     [[nodiscard]] PassResult sweep_at_boot() const noexcept;
 
-    /// Trigger 1: ONE pass, root-only guard, history arm off, cap `kPassCapGroups`.
+    /// Trigger 1: ONE pass, root-only guard, history arm off, cap `kPassCapGroups`, would-wipe
+    /// verdict on (`kWouldWipe` when it declines).
     [[nodiscard]] PassResult sweep_after_group_delete() const noexcept;
 
     /// Triggers 3 and 4: the targeted statement for one group id (root-only guard, no cap, no SKIP

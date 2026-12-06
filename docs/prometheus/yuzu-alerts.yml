@@ -7313,7 +7313,7 @@ groups:
         # The collection-settings orphan sweep (#7274) ran at boot and either failed or
         # REFUSED. result="failed": the pass did not complete, so the settings and history
         # rows of deleted groups stay until a later pass succeeds (nothing is lost).
-        # result="would_wipe": the first boot pass declined to reap a suspiciously large
+        # result="would_wipe": a boot pass declined to reap a suspiciously large
         # orphan set (a restore of the groups table from an old backup, or a partial loss,
         # looks exactly like that), so nothing was reaped on purpose.
         # RAW value, deliberately NOT increase(): the boot pass runs BEFORE the listener
@@ -7339,14 +7339,20 @@ groups:
             before restarting or deleting any group.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuCollectionSettingsSweepFailing
-        # The request-path collection-settings orphan sweep (#7274) keeps failing: after a
-        # group delete (group_delete), after a settings write (put_recheck) or on a
-        # delete retry (delete_retry). One failure loses nothing (the rows stay for a later
-        # pass), so the alert needs three in a day. Boot is a separate rule because its
-        # counter cannot be read with increase(). ok, capped, guard_declined and would_wipe
-        # never match.
+        # The request-path collection-settings orphan sweep (#7274) keeps failing or keeps
+        # REFUSING: after a group delete (group_delete), after a settings write (put_recheck)
+        # or on a delete retry (delete_retry). result="failed" loses nothing (the rows stay for
+        # a later pass). result="would_wipe" is the pass after a group delete declining to
+        # reap a suspiciously large orphan set (a partial loss or an older per-schema restore
+        # of the groups table looks exactly like that, as does a legitimate delete of a very
+        # large subtree); nothing was deleted, and only group_delete can report it (the
+        # put_recheck and delete_retry statements name one group and carry no would-wipe
+        # verdict, so would_wipe is matched for group_delete ONLY). Failed and would_wipe
+        # passes of one trigger count together; the alert needs three in a day. Boot is a
+        # separate rule because its counter cannot be read with increase(). ok, capped and
+        # guard_declined never match.
         expr: |
-          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d])) >= 3
+          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d]) or increase(yuzu_server_collection_settings_orphan_sweep_total{trigger="group_delete",result="would_wipe"}[1d])) >= 3
         for: 0m
         labels:
           severity: warning
@@ -7354,11 +7360,15 @@ groups:
           summary: "Collection-settings cleanup failing after {{ $labels.trigger }} on {{ $labels.instance }}"
           description: >-
             At least three collection-settings orphan sweeps with trigger
-            {{ $labels.trigger }} failed in the last day on {{ $labels.instance }}.
-            The settings and history rows of deleted groups stay until a later pass
-            succeeds; nothing is lost. Read the log line "CollectionSettingsOrphanOwner:
-            ... pass failed: reason=... sqlstate=..." and check the Postgres pool
-            first.
+            {{ $labels.trigger }} failed (or, for group_delete, declined as would_wipe)
+            in the last day on {{ $labels.instance }}. The settings and history rows of
+            deleted groups stay until a later pass succeeds; nothing is lost. For a
+            failure, read the log line "CollectionSettingsOrphanOwner: ... pass failed:
+            reason=... sqlstate=..." and check the Postgres pool first. For a would_wipe
+            on group_delete the pass REFUSED to reap a suspiciously large orphan set and
+            deleted nothing: confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not delete groups until they are
+            verified. Follow the runbook.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuAnalyticsStoreNotOpen
         # AnalyticsEventStore (ADR-0049) failed to open at boot and is

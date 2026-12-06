@@ -11,6 +11,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <stdexcept>
@@ -27,23 +28,41 @@ namespace {
 // and reaps through these names, which pins them against the stores' own DDL.
 
 // General pass. Parameters: $1 root group id, $2 strong guard (boolean text), $3 history arm
-// (boolean text), $4 cap in groups. Every CTE is MATERIALIZED so the candidate list, the picked
-// set and the locked set are each computed once, in order. `cand` carries ONE cap for both
-// tables (cap + 1 rows, so `capped` is exact); `locked` takes the settings rows of the picked
-// groups ascending with SKIP LOCKED; `final` keeps a picked group whose settings row was locked
-// by this statement or does not exist (a history-only orphan) and drops one whose row another
-// transaction holds, so that group's history is kept with its settings.
+// (boolean text), $4 cap in groups, $5 would-wipe check (boolean text), $6 the would-wipe floor
+// (kWouldWipeMinOrphans), $7 the would-wipe fraction (kWouldWipeMaxFraction); the numbers come from
+// the header's constants, never from literals here, so there is ONE definition of them. Every CTE
+// is MATERIALIZED so the candidate list, the picked set and the locked set are each computed once,
+// in order. `cand` carries ONE cap for both tables (cap + 1 rows, so `capped` is exact); `locked`
+// takes the settings rows of the picked groups ascending with SKIP LOCKED; `final` keeps a picked
+// group whose settings row was locked by this statement or does not exist (a history-only orphan)
+// and drops one whose row another transaction holds, so that group's history is kept with its
+// settings.
+// `wipe` is the would-wipe verdict. It is computed INSIDE this statement, over the pass's own
+// candidate universe (the distinct group ids of the settings table plus, when the history arm $3 is
+// on, of the history table), so the verdict and the delete are ONE statement on ONE snapshot (a
+// verdict taken on one snapshot and a delete on another is the defect this avoids). `cand` is empty
+// when the verdict blocks, so nothing is locked or deleted. The counts are returned whatever the
+// guard, so the caller can log them.
 constexpr const char* kSweepSql =
     "WITH guard AS MATERIALIZED ("
     " SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1"
     "  AND (NOT $2::boolean OR EXISTS ("
     "   SELECT 1 FROM management_group_store.management_groups n WHERE n.id <> $1))),"
+    " wipe AS MATERIALIZED ("
+    " SELECT o.orphans, o.total,"
+    "  ($5::boolean AND o.orphans > greatest($6::bigint, o.total * $7::float8)) AS blocked"
+    "  FROM (SELECT count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
+    "    .management_groups g WHERE g.id = u.group_id)) AS orphans, count(*) AS total"
+    "   FROM (SELECT group_id FROM software_collection_settings_store.settings"
+    "    UNION SELECT group_id FROM software_collection_settings_store.settings_history"
+    "     WHERE $3::boolean) u) o),"
     " cand AS MATERIALIZED ("
     " SELECT c.group_id FROM ("
     "  SELECT group_id FROM software_collection_settings_store.settings"
     "  UNION SELECT group_id FROM software_collection_settings_store.settings_history"
     "   WHERE $3::boolean) c"
     "  WHERE EXISTS (SELECT 1 FROM guard)"
+    "   AND NOT (SELECT blocked FROM wipe)"
     "   AND NOT EXISTS (SELECT 1 FROM management_group_store.management_groups g"
     "                   WHERE g.id = c.group_id)"
     "  ORDER BY c.group_id LIMIT $4::int + 1),"
@@ -70,7 +89,10 @@ constexpr const char* kSweepSql =
     " (SELECT count(*) FROM del_s) AS settings_rows,"
     " (SELECT count(*) FROM del_h) AS history_rows,"
     " (SELECT string_agg(f.group_id, chr(31) ORDER BY f.group_id) FROM"
-    "  (SELECT group_id FROM final ORDER BY group_id LIMIT 51) f) AS reaped_ids";
+    "  (SELECT group_id FROM final ORDER BY group_id LIMIT 51) f) AS reaped_ids,"
+    " (SELECT blocked FROM wipe) AS wipe_blocked,"
+    " (SELECT orphans FROM wipe) AS wipe_orphans,"
+    " (SELECT total FROM wipe) AS wipe_total";
 
 // Would-wipe count (boot only, first pass only; read-only). Parameters: $1 root group id, $2 strong
 // guard (boolean text, the same value the sweep statement receives as its $2). `guard_ok` is the
@@ -80,7 +102,10 @@ constexpr const char* kSweepSql =
 // absent from the groups table. `total` counts the distinct group ids of the same two tables.
 // Run in the same transaction as the sweep, before it. `run()` decides the verdict from THIS
 // snapshot alone: when `guard_ok` is false the sweep statement is not run (it would re-evaluate the
-// guard on a second snapshot).
+// guard on a second snapshot). The sweep statement carries the same verdict itself (`wipe` in
+// `kSweepSql`, on every general pass), so a boot pass whose count said "fine" but whose sweep
+// snapshot says "wipe" declines safely: the two checks are the same formula over the same universe
+// (history arm on at boot), the second is the one that gates the delete.
 constexpr const char* kWouldWipeCountSql =
     "WITH grp AS MATERIALIZED ("
     " SELECT group_id FROM software_collection_settings_store.settings"
@@ -168,6 +193,13 @@ std::string render_reaped_ids(const std::string& packed, std::int64_t total) {
     if (total > static_cast<std::int64_t>(shown))
         out += " and " + std::to_string(total - static_cast<std::int64_t>(shown)) + " more";
     return out;
+}
+
+// A double as text the server parses back to the same value (the would-wipe fraction parameter).
+std::string fraction_text(double v) {
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%.17g", v);
+    return buf;
 }
 
 std::int64_t cell_i64(const pg::PgResult& r, int col) {
@@ -307,8 +339,20 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 staged.history_rows = cell_i64(res, 5);
                 if (!PQgetisnull(res.get(), 0, 6))
                     reaped_ids = PQgetvalue(res.get(), 0, 6);
+                const bool wipe_blocked = cell_true(res, 7);
                 staged.outcome = !guard_ok ? Outcome::kGuardDeclined
                                            : (capped ? Outcome::kCapped : Outcome::kOk);
+                // The statement's own would-wipe verdict (same snapshot as its delete). A pass the
+                // guard declines is the guard's case, never a would-wipe verdict. When it blocks,
+                // the statement deleted nothing (its candidate list was empty).
+                if (guard_ok && wipe_blocked) {
+                    staged.outcome = Outcome::kWouldWipe;
+                    staged.wipe_orphans = cell_i64(res, 8);
+                    staged.wipe_total = cell_i64(res, 9);
+                    staged.count_known = true;
+                    staged.count_orphans = staged.wipe_orphans;
+                    staged.count_total = staged.wipe_total;
+                }
             }
             if (throw_in_txn_for_test_.load())
                 throw std::runtime_error("test fault: thrown inside the orphan transaction");
@@ -349,13 +393,26 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          trigger_label(trigger), reason, sqlstate,
                          error_text.empty() ? std::string()
                                             : ": " + ::yuzu::log_key_token(error_text));
-        } else if (out.outcome == Outcome::kWouldWipe) {
+        } else if (out.outcome == Outcome::kWouldWipe && trigger == Trigger::kBoot) {
             spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
                          "groups holding collection settings or history are absent from the "
                          "groups table (threshold: more than {} and more than {}% of them); "
                          "nothing was reaped. If you did not delete this many groups, restore the "
                          "whole database from one dump with the server stopped; do not delete "
                          "groups or restart repeatedly until the groups are verified",
+                         trigger_label(trigger), out.wipe_orphans, out.wipe_total,
+                         kWouldWipeMinOrphans,
+                         static_cast<int>(kWouldWipeMaxFraction * 100.0));
+        } else if (out.outcome == Outcome::kWouldWipe) {
+            // A request-path pass (a group delete): the text must not tell the operator to restart.
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
+                         "groups holding collection settings are absent from the groups table "
+                         "(threshold: more than {} and more than {}% of them); nothing was "
+                         "deleted. If the groups table was lost or restored, restore the whole "
+                         "database from one dump with the server stopped, and do not delete "
+                         "groups until the groups are verified. If a very large subtree was "
+                         "deleted on purpose, its settings stay: the boot pass applies the same "
+                         "rule, no flag overrides this, and no other pass reaps them in bulk",
                          trigger_label(trigger), out.wipe_orphans, out.wipe_total,
                          kWouldWipeMinOrphans,
                          static_cast<int>(kWouldWipeMaxFraction * 100.0));
@@ -418,7 +475,11 @@ CollectionSettingsOrphanOwner::sweep_pass(Trigger trigger, Guard guard, bool his
                    std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
                                             guard == Guard::kRootAndNonRoot ? "true" : "false",
                                             history_arm ? "true" : "false",
-                                            std::to_string(std::clamp(cap, 1, kMaxCapGroups))},
+                                            std::to_string(std::clamp(cap, 1, kMaxCapGroups)),
+                                            // $5..$7: the statement's own would-wipe verdict is on
+                                            // for EVERY general pass, with the header's numbers.
+                                            "true", std::to_string(kWouldWipeMinOrphans),
+                                            fraction_text(kWouldWipeMaxFraction)},
                    /*targeted=*/false, would_wipe_check);
     } catch (...) {
         return PassResult{};
@@ -436,8 +497,12 @@ CollectionSettingsOrphanOwner::sweep_at_boot() const noexcept {
     } catch (...) {
     }
     for (int pass = 0; pass < kBootMaxPasses; ++pass) {
-        // The would-wipe check runs on the FIRST pass only: later passes see a shrinking orphan
-        // set, which would shift the verdict as the sweep drains it.
+        // The read-only would-wipe COUNT (the first-pass verdict and the logged counts) runs on the
+        // FIRST pass only. Every pass's sweep statement also carries the same verdict (`wipe` in
+        // kSweepSql), but a later pass cannot be blocked by it after pass 0 passed: pass 0 passed
+        // with orphans o <= max(50, t/2), and a pass that reaped r groups leaves o - r orphans of
+        // t - r total, where 2(o - r) <= t - r follows from 2o <= t for any r >= 0 (and o - r <= 50
+        // when o <= 50), so the verdict does not shift as the sweep drains the set.
         const PassResult r = sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot,
                                         /*history_arm=*/true, kPassCapGroups,
                                         /*would_wipe_check=*/pass == 0);
