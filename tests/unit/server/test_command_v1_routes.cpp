@@ -1439,7 +1439,7 @@ TEST_CASE("command_v1: zero_reach_reply pins the whole status table",
         {ZeroReachCause::Denied, 403},
     };
     for (const auto& e : table) {
-        const auto r = cv1::zero_reach_reply(e.cause, "x");
+        const auto r = cv1::zero_reach_reply(e.cause, "x", nullptr, "os_info", "version");
         CHECK(r.status == e.status);
         CHECK(r.reason == zero_reach_token(e.cause));
         // retry_after_ms is set exactly where the shared predicate says the cause is retryable.
@@ -1491,6 +1491,45 @@ TEST_CASE("POST /api/v1/commands: a chokepoint denial on the outcome is zero-rea
     CHECK(body_of(res)["error"]["reason"] == "dispatch_denied");
     CHECK(body_of(res)["error"]["retry_after_ms"].is_null());
     CHECK(rig.has_audit("failure", "reason=dispatch_denied"));
+}
+
+TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its class, never as an "
+          "authorization denial (GOV-B1, ADR-3011)",
+          "[server][command_v1][dispatch][security][dispatch_secrets]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
+        {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Rig rig;
+        rig.facts = {.legacy_open = true};
+        rig.canned = ConfinedDispatchOutcome{
+            .denied = detail::DispatchDenial{row.reason, "PluginSecret", authz::Operation::Read}};
+        const auto res = rig.post(kRead);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == row.status);
+        const auto err = body_of(res)["error"];
+        CHECK(err["reason"] == row.token);
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        // Neither the message nor the remediation calls it an authorization denial or says retrying
+        // will not help for a read that can succeed.
+        CHECK(err["message"].get<std::string>().find("authorization denial") == std::string::npos);
+        CHECK_FALSE(err["remediation"].get<std::string>().empty());
+        if (row.retryable)
+            CHECK(err["remediation"].get<std::string>().find("will not help") == std::string::npos);
+        CHECK(rig.cancelled == std::vector<std::string>{"exec-1"});
+        CHECK(rig.has_audit("failure", std::string("reason=") + row.token));
+    }
 }
 
 TEST_CASE("POST /api/v1/commands: a permission withdrawn inside the execution-row write (the session, "

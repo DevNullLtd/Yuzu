@@ -7,8 +7,8 @@
  * `stalled(deadline)`: has the worker been inside the current stretch for longer than the
  * deadline? The header is header-only and names no OS type, so it compiles on every platform and
  * its pure half is tested on all three (tests/unit/test_spark_worker_pulse.cpp, [8985][pulse]).
- * Today the Service poll thread (Linux) and SCM thread (Windows) use it; the File and Registry
- * workers adopt it in later stages.
+ * Today the Service poll thread (Linux) and SCM thread (Windows) and the File worker use it; the
+ * Registry worker adopts it in a later stage.
  *
  * MEANING (read this before quoting "stalled" anywhere). The pulse measures an ACTIVE INTERVAL
  * between two chosen wait boundaries on the stamped worker thread, not all work the thread ever
@@ -32,8 +32,10 @@
  * returns true only if a real interval was already over the deadline at the clock read and was
  * still open at the load. A worker that closed its interval before the load reads not stalled; a
  * `begin()` after the clock read leaves a stamp in the reader's future (a negative age, not
- * stalled). A reader delayed between the two steps can only under-report (one beat late), never
- * over-report. The read is bounded: one clock read, one load, no loop, no retry. The word is
+ * stalled). A reader delayed between the two steps can only under-report (one beat late). The
+ * load can return a word the worker has replaced an instant later, so a stalled read may lag a
+ * just-closed interval by one sample; it never reports an interval that was not open at the load.
+ * The read is bounded: one clock read, one load, no loop, no retry. The word is
  * lock-free (static_assert below), so a `stats()` that uses it takes no lock and the lock-order
  * argument in spark_mechanism.hpp (stats() runs under the engine lock from the heartbeat) holds
  * with "atomics plus a monotonic clock read".
@@ -44,8 +46,9 @@
  * catch`) the Scope is a local of the try body, so it is destroyed during unwinding BEFORE the
  * handler runs (pinned by a test). A dead or stopped worker therefore never reads stalled.
  *
- * LIMITS. The steady clock is not guaranteed to advance while the machine is suspended on every
- * platform; a resume can make one interval look long. `steady_ns << 1` overflows after about 146
+ * LIMITS. Whether the steady clock counts time spent suspended differs by platform and is not
+ * measured on Windows; where it does count it, a resume makes one interval look long.
+ * `steady_ns << 1` overflows after about 146
  * years of steady-clock time. Concurrent ordering is argued here, not tested.
  */
 #pragma once
@@ -57,8 +60,9 @@
 namespace yuzu::agent {
 
 /// The shipped stall deadline for every Spark mechanism worker (owner ruling 66): an active
-/// interval longer than this reads as stalled. Today the Service poll thread (Linux) and SCM
-/// thread (Windows) use the pulse; the File and Registry workers adopt it in later stages.
+/// interval longer than this reads as stalled. Today the Service poll thread (Linux), the SCM
+/// thread (Windows) and the File worker use the pulse; the Registry worker adopts it in a later
+/// stage.
 inline constexpr std::chrono::seconds kSparkWorkerStallDeadline{180};
 
 /// The pure half: the arithmetic on the packed word, with no clock and no state, so a test can

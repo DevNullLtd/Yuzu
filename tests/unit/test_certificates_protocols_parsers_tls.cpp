@@ -1,14 +1,17 @@
 /**
- * test_protocols_parsers_tls.cpp -- the certificates plugin's protocol model (row formats, the
+ * test_certificates_protocols_parsers_tls.cpp -- the certificates plugin's protocol model (row formats, the
  * value bound, the sink stop rule, allow-lists) and the OS-level TLS parsers. Portable, no I/O.
  *
  * Fixture provenance: every specimen is CONSTRUCTED from the vendor documentation of the format it
- * imitates; none is a capture. The README source table marks each source verified or unverified.
+ * imitates; none is a capture. A source whose format no capture proves is `unsupported` (protocols_legs.hpp), not parsed.
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "certificates_discover.hpp"
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp"
+
+#include <cert_rows.hpp>
 
 #include <array>
 #include <map>
@@ -82,9 +85,12 @@ TEST_CASE("protocols model: every token is spelled as the contract says", "[prot
     CHECK(token(RefKind::sha1) == "sha1");
     CHECK(token(Resolve::unsupported_ref) == "unsupported_ref");
     CHECK(token(CoverageState::inaccessible) == "inaccessible");
-    CHECK(coverage_row("win.rdp", "registry", CoverageState::partial, reason::value_over_bound, 3) ==
+    // the one coverage formatter is the shared one, with the unit word of this report
+    namespace sc = yuzu::shared::cert;
+    CHECK(sc::coverage_row("win.rdp", "registry", token(CoverageState::partial), reason::value_over_bound, 3, "rows") ==
           "coverage|win.rdp|registry|partial|value_over_bound|rows=3");
-    CHECK(coverage_row("a", "file", CoverageState::complete, "", 0) == "coverage|a|file|complete|-|rows=0");
+    CHECK(sc::coverage_row("a", "file", token(CoverageState::complete), "", 0, "rows") == "coverage|a|file|complete|-|rows=0");
+    CHECK(sc::coverage_row("a", "trust", "complete", "", 2) == "coverage|a|trust|complete|-|objects=2"); // discover's unit
 }
 
 TEST_CASE("protocols model: a value over the bound is dashed with its length and marks the source partial",
@@ -126,6 +132,17 @@ TEST_CASE("protocols model: an over-bound reference or meta field is bounded the
     CHECK(got.ref == "-");
     CHECK(got.endpoint == "-");
     CHECK(got.scope == ";ref_bytes=16389;endpoint_bytes=4097");
+    // the cut reference names nothing the resolver could read, so it never answers refused_path or the like
+    CHECK(got.resolve == Resolve::unsupported_ref);
+
+    // control: a reference that fits keeps whatever the parser left, and a cut meta field alone does not touch it
+    Binding fits;
+    fits.ref_kind = RefKind::path;
+    fits.ref = "/etc/ssl/cert.pem";
+    fits.endpoint.assign(kMaxProtoMetaBytes + 1, 'e');
+    Row r2 = fits;
+    CHECK(bound_row(r2));
+    CHECK(std::get<Binding>(r2).resolve == Resolve::not_attempted);
 }
 
 TEST_CASE("protocols model: the largest possible row fits kMaxProtoRowBytes", "[protocols][model]") {
@@ -150,6 +167,22 @@ TEST_CASE("protocols model: the largest possible row fits kMaxProtoRowBytes", "[
     Row r = s;
     bound_row(r);
     CHECK(format_row(r).size() <= kMaxProtoRowBytes);
+}
+
+TEST_CASE("protocols model: a value that names only pin-source is withheld, each PIN spelling on its own", "[protocols][model]") {
+    FileCtx f{"linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"};
+    // `pin-source` alone (no `pin-value` beside it): deleting that half of the test fails here, not elsewhere
+    for (const char* value : {"PrivateKey pkcs11:token=x;pin-source=file:/etc/pin", "PIN-SOURCE=file:/etc/pin",
+                              "pkcs11:token=x?Pin-Source=file:/etc/pin"}) {
+        INFO(value);
+        const auto s = make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", value);
+        CHECK(s.value == "-");
+    }
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey pkcs11:token=x;pin-value=1")
+              .value == "-");
+    // control: the same key with a plain value is shown as written
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey /etc/ssl/k.pem").value ==
+          "PrivateKey /etc/ssl/k.pem");
 }
 
 TEST_CASE("protocols model: a sink that answers false stops the emitter at once", "[protocols][model]") {
@@ -177,6 +210,58 @@ TEST_CASE("protocols model: wipe empties a buffer, also when the scope that held
     } catch (const std::runtime_error&) {
     }
     CHECK(t.empty());
+}
+
+TEST_CASE("protocols model: the objects guard empties every object's DER on a normal exit and on a throw",
+          "[protocols][model]") {
+    // the production type: parse_cert_file's FileObject, whose DER is a byte vector
+    using Obj = yuzu::certificates_discover::FileObject;
+    std::vector<Obj> objects(3);
+    objects[0].der.assign(48, 'k');
+    objects[1].der.assign({'s', 'h', 'o', 'r', 't'});
+    {
+        const detail::WipeObjectsOnExit guard{objects};
+        CHECK(objects[0].der.size() == 48); // wiped at the end of the scope, not at its start
+    }
+    for (const auto& o : objects)
+        CHECK(o.der.empty());
+
+    std::vector<Obj> again(2);
+    again[0].der.assign(6, 's');
+    again[1].der.assign(4, 'm');
+    try {
+        const detail::WipeObjectsOnExit guard{again};
+        throw std::runtime_error("a decoder threw mid-loop");
+    } catch (const std::runtime_error&) {
+    }
+    for (const auto& o : again)
+        CHECK(o.der.empty());
+}
+
+TEST_CASE("protocols model: the byte-buffer wipe zeroes the whole capacity, spare bytes included", "[protocols][model]") {
+    std::vector<unsigned char> v(64, 'k');
+    v.resize(5); // the other 59 bytes stay in the allocation, still holding 'k'
+    const unsigned char* const kept = v.data();
+    const auto capacity = v.capacity();
+    REQUIRE(capacity >= 64);
+    detail::wipe(v);
+    CHECK(v.empty());
+    CHECK(v.data() == kept); // the allocation is the same one: the bytes below are the ones that held the key
+    for (std::size_t i = 0; i < capacity; ++i)
+        CHECK(kept[i] == 0);
+}
+
+TEST_CASE("protocols model: the objects guard zeroes the DER bytes themselves, not only its length", "[protocols][model]") {
+    using Obj = yuzu::certificates_discover::FileObject;
+    std::vector<Obj> objects(1);
+    objects[0].der.assign(32, 'k');
+    const unsigned char* const kept = objects[0].der.data();
+    {
+        const detail::WipeObjectsOnExit guard{objects};
+    }
+    REQUIRE(objects[0].der.data() == kept);
+    for (std::size_t i = 0; i < 32; ++i)
+        CHECK(kept[i] == 0);
 }
 
 TEST_CASE("protocols model: an allow-list matches keys case-insensitively and nothing else", "[protocols][model]") {
@@ -295,6 +380,29 @@ TEST_CASE("protocols tls: SCHANNEL Enabled 0, 1 and 0xFFFFFFFF and DisabledByDef
     const std::vector<win::RegKeyValues> one = {child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 7)})};
     const auto r1 = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", one, out)); });
     CHECK(as_setting(r1.rows[0]).value == "yes");
+}
+
+TEST_CASE("protocols tls: a SCHANNEL child listing cut at the cap yields no default row", "[protocols][tls]") {
+    const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\x\\TLS 1.1");
+    const std::vector<win::RegKeyValues> only_client = {child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    // cut: a role the listing does not name may exist, so nothing stands in for it (the Client rows still stand)
+    const auto cut = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", only_client, out, true)); });
+    REQUIRE(cut.rows.size() == 2);
+    for (const auto& row : cut.rows)
+        CHECK(as_setting(row).origin == Origin::explicit_);
+    const auto cut_empty = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", {}, out, true)); });
+    CHECK(cut_empty.rows.empty());
+    // control: the same listing uncut says the missing role is the OS default
+    const auto uncut = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", only_client, out, false)); });
+    REQUIRE(uncut.rows.size() == 3);
+    CHECK(as_setting(uncut.rows[2]).origin == Origin::default_);
+    CHECK(as_setting(uncut.rows[2]).role == Role::server);
+    // the same for an algorithm branch
+    const auto alg = ctx("win.schannel.ciphers", "schannel", "SYSTEM\\x\\Ciphers");
+    const auto alg_cut = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out, true)); });
+    CHECK(alg_cut.rows.empty());
+    const auto alg_uncut = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out, false)); });
+    CHECK(alg_uncut.rows.size() == 1);
 }
 
 TEST_CASE("protocols tls: an absent SCHANNEL key claims no protocol", "[protocols][tls]") {
@@ -659,6 +767,48 @@ TEST_CASE("protocols tls: a java.security fragment adds no default row, a whole 
     const auto whole = run([&](Emitter& out) { REQUIRE(parse_java_security("", f, out, JavaSource::file)); });
     REQUIRE(whole.rows.size() == 1);
     CHECK(as_setting(whole.rows[0]).origin == Origin::default_);
+}
+
+TEST_CASE("protocols tls: java.security splits a property at an unescaped =, : or whitespace, as java.util.Properties does",
+          "[protocols][tls]") {
+    const auto f = ctx("linux.java", "java", "/usr/lib/jvm/x/conf/security/java.security");
+    struct Case {
+        const char* line;
+        const char* value;
+    };
+    const std::vector<Case> cases{
+        {"jdk.tls.disabledAlgorithms=SSLv3, TLSv1\n", "SSLv3, TLSv1"},    // the control: the form the shipped JDK uses
+        {"jdk.tls.disabledAlgorithms = SSLv3, TLSv1\n", "SSLv3, TLSv1"},  // spaces around the =
+        {"jdk.tls.disabledAlgorithms: SSLv3, TLSv1\n", "SSLv3, TLSv1"},   // a colon
+        {"jdk.tls.disabledAlgorithms : SSLv3, TLSv1\n", "SSLv3, TLSv1"},
+        {"jdk.tls.disabledAlgorithms SSLv3, TLSv1\n", "SSLv3, TLSv1"},    // whitespace alone
+        {"jdk.tls.disabledAlgorithms\tSSLv3, TLSv1\n", "SSLv3, TLSv1"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.line);
+        const auto r = run([&](Emitter& out) { REQUIRE(parse_java_security(c.line, f, out)); });
+        REQUIRE(r.rows.size() == 1); // the key is seen, so no false "never set" default row follows
+        CHECK(as_setting(r.rows[0]).key == "jdk.tls.disabledalgorithms");
+        CHECK(as_setting(r.rows[0]).origin == Origin::explicit_);
+        CHECK(as_setting(r.rows[0]).value == c.value);
+        CHECK(r.end.state == CoverageState::complete);
+    }
+    // a backslash escapes a separator inside the key (it does not end it): no allow-listed key is seen
+    const auto escaped = run([&](Emitter& out) { REQUIRE(parse_java_security("jdk.tls.disabled\\ Algorithms=SSLv3\n", f, out)); });
+    REQUIRE(escaped.rows.size() == 1);
+    CHECK(as_setting(escaped.rows[0]).origin == Origin::default_); // the one default row: the real key is not there
+    // a key that merely starts like an allow-listed one is not that key
+    const auto longer = run([&](Emitter& out) { REQUIRE(parse_java_security("jdk.tls.disabledAlgorithmsX: SSLv3\n", f, out)); });
+    REQUIRE(longer.rows.size() == 1);
+    CHECK(as_setting(longer.rows[0]).origin == Origin::default_);
+    // a `!` comment and a key with no value
+    const auto bare = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("! jdk.tls.disabledAlgorithms: SSLv3\njdk.certpath.disabledAlgorithms\n", f, out));
+    });
+    REQUIRE(bare.rows.size() == 2);
+    CHECK(as_setting(bare.rows[0]).key == "jdk.certpath.disabledalgorithms");
+    CHECK(as_setting(bare.rows[0]).value.empty()); // the empty value is a dash in the row text
+    CHECK(as_setting(bare.rows[1]).origin == Origin::default_);
 }
 
 TEST_CASE("protocols tls: every row names its source and role", "[protocols][tls]") {

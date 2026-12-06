@@ -10,8 +10,9 @@
 // coverage reason (config_over_parse_bound) when larger; includes nest at most kMaxIncludeDepth
 // deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
 // files, each a coverage reason when hit. A path a config names through an include spends the file
-// bound whether or not it exists, and so does the listing of an include glob; a plan candidate that is not
-// there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
+// bound whether or not it exists, and so does the listing of an include glob and every candidate that came
+// from a listing (a wildcard leaf), whether or not it is still there; a plan candidate that was never listed
+// and is not there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
 // the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
 // released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
 //
@@ -36,8 +37,9 @@
 // (partial|include_path_refused). On macOS a path goes through the one alias table macos_private_alias()
 // because the reader follows no link. A listing names every matching entry it does not enter (a link, a
 // mount point, a special file) as a coverage reason (link_not_followed, refused_mount, not_regular).
-// A private-key file is never opened and a private-key directive (ssl_certificate_key,
-// SSLCertificateKeyFile) is never followed: the parsers drop it. Two things still put a key's PATH in a
+// A file named only as a private key is never opened and a private-key directive (ssl_certificate_key,
+// SSLCertificateKeyFile) is never followed: the parsers drop it. A combined certificate-and-key file named by
+// ssl_certificate is read, and its key block is never decoded (protocols_action.hpp). Two things still put a key's PATH in a
 // row, as written: ssh `HostKey` appears as a path reference (a binding whose resolve is unsupported_ref,
 // never read), and a key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as the
 // value says (a value that names a PIN is `-`).
@@ -54,11 +56,13 @@
 #include "protocols_parsers_ssh.hpp"
 #include "protocols_parsers_tls.hpp"
 
+#include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
 #include <network_fstype.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/win_cert_store_read.hpp>
 #include <yuzu/agent/win_registry_read.hpp>
 
 #include <sshd_config_lex.hpp>
@@ -73,6 +77,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,53 +87,27 @@
 namespace yuzu::certificates_protocols {
 
 inline constexpr std::size_t kMaxConfigBytes = 8 * 1024 * 1024; ///< one config file; the boundary enforces it
+inline constexpr std::size_t kMaxObjectBytes = yuzu::shared::cert::kMaxObjectBytes; ///< one certificate file a binding names
 inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one include glob; longer is refused
-
-/// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
-/// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
-/// constructed from a documented format and none is a capture. The real-host proof of the other sources runs
-/// before the action that reads them ships; a source on this list stays unproven until a capture is committed
-/// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
-/// must still prove:
-///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
-///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
-///                     `<address>+<transport>`; that the certificate is the value `CertificateThumbprint`
-///                     and which type it has (REG_SZ text or REG_BINARY: reg_sha1 takes both)
-///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
-///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
-///                     whether their values are a text form stable across builds, and whether it names the
-///                     authentication certificate; until then the source is `unsupported`, reason
-///                     ipsec_policy_format
-///   mac.profiles      (lab Mac, a profile installed) that `/usr/bin/profiles show -output stdout-xml` run as
-///                     the root daemon prints the device profiles with no prompt and exits 0, and the real
-///                     payload keys in its output; then the argv runner, its Boundaries entry and the parse of
-///                     its output are added with its row in docs/agent-spawn-sink-manifest.md. Until then the
-///                     source makes no call and ends `inaccessible`, reason profiles_not_readable
-///   mac.managed_prefs (lab Mac, the same profile) the keys the profile writes under
-///                     /Library/Managed Preferences, and whether those files are binary plists: the parser
-///                     reads XML plists only, so a `bplist00` file ends the source `partial`, reason
-///                     binary_plist_unsupported
-///
-/// This list is the record of what still needs a spike, not a mark on every other source: no source has a
-/// capture behind its fixtures, and the four here are the ones whose own format or read is unproven. It has no
-/// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
-/// by test_protocols_legs.cpp.
-inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
-                                                                       "mac.managed_prefs"};
+inline constexpr std::size_t kMaxSourceRows = 20000;   ///< rows one source offers its sink; one more ends it partial
+inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfigBytes one source reads before it reads no more
 
 // ---------------------------------------------------------------------------
 // The injected boundaries
 // ---------------------------------------------------------------------------
 
+/// `permission_denied`: the OS refused the read (the agent may not read the file). `changed`: the file's stamp
+/// moved while it was read, so none of it is used. Both are read failures, never an absent file.
 /// `link`: the path is a link (or a link lies on it), which the reader never follows.
 /// `invalid`: a spelling the reader refuses (a `.` component, a filesystem root).
 /// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
 enum class ReadStatus {
-    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time,
+    permission_denied, changed
 };
 
 struct FileRead {
@@ -142,7 +121,9 @@ using ReadFileFn = std::function<FileRead(const std::string& path)>;
 /// A directory answers in the reader's words too, from the call that types it before it is listed:
 /// `link` (the path is or lies under a link), `invalid` (a spelling the reader refuses: a `.` component, a
 /// filesystem root) and `unanswered` (ListResult::answer says how the call ended).
-enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered };
+enum class ListStatus {
+    ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered, permission_denied
+};
 /// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
@@ -161,10 +142,21 @@ using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t m
 
 using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win::RegRequest&)>;
 
+/// Reads ONE certificate file into the caller-owned `out` (at most kMaxObjectBytes, judged by the reader's
+/// budget before the bytes are held; on any status but ok `out` holds nothing). The path has been judged by
+/// path_refused already. The caller wipes `out`: a certificate file can hold a private key block.
+using ReadCertFileFn = std::function<ReadStatus(const std::string& path, std::string& out)>;
+/// Finds the certificate with SHA-1 thumbprint `sha1` in the machine system store `store`: one bounded
+/// agent-core call that answers the SHA-256 identity only. Bound on Windows only.
+using FindCertFn = std::function<yuzu::agent::win::CertStoreFind(const std::string& store,
+                                                                 const std::array<std::uint8_t, 20>& sha1)>;
+
 struct Boundaries {
     ReadFileFn read_file;
     ListDirFn list_dir;
     ReadRegFn read_reg;
+    ReadCertFileFn read_cert_file; ///< unbound in a unit test that never resolves a reference
+    FindCertFn find_cert;          ///< unbound off Windows
     std::function<bool()> out_of_time;
     /// Windows directories the shell resolved (empty elsewhere): `%windir%`, `%ProgramData%`,
     /// `%ProgramFiles%` in a source's path.
@@ -175,13 +167,32 @@ struct SourceEnd {
     CoverageState state = CoverageState::complete;
     std::string_view reason;
     bool interrupted = false;
-    std::size_t rows = 0;
+    std::size_t rows = 0; ///< rows the sink ACCEPTED (a row it refused is not counted)
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
     /// and a libxml2 document are not counted.
     std::size_t peak_buffer_bytes = 0;
 };
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
+
+/// What a finished collection means to its caller. `continuing`: the collection was interrupted (the sink
+/// refused a row or the clock ran out), so its state is not final and the source is read again from where it
+/// stopped; it is NEVER read as complete. Every other value is the source's final coverage state. This is the one
+/// place `state` and `interrupted` are read together.
+enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_attempted, continuing };
+
+[[nodiscard]] constexpr SourceOutcome source_outcome(const SourceEnd& e) noexcept {
+    if (e.interrupted)
+        return SourceOutcome::continuing;
+    switch (e.state) {
+    case CoverageState::complete: return SourceOutcome::complete;
+    case CoverageState::partial: return SourceOutcome::partial;
+    case CoverageState::inaccessible: return SourceOutcome::inaccessible;
+    case CoverageState::unsupported: return SourceOutcome::unsupported;
+    case CoverageState::not_attempted: return SourceOutcome::not_attempted;
+    }
+    return SourceOutcome::partial;
+}
 
 /// How a file's bytes become text. `text`: a UTF-8 byte-order mark is stripped, and a file that starts with a
 /// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
@@ -198,7 +209,7 @@ struct SourceSpec {
     std::string_view id;
     Family family = Family::tls;
     std::string_view implementation;
-    std::string_view source_kind; ///< file, registry, command or unsupported
+    std::string_view source_kind; ///< file, registry or unsupported
     CollectFn collect;
 };
 
@@ -321,6 +332,13 @@ struct SourceSpec {
     return p == pattern.size();
 }
 
+/// True when a path a config names is never handed to a reader: a `..` component, a secret-store spelling
+/// (names_secret) or, on Windows, a data stream (names_stream). The one refusal rule an include and a
+/// certificate reference share.
+[[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
+    return has_dotdot_component(path) || names_secret(path, macos || windows) || (windows && names_stream(path));
+}
+
 namespace detail {
 
 [[nodiscard]] inline bool has_wild(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
@@ -354,13 +372,13 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return yuzu::shared::network_mount_points(text, /*strict=*/true);
 }
 
-/// One regular file, read whole through `reader` up to kMaxConfigBytes, every chunk against `deadline`;
+/// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
 /// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
 /// copies are not wiped here). Answers
 /// mount_table_unreadable, with no call, when the mount table could not be read.
 [[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
-                                               const Clock& now) {
+                                               const Clock& now, std::size_t max_bytes = kMaxConfigBytes) {
     namespace fr = yuzu::shared::fs_read;
     FileRead out;
     if (!refused_mounts) { // no mount table, no call: the reader would judge the path against an empty host
@@ -374,12 +392,12 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return std::move(c.chunk);
     };
     fr::ReadBudget budget;
-    budget.max_bytes = kMaxConfigBytes + 1; // one byte more than allowed: its arrival is the proof of over-size
+    budget.max_bytes = max_bytes + 1; // one byte more than allowed: its arrival is the proof of over-size
     budget.deadline = deadline;
     auto r = fr::read_bounded(chunk, 0, budget, now);
     switch (r.stop) {
     case fr::ReadStop::complete:
-        if (r.bytes.size() > kMaxConfigBytes) {
+        if (r.bytes.size() > max_bytes) {
             out.status = ReadStatus::over_bound;
         } else {
             out.status = ReadStatus::ok;
@@ -394,6 +412,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
                      : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
                      : r.status == fr::ReadStatus::link          ? ReadStatus::link
                      : r.status == fr::ReadStatus::invalid       ? ReadStatus::invalid
+                     : r.status == fr::ReadStatus::permission_denied ? ReadStatus::permission_denied
+                     : r.status == fr::ReadStatus::changed       ? ReadStatus::changed
                      : r.status == fr::ReadStatus::unanswered && last_call != yuzu::agent::BoundedStatus::Completed
                          ? ReadStatus::unanswered
                          : ReadStatus::unreadable;
@@ -407,6 +427,17 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     }
     detail::wipe(r.bytes); // the assembled buffer of a read that did not complete; the chunk copies are the reader's
     return out;
+}
+
+/// ONE certificate file a binding names, read through `reader` into the caller-owned `out` (the caller wipes it):
+/// at most kMaxObjectBytes, so a file one byte past it answers over_bound. The shells bind the OS reader and the
+/// clock in make_cert_file_reader (protocols_reader.cpp); the bound is chosen here, where a test reaches it.
+[[nodiscard]] inline ReadStatus read_cert_object(const std::string& path, const RefusedMounts& refused_mounts,
+                                                 std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
+                                                 const Clock& now, std::string& out) {
+    auto r = read_config_file(path, refused_mounts, deadline, reader, now, kMaxObjectBytes);
+    out = std::move(r.text);
+    return r.status;
 }
 
 /// One directory level. The directory is typed first by ONE bounded reader call on its path (one byte
@@ -452,6 +483,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStatus::refused:
         break;
     case fr::ReadStatus::permission_denied:
+        out.status = ListStatus::permission_denied;
+        return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
     case fr::ReadStatus::unanswered:
@@ -497,8 +530,15 @@ public:
     Src(const Boundaries& b, const RowSink& sink, const SourceSpec& spec, bool macos, bool windows)
         : b_(b), spec_(spec), macos_(macos), windows_(windows),
           counting_([this, &sink](const Row& r) {
-              ++rows_;
-              return sink(r);
+              if (rows_ >= kMaxSourceRows) { // the row past the cap is never offered: the source ends here, partial
+                  capped_ = true;
+                  end_.partial(reason::source_row_cap);
+                  return false;
+              }
+              if (!sink(r))
+                  return false;
+              ++rows_; // counted once the sink has accepted it
+              return true;
           }),
           out_(counting_, end_) {}
     Src(const Src&) = delete;
@@ -508,18 +548,17 @@ public:
     ParseEnd& end() { return end_; }
     [[nodiscard]] bool windows() const { return windows_; }
 
-    /// The identity every row of this source carries; `family` and `impl` override the source's own
-    /// (crypto-policies spans several).
-    [[nodiscard]] FileCtx ctx(std::string path, std::optional<Family> family = std::nullopt,
-                              std::optional<std::string_view> impl = std::nullopt) const {
-        return FileCtx{spec_.id, impl.value_or(spec_.implementation), family.value_or(spec_.family), std::move(path)};
+    /// The identity every row of this source carries: the source's own id, implementation and family, so no
+    /// source can emit a row outside its own identity.
+    [[nodiscard]] FileCtx ctx(std::string path) const {
+        return FileCtx{spec_.id, spec_.implementation, spec_.family, std::move(path)};
     }
 
     /// A path a config names is host data. It is refused, with no boundary call, when it has a `..`
     /// component, names a secret store (names_secret) or, on Windows, a data stream (names_stream); the
     /// source then ends partial with include_path_refused.
     [[nodiscard]] bool refuses(std::string_view path) {
-        if (!has_dotdot_component(path) && !names_secret(path, macos_ || windows_) && !(windows_ && names_stream(path)))
+        if (!path_refused(path, macos_, windows_))
             return false;
         end_.note(CoverageState::partial, reason::include_path_refused);
         return true;
@@ -571,6 +610,10 @@ public:
             end_.partial(reason::include_files);
             return true;
         }
+        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
+            end_.partial(reason::config_over_parse_bound);
+            return false;
+        }
         if (macos_)
             path = macos_private_alias(path);
         if (named)
@@ -589,6 +632,12 @@ public:
         case ReadStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
             return true;
+        case ReadStatus::permission_denied:
+            end_.note(CoverageState::inaccessible, reason::permission_denied);
+            return true;
+        case ReadStatus::changed:
+            end_.note(CoverageState::inaccessible, reason::changed);
+            return true;
         case ReadStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
             return true;
@@ -602,6 +651,7 @@ public:
             end_.note(CoverageState::partial, reason::include_path_refused);
             return true;
         case ReadStatus::over_bound:
+            ++oversize_;
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
         case ReadStatus::unanswered:
@@ -651,6 +701,9 @@ public:
             return std::nullopt;
         case ListStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
+            return std::nullopt;
+        case ListStatus::permission_denied:
+            end_.note(CoverageState::inaccessible, reason::permission_denied);
             return std::nullopt;
         case ListStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
@@ -780,7 +833,7 @@ public:
         if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
             return yuzu::agent::win::RegRead{yuzu::agent::BoundedStatus::Completed, 0, false, {}};
         if (r.win_error != 0) {
-            end_.note(CoverageState::inaccessible, reason::unreadable);
+            end_.note(CoverageState::inaccessible, detail::refusal_reason(r.win_error));
             return std::nullopt;
         }
         if (r.truncated)
@@ -791,9 +844,11 @@ public:
     /// Closes the source: no candidate present and nothing else wrong is a complete source whose
     /// reason is `absent`.
     [[nodiscard]] SourceEnd finish(bool file_source) {
-        if (file_source && !present_ && end_.state == CoverageState::complete && !end_.interrupted)
+        // The row cap stops the parse through the sink's refusal, but it is a final end, not an interruption.
+        const bool interrupted = end_.interrupted && !capped_;
+        if (file_source && !present_ && end_.state == CoverageState::complete && !interrupted)
             end_.reason = reason::absent;
-        return SourceEnd{end_.state, end_.reason, end_.interrupted, rows_, peak_};
+        return SourceEnd{end_.state, end_.reason, interrupted, rows_, peak_};
     }
 
 private:
@@ -802,7 +857,8 @@ private:
     bool macos_, windows_;
     ParseEnd end_;
     std::size_t rows_ = 0, files_read_ = 0, live_ = 0, peak_ = 0, depth_ = 0;
-    bool present_ = false, reg_dead_ = false, files_dead_ = false;
+    std::size_t oversize_ = 0;
+    bool present_ = false, reg_dead_ = false, files_dead_ = false, capped_ = false;
     RowSink counting_;
     Emitter out_;
 };
@@ -942,8 +998,9 @@ inline FileParse eap_xml_parse() {
     return [](Src& s, const std::string& path, std::string_view text) { return parse_eap_profile_xml(text, s.ctx(path), s.out()); };
 }
 
-/// crypto-policies: one parser per file, chosen by its name; the openssh and libreswan back-ends are
-/// other families. A fragment is not a whole configuration, so no default rows are added.
+/// crypto-policies, TLS: one parser per file, chosen by its name. A fragment is not a whole configuration, so no
+/// default rows are added. The openssh and libreswan back-ends are two sources of their own (one family and one
+/// implementation each, so a filter on either is exact).
 inline FileParse crypto_policies_parse() {
     return [](Src& s, const std::string& path, std::string_view text) {
         const auto name = path.substr(path.find_last_of('/') + 1);
@@ -959,15 +1016,41 @@ inline FileParse crypto_policies_parse() {
             return parse_crypto_policy_nss(text, s.ctx(path), s.out());
         if (name == "java.config")
             return parse_java_security(text, s.ctx(path), s.out(), JavaSource::fragment);
-        if (name == "openssh.config" || name == "opensshserver.config") {
-            SshState st;
-            st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
-            return parse_ssh_config(text, s.ctx(path, Family::ssh, "openssh"), st, s.out(), nullptr);
-        }
-        if (name == "libreswan.config")
-            return parse_ipsec_conf(text, s.ctx(path, Family::ipsec, "libreswan"), s.out(), nullptr);
         return true;
     };
+}
+
+/// crypto-policies, SSH: the client and server back-ends, the dialect by file name.
+inline FileParse crypto_policies_ssh_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        SshState st;
+        st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
+        return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
+    };
+}
+
+/// crypto-policies, IPsec: the libreswan back-end.
+inline FileParse crypto_policies_ipsec_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
+    };
+}
+
+/// One crypto-policies source. Where crypto-policies is not installed there is no system policy file to read:
+/// the absent source is `not_attempted`, `no_system_policy_file`, not `complete`.
+[[nodiscard]] inline SourceSpec crypto_policies_source(std::string_view id, Family f, std::string_view impl,
+                                                       std::vector<std::string> patterns, FileParse parse) {
+    auto s = file_source(id, f, impl, std::move(patterns), std::move(parse));
+    s.collect = [inner = std::move(s.collect)](const Boundaries& b, const RowSink& sink) {
+        auto e = inner(b, sink);
+        if (e.state == CoverageState::complete && e.reason == reason::absent) {
+            e.state = CoverageState::not_attempted;
+            e.reason = reason::no_system_policy_file;
+        }
+        return e;
+    };
+    return s;
 }
 
 } // namespace detail
@@ -985,6 +1068,8 @@ inline constexpr std::array<std::string_view, 10> kSchannelProtocols = {
     "Multi-Protocol Unified Hello"};
 inline constexpr std::string_view kSslConfig = "\\Cryptography\\Configuration\\SSL\\00010002";
 inline constexpr std::string_view kSqlRoot = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+/// Where the 32-bit view's kSqlRoot really lives (named in a row's locator; the request itself asks the view).
+inline constexpr std::string_view kSqlRoot32 = "SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft SQL Server";
 
 inline SourceSpec registry_source(std::string_view id, std::string_view impl,
                                   std::function<void(Src&)> body) {
@@ -999,11 +1084,16 @@ inline SourceSpec registry_source(std::string_view id, std::string_view impl,
 
 /// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing), sorted by
 /// name bytes: the OS promises no enumeration order, so the leg gives one.
+/// `cut` (when given) is true when the listing stopped at the child cap: what it does not name is not proven absent.
+/// `wow64` asks the 32-bit registry view.
 inline std::optional<std::vector<yuzu::agent::win::RegKeyValues>> children_of(Src& s, std::string subkey,
-                                                                              std::vector<std::string> names) {
-    auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, false});
+                                                                              std::vector<std::string> names,
+                                                                              bool* cut = nullptr, bool wow64 = false) {
+    auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, wow64});
     if (!r)
         return std::nullopt;
+    if (cut)
+        *cut = r->truncated;
     std::sort(r->keys.begin(), r->keys.end(),
               [](const auto& a, const auto& b) { return a.child < b.child; });
     return std::move(r->keys);
@@ -1017,10 +1107,11 @@ inline SourceSpec schannel_protocols() {
     return registry_source("win.schannel.protocols", "schannel", [](Src& s) {
         for (const auto p : kSchannelProtocols) {
             const std::string key = std::string(kSchannel) + "\\Protocols\\" + std::string(p);
-            const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}));
+            bool cut = false;
+            const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}), &cut);
             if (!kids)
                 return;
-            if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out()))
+            if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out(), cut))
                 return;
         }
     });
@@ -1029,8 +1120,9 @@ inline SourceSpec schannel_protocols() {
 inline SourceSpec schannel_algorithms(std::string_view id, std::string_view branch, std::string_view kind) {
     return registry_source(id, "schannel", [branch, kind](Src& s) {
         const std::string key = std::string(kSchannel) + "\\" + std::string(branch);
-        if (const auto kids = children_of(s, key, sv_list({"Enabled"})))
-            (void)parse_schannel_algorithms(s.ctx(key), kind, *kids, s.out());
+        bool cut = false;
+        if (const auto kids = children_of(s, key, sv_list({"Enabled"}), &cut))
+            (void)parse_schannel_algorithms(s.ctx(key), kind, *kids, s.out(), cut);
     });
 }
 
@@ -1104,69 +1196,47 @@ inline SourceSpec rdp() {
     });
 }
 
-inline SourceSpec winrm() {
-    return registry_source("win.winrm", "schannel:winrm", [](Src& s) {
-        const std::string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener";
-        if (const auto kids = children_of(s, key, sv_list({"CertificateThumbprint"})))
-            (void)parse_winrm_listeners(s.ctx(key), *kids, s.out());
-    });
-}
-
 inline SourceSpec sqlserver() {
     return registry_source("win.sqlserver", "schannel:sqlserver", [](Src& s) {
-        // The one host-derived subkey: instance names are the child names of the SQL Server key, taken
-        // only through valid_sql_instance_key (ADR-3008 D5).
-        const auto instances = children_of(s, std::string(kSqlRoot), {});
-        if (!instances)
-            return;
-        for (const auto& inst : *instances) {
-            if (!inst.child.starts_with("MSSQL"))
+        // The one host-derived subkey: instance names are the child names of the SQL Server key, taken only
+        // through valid_sql_instance_key (ADR-3008 D5, whose one exception this is). A 32-bit SQL Server registers
+        // under WOW6432Node, which only the 32-bit view shows as this key, so the instances are listed in BOTH
+        // views, the names merged case-insensitively with the 64-bit view first, and each instance is read from
+        // the view that listed it. A view that answers an error is noted by Src::reg (inaccessible) and the other is
+        // still read; a call that did not answer (a timeout or a held slot) ends every later registry call of the
+        // source, so the other view is then neither listed nor read; an absent 32-bit root is simply no instances.
+        struct Instance {
+            std::string name;
+            bool wow64;
+        };
+        std::vector<Instance> instances;
+        std::set<std::string> seen;
+        for (const bool wow64 : {false, true}) {
+            const auto listed = children_of(s, std::string(kSqlRoot), {}, nullptr, wow64);
+            if (!listed)
                 continue;
-            if (!valid_sql_instance_key(inst.child)) { // an instance key the report will not put into a path
+            for (const auto& child : *listed)
+                if (seen.insert(lower_ascii(child.child)).second)
+                    instances.push_back({child.child, wow64});
+        }
+        for (const auto& inst : instances) {
+            if (!inst.name.starts_with("MSSQL"))
+                continue;
+            if (!valid_sql_instance_key(inst.name)) { // an instance key the report will not put into a path
                 s.end().partial(reason::malformed_config);
                 continue;
             }
-            const std::string key = std::string(kSqlRoot) + "\\" + inst.child + "\\MSSQLServer\\SuperSocketNetLib";
-            auto r = s.reg(RegRequest{key, sv_list({"Certificate", "ForceEncryption"}), false, false});
+            const std::string tail = "\\" + inst.name + "\\MSSQLServer\\SuperSocketNetLib";
+            auto r = s.reg(RegRequest{std::string(kSqlRoot) + tail, sv_list({"Certificate", "ForceEncryption"}), false, inst.wow64});
             if (!r) // already noted by Src::reg; one instance failing does not hide the next (once the registry is
                 continue; // dead or the slice has ended, every later call answers with no OS call)
             if (r->keys.empty())
                 continue;
-            if (!parse_sql_server(s.ctx(key), inst.child, r->keys[0], s.out()))
+            // the locator names the key where it really is: the 32-bit view's is under WOW6432Node
+            if (!parse_sql_server(s.ctx(std::string(inst.wow64 ? kSqlRoot32 : kSqlRoot) + tail), inst.name, r->keys[0], s.out()))
                 return;
         }
     });
-}
-
-} // namespace detail
-
-// --- macOS command and plist sources ------------------------------------------------------
-
-namespace detail {
-
-/// No call is made in stage A: the argv runner is added, with its row in docs/agent-spawn-sink-manifest.md,
-/// together with the spike that proves `profiles show` (kUnverifiedSources), so until then the source says it
-/// could not read the profiles.
-inline SourceSpec mac_profiles() {
-    auto spec = spec_of("mac.profiles", Family::tls, "profiles", "command");
-    spec.collect = [](const Boundaries&, const RowSink&) {
-        return SourceEnd{CoverageState::inaccessible, reason::profiles_not_readable, false, 0, 0};
-    };
-    return spec;
-}
-
-inline SourceSpec mac_managed_prefs() {
-    return file_source(
-        "mac.managed_prefs", Family::tls, "managed_prefs", {"/Library/Managed Preferences/*.plist"},
-        [](Src& s, const std::string& path, std::string_view text) {
-            if (text.starts_with("bplist00")) {
-                s.end().partial(reason::binary_plist_unsupported);
-                return true;
-            }
-            const auto base = path.substr(path.find_last_of('/') + 1);
-            return parse_plist_tls_keys(text, s.ctx(path), base.substr(0, base.rfind('.')), s.out());
-        },
-        true, false, Decode::xml);
 }
 
 } // namespace detail
@@ -1189,7 +1259,9 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(httpsys());
         p.push_back(iis());
         p.push_back(rdp());
-        p.push_back(winrm());
+        // The registry layout of a WinRM listener (its key name and certificate value) is unproven on a real host, so
+        // the source is unsupported rather than read from documentation.
+        p.push_back(unsupported_source("win.winrm", Family::tls, "schannel:winrm", reason::winrm_listener_format));
         p.push_back(sqlserver());
         p.push_back(file_source("win.wlan", Family::tls, "wlansvc",
                                 {"%ProgramData%\\Microsoft\\Wlansvc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),
@@ -1217,6 +1289,11 @@ inline SourceSpec mac_managed_prefs() {
                                  "%ProgramFiles%\\Eclipse Adoptium\\*\\conf\\security\\java.security",
                                  "%ProgramFiles%\\Eclipse Adoptium\\*\\lib\\security\\java.security"},
                                 java_parse(), false, true));
+        // Windows connection-security rules: no capture shows where they are stored or whether their stored text is a
+        // form that holds across builds, and the registry read this report has (read_hklm_values: the named values of a
+        // key, or of each immediate child; never every value of a key) cannot enumerate rules that are stored as values
+        // named per rule. So the source is unsupported rather than parsed from documentation. Reading it needs a bounded
+        // all-values registry read in agent-core first, and the parser after it.
         p.push_back(unsupported_source("win.ipsec", Family::ipsec, "ipsec", reason::ipsec_policy_format));
         p.push_back(unsupported_source("win.ldaps", Family::tls, "ldaps", reason::implicit_certificate_selection));
         p.push_back(unsupported_source("win.nginx", Family::tls, "nginx", reason::no_fixed_location));
@@ -1233,24 +1310,20 @@ inline SourceSpec mac_managed_prefs() {
         std::vector<SourceSpec> p;
         p.push_back(file_source("linux.openssl", Family::tls, "openssl", {"/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf"},
                                 openssl_parse("/etc/ssl/")));
-        p.push_back(file_source("linux.crypto_policies", Family::tls, "crypto-policies",
-                                {"/etc/crypto-policies/config", "/etc/crypto-policies/state/current",
-                                 "/etc/crypto-policies/back-ends/opensslcnf.config",
-                                 "/etc/crypto-policies/back-ends/gnutls.config", "/etc/crypto-policies/back-ends/nss.config",
-                                 "/etc/crypto-policies/back-ends/openssh.config",
-                                 "/etc/crypto-policies/back-ends/opensshserver.config",
-                                 "/etc/crypto-policies/back-ends/libreswan.config",
-                                 "/etc/crypto-policies/back-ends/java.config"},
-                                crypto_policies_parse()));
-        // Where crypto-policies is not installed there is no system policy file to read.
-        p.back().collect = [inner = p.back().collect](const Boundaries& b, const RowSink& sink) {
-            auto e = inner(b, sink);
-            if (e.state == CoverageState::complete && e.reason == reason::absent) {
-                e.state = CoverageState::not_attempted;
-                e.reason = reason::no_system_policy_file;
-            }
-            return e;
-        };
+        p.push_back(crypto_policies_source("linux.crypto_policies", Family::tls, "crypto-policies",
+                                           {"/etc/crypto-policies/config", "/etc/crypto-policies/state/current",
+                                            "/etc/crypto-policies/back-ends/opensslcnf.config",
+                                            "/etc/crypto-policies/back-ends/gnutls.config",
+                                            "/etc/crypto-policies/back-ends/nss.config",
+                                            "/etc/crypto-policies/back-ends/java.config"},
+                                           crypto_policies_parse()));
+        p.push_back(crypto_policies_source("linux.crypto_policies_ssh", Family::ssh, "openssh",
+                                           {"/etc/crypto-policies/back-ends/openssh.config",
+                                            "/etc/crypto-policies/back-ends/opensshserver.config"},
+                                           crypto_policies_ssh_parse()));
+        p.push_back(crypto_policies_source("linux.crypto_policies_ipsec", Family::ipsec, "libreswan",
+                                           {"/etc/crypto-policies/back-ends/libreswan.config"},
+                                           crypto_policies_ipsec_parse()));
         p.push_back(file_source("linux.gnutls", Family::tls, "gnutls", {"/etc/gnutls/config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
                                     return parse_gnutls_config(text, s.ctx(path), "gnutls", s.out());
@@ -1313,21 +1386,32 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(file_source("mac.openvpn", Family::tls, "openvpn",
                                 {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true, false,
                                 Decode::text, Locator::ordinal));
-        p.push_back(mac_profiles());
-        p.push_back(mac_managed_prefs());
+        // `profiles show` would be a spawned process on the agent: it has no capture showing it prints the device
+        // profiles as the root daemon without a prompt, so the source is unsupported, no runner is bound and no spawn
+        // is made.
+        p.push_back(unsupported_source("mac.profiles", Family::tls, "profiles", reason::profiles_not_readable));
+        // An MDM writes managed preferences as binary property lists, and no reader of one is built into this report
+        // (it would be a parser of hostile bytes in the agent on every OS), so the source is unsupported and no file of
+        // /Library/Managed Preferences is opened.
+        p.push_back(unsupported_source("mac.managed_prefs", Family::tls, "managed_prefs", reason::binary_plist_unsupported));
         return p;
     }();
     return plan;
 }
 
 // ---------------------------------------------------------------------------
-// The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp)
+// The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp, protocols_reader.cpp)
 // ---------------------------------------------------------------------------
 
 /// One call of the bounded agent-core content reader (ADR-3008), the only OS read the file and directory
-/// decisions above make. Defined once, in protocols_linux.cpp, for every OS.
+/// decisions above make. Defined once, in protocols_reader.cpp, for every OS.
 [[nodiscard]] ReaderCall read_chunk_call(const std::string& path, const std::vector<std::string>& refused_mounts,
                                          std::uint64_t offset, std::size_t max_bytes);
+
+/// The certificate-file read the shells bind (protocols_reader.cpp): one file of at most kMaxObjectBytes through
+/// read_chunk_call into the caller's buffer, every chunk against `deadline`.
+[[nodiscard]] ReadCertFileFn make_cert_file_reader(const RefusedMounts& refused_mounts,
+                                                   std::chrono::steady_clock::time_point deadline);
 
 /// The steady clock, for the shells: the pure functions above take it as a parameter.
 [[nodiscard]] inline std::chrono::steady_clock::time_point steady_now() { return std::chrono::steady_clock::now(); }

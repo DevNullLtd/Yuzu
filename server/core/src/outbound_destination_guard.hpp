@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file outbound_destination_guard.hpp
-/// Destination-ADDRESS guard for the operator-supplied URLs the server delivers to (webhooks and
-/// offload targets; #4816 / #3870, from the 2026-11-17 security scan). The URL-text policy lives in
+/// Destination-ADDRESS guard for the operator-supplied URLs the server delivers to (webhooks,
+/// offload targets and the ClickHouse analytics sink; #4816 / #3870, from the 2026-11-17 security
+/// scan, and #8277). The URL-text policy lives in
 /// outbound_url_policy.hpp; this file adds the resolved-address half, built on the address
 /// classifier the OIDC egress policy already owns (oidc_egress_policy.hpp) and the bounded
 /// resolver (bounded_resolver.hpp). EXTEND those, never fork a second classifier.
@@ -13,9 +14,15 @@
 /// 240.0.0.0/4 block, with IPv4-mapped / NAT64 / 6to4 forms judged by the embedded address. These
 /// are `egress::decision(c, /*allow_private=*/true) == Refuse`: the tier no switch ever opens.
 /// Loopback and RFC 1918 / unique-local / carrier-grade-NAT destinations are NOT refused by the
-/// webhook and offload-target deliveries: an on-prem receiver on a private address is routine, and
+/// webhook, offload-target and ClickHouse sink deliveries: an on-prem receiver on a private address is routine, and
 /// the opt-in policy for them is the separate `security.offload_url_policy` setting (#4816), which
-/// stays open. Do not widen those two callers to loopback or private ranges without that setting.
+/// stays open. Do not widen those three callers to loopback or private ranges without that setting.
+/// Whether the ClickHouse sink's tier becomes operator-selectable is a consumer decision for that
+/// setting; the sink has no switch of its own. Its URL is process configuration only
+/// (`--clickhouse-url`, no runtime setter) and is refused at startup when invalid
+/// (analytics_sink_destination.hpp); this guard narrows where it can point, it does not close an
+/// exfiltration concern: whoever controls argv or the environment can name any destination the
+/// tier permits.
 ///
 /// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED
 /// argument with no default: a caller states which address tier it accepts, so a new outbound
@@ -46,7 +53,8 @@
 /// returned in connect order (IPv4 first) and the delivery tries each in turn, every one of which
 /// was judged; a delivery never connects to an address that was not vetted.
 ///
-/// OWN RESOLVER POOL. Delivery resolves through a pool of its own (`delivery_resolver_pool()`), never
+/// OWN RESOLVER POOL. Delivery (webhook, offload target and the ClickHouse sink: three users of one
+/// pool) resolves through a pool of its own (`delivery_resolver_pool()`), never
 /// the process pool CRL source registration uses (bounded_resolver.hpp: a consumer that must not be
 /// starved needs its own pool, the OIDC precedent), so slow DNS for a webhook host cannot make CRL
 /// registration answer busy, and the reverse.
