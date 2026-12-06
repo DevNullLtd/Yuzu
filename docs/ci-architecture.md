@@ -972,8 +972,8 @@ fixed by reviewing the edit, not by re-running the job.
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
-`server/core/src/` and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library adapter under
-`agents/plugins/component_inventory/src/`, and the file_search sources under
+`server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`), the component_inventory
+ZIP reader and native-library adapter under `agents/plugins/component_inventory/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
@@ -2761,13 +2761,17 @@ so a leaf it left behind (a killed run) is expected to refuse `Get-Item`, `Remov
 first. The recipe above still applies: the deny covers read only, so open the key with `DELETE` access and call
 `NtDeleteKey`; its sibling directly under `bam` carries the default DACL.
 
-**Spark Linux Service case (`YUZU_REQUIRE_SPARK_DBUS_TESTS`, #5719 item 5; a Linux-leg concern, not part of the Windows test phase above).** The Linux Service case in
-`test_spark_mechanism.cpp` needs a `dbus-daemon` binary on `PATH` (it starts a private one on a per-process salted
-socket and drives a child process against it). Where the daemon is missing, or the socket path is too long for
-`sockaddr_un`, the case SKIPs; with `YUZU_REQUIRE_SPARK_DBUS_TESTS` set to anything non-empty other than `0` the same
+**Spark Linux Service cases (`YUZU_REQUIRE_SPARK_DBUS_TESTS`, #5719 item 5 and #8985; a Linux-leg concern, not part of the Windows test phase above).** The Linux Service cases in
+`test_spark_mechanism.cpp` need a `dbus-daemon` binary on `PATH`. They are the #5719 deaf-watch case and, from #8985,
+the private-bus `pollfail`, `busloss`, `reopen` (two cases) and `restart` cases (tags `[8985][pollfail]`,
+`[8985][busloss]`, `[8985][reopen]`, `[8985][restart]`); each starts a private daemon on a per-process salted
+socket and drives a hidden child process of the test binary against it. The direct Linux `[8985]` cases (stall,
+dead-thread, test-control cases) need a system bus instead: they SKIP when the mechanism reads boot-inert, under the
+same variable. Where the daemon is missing, or the socket path is too long for
+`sockaddr_un`, the cases SKIP; with `YUZU_REQUIRE_SPARK_DBUS_TESTS` set to anything non-empty other than `0` the same
 condition FAILs instead (the same contract as `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS` above). No workflow sets it
-today and no workflow installs `dbus-daemon`, so whether a leg runs the case depends on its runner image, and where
-the daemon is missing the case skips silently; installing the daemon and setting the variable on a leg that is
+today and no workflow installs `dbus-daemon`, so whether a leg runs the cases depends on its runner image, and where
+the daemon is missing they skip silently; installing the daemon and setting the variable on a leg that is
 meant to have it is tracked in #7901.
 
 **Leaked ETW sessions (#7175).** The echo plugin's registry source starts a system-wide real-time ETW session named
@@ -4681,7 +4685,7 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 | `instructions runner hardening` | `WindowsConsoleBreak` (win32) next to about two thousand lines of POSIX tests |
 | `gateway wrapper guard selftest` | exercises the real wrapper subprocess, native exit/status handling and diagnostic captures on each OS, including Windows pipe decoding |
 | `contract evidence selftest` | exercises subprocess deadlines, child cleanup and native-path evidence handling; Windows task-tree termination and POSIX signals need separate observations |
-| `local test runner platform selftest 1 of 3` to `3 of 3` | three shards of one case set (each runs every third case); drives bash with native fixture paths (MSYS2 `cygpath` on Windows), UTF-8 output and the per-OS supported target selection |
+| `local test runner platform selftest 1 of 6` to `6 of 6` | six shards of one case set, assigned by measured cost (`SHARD_COST` and `assign_shards` in `tests/test_run_tests_platform.py`; a new case needs a table entry or every shard fails); drives bash with native fixture paths (MSYS2 `cygpath` on Windows), UTF-8 output and the per-OS supported target selection |
 | `windows sdk contract` | exercises the MSYS2 bash setup contract on win32 |
 | `Windows toolchain contract` | registered only where `pwsh` is installed (not the Linux image) |
 | `build_examples=false gating smoke test` | selects the per-OS vcpkg triplet with `uname -s` and configures a real build on each leg |

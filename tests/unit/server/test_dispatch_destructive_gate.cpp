@@ -63,6 +63,7 @@
 #include "capability_decls/plugin_action_catalogue_pkg_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_mgmt_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_shares.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
@@ -733,6 +734,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_mgmt_posture(),
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
     }};
@@ -805,6 +807,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_mgmt_posture(),
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
     };

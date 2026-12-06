@@ -103,6 +103,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp",
 ]
 CORE_FILE = "server/core/src/capability_decls/core_dispatch_capabilities.hpp"
 

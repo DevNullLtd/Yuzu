@@ -26,6 +26,7 @@
 #include "capability_decls/plugin_action_catalogue_browser_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_c.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_component_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_content_dist.hpp"
 #include "capability_decls/plugin_action_catalogue_d.hpp"
@@ -88,7 +89,8 @@
     ::yuzu::server::capdecls::plugin_action_catalogue_process_introspect(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_file_search(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_interaction(),\
-    ::yuzu::server::capdecls::plugin_action_catalogue_middleware()
+    ::yuzu::server::capdecls::plugin_action_catalogue_middleware(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_certificates()
 
 // An overflow of CommandCapabilityRegistry::kMaxSources is otherwise only a boot-time throw, and
 // two PRs that each add a fragment off one dev tip must not jointly reach the ceiling. Keeping two

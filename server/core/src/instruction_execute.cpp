@@ -921,11 +921,25 @@ Outcome dispatch_stage(Ctx& c, Plan plan) {
         z.definition_id = rq.definition_id;
         z.plugin = def.plugin;
         z.action = def.action;
+        // A denial is worded by its class: a permission refusal keeps the text above; a caller
+        // mistake or a failed read (ADR-3011) takes the shared message and remediation.
+        if (o.denied) {
+            z.denial = o.denied;
+            if (zero_reach_denial(o.denied->reason).cls != DispatchDenialClass::kPermissionDenied) {
+                const auto text = describe_dispatch_denial(o.denied->reason, def.plugin, def.action,
+                                                           *o.denied, DenialSurface::kRest);
+                z.message = text.message;
+                z.remediation = text.remediation;
+            }
+        }
         z.agents_quarantined = o.denied_quarantined_count;
         z.agents_unknown_plugin = o.unknown_plugin_count;
         z.agents_kill_switched_os = o.kill_switched_os_count;
-        c.audit("failure", "reason=" + std::string(zero_reach_token(cause)) +
-                               " definition=" + def_token + " execution_id=" + execution_id);
+        c.audit("failure",
+                "reason=" +
+                    std::string(o.denied ? zero_reach_denial(o.denied->reason).token
+                                         : zero_reach_token(cause)) +
+                    " definition=" + def_token + " execution_id=" + execution_id);
         return Outcome{std::move(z), c.audit_dropped, {}};
     }
 

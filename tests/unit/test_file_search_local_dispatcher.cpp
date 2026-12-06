@@ -25,6 +25,10 @@
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained, rung 1),
  *    or loading the wrong plugin fails the descriptor case.
+ *  - package_files: an execute branch that does not route the action, a parameter name that is not read (package,
+ *    offset, list), a request error that is not a typed `invalid` trailer with the status 1, an OS with no leg
+ *    that opens anything or does not answer a partial coverage row and `unsupported`, or a Linux answer that does
+ *    not end in exactly one `search` row after its coverage row, fails the package_files case.
  *  - invalid rows: a parameter error that reaches the filesystem, or that is not a typed `invalid` trailer
  *    with the status 1, fails the refusal case; a forged cursor that is not refused before the mount table
  *    is read fails it too (its fixture root does not exist).
@@ -205,6 +209,22 @@ struct Call {
     }
 };
 
+/// One package_files call's parameters, owned so the YuzuParam pointers stay valid for the call.
+struct PackageCall {
+    std::string package, offset, list;
+    [[nodiscard]] yuzu::agent::LocalDispatcher::Result run(const YuzuPluginDescriptor* d) const {
+        std::vector<YuzuParam> params;
+        if (!package.empty())
+            params.push_back({"package", package.c_str()});
+        if (!offset.empty())
+            params.push_back({"offset", offset.c_str()});
+        if (!list.empty())
+            params.push_back({"list", list.c_str()});
+        yuzu::agent::LocalDispatcher dispatcher;
+        return dispatcher.run(d, "package_files", params);
+    }
+};
+
 void write_file(const fs::path& p, const std::string& content) {
     fs::create_directories(p.parent_path());
     std::ofstream(p, std::ios::binary) << content;
@@ -356,7 +376,7 @@ std::string label_of(const fs::path& p) {
 
 } // namespace
 
-TEST_CASE("file_search plugin: exactly one action, `search`, with the declared legs",
+TEST_CASE("file_search plugin: exactly two actions, `search` and `package_files`, with the declared legs",
           "[file_search][file_search_dispatcher][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -369,11 +389,12 @@ TEST_CASE("file_search plugin: exactly one action, `search`, with the declared l
     std::vector<std::string> actions;
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
-    REQUIRE(actions.size() == 1);
+    REQUIRE(actions.size() == 2);
     CHECK(actions[0] == "search");
+    CHECK(actions[1] == "package_files");
 
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 1);
+    REQUIRE(plugin->descriptor->action_descriptor_count == 2);
     const auto& d = plugin->descriptor->action_descriptors[0];
     CHECK(std::string_view{d.action} == "search");
     CHECK(d.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
@@ -382,6 +403,15 @@ TEST_CASE("file_search plugin: exactly one action, `search`, with the declared l
     CHECK(d.macos_leg.rung == 1);
     CHECK(d.windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(d.windows_leg.rung == 1);
+
+    const auto& p = plugin->descriptor->action_descriptors[1];
+    CHECK(std::string_view{p.action} == "package_files");
+    CHECK(p.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(p.linux_leg.rung == 1);
+    CHECK(p.macos_leg.support == YUZU_SUPPORT_PLANNED);
+    CHECK(p.macos_leg.rung == 1);
+    CHECK(p.windows_leg.support == YUZU_SUPPORT_PLANNED);
+    CHECK(p.windows_leg.rung == 1);
 }
 
 TEST_CASE("file_search plugin: an unknown action is refused with one non-status line",
@@ -404,6 +434,67 @@ TEST_CASE("file_search plugin: an unknown action is refused with one non-status 
     const auto hrows = captured_rows(hostile.captured);
     REQUIRE(hrows.size() == 1);
     CHECK(hrows[0] == "unknown action: no\\|such/");
+}
+
+TEST_CASE("file_search plugin: package_files answers a refused request, an OS with no leg and a Linux read as declared",
+          "[file_search][file_search_dispatcher][file_search_package]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // Every OS, nothing touched: a refused request is one typed invalid row and the status 1. This proves the
+    // execute branch and the three parameter names (package, offset, list).
+    const auto refused = [&](const PackageCall& call, const std::string& token) {
+        const auto r = call.run(plugin->descriptor);
+        INFO(token);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == "search|invalid|" + token + "|-|seq=0|q=-|links_skipped=0");
+        CHECK(r.rc == 1);
+        CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(r.result_provenance == "file_search:" + token);
+    };
+    refused({"", "", ""}, "missing_package");
+    refused({"pkg", "1", ""}, "missing_list");
+    refused({"pkg", "", "not-a-digest"}, "bad_list");
+
+    // A name no database holds.
+    const std::string name = yuzu::test::unique_temp_path("yuzu_test_fs_pkg_").filename().string();
+#if !defined(__linux__)
+    // This OS has no leg: a valid request touches nothing and answers a partial coverage row, then unsupported.
+    const auto r = PackageCall{name, "", ""}.run(plugin->descriptor);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 2);
+    CHECK(starts(rows[0], "coverage|partial|"));
+    CHECK(rows[1] == "search|failed|unsupported|-|seq=0|q=-|links_skipped=0");
+    CHECK(r.rc == 0);
+    CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(r.result_provenance == "file_search:unsupported");
+#else
+    // Linux: the host's own package database is not a fixture, so only the shape is asserted. The read is one
+    // bounded call and a name no database holds lists nothing: a coverage row, then exactly one search row, last,
+    // reading ok or a failed database read.
+    const QuietDeviceLoad quiet_load;
+    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    const auto r = PackageCall{name, "", ""}.run(plugin->descriptor);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() >= 2);
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return starts(row, "search|"); }) == 1);
+    CHECK(starts(rows[rows.size() - 2], "coverage|"));
+    CHECK(std::ranges::none_of(
+        rows, [](const std::string& row) { return starts(row, "package|") || starts(row, "match|"); }));
+    const auto t = split(rows.back());
+    REQUIRE(t.size() == 7);
+    CHECK(t[0] == "search");
+    CHECK((t[1] == "ok" || t[1] == "failed"));
+    CHECK(t[2] != "unsupported");
+    CHECK(t[2] != "internal_error");
+    CHECK(r.rc == 0);
+#endif
 }
 
 #if defined(_WIN32)

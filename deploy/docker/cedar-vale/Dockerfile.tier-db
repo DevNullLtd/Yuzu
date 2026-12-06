@@ -10,7 +10,7 @@
 
 FROM yuzu-agent-viz-uat:latest AS agentsrc
 
-FROM postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+FROM postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl3 libsqlite3-0 libstdc++6 ca-certificates tini \

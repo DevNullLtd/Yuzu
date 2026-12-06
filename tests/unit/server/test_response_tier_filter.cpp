@@ -321,10 +321,10 @@ TEST_CASE("the Forensics plugin set is derived from the catalogue, not a hand-ke
     // test_capability_catalogue.cpp, and confirm its stored rows are Forensics-tier on purpose.
     // `~unverified` (kUnverifiedProvenanceLabel, #4990) sorts last: the stored label of a
     // response whose command id has no server dispatch record is Forensics-tier by construction.
-    // `file_search` and `interaction` are the members that are Forensics-tier through the
-    // catalogue's stored-row flag (their dispatch securables are FileRetrieval and Infrastructure,
-    // not Forensics).
-    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory",
+    // `file_search`, `interaction` and `certificates` are the members that are Forensics-tier through
+    // the catalogue's stored-row flag (their dispatch securables are FileRetrieval, Infrastructure and
+    // Security, not Forensics).
+    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
                                                    "interaction", "privacy_permissions",
                                                    "process_introspect", "remote_access_audit",

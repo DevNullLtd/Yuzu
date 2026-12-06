@@ -54,6 +54,13 @@ enum class PolicyDispatchDenialReason : uint8_t {
     Unwired,                   ///< the evaluator holds no registry (fails closed)
     DispatchIdentifierInvalid, ///< plugin or action over 128 bytes or off the authoring charset
     ApprovalRequired,          ///< the definition's approval_mode is not `auto`
+    /// WP06 F4: the definition now resolves to a (plugin, action) other than the one the
+    /// fragment's author was authorised for when the fragment was stored. Decided AFTER every
+    /// reason above, so a pair the gate refuses keeps its own reason.
+    InstructionPairMismatch,
+    /// WP06 F4: the fragment holds no authorised-pair snapshot (no record of the actions its
+    /// instructions were approved for). Its own reason, so it never reads as a mismatch.
+    SnapshotMissing,
 };
 
 /// The reason only: keeps the seam `noexcept` and allocation free. The caller holds
@@ -82,6 +89,9 @@ enum class DispatchOrigin : uint8_t {
         case PolicyDispatchDenialReason::DispatchIdentifierInvalid:
             return "dispatch_identifier_invalid";
         case PolicyDispatchDenialReason::ApprovalRequired: return "approval_required";
+        case PolicyDispatchDenialReason::InstructionPairMismatch:
+            return "instruction_pair_mismatch";
+        case PolicyDispatchDenialReason::SnapshotMissing: return "snapshot_missing";
     }
     return "";
 }

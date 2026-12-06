@@ -1,0 +1,866 @@
+/**
+ * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
+ * Windows leg, beside fs_walk_posix.hpp. The component_inventory and certificates plugins bind it;
+ * file_search does not use it. TWO Windows legs remain in the tree: this one reads file content through a
+ * handle it opened and refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds
+ * agent-core confined_fs, opens nothing for data and carries the cloud rules. One leg for every consumer
+ * is #9311.
+ *
+ * PURE ABOVE THE GUARD, so every OS tests it: no Windows header, no I/O. Everything below `#if
+ * defined(_WIN32)` is a thin shell that feeds the pure functions what the OS answers (a drive type, one
+ * batch of directory records, one ReadFile) and holds the handles. No consumer logic lives here: which roots
+ * to walk, which directories to exclude and what a component is stay with the caller.
+ *
+ * NAMES ARE LOSSLESS. The walk holds paths as `/`-joined strings, and a Windows file name is any
+ * sequence of 16-bit units, including an unpaired surrogate that no UTF-8 string can carry. A lossy
+ * conversion (an unpaired surrogate becomes U+FFFD, as yuzu::win::from_wide does) could make the walk
+ * open a different file from the one it listed, one whose name really holds U+FFFD. The leg therefore
+ * uses WTF-8: UTF-8, with an unpaired surrogate written as its own three-byte sequence, so the
+ * listed name and the opened name are the same units. The row writer maps any byte that is not
+ * well-formed UTF-8 to `?` (wire_field), so such a name never reaches a row as anything but `?`.
+ *
+ * Read-only: no write, no subprocess, no network, no environment variable. Wide APIs only.
+ *
+ * NO REPARSE POINT IS FOLLOWED AT ANY COMPONENT. The Program Files trees are writable by installers
+ * and, below an application's own directory, often by non-administrators, and the agent reads them as
+ * a privileged account, so a junction or symbolic link planted anywhere on a path would make the agent
+ * read what the planter cannot, or (for a junction to a UNC path) connect outbound with its identity.
+ * Every directory and every file below a volume root is therefore opened relative to that root in ONE kernel
+ * name resolution that refuses a reparse point at any component (yuzu::win::open_dir_no_reparse and
+ * open_file_no_reparse, agents/shared/win_no_reparse_open.hpp): there is no path-based fallback and no
+ * check-then-open window, and a directory swapped for a junction after it was listed is refused when it
+ * is listed itself. An entry whose own attributes carry FILE_ATTRIBUTE_REPARSE_POINT is typed `link`
+ * (counted by the walk) and never opened, whatever kind of reparse point it is. A file is read through
+ * the handle that was opened and checked, never by path again.
+ *
+ * A BARE DRIVE ROOT (`X:/`, is_drive_root_walk_path) is listed through the opener's root handle
+ * (yuzu::win::open_drive_root_no_reparse): the CreateFileW on `X:\` that every open below a root makes first
+ * (no_reparse_detail::open_volume_root), checked to be a directory and not a reparse point. No name below
+ * the drive letter is resolved for it. It takes the same per-open fixed-drive check as every other open
+ * (dir_open_of). The file opens refuse a root: a root is never a file, and the typing read answers
+ * `refused` for it.
+ *
+ * VOLUMES. Only DRIVE_FIXED volumes are walked. At planning a root on a mapped network drive, a removable,
+ * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
+ * cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a known-folder path
+ * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked AGAIN
+ * before every directory open and every file open (volume_is_fixed; the content open asks it once, for its two
+ * opens), because a drive letter can be re-pointed inside the scan window; a drive that is no longer fixed is a
+ * refused open, which the walk reports as dir_unreadable or a changed archive, never as an empty directory.
+ * A bare root's own drive is asked as well, before the root is listed (dir_open_of).
+ * Nothing below a root can leave its volume, because a volume mount point is a reparse point.
+ *
+ * RESIDUALS, stated plainly:
+ *  - NtCreateFile, CreateFileW (the root open), GetFileInformationByHandleEx and ReadFile carry no deadline of
+ *    their own. The 45 s wall budget in WalkLimits is checked between directories and between files; it is
+ *    NOT a hard bound on one call, and a dead fixed volume can park a call, as it can for the runtimes
+ *    plugin's read of the same primitive.
+ *  - A file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
+ *    Windows Overlay Filter) is counted as a link and not read: the leg never opens a reparse point to
+ *    find out what it is.
+ *  - A name a Win32 path cannot spell (a segment ending in '.' or ' ') is refused by the no-reparse
+ *    open, so such a directory reads as unreadable and such a file as changed under the scan, never as
+ *    absent.
+ *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
+ *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
+ *  - The directory listing (list) reports no directory identity (ListResult::dev and file_id stay 0): the
+ *    component walk does not read it. The PAGED listing (list_page, below) does report it, from the opened
+ *    handle (volume serial and file index); a volume that keeps no file index reports 0, and the walker then
+ *    never pages that directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
+ *
+ * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
+ * hands a file a data right until the file has shown it is a plain local file:
+ *   1. a path that is not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused
+ *      (asked once, for both opens);
+ *   2. an ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES | SYNCHRONIZE, no data right) is opened, its attributes
+ *      are read and content_read_refusal decides them, and GetFileType must say a disk; any refusal returns
+ *      here, and NO data-capable open is made; the probe is closed;
+ *   3. the data handle is opened the way open_regular_file opens one;
+ *   4. the checks of step 2 are made again on the data handle before it is returned, so a file swapped
+ *      between the two opens is refused before any ReadFile.
+ * What this gives BY CONSTRUCTION is only that no data right is requested for a file whose attribute-only
+ * handle shows a recall or offline bit. It makes no measured claim about recall. Residuals: between steps 2 and 3 a file swapped for a cloud placeholder gets a data-capable open before
+ * step 4 refuses it, and whether that open recalls is unmeasured; whether an
+ * attribute-only open of a recall-on-open file recalls it is unmeasured (#8755); a file that becomes a
+ * placeholder between the data-handle check and the ReadFile is read; and in the default view a hydrated
+ * cloud file reads as a plain file.
+ *
+ * WHY A CONTENT OPEN WAS REFUSED, in a fixed precedence (content_read_refusal), over the attributes:
+ *   not_regular   a directory (0x10) or a device (0x40), whatever else is set
+ *   placeholder   RECALL_ON_OPEN (0x40000), RECALL_ON_DATA_ACCESS (0x400000) or OFFLINE (0x1000), even when the
+ *                 reparse bit is also set (the measured unhydrated cloud files carry both)
+ *   link          a reparse point (0x400) that is none of those
+ * The opener folds its causes together (win_no_reparse_open.hpp), so the open itself answers only not_found
+ * (absent) or `refused` (refused and unsupported). On Windows an access denial, a reparse point at an
+ * ANCESTOR, a directory leaf (refused by the kernel under FILE_NON_DIRECTORY_FILE before a handle exists)
+ * and a name the NT open cannot spell are therefore all `refused`; `permission_denied` is never produced
+ * here, and `link` means a leaf reparse point that is not a directory only. A directory-junction leaf is a
+ * directory to the kernel and is `refused`.
+ */
+#pragma once
+
+#include "fs_read.hpp"
+#include "fs_walk.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::shared::fs_walk {
+
+// ---- names: UTF-16 <-> WTF-8 (lossless) ----
+
+/// UTF-16 to WTF-8: well-formed UTF-8, except that an unpaired surrogate is written as its own
+/// three-byte sequence (ED A0..BF xx) instead of being replaced.
+[[nodiscard]] inline std::string wtf8_from_utf16(std::u16string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    const auto put = [&out](std::uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const std::uint32_t u = in[i];
+        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < in.size() && in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
+            put(0x10000 + ((u - 0xD800) << 10) + (static_cast<std::uint32_t>(in[i + 1]) - 0xDC00));
+            ++i;
+        } else {
+            put(u); // a unit in D800..DFFF here is unpaired: the three-byte form
+        }
+    }
+    return out;
+}
+
+/// WTF-8 to UTF-16; the exact inverse of wtf8_from_utf16. nullopt for anything that function cannot
+/// have produced: a stray or missing continuation byte, an overlong form, a value past U+10FFFF, and a
+/// high surrogate written three-byte directly before a low one (that pair has one valid spelling, four
+/// bytes). The leg refuses such a name, it never guesses.
+[[nodiscard]] inline std::optional<std::u16string> utf16_from_wtf8(std::string_view in) {
+    std::u16string out;
+    out.reserve(in.size());
+    const auto byte_at = [&in](std::size_t i) { return static_cast<std::uint8_t>(in[i]); };
+    const auto cont = [&](std::size_t i) { return i < in.size() && (byte_at(i) & 0xC0) == 0x80; };
+    for (std::size_t i = 0; i < in.size();) {
+        const std::uint8_t b = byte_at(i);
+        std::uint32_t cp = 0;
+        std::size_t n = 0;
+        if (b < 0x80) {
+            cp = b;
+            n = 1;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            if (!cont(i + 1))
+                return std::nullopt;
+            cp = (static_cast<std::uint32_t>(b & 0x1F) << 6) | (byte_at(i + 1) & 0x3F);
+            n = 2;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            if (!cont(i + 1) || !cont(i + 2))
+                return std::nullopt;
+            cp = (static_cast<std::uint32_t>(b & 0x0F) << 12) | (static_cast<std::uint32_t>(byte_at(i + 1) & 0x3F) << 6) |
+                 (byte_at(i + 2) & 0x3F);
+            if (cp < 0x800)
+                return std::nullopt; // overlong
+            n = 3;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 5 < in.size() && byte_at(i + 3) == 0xED &&
+                (byte_at(i + 4) & 0xF0) == 0xB0 && cont(i + 5))
+                return std::nullopt; // a surrogate pair spelled as two three-byte sequences
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            if (!cont(i + 1) || !cont(i + 2) || !cont(i + 3))
+                return std::nullopt;
+            cp = (static_cast<std::uint32_t>(b & 0x07) << 18) | (static_cast<std::uint32_t>(byte_at(i + 1) & 0x3F) << 12) |
+                 (static_cast<std::uint32_t>(byte_at(i + 2) & 0x3F) << 6) | (byte_at(i + 3) & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF)
+                return std::nullopt; // overlong, or past the last code point
+            n = 4;
+        } else {
+            return std::nullopt;
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out += static_cast<char16_t>(0xD800 + (cp >> 10));
+            out += static_cast<char16_t>(0xDC00 + (cp & 0x3FF));
+        } else {
+            out += static_cast<char16_t>(cp);
+        }
+        i += n;
+    }
+    return out;
+}
+
+// ---- paths ----
+
+namespace win_detail {
+
+[[nodiscard]] constexpr char ascii_upper(char c) noexcept {
+    return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+}
+
+[[nodiscard]] constexpr bool is_drive_letter(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/// `X:/` followed by at least one more character: a path below a drive root, not the root itself
+/// (is_drive_root_walk_path names that).
+[[nodiscard]] constexpr bool is_drive_relative_walk_path(std::string_view p) noexcept {
+    return p.size() > 3 && is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/' && p.find('\0') == std::string_view::npos;
+}
+
+} // namespace win_detail
+
+/// Pure. A bare drive root: exactly `X:/`, three bytes. `C:`, `C:/x`, `/`, the backslash form and a
+/// path with an embedded NUL are none.
+[[nodiscard]] constexpr bool is_drive_root_walk_path(std::string_view p) noexcept {
+    return p.size() == 3 && win_detail::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/';
+}
+
+/// The walk's form of a native path (already WTF-8): every `\` becomes `/` (neither is legal inside a
+/// Windows name, so nothing is lost) and trailing separators go. `C:\Program Files\` reads
+/// `C:/Program Files`.
+[[nodiscard]] inline std::string walk_path_from_native(std::string_view native) {
+    std::string out(native);
+    std::ranges::replace(out, '\\', '/');
+    while (out.size() > 3 && out.back() == '/')
+        out.pop_back();
+    return out;
+}
+
+/// The wide, backslash-separated path the no-reparse open takes, from a walk path. nullopt unless the
+/// path is `X:/` plus something and is valid WTF-8: a relative or UNC path, a bare drive root, an
+/// embedded NUL. The open itself refuses the rest (an empty, `.` or `..` segment, a segment ending in
+/// '.' or ' '): a refusal is a refusal there, never a quiet repair here.
+[[nodiscard]] inline std::optional<std::u16string> native_path_from_walk(std::string_view walk_path) {
+    if (!win_detail::is_drive_relative_walk_path(walk_path))
+        return std::nullopt;
+    auto wide = utf16_from_wtf8(walk_path);
+    if (!wide)
+        return std::nullopt;
+    std::ranges::replace(*wide, u'/', u'\\');
+    return wide;
+}
+
+/// What a volume is to the one question the leg asks of it: may it be read. The three answers carry
+/// three different consequences, so the leg never folds them into a bool.
+enum class DriveClass {
+    fixed,     ///< a local fixed disk (DRIVE_FIXED): the only kind the leg walks or opens
+    not_fixed, ///< a network, removable, optical or RAM drive: never walked, counted (informational)
+    unknown,   ///< the type cannot be told (DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, an undocumented value): constrains
+};
+
+/// GetDriveTypeW's return values the leg tells apart (stable Windows constants, kept here so the rule
+/// is testable on every OS; the Windows shell below static_asserts them against the SDK's).
+inline constexpr std::uint32_t kDriveRemovable = 2;
+inline constexpr std::uint32_t kDriveFixed = 3;
+inline constexpr std::uint32_t kDriveRemote = 4;
+inline constexpr std::uint32_t kDriveCdrom = 5;
+inline constexpr std::uint32_t kDriveRamdisk = 6;
+
+/// Pure. GetDriveTypeW's answer as a DriveClass: only the five documented kinds that name a volume are
+/// classified; DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1) and any value Windows never documented are
+/// `unknown`, because a volume whose type cannot be told must not read as a skipped network drive.
+[[nodiscard]] constexpr DriveClass drive_class_from_type(std::uint32_t drive_type) noexcept {
+    switch (drive_type) {
+    case kDriveFixed:
+        return DriveClass::fixed;
+    case kDriveRemovable:
+    case kDriveRemote:
+    case kDriveCdrom:
+    case kDriveRamdisk:
+        return DriveClass::not_fixed;
+    default:
+        return DriveClass::unknown;
+    }
+}
+
+/// Test seam: the class of the volume of this drive letter (upper case). The live one is GetDriveTypeW
+/// on `X:\`, through drive_class_from_type.
+using DriveClassTest = std::function<DriveClass(char drive)>;
+
+/// Pure. The upper-case drive letter of a walk path: `X:/` plus something, or a bare drive root
+/// (`X:/`). nullopt for any other path (UNC, relative, `X:` alone, an embedded NUL).
+[[nodiscard]] inline std::optional<char> drive_of_walk_path(std::string_view walk_path) {
+    if (!win_detail::is_drive_relative_walk_path(walk_path) && !is_drive_root_walk_path(walk_path))
+        return std::nullopt;
+    return win_detail::ascii_upper(walk_path[0]);
+}
+
+/// Pure. The per-open gate: true only when `walk_path` names a drive and that drive is a local fixed
+/// disk RIGHT NOW. The shell asks it before every directory open and every file open, not once at
+/// planning, because a drive letter can be re-pointed (SUBST, a disk swap, hot-plug) inside the scan
+/// window (the `runtimes` plugin re-checks DRIVE_FIXED on every read for the same reason). Anything
+/// but a fixed answer, `unknown` included, refuses the open. The check and the open are two calls:
+/// re-pointing the drive in that gap takes privilege or physical access (`runtimes` has the same
+/// residual).
+[[nodiscard]] inline bool volume_is_fixed(std::string_view walk_path, const DriveClassTest& drive_class) {
+    const auto drive = drive_of_walk_path(walk_path);
+    return drive && drive_class(*drive) == DriveClass::fixed;
+}
+
+/// Which open a directory listing takes.
+enum class DirOpen {
+    refused,     ///< not a walk path, or its drive is not fixed at the time of the call: nothing is opened
+    volume_root, ///< a bare `X:/`: the opener's checked root handle (yuzu::win::open_drive_root_no_reparse)
+    below_root,  ///< `X:/` plus something: opened relative to the root, no reparse point followed
+};
+
+/// Pure. The open a listing of `walk_path` takes. The drive type is asked on every call, a root's
+/// included, once and only for a path that names a drive: a spelling that is neither a root nor a
+/// path below one is refused without asking. The shell (win_detail::open_dir_for_listing) switches on this
+/// answer, so the gate and the open cannot disagree about which drive was judged.
+[[nodiscard]] inline DirOpen dir_open_of(std::string_view walk_path, const DriveClassTest& drive_class) {
+    const bool root = is_drive_root_walk_path(walk_path);
+    if (!root && !native_path_from_walk(walk_path))
+        return DirOpen::refused;
+    if (!volume_is_fixed(walk_path, drive_class))
+        return DirOpen::refused;
+    return root ? DirOpen::volume_root : DirOpen::below_root;
+}
+
+// ---- one directory listing, from the records the OS returns ----
+
+/// FILE_ATTRIBUTE_* values the leg reads (stable Windows constants, kept here so the rule is testable
+/// on every OS; the Windows shell below static_asserts them against the SDK's).
+inline constexpr std::uint32_t kAttrDirectory = 0x00000010;
+inline constexpr std::uint32_t kAttrDevice = 0x00000040;
+inline constexpr std::uint32_t kAttrReparsePoint = 0x00000400;
+
+/// A reparse point of any kind (a junction, a symbolic link, a mount point, a cloud placeholder, a
+/// compressed-on-disk stub) is a link: counted, never listed through and never opened, whatever else
+/// its attributes say. Then a directory is a dir, a device record is `other`, anything else a file.
+[[nodiscard]] constexpr DirEntry::Type entry_type_from_attributes(std::uint32_t attributes) noexcept {
+    if ((attributes & kAttrReparsePoint) != 0)
+        return DirEntry::Type::link;
+    if ((attributes & kAttrDirectory) != 0)
+        return DirEntry::Type::dir;
+    if ((attributes & kAttrDevice) != 0)
+        return DirEntry::Type::other;
+    return DirEntry::Type::file;
+}
+
+/// The cloud and offline attribute bits a content read refuses (stable Windows constants; the shell below
+/// static_asserts them against the SDK's).
+inline constexpr std::uint32_t kAttrOffline = 0x00001000;
+inline constexpr std::uint32_t kAttrRecallOnOpen = 0x00040000;
+inline constexpr std::uint32_t kAttrRecallOnDataAccess = 0x00400000;
+
+/// Pure. Whether a file with these attributes may be read for content, and why not: `ok` or the reason, in a
+/// FIXED precedence. (1) a directory or a device is not_regular, whatever else is set; (2) a recall-on-open,
+/// recall-on-data-access or offline bit is `placeholder`, even when the reparse bit is set too; (3) a reparse
+/// point that is none of those is a `link`; (4) anything else is ok.
+[[nodiscard]] constexpr fs_read::ReadStatus content_read_refusal(std::uint32_t attributes) noexcept {
+    if ((attributes & (kAttrDirectory | kAttrDevice)) != 0)
+        return fs_read::ReadStatus::not_regular;
+    if ((attributes & (kAttrRecallOnOpen | kAttrRecallOnDataAccess | kAttrOffline)) != 0)
+        return fs_read::ReadStatus::placeholder;
+    if ((attributes & kAttrReparsePoint) != 0)
+        return fs_read::ReadStatus::link;
+    return fs_read::ReadStatus::ok;
+}
+
+/// Layout of one FILE_ID_BOTH_DIR_INFO record, the batch GetFileInformationByHandleEx returns for
+/// FileIdBothDirectoryInfo (little-endian). Offsets of the fields the leg reads; the shell
+/// static_asserts them against the SDK struct on the host that compiles it.
+inline constexpr std::size_t kDirInfoNextEntryOffset = 0;
+inline constexpr std::size_t kDirInfoFileAttributes = 56;
+inline constexpr std::size_t kDirInfoFileNameLength = 60;
+inline constexpr std::size_t kDirInfoFileId = 96;
+inline constexpr std::size_t kDirInfoFileName = 104;
+
+/// What one batch of records did to the listing being built.
+enum class BatchResult {
+    more,      ///< every record taken; ask for the next batch
+    truncated, ///< a record arrived past the cap: ListResult::truncated is set, stop asking
+    malformed, ///< a record is not a record (runs past the batch, odd or empty name): refuse the listing
+};
+
+/// Decodes the records of one batch and hands each to `sink` (a DirEntry: a record's name as WTF-8, its type from
+/// the attributes, its file reference number); `.` and `..` are skipped. Records are chained by NextEntryOffset
+/// and the chain ends at a record whose offset is 0, so bytes after the last record are never read; every field is
+/// checked against `batch` first (the OS is trusted for the shape, never for the bound). `sink` answers false to
+/// stop: the result is then `truncated`. `wanted` is asked with each record's WTF-8 name before the entry is
+/// built: a name it refuses is skipped (its attributes and file id are not read into an entry, `sink` is not
+/// called) but the chain is still followed and validated; the name itself is always decoded.
+template <class Sink, class Wanted>
+[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink, Wanted&& wanted) {
+    const auto load32 = [&batch](std::size_t at) {
+        std::uint32_t v = 0;
+        std::memcpy(&v, batch.data() + at, sizeof(v));
+        return v;
+    };
+    const auto load64 = [&batch](std::size_t at) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, batch.data() + at, sizeof(v));
+        return v;
+    };
+    std::size_t at = 0;
+    for (;;) {
+        // The fixed part (through FileId) must be inside the batch, and so must the name it declares.
+        if (batch.size() < kDirInfoFileName || at > batch.size() - kDirInfoFileName)
+            return BatchResult::malformed;
+        const std::uint32_t next = load32(at + kDirInfoNextEntryOffset);
+        const std::uint32_t attributes = load32(at + kDirInfoFileAttributes);
+        const std::uint32_t name_bytes = load32(at + kDirInfoFileNameLength);
+        if (name_bytes == 0 || name_bytes % 2 != 0 || name_bytes > batch.size() - at - kDirInfoFileName)
+            return BatchResult::malformed;
+
+        std::u16string units(name_bytes / 2, u'\0');
+        std::memcpy(units.data(), batch.data() + at + kDirInfoFileName, name_bytes);
+        if (units != u"." && units != u"..") {
+            std::string name = wtf8_from_utf16(units);
+            if (wanted(std::string_view{name})) {
+                DirEntry e;
+                e.name = std::move(name);
+                e.type = entry_type_from_attributes(attributes);
+                e.file_id = load64(at + kDirInfoFileId); // unique per volume only: dev stays 0 on this leg
+                if (!sink(std::move(e)))
+                    return BatchResult::truncated;
+            }
+        }
+        if (next == 0)
+            return BatchResult::more;
+        if (next < kDirInfoFileName || next > batch.size() - at)
+            return BatchResult::malformed; // a record cannot start inside the previous one or past the batch
+        at += next;
+    }
+}
+
+/// Appends the records of one batch to `out`. `cap` is the per-directory cap: the first real record past it
+/// sets out.truncated and stops.
+[[nodiscard]] inline BatchResult append_dir_batch(std::span<const std::byte> batch, std::size_t cap, ListResult& out) {
+    return decode_dir_batch(
+        batch,
+        [&](DirEntry&& e) {
+            if (out.entries.size() >= cap) {
+                out.truncated = true;
+                return false;
+            }
+            out.entries.push_back(std::move(e));
+            return true;
+        },
+        [](std::string_view) { return true; });
+}
+
+/// The next batch of records: its bytes (valid until the next call), an empty span at the end of the
+/// directory, nullopt when the OS failed.
+using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()>;
+
+/// The whole listing from a batch source, in the shape fs_walk_posix.hpp returns: entries sorted
+/// by name (so the scan-wide caps cut the same rows on the same tree, whatever order the volume
+/// answers in), `truncated` when a record existed past `cap`, and `error` with no entries when the
+/// source failed or a batch was malformed: a half-read directory is never an answer.
+[[nodiscard]] inline ListResult list_from_batches(const DirBatchSource& next_batch, std::size_t cap) {
+    ListResult out;
+    for (;;) {
+        const auto batch = next_batch();
+        if (!batch) {
+            out.error = true;
+            break;
+        }
+        if (batch->empty())
+            break;
+        const BatchResult r = append_dir_batch(*batch, cap, out);
+        if (r == BatchResult::malformed) {
+            out.error = true;
+            break;
+        }
+        if (r == BatchResult::truncated)
+            break;
+    }
+    if (out.error) {
+        out.entries.clear();
+        out.truncated = false;
+    } else {
+        std::ranges::sort(out.entries, {}, &DirEntry::name);
+    }
+    return out;
+}
+
+/// One page of a directory from a batch source (FsOps::list_page): the same record decoder, every record fed to a
+/// PageSelector (bounded by `cap` whatever the directory holds), so the page is the `cap` entries that sort first
+/// above `floor`, sorted, `truncated` when an entry remained. `error` with no entries when the source failed or a
+/// batch was malformed: a half-read directory is never a page. dev and file_id are the caller's to fill.
+[[nodiscard]] inline ListResult list_page_from_batches(const DirBatchSource& next_batch, const ListFloor& floor,
+                                                       std::size_t cap, const std::function<bool()>& stop = {}) {
+    PageSelector page(floor, cap);
+    ListResult out;
+    for (;;) {
+        // `stop` (may be empty) is asked before every batch, so a page is abandoned after at most one 64 KiB batch
+        // (about 600 records at the 106-byte minimum record) past the moment it turns true: an `interrupted` page.
+        if (stop && stop())
+            return interrupted_page();
+        const auto batch = next_batch();
+        if (!batch) {
+            out.error = true;
+            break;
+        }
+        if (batch->empty())
+            break;
+        if (decode_dir_batch(
+                *batch,
+                [&page](DirEntry&& e) {
+                    page.add(std::move(e));
+                    return true;
+                },
+                [&page](std::string_view name) { return page.wants(name); }) == BatchResult::malformed) {
+            out.error = true;
+            break;
+        }
+    }
+    if (out.error)
+        return out;
+    ListResult selected = page.finish();
+    out.entries = std::move(selected.entries);
+    out.truncated = selected.truncated;
+    return out;
+}
+
+// ---- one file: times and ranged reads ----
+
+/// A Windows FILETIME (100 ns ticks since 1601-01-01 UTC) as Unix seconds, rounded toward the past.
+[[nodiscard]] constexpr std::int64_t unix_seconds_from_filetime(std::uint64_t filetime) noexcept {
+    constexpr std::int64_t kSecondsFrom1601To1970 = 11644473600;
+    return static_cast<std::int64_t>(filetime / 10000000u) - kSecondsFrom1601To1970;
+}
+
+/// The creation time of a file in whole Unix seconds, from the CreationTime ticks of its FileBasicInfo; absent for
+/// a zero, which is what a volume that keeps none reports. Never a stand-in such as the write time.
+[[nodiscard]] constexpr std::optional<std::int64_t> birth_seconds_from_filetime(std::uint64_t created) noexcept {
+    return created == 0 ? std::nullopt : std::optional<std::int64_t>{unix_seconds_from_filetime(created)};
+}
+
+/// The most one read_at call serves; a larger request is refused, never cut, because a short answer
+/// means end of file to the caller (the POSIX leg's bound).
+inline constexpr std::size_t kMaxReadAt = 16u * 1024 * 1024;
+
+/// One positioned read of at most `len` bytes into `buf`: the count read (0 at end of file), nullopt
+/// when the OS failed. the Windows shell's is ReadFile with an explicit offset.
+using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, char* buf, std::size_t len)>;
+
+/// FileView::read_at over `read_once`: exactly `len` bytes unless the file ends first, in which case
+/// the bytes that exist (fewer than asked only at end of file). nullopt for an I/O error and for a
+/// request past what a signed 64-bit offset can address or past kMaxReadAt.
+[[nodiscard]] inline std::optional<std::string> read_range(std::uint64_t offset, std::size_t len,
+                                                           const ReadOnce& read_once) {
+    constexpr auto kMaxOffset = static_cast<std::uint64_t>(INT64_MAX);
+    if (len > kMaxReadAt || offset > kMaxOffset || len > kMaxOffset - offset)
+        return std::nullopt;
+    std::string out(len, '\0');
+    std::size_t got = 0;
+    while (got < len) {
+        const auto n = read_once(offset + got, out.data() + got, len - got);
+        if (!n)
+            return std::nullopt;
+        if (*n == 0)
+            break;
+        got += (std::min)(*n, len - got);
+    }
+    out.resize(got);
+    return out;
+}
+
+} // namespace yuzu::shared::fs_walk
+
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <win_no_reparse_open.hpp>
+
+#include <chrono>
+#include <expected>
+#include <memory>
+
+namespace yuzu::shared::fs_walk {
+
+namespace win_detail {
+
+// The pure layer states these Windows constants and the record layout; the SDK is the authority.
+static_assert(sizeof(wchar_t) == sizeof(char16_t), "UTF-16 units are copied between wchar_t and char16_t");
+static_assert(kAttrDirectory == FILE_ATTRIBUTE_DIRECTORY);
+static_assert(kAttrDevice == FILE_ATTRIBUTE_DEVICE);
+static_assert(kAttrReparsePoint == FILE_ATTRIBUTE_REPARSE_POINT);
+static_assert(kAttrOffline == FILE_ATTRIBUTE_OFFLINE);
+static_assert(kAttrRecallOnOpen == FILE_ATTRIBUTE_RECALL_ON_OPEN);
+static_assert(kAttrRecallOnDataAccess == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
+static_assert(kDriveRemovable == DRIVE_REMOVABLE);
+static_assert(kDriveFixed == DRIVE_FIXED);
+static_assert(kDriveRemote == DRIVE_REMOTE);
+static_assert(kDriveCdrom == DRIVE_CDROM);
+static_assert(kDriveRamdisk == DRIVE_RAMDISK);
+static_assert(kDirInfoNextEntryOffset == offsetof(FILE_ID_BOTH_DIR_INFO, NextEntryOffset));
+static_assert(kDirInfoFileAttributes == offsetof(FILE_ID_BOTH_DIR_INFO, FileAttributes));
+static_assert(kDirInfoFileNameLength == offsetof(FILE_ID_BOTH_DIR_INFO, FileNameLength));
+static_assert(kDirInfoFileId == offsetof(FILE_ID_BOTH_DIR_INFO, FileId));
+static_assert(kDirInfoFileName == offsetof(FILE_ID_BOTH_DIR_INFO, FileName));
+
+inline constexpr std::size_t kBatchBytes = 64u * 1024; // one GetFileInformationByHandleEx answer
+
+[[nodiscard]] inline std::wstring to_wstring(const std::u16string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+/// What a handle says about its file right now: the pair unchanged() compares, and the attributes the
+/// open checks.
+struct Stamp {
+    std::uint64_t size{0};
+    std::uint64_t last_write{0}; // FILETIME ticks
+    DWORD attributes{0};
+};
+
+[[nodiscard]] inline std::optional<Stamp> stamp_of(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info))
+        return std::nullopt;
+    Stamp s;
+    s.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    s.last_write = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                   info.ftLastWriteTime.dwLowDateTime;
+    s.attributes = info.dwFileAttributes;
+    return s;
+}
+
+/// The batches of directory records of an open directory handle: the first call restarts the scan, the next
+/// ones continue it, an empty span is the end of the directory and nullopt is an OS failure. `buffer` and
+/// `restart` are the caller's (8-byte aligned storage, and the first-call flag), which must outlive the source.
+[[nodiscard]] inline DirBatchSource batch_source(HANDLE h, std::vector<std::uint64_t>& buffer, bool& restart) {
+    return [h, &buffer, &restart]() -> std::optional<std::span<const std::byte>> {
+        const auto cls = restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+        restart = false;
+        if (GetFileInformationByHandleEx(h, cls, buffer.data(), static_cast<DWORD>(kBatchBytes)))
+            return std::span<const std::byte>{reinterpret_cast<const std::byte*>(buffer.data()), kBatchBytes};
+        if (GetLastError() == ERROR_NO_MORE_FILES)
+            return std::span<const std::byte>{}; // the end of the directory
+        return std::nullopt;
+    };
+}
+
+} // namespace win_detail
+
+[[nodiscard]] inline DriveClass live_drive_class(char drive) {
+    const wchar_t root[] = {static_cast<wchar_t>(drive), L':', L'\\', L'\0'};
+    return drive_class_from_type(GetDriveTypeW(root));
+}
+
+namespace win_detail {
+
+/// The directory handle a listing of `dir` reads, by dir_open_of: the drive type is re-checked at every open,
+/// not only at planning (volume_is_fixed), and not fixed is a refusal. A root is opened through the opener's
+/// root handle; anything below a root relative to it. The letter opened is the upper-case letter the gate
+/// judged.
+[[nodiscard]] inline yuzu::win::NoReparseOpenResult open_dir_for_listing(const std::string& dir,
+                                                                       const DriveClassTest& drive_class) {
+    switch (dir_open_of(dir, drive_class)) {
+    case DirOpen::volume_root:
+        return yuzu::win::open_drive_root_no_reparse(static_cast<wchar_t>(*drive_of_walk_path(dir)));
+    case DirOpen::below_root:
+        return yuzu::win::open_dir_no_reparse(to_wstring(*native_path_from_walk(dir)));
+    case DirOpen::refused:
+        break;
+    }
+    return {}; // refused, no handle
+}
+
+} // namespace win_detail
+
+[[nodiscard]] inline ListResult list_directory(const std::string& dir, std::size_t cap, const DriveClassTest& drive_class) {
+    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
+    if (opened.status == yuzu::win::NoReparseOpen::ok) {
+        std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t)); // 8-byte aligned records
+        bool restart = true;
+        return list_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), cap);
+    }
+    ListResult out;
+    // Not opened: missing, a reparse point on the way, refused, a volume that is not fixed, or a name it
+    // cannot spell.
+    out.error = true;
+    return out;
+}
+
+/// One page of `dir` (FsOps::list_page): the listing of list_directory, selected through a PageSelector, with the
+/// identity of the directory read from the OPENED handle (volume serial and file index), which list() does not
+/// report: a directory replaced between two pages shows as another identity. A failed identity query is an error
+/// with no entries. A volume that keeps no file index reports file_id 0, and the walker then refuses to page
+/// that directory (see PAGED DIRECTORIES on walk_ordered), so it behaves exactly as it does without paging.
+[[nodiscard]] inline ListResult list_directory_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                                    const DriveClassTest& drive_class,
+                                                    const std::function<bool()>& stop) {
+    ListResult failed;
+    failed.error = true;
+    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return failed;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(opened.file.get(), &info))
+        return failed;
+    std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t));
+    bool restart = true;
+    ListResult page =
+        list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap, stop);
+    if (page.error || page.interrupted)
+        return page;
+    page.dev = info.dwVolumeSerialNumber;
+    page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    return page;
+}
+
+/// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
+/// OS failed. `h` must stay open for as long as the result is used.
+[[nodiscard]] inline ReadOnce read_file_once(HANDLE h) {
+    return [h](std::uint64_t at, char* buf, std::size_t n) -> std::optional<std::size_t> {
+        OVERLAPPED where{};
+        where.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+        where.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD got = 0;
+        if (ReadFile(h, buf, static_cast<DWORD>(n), &got, &where))
+            return static_cast<std::size_t>(got);
+        if (GetLastError() == ERROR_HANDLE_EOF)
+            return std::size_t{0};
+        return std::nullopt;
+    };
+}
+
+[[nodiscard]] inline std::optional<FileView> open_regular_file(const std::string& path, const DriveClassTest& drive_class) {
+    const auto wide = native_path_from_walk(path);
+    if (!wide || !volume_is_fixed(path, drive_class)) // re-checked at every open, as in list_directory
+        return std::nullopt;
+    auto opened = yuzu::win::open_file_no_reparse(win_detail::to_wstring(*wide));
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return std::nullopt;
+    const auto held = std::make_shared<yuzu::win::NoReparseHandle>(std::move(opened.file));
+    const HANDLE h = held->get();
+
+    // The open refuses a directory and a reparse point on the way; a leaf reparse point is opened as
+    // itself, so its attributes are checked here, and a device handle fails the disk-type check.
+    const auto first = win_detail::stamp_of(h);
+    if (!first || (first->attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        GetFileType(h) != FILE_TYPE_DISK)
+        return std::nullopt;
+
+    FileView v;
+    v.size = first->size;
+    v.mtime = unix_seconds_from_filetime(first->last_write);
+    v.read_at = [held](std::uint64_t offset, std::size_t len) {
+        return read_range(offset, len, read_file_once(held->get()));
+    };
+    v.unchanged = [held, size = first->size, last_write = first->last_write] {
+        const auto now = win_detail::stamp_of(held->get());
+        return now && now->size == size && now->last_write == last_write;
+    };
+    return v;
+}
+
+/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size, last-write time and
+/// ChangeTime (FileBasicInfo), the last two converted the same way, and the CreationTime from the same query
+/// (information only: it is out of the stamp's equality, and a zero CreationTime is absent). ChangeTime is
+/// whatever the volume reports, and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
+/// query fails: a failed ChangeTime query is never a zero that would silently restore an older stamp.
+[[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info))
+        return std::nullopt;
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic))
+        return std::nullopt;
+    const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                info.ftLastWriteTime.dwLowDateTime;
+    const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
+    const auto birth = birth_seconds_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
+    return fs_read::FileStamp{info.dwVolumeSerialNumber,
+                              (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+                              (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+                              unix_seconds_from_filetime(ticks),
+                              static_cast<std::int64_t>(ticks % 10000000u) * 100,
+                              unix_seconds_from_filetime(change),
+                              static_cast<std::int64_t>(change % 10000000u) * 100,
+                              birth};
+}
+
+/// Opens `walk_path` for a content read: an attribute-only probe first, the data handle only after the probe
+/// showed a plain local file, and the same checks again on the data handle (the order and the reasons are in
+/// the banner). The handle, or why not.
+[[nodiscard]] inline std::expected<yuzu::win::NoReparseHandle, fs_read::ReadStatus>
+open_for_content(const std::string& walk_path, const DriveClassTest& drive_class) {
+    using fs_read::ReadStatus;
+    const auto wide = native_path_from_walk(walk_path);
+    if (!wide)
+        return std::unexpected(ReadStatus::refused);
+    if (!volume_is_fixed(walk_path, drive_class))
+        return std::unexpected(ReadStatus::mount_refused);
+    const std::wstring path = win_detail::to_wstring(*wide);
+
+    const auto opener_reason = [](yuzu::win::NoReparseOpen s) {
+        return s == yuzu::win::NoReparseOpen::absent ? ReadStatus::not_found : ReadStatus::refused;
+    };
+    // What one handle says: its attributes (content_read_refusal) and that it is a disk file.
+    const auto refusal_of = [](HANDLE h) {
+        const auto stamp = win_detail::stamp_of(h);
+        if (!stamp)
+            return ReadStatus::io;
+        if (const ReadStatus r = content_read_refusal(stamp->attributes); r != ReadStatus::ok)
+            return r;
+        return GetFileType(h) == FILE_TYPE_DISK ? ReadStatus::ok : ReadStatus::not_regular;
+    };
+
+    {
+        const auto probe = yuzu::win::open_file_no_reparse(
+            path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (probe.status != yuzu::win::NoReparseOpen::ok)
+            return std::unexpected(opener_reason(probe.status));
+        if (const ReadStatus r = refusal_of(probe.file.get()); r != ReadStatus::ok)
+            return std::unexpected(r); // no data-capable open has been made
+    } // the probe closes before the data handle is asked for
+    auto data = yuzu::win::open_file_no_reparse(path);
+    if (data.status != yuzu::win::NoReparseOpen::ok)
+        return std::unexpected(opener_reason(data.status));
+    if (const ReadStatus r = refusal_of(data.file.get()); r != ReadStatus::ok)
+        return std::unexpected(r); // swapped between the two opens: refused before any ReadFile
+    return std::move(data.file);
+}
+
+/// The filesystem the walk goes through. A bare volume root (`X:/`) is listed through the opener's root handle,
+/// the CreateFileW on `X:\` that every open below a root makes first, checked to be a directory and not a
+/// reparse point; no name below the drive letter is resolved for it. Every directory and file BELOW a root is
+/// opened relative to that root with no reparse point followed at any component, and an entry that is itself a
+/// reparse point is typed link and never opened. `drive_class` is re-asked before EVERY open, a root's
+/// included (live_drive_class in production).
+[[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
+    FsOps ops;
+    ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };
+    ops.list_page = [drive_class](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                  const std::function<bool()>& stop) {
+        return list_directory_page(dir, floor, cap, drive_class, stop);
+    };
+    ops.open_file = [drive_class](const std::string& path) { return open_regular_file(path, drive_class); };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    return ops;
+}
+
+} // namespace yuzu::shared::fs_walk
+
+#endif // _WIN32
