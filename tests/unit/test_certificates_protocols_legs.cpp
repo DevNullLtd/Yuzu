@@ -2239,7 +2239,8 @@ std::string walk_form(std::string path) {
 }
 
 /// A fake Windows leg for the directory boundary: the listing rule is the real leg's own pure rule
-/// (fsw::dir_open_of), over a map of walk directories. Records the drives it was asked about and the
+/// (fsw::dir_open_of), over a map of walk directories; a listing holds at most the cap it is asked for and
+/// reports `truncated` when the directory holds more. Records the drives it was asked about and the
 /// directories it listed.
 struct FakeWindowsLeg {
     std::map<std::string, std::vector<fsw::DirEntry>> dirs; ///< walk directory -> its entries
@@ -2249,7 +2250,7 @@ struct FakeWindowsLeg {
 
     [[nodiscard]] fsw::FsOps ops() {
         fsw::FsOps o;
-        o.list = [this](const std::string& dir, std::size_t) {
+        o.list = [this](const std::string& dir, std::size_t cap) {
             fsw::ListResult r;
             const fsw::DriveClassTest test = [this](char drive) {
                 asked.push_back(drive);
@@ -2265,15 +2266,20 @@ struct FakeWindowsLeg {
                 r.error = true;
                 return r;
             }
-            r.entries = it->second;
+            const auto& all = it->second;
+            const auto kept = std::min(cap, all.size());
+            r.entries.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(kept));
+            r.truncated = all.size() > cap;
             return r;
         };
         return o;
     }
 
-    /// The typing read of list_config_dir as the Windows reader answers it: refused for a path that is no
-    /// walk path (a bare root, as fs_walk_win.hpp open_for_content answers) and for a directory leaf, which
-    /// both mean "a directory, list it"; not_found for anything else.
+    /// The typing read of list_config_dir as the Windows reader answers it for a bare root and for a
+    /// directory leaf: refused for a path that is no walk path (a bare root, as fs_walk_win.hpp
+    /// open_for_content answers) and for a directory leaf, which both mean "a directory, list it";
+    /// not_found for anything else. The reader's drive check is not modelled: below the root of a drive that
+    /// is not fixed the real reader answers mount_refused, and this one answers refused or not_found.
     [[nodiscard]] ReaderFn reader() {
         return [this](const std::string& path, const std::vector<std::string>&, std::uint64_t, std::size_t) {
             ReaderCall c;
@@ -2379,6 +2385,45 @@ TEST_CASE("protocols legs: an include at a drive root is not listed on a drive t
         CHECK(g.end.state == CoverageState::inaccessible);
         CHECK(g.end.reason == reason::unreadable);
     }
+}
+
+TEST_CASE("protocols legs: a drive root listing is cut at 256 names and a cut root ends include_entries",
+          "[protocols][legs][boundary]") {
+    // The README and the changelog fragment state 256 names per listing: these literals are theirs, so the
+    // README's number is what fails if the bound moves.
+    const int names_at_the_cut = 256;
+    const int names_past_the_cut = 257;
+    // a.conf is first, so it is inside the cut; the rest are names the pattern does not match, so the 64-file
+    // bound is not in play.
+    const auto root_of = [](int names) {
+        FakeWindowsLeg leg;
+        auto& root = leg.dirs["C:/"];
+        root.push_back(entry("a.conf", fsw::DirEntry::Type::file));
+        for (int i = 1; i < names; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%03d", i);
+            root.push_back(entry(name, fsw::DirEntry::Type::file));
+        }
+        Fake f;
+        f.files[kSshdRoot] = kIncludeRootSlash;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        Got g = collect_over(find(plan_windows(), "win.sshd"), b);
+        return std::pair{std::move(g), has_call(f, "read C:/a.conf")};
+    };
+
+    const auto cut = root_of(names_past_the_cut);
+    CHECK(cut.second);
+    CHECK(has_row(cut.first, "|ciphers|aes256-ctr"));
+    CHECK(cut.first.end.state == CoverageState::partial);
+    CHECK(cut.first.end.reason == reason::include_entries);
+
+    // Control: a root of exactly 256 names is whole.
+    const auto whole = root_of(names_at_the_cut);
+    CHECK(whole.second);
+    CHECK(has_row(whole.first, "|ciphers|aes256-ctr"));
+    CHECK_FALSE(whole.first.end.reason == reason::include_entries);
+    CHECK(whole.first.end.state == CoverageState::complete);
 }
 
 TEST_CASE("protocols legs: the Windows client source reads an include at a drive root too",
