@@ -144,9 +144,16 @@ find_psql() {
     PSQL="psql"
     return 0
   fi
-  # Wee Tam runner services don't put the PG bin dir on PATH; take the
-  # newest installed major (MSYS2 view of C:\Program Files\PostgreSQL).
+  # Wee Tam's runner services don't put the PG bin dir on PATH. Look where
+  # Provision-Windows-Runner.ps1 looks, in its order: the zip install at
+  # C:\pgsql\bin (Wee Tam's layout; #8231: looking only in Program Files
+  # left the sweep red on every run), then the newest major under
+  # C:\Program Files\PostgreSQL (a winget install). MSYS2 paths.
   local candidate
+  if [[ -f /c/pgsql/bin/psql.exe ]]; then
+    PSQL=/c/pgsql/bin/psql.exe
+    return 0
+  fi
   candidate=$(find "/c/Program Files/PostgreSQL" -maxdepth 3 -path '*/bin/psql.exe' 2>/dev/null | sort -V | tail -1 || true)
   if [[ -n "$candidate" ]]; then
     PSQL="$candidate"
