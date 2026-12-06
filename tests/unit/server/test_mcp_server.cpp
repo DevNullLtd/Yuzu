@@ -67549,3 +67549,135 @@ TEST_CASE("MCP get_device_live process_tree: the connections pair is optional da
               "no_pid_attribution");
     }
 }
+
+// ── management-group tools: a wrong-typed string argument is refused, never defaulted (SG-5) ─────
+//
+// `param_str` reads a present non-string as ABSENT, so `principal_type: 5` read as "user" and a
+// numeric `group_id` read as "group_id is required". The seven management-group tools now read
+// their string arguments through the strict accessor: a present non-string answers -32602
+// "<field> must be a string" and never reaches a store. TWELVE reads in seven tools. Run at the
+// EMPTY mcp_tier (`ts.start()`), the caller class for which no schema gate runs: for the
+// approval-gated write tools a supervised-tier token is refused earlier by the schema gate, so
+// this handler check is defence in depth there, and the only line for the ungated read tools.
+
+namespace {
+
+nlohmann::json mg_tool_call(McpTestServer& ts, const std::string& tool, const nlohmann::json& args) {
+    nlohmann::json req = {{"jsonrpc", "2.0"},
+                          {"method", "tools/call"},
+                          {"id", 1},
+                          {"params", {{"name", tool}, {"arguments", args}}}};
+    auto res = ts.call(req.dump());
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+
+} // namespace
+
+TEST_CASE("MCP management-group tools: a wrong-typed string argument is -32602, never defaulted",
+          "[mcp][integration][management_group][sg5]") {
+    McpTestServer ts;
+    ts.start(); // no tier: the handler is the only check
+
+    struct Row {
+        const char* tool;
+        nlohmann::json base; // valid-looking arguments
+        const char* field;   // the field replaced with a wrong type
+    };
+    const std::vector<Row> rows = {
+        {"preview_management_group_agent_count", {{"command_id", "c"}, {"plugin", "p"}}, "command_id"},
+        {"preview_management_group_agent_count", {{"command_id", "c"}, {"plugin", "p"}}, "plugin"},
+        {"create_management_group", {{"name", "n"}}, "name"},
+        {"get_management_group", {{"group_id", "abc"}}, "group_id"},
+        {"update_management_group", {{"group_id", "abc"}}, "group_id"},
+        {"add_management_group_member", {{"group_id", "abc"}, {"agent_id", "a"}}, "group_id"},
+        {"add_management_group_member", {{"group_id", "abc"}, {"agent_id", "a"}}, "agent_id"},
+        {"list_management_group_roles", {{"group_id", "abc"}}, "group_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "group_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "principal_type"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "principal_id"},
+        {"assign_management_group_role",
+         {{"group_id", "abc"}, {"principal_id", "p"}, {"role_name", "Viewer"}}, "role_name"},
+    };
+    REQUIRE(rows.size() == 12); // the twelve strict reads
+
+    for (const auto& row : rows) {
+        for (const nlohmann::json& bad :
+             {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+              nlohmann::json::array({"x"}), nlohmann::json::object({{"a", 1}})}) {
+            INFO(row.tool << " " << row.field << "=" << bad.dump());
+            auto args = row.base;
+            args[row.field] = bad;
+            const auto body = mg_tool_call(ts, row.tool, args);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"] == std::string(row.field) + " must be a string");
+        }
+    }
+}
+
+TEST_CASE("MCP assign_management_group_role: principal_type 5 or null never grants as 'user'; "
+          "an absent principal_type still does",
+          "[mcp][pg][management_group][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "SG5 Role Target";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.start();
+
+    for (const nlohmann::json& bad : {nlohmann::json(5), nlohmann::json(nullptr)}) {
+        INFO("principal_type=" << bad.dump());
+        const auto body = mg_tool_call(ts, "assign_management_group_role",
+                                       {{"group_id", *created},
+                                        {"principal_type", bad},
+                                        {"principal_id", "alice"},
+                                        {"role_name", "Operator"}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(store.get_group_roles(*created).empty()); // in particular no "user" grant
+    }
+
+    // Absent still defaults to "user" (the schema default): the assignment goes through.
+    const auto ok = mg_tool_call(ts, "assign_management_group_role",
+                                 {{"group_id", *created},
+                                  {"principal_id", "alice"},
+                                  {"role_name", "Operator"}});
+    CHECK_FALSE(ok.contains("error"));
+    auto roles = store.get_group_roles(*created);
+    REQUIRE(roles.size() == 1);
+    CHECK(roles[0].principal_type == "user");
+}
+
+TEST_CASE("MCP get_management_group and list_management_group_roles: a wrong-typed group_id at a "
+          "production read tier is 'must be a string', not 'is required'",
+          "[mcp][integration][management_group][sg5]") {
+    // The two read tools are never approval-gated, so no schema gate runs in front of them for a
+    // tiered token either: the handler's own check is the only one, and the message a production
+    // caller sees changes from "group_id is required".
+    McpTestServer ts;
+    ts.start("readonly");
+    for (const char* tool : {"get_management_group", "list_management_group_roles"}) {
+        INFO(tool);
+        const auto body = mg_tool_call(ts, tool, {{"group_id", 5}});
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "group_id must be a string");
+    }
+}

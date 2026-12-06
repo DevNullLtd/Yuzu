@@ -9725,6 +9725,22 @@ McpServer::HandlerFn McpServer::build_handler(
                 return error_response(id, code, message, data);
             };
 
+            // Strict string argument of the management-group tools: absent -> `def`; present and
+            // not a JSON string -> the invalid-params answer is written and nullopt returned (the
+            // caller returns). `param_str` would silently read a wrong type as absent (a numeric
+            // principal_type as "user"). `key` is a server literal, so the message carries no
+            // caller bytes. No audit row, like the existing "<field> must be a string" refusals
+            // of create and update.
+            auto mg_string_arg = [&](const char* key,
+                                     const std::string& def = {}) -> std::optional<std::string> {
+                auto v = param_string_strict(args, key, def);
+                if (!v)
+                    res.set_content(
+                        a4_error(kInvalidParams, std::string(key) + " must be a string"),
+                        "application/json"); // retry-hint-exempt: caller-input rejection
+                return v;
+            };
+
             // The ONE audit write of the audit-first management-group tools (#7074): a
             // `ManagementGroup` row through the shared kernel `try_persist_audit`, which catches
             // any exception (std or not), logs it and reports "not stored" instead of letting it
@@ -15902,8 +15918,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!perm_fn(req, res, "ManagementGroup", "Write"))
                     return;
-                const auto command_id = param_str(args, "command_id");
-                const auto plugin = param_str(args, "plugin");
+                const auto command_id_arg = mg_string_arg("command_id");
+                if (!command_id_arg)
+                    return;
+                const auto plugin_arg = mg_string_arg("plugin");
+                if (!plugin_arg)
+                    return;
+                const auto& command_id = *command_id_arg;
+                const auto& plugin = *plugin_arg;
                 std::vector<std::pair<std::string, std::string>> raw_fields;
                 // Colleague review (#4188): the served inputSchema (kTools[]
                 // above) declares filters as an object of string values, but
@@ -16000,7 +16022,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!perm_fn(req, res, "ManagementGroup", "Write"))
                     return;
-                const auto name = param_str(args, "name");
+                const auto name_arg = mg_string_arg("name");
+                if (!name_arg)
+                    return;
+                const auto& name = *name_arg;
                 if (name.empty()) {
                     res.set_content(a4_error(kInvalidParams, "name is required"),
                                     "application/json");
@@ -16187,7 +16212,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!perm_fn(req, res, "ManagementGroup", "Read"))
                     return;
-                const auto group_id = param_str(args, "group_id");
+                const auto group_id_arg = mg_string_arg("group_id");
+                if (!group_id_arg)
+                    return;
+                const auto& group_id = *group_id_arg;
                 if (group_id.empty()) {
                     res.set_content(a4_error(kInvalidParams, "group_id is required"),
                                     "application/json");
@@ -16274,7 +16302,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!perm_fn(req, res, "ManagementGroup", "Write"))
                     return;
-                const auto group_id = param_str(args, "group_id");
+                const auto group_id_arg = mg_string_arg("group_id");
+                if (!group_id_arg)
+                    return;
+                const auto& group_id = *group_id_arg;
                 if (group_id.empty()) {
                     res.set_content(a4_error(kInvalidParams, "group_id is required"),
                                     "application/json");
@@ -16529,8 +16560,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (!perm_fn(req, res, "ManagementGroup", "Write"))
                     return;
-                const auto group_id = param_str(args, "group_id");
-                const auto agent_id = param_str(args, "agent_id");
+                const auto group_id_arg = mg_string_arg("group_id");
+                if (!group_id_arg)
+                    return;
+                const auto agent_id_arg = mg_string_arg("agent_id");
+                if (!agent_id_arg)
+                    return;
+                const auto& group_id = *group_id_arg;
+                const auto& agent_id = *agent_id_arg;
                 if (group_id.empty() || agent_id.empty()) {
                     res.set_content(a4_error(kInvalidParams, "group_id and agent_id are required"),
                                     "application/json");
@@ -16687,7 +16724,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // via MCP where REST would 403 them.
                 if (!perm_fn(req, res, "ManagementGroup", "Read"))
                     return;
-                const auto group_id = param_str(args, "group_id");
+                const auto group_id_arg = mg_string_arg("group_id");
+                if (!group_id_arg)
+                    return;
+                const auto& group_id = *group_id_arg;
                 if (group_id.empty()) {
                     res.set_content(a4_error(kInvalidParams, "group_id is required"),
                                     "application/json");
@@ -16759,10 +16799,24 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                const auto group_id = param_str(args, "group_id");
-                const auto principal_type = param_str(args, "principal_type", "user");
-                const auto principal_id = param_str(args, "principal_id");
-                const auto role_name = param_str(args, "role_name");
+                // A present non-string is refused, never defaulted: a numeric principal_type
+                // must not read as "user" (an absent one still does).
+                const auto group_id_arg = mg_string_arg("group_id");
+                if (!group_id_arg)
+                    return;
+                const auto principal_type_arg = mg_string_arg("principal_type", "user");
+                if (!principal_type_arg)
+                    return;
+                const auto principal_id_arg = mg_string_arg("principal_id");
+                if (!principal_id_arg)
+                    return;
+                const auto role_name_arg = mg_string_arg("role_name");
+                if (!role_name_arg)
+                    return;
+                const auto& group_id = *group_id_arg;
+                const auto& principal_type = *principal_type_arg;
+                const auto& principal_id = *principal_id_arg;
+                const auto& role_name = *role_name_arg;
                 if (group_id.empty() || principal_id.empty() || role_name.empty()) {
                     res.set_content(
                         a4_error(kInvalidParams, "group_id, principal_id, and role_name are required"),
