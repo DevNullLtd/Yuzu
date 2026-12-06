@@ -327,7 +327,7 @@ volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespac
 reached by two drive letters is walked twice.
 
 **D10a holds for the walk.** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
-`user_dir_unmeasured`, until #9317 and #9311 are measured; Linux homes are read. The rule is applied to every entry of a
+`user_dir_unmeasured` (#9317, #9311); Linux homes are read. The rule is applied to every entry of a
 listing (a pruned entry is retyped, never erased, so a page that ends in them still reaches the entries after it), to every
 unit root and to every refused mount: a volume mounted at or beneath a user directory is neither a unit nor a note. On Windows the
 profile list is read whole before any record is dropped; a list that could not be read in full, is cut, or names a profile
