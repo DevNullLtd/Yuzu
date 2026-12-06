@@ -1748,3 +1748,147 @@ TEST_CASE("scan paging: with FileRoot.paged_dirs the certificate at the far end 
     REQUIRE_FALSE(blind.gaps.empty());
     CHECK(blind.gaps[0].reason == "walk_budget");
 }
+
+// ---- the stall rule: a listing that cannot finish is tried three times, then skipped ----
+
+namespace {
+
+/// A tree whose page reads the test can cut, as a deadline or a row cap cuts a page it is still reading, over the
+/// walker's own fixture. The pages report one directory identity unless `fresh_ids` is set.
+struct StallRig {
+    yuzu::shared::fs_walk::fixture::MemTree mem;
+    FakeTree tree;
+    std::function<bool(const std::string& dir)> cut; ///< true: this page read is cut
+    bool fresh_ids = false;
+    std::uint64_t ids = 10;
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l = tree.leg();
+        l.fs = mem.ops();
+        const auto inner = l.fs.list_page;
+        l.fs.list_page = [this, inner](const std::string& d, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) {
+            if (cut && cut(d))
+                return cd::fsw::interrupted_page();
+            auto r = inner(d, floor, cap, stop);
+            r.dev = 1;
+            r.file_id = fresh_ids ? ++ids : 2;
+            return r;
+        };
+        l.now = [this] { return mem.clock; };
+        return l;
+    }
+};
+
+std::uint32_t tries_of(const cd::Chunk& c) {
+    const auto pos = cd::detail::decode_file_pos(c.end_position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+std::size_t depth_of(const cd::Chunk& c) {
+    return cd::detail::decode_file_pos(c.end_position)->pos.dirs.size();
+}
+
+bool has_gap(const cd::Chunk& c, std::string_view reason) {
+    return std::ranges::any_of(c.gaps, [&](const cd::SourceStatus& g) { return g.reason == reason; });
+}
+
+} // namespace
+
+TEST_CASE("scan stall: a cut in the root's first page counts one try, then two, and the third ends the unit",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    int cuts_left = 1000;
+    rig.cut = [&](const std::string&) { return cuts_left-- > 0; };
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+
+    const cd::Chunk one = read("", 256, 1u << 24);
+    REQUIRE(one.ok);
+    CHECK_FALSE(one.finished);
+    CHECK(one.gaps.empty());
+    CHECK(tries_of(one) == 1);
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    CHECK(tries_of(two) == 2);
+    CHECK(two.gaps.empty());
+    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
+    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
+    CHECK(has_gap(three, "no_progress"));
+    CHECK(three.items.empty());
+
+    // the control: a listing that finishes on the third read is not skipped, and the certificate is found
+    StallRig fine;
+    fine.mem.add_file("/r/b/c.pem", "");
+    fine.tree.files = rig.tree.files;
+    int fine_cuts = 2;
+    fine.cut = [&](const std::string&) { return fine_cuts-- > 0; };
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), fine.leg()));
+    CHECK(walked.items.size() == 1);
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("scan stall: a cut in a freshly entered child is an advance, a try only from the next read, and the child is then skipped",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    rig.mem.add_file("/r/a/x.dat", "");
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    rig.cut = [](const std::string& dir) { return dir == "/r/a"; }; // /r/a never lists in time
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+
+    const cd::Chunk entered = read("", 256, 1u << 24);
+    REQUIRE(entered.ok);
+    CHECK(depth_of(entered) == 1); // the walk entered /r/a before its page was cut: an advance
+    CHECK(tries_of(entered) == 0);
+    CHECK(entered.gaps.empty());
+    const cd::Chunk one = read(entered.end_position, 256, 1u << 24);
+    CHECK(tries_of(one) == 1);
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    CHECK(tries_of(two) == 2);
+    const cd::Chunk skipped = read(two.end_position, 256, 1u << 24);
+    CHECK_FALSE(skipped.finished); // the directory is given up, the unit goes on
+    CHECK(has_gap(skipped, "no_progress"));
+    CHECK(depth_of(skipped) == 0);
+    CHECK(tries_of(skipped) == 0); // the count starts over
+    // the sibling is walked: its certificate is delivered
+    const Walked rest = walk_all_from(read, skipped.end_position);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].occ.store_or_path == "/r/b/c.pem");
+
+    // the control: a listing that finishes on its second try is not skipped
+    StallRig fine;
+    fine.mem.add_file("/r/a/x.dat", "");
+    fine.mem.add_file("/r/b/c.pem", "");
+    fine.tree.files = rig.tree.files;
+    int cuts = 2;
+    fine.cut = [&](const std::string& dir) { return dir == "/r/a" && cuts-- > 0; };
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), fine.leg()));
+    CHECK(walked.items.size() == 1);
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("scan stall: a directory replaced on every page restarts and never counts",
+          "[certificates_scan][stall]") {
+    StallRig rig;
+    auto& entries = rig.mem.dirs["/r/d"];
+    for (std::size_t i = 0; i < kOverCap; ++i) {
+        char name[24];
+        std::snprintf(name, sizeof name, "f%05zu.dat", i);
+        entries.push_back({name, cd::fsw::DirEntry::Type::file});
+    }
+    rig.mem.dirs["/r"] = {{"d", cd::fsw::DirEntry::Type::dir}};
+    rig.fresh_ids = true;                                  // every page names another directory
+    rig.mem.list_step = std::chrono::milliseconds(7000);   // a page costs a third of the walker's list deadline
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+    std::string position;
+    for (int slice = 0; slice < 3; ++slice) {
+        const cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.restarted); // the replaced directory is listed again from its start: the read advanced
+        CHECK_FALSE(has_gap(c, "no_progress"));
+        CHECK(tries_of(c) == 0);
+        position = c.end_position;
+    }
+}

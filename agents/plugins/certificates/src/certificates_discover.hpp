@@ -749,6 +749,14 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     }
 }
 
+/// The walker's position once the innermost directory of `p` is passed: the walk resumes in its parent, above that
+/// directory's name. `p` names at least one directory.
+[[nodiscard]] inline fsr::Position skip_stalled(fsr::Position p) {
+    p.after = p.dirs.back().name;
+    p.dirs.pop_back();
+    return p;
+}
+
 inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
     if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
         v.push_back(std::move(s));
@@ -940,6 +948,26 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             chunk.interrupted = true;
             chunk.finished = false;
             chunk.end_position = detail::encode_file_pos({resume->pos, resume->skip, resume->stamp, resume->tries + 1});
+            return chunk;
+        }
+        // A stall: the walk was cut inside a listing before it entered a directory, completed an entry or restarted, so
+        // nothing else was read to decide it (OrderedResult.advanced and .restarted only). Each stall at one position
+        // is a try; the third gives up what is in the way: the innermost directory of the position is skipped and the
+        // walk goes on in its parent, or, with no directory entered, the root's own listing ends the source.
+        if (!found && res.stop != fsw::Stop::complete && !res.advanced && !res.restarted) {
+            chunk.finished = false;
+            const std::uint32_t tries = resume->tries + 1;
+            if (tries < kMaxReadTries) { // the driver reads again while the action's budget lasts
+                chunk.interrupted = stop_seen;
+                chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, tries});
+                return chunk;
+            }
+            chunk.gaps.push_back({"partial", "no_progress"});
+            if (res.position.dirs.empty()) {
+                chunk.finished = true;
+                return chunk;
+            }
+            chunk.end_position = detail::encode_file_pos({detail::skip_stalled(res.position), 0, std::nullopt, 0});
             return chunk;
         }
         for (const fsw::OrderedGap& g : res.gaps)
