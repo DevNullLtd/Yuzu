@@ -1343,6 +1343,12 @@ A caller holding `Inventory:Read` but not `CertificateInventory:Read` gets the l
 
 ### Standing invariants
 
+> **Pointer (2026-12-06).** ADR-0077 section 7 (W3) designs one narrow, not-yet-built exception to
+> invariant 2 below: a classical customer issuing CA, registered through this same path, may anchor
+> route B's enrollment proofs only, never a TLS peer or any other PKI decision. Until the slice that
+> builds that proof amends this list with `security-guardian`, invariant 2 stands as written
+> (`docs/pki-architecture.md`, "Catastrophic invariants", update of 2026-12-06, invariant 8).
+
 The routed-concern row for this surface (`.claude/routed-concerns-security-posture.md`) is the
 review trigger; these are the invariants it routes to. Each holds for 2b-1a as shipped and binds
 every later 2b PR.

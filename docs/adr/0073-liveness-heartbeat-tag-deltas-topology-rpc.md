@@ -3812,6 +3812,11 @@ make a new choice.
 
 ## Update (2026-12-03): a reattach still meets the enrolled-id proof; the owner row keeps the witnessed certificate
 
+> **Pointer (2026-12-06).** ADR-0074's update of 2026-12-06 (D2, "What the gateway keeps for a
+> reattach") replaces this section's choice to keep the witnessed certificate with a SHA-256
+> fingerprint the gateway keeps and a durable leaf copy the server keeps. This section governs
+> slice 7b until ADR-0074's slice S6 adds the fingerprint field and amends it.
+
 Decided by the owner (Nathan Dornbrook) on 2026-12-03, as decision 113 of the mTLS/topology decision
 record (decision 98 is the G2a/G2b stopgap decision that slice 7b later removes). Recorded as a
 dated section; the text above is not rewritten. Where this section and the text above disagree, this
