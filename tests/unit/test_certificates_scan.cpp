@@ -399,6 +399,28 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         REQUIRE(walked.gaps.size() == 1);
         CHECK(walked.gaps[0].reason == "permission_denied");
     }
+    SECTION("the second read finds the file gone, or a link or a non-regular file in its place: store_changed_during_read and no object") {
+        for (const auto place : {cd::rd::ReadStatus::not_found, cd::rd::ReadStatus::link, cd::rd::ReadStatus::not_regular}) {
+            FakeTree swapped;
+            swapped.files["/r/big.pem"] = padded_pem(1536 * 1024);
+            cd::FileLeg leg = swapped.leg();
+            const auto inner = leg.read_chunk;
+            int starts = 0; // reads of the file from its first byte: the first is the first read, the second is the check
+            leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+                if (offset == 0 && ++starts >= 2) {
+                    cd::rd::Chunk c;
+                    c.status = place;
+                    return c;
+                }
+                return inner(path, offset, max_bytes);
+            };
+            const Walked walked = walk_all(cd::file_reader(root, leg));
+            CHECK(walked.items.empty()); // nothing from the file is parsed or emitted
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "partial");
+            CHECK(walked.gaps[0].reason == "store_changed_during_read");
+        }
+    }
     SECTION("the control: a second read that is not cut and does not differ delivers the certificate with no gap") {
         bool stop = false;
         tree.mutate = [&](const std::string&, std::size_t, std::string&) {}; // nothing changes, no stop
