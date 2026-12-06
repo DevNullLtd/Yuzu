@@ -13317,4 +13317,62 @@ tests:
             value: 1
       - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", instance="s2"}'
         eval_time: 70m
+
+  # ── YuzuSecretDeliveryUnavailable (ADR-3011) ─────────────────────────────
+  #
+  # `sum by (job) (increase(yuzu_server_dispatch_denied_total{reason="secret_unavailable"}[5m])) > 0`,
+  # `for: 2m`, severity=warning. The series is pre-seeded at 0 by the server, so the first refusal
+  # is an increase from 0. These cases are written to FAIL against the shipped-and-wrong forms: a
+  # rule keyed on a different reason would fire for CASE C and not for CASE A; `> 0` on the bare
+  # counter would stay firing forever after one old refusal (CASE B).
+
+  # CASE A -- the count first rises at 6m (zero until 5m): the alert turns pending at 6m and,
+  # after the 2m `for:`, fires from 8m. The 6m read asserts it is not firing yet and the 15m read
+  # that it is, with the instance and reason labels aggregated away.
+  - interval: 1m
+    name: secret delivery unavailable - a rising secret_unavailable count fires after for
+    input_series:
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s1",reason="secret_unavailable"}'
+        values: "0x5 1+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE B -- a flat zero (the pre-seeded series, nothing refused) never alerts. One old refusal
+  # that stopped rising (s2 steps from 0 to 4 at 3m) does fire briefly: it is pending from the
+  # step and firing from about 5m to 8m, while the 5 m window still holds it, and it is quiet
+  # again well before the 30m the assertion reads. The rule reads the increase over the last 5 m,
+  # so an old total never keeps it firing.
+  - interval: 1m
+    name: secret delivery unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s1",reason="secret_unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s2",reason="secret_unavailable"}'
+        values: "0x2 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE C -- another denial reason rising (here an authorization refusal), and the caller-mistake
+  # reason secret_not_configured rising, are not this alert.
+  - interval: 1m
+    name: secret delivery unavailable - other denial reasons rising do not fire it
+    input_series:
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s1",reason="forbidden"}'
+        values: "0+2x40"
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s1",reason="secret_not_configured"}'
+        values: "0+2x40"
+      - series: 'yuzu_server_dispatch_denied_total{job="yuzu",instance="s1",reason="secret_unavailable"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
+        eval_time: 30m
         exp_samples: []

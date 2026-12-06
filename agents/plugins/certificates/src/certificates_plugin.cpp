@@ -11,6 +11,8 @@
  *               pipe-delimited rows (certificates_discover.hpp; ADR-3010).
  *   "scan"    — The certificate files and keystores at the places a certificate is likely to be left (certificates_scan.hpp;
  *               ADR-3010): the same rows, filters, cursor and coverage as `discover`, over a different plan.
+ *   "protocols" — Which certificate each configured service on the device binds to (protocols_action.hpp; ADR-3010
+ *               D11): one row per binding, with the source it was read from.
  *
  * Output is pipe-delimited via write_output().
  *
@@ -120,7 +122,9 @@ using namespace yuzu::certificates_linux;
 
 // The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
 // builds it (the Windows leg links libcrypto for the same extractor).
+#include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
@@ -2333,6 +2337,46 @@ int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) 
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
+/// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
+/// The cursor key and the device-load reading are discover's: one key per process, one reading per slice.
+int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
+    namespace cp = yuzu::certificates_protocols;
+    const cp::ProtoRequest req =
+        cp::parse_protocols_request([&](std::string_view name) { return std::string(params.get(name)); });
+    cp::ProtoEnv env;
+    env.request = &req;
+#if defined(_WIN32)
+    env.plan = cp::plan_windows();
+    env.windows = true;
+#elif defined(__APPLE__)
+    env.plan = cp::plan_macos();
+    env.macos = true;
+#else
+    env.plan = cp::plan_linux();
+#endif
+    env.key = discover_key(); // a draw that failed at init is tried again here
+    env.device_busy = [] { return discover_device_busy(); };
+    env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
+    env.clock = [] { return std::chrono::steady_clock::now(); };
+    return cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+}
+
+/// The protocols action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason
+/// `action_failed`, and the typed result status `certificates:protocols:internal_error`.
+int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
+    return yuzu::certificates::run_contained(
+        [&] { return run_protocols(ctx, params); },
+        [&] {
+            ctx.write_output(yuzu::certificates_protocols::protocols_trailer_row("internal_error", "action_failed", 0,
+                                                                                "00000000", false));
+        },
+        [&] {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "certificates:protocols:internal_error");
+        },
+        "protocols");
+}
+
 /// The ONE containment of `discover` and of `scan` at the plugin ABI seam: nothing leaves `execute` through the C
 /// boundary. `run_slice_action` parses the request before the slice's own catch and `run_slice` writes its
 /// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
@@ -2371,6 +2415,7 @@ int run_slice_contained(yuzu::CommandContext& ctx, yuzu::Params params, bool sca
         return recover(nullptr);
     }
 }
+
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
@@ -2440,6 +2485,32 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
     },
     {
+        /* .action      = */ "protocols",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded content read + no-link walker over the fixed configuration paths of OpenSSL, crypto-policies, "
+         "GnuTLS, nginx, Apache, Java, sshd and ssh, strongSwan, ipsec.conf, OpenVPN, NetworkManager and "
+         "wpa_supplicant; certificates a binding names are read through the same bounded reader; no subprocess",
+         "a distribution default that is a link (nginx and Apache sites-enabled, the crypto-policies back-ends, a "
+         "JDK conf directory, a certbot certificate path) is named link_not_followed and never read"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded content read + no-link walker over the fixed configuration paths of OpenSSL, nginx, Apache, Java, "
+         "sshd and ssh, strongSwan and OpenVPN; certificates a binding names are read through the same bounded "
+         "reader; no subprocess",
+         "mac.profiles and mac.managed_prefs are unsupported (closed reasons in their coverage rows); a link is named "
+         "link_not_followed and never read"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server in both registry views), the bounded content "
+         "read over IIS, WLAN and dot3 profiles, sshd and ssh, OpenVPN and Java and over the certificate files a "
+         "binding names, and one bounded find by thumbprint in the LocalMachine system store per binding; no "
+         "subprocess",
+         "win.winrm, win.ipsec, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage "
+         "rows); a leaf link is named link_not_followed and never read, and a file or directory the reader refuses for "
+         "another cause (an access denial, a junction on the path) reads unreadable"},
+    },
+    {
         /* .action      = */ "scan",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -2495,7 +2566,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "details", "delete", "discover", "scan", nullptr};
+        static const char* acts[] = {"list", "details", "delete", "discover", "protocols", "scan", nullptr};
         return acts;
     }
 
@@ -2507,8 +2578,8 @@ public:
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override {
-        // A failed draw does not fail the plugin: list, details and delete need no key. `discover` retries the
-        // draw on each call and answers internal_error/key_unavailable while there is none.
+        // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
+        // retry the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
     }
@@ -2604,6 +2675,9 @@ public:
 
         if (action == "discover" || action == "scan")
             return run_slice_contained(ctx, params, action == "scan");
+
+        if (action == "protocols")
+            return run_protocols_contained(ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

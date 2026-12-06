@@ -268,8 +268,10 @@ FRAGMENT_FILES = [
 # PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (component_inventory.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
 # certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of dev's 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 263
+# certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# certificates.protocols: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 263 (certificates.scan) = 264, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
+# ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of 264 (certificates.protocols) = 265, re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 265
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

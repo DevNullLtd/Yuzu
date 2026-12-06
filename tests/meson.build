@@ -271,6 +271,11 @@ procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
 netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
 # When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
 netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
+# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it. A build with
+# -Dbuild_examples=false still configures and skips that case; a build that made the plugin must
+# find it, so a lookup miss FAILS there.
+example_test_dep = build_examples ? [example_plugin_lib] : []
+example_test_args = build_examples ? ['-DYUZU_EXAMPLE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -325,6 +330,7 @@ agent_test_exe = executable(
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
+    'unit/test_command_secrets.cpp', # ADR-3011: agent-side per-command secret bag and scope (pure)
     'unit/test_guard_registry.cpp',
     'unit/test_guard_file.cpp',
     'unit/test_guard_service.cpp',
@@ -728,11 +734,13 @@ agent_test_exe = executable(
     'unit/test_remote_access_audit_posix_fs.cpp',        # remote_access_audit: the real POSIX fs binding under a TempDir (symlink/FIFO/cap/dirfd/mountinfo); body #if !defined(_WIN32)
     'unit/test_remote_access_audit_local_dispatcher.cpp',  # remote_access_audit: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_sshd_config_lex.cpp',                     # shared sshd_config lexer + IncludeContext (Linux/macOS/Windows bases); pure, portable
-    'unit/test_protocols_parsers_tls.cpp',               # certificates protocols: row model, value bound, sink stop rule + OS-level TLS parsers over labelled fixtures; pure, portable
-    'unit/test_protocols_parsers_servers.cpp',           # certificates protocols: nginx/Apache/IIS(libxml2)/HTTP.sys/RDP/WinRM/SQL Server parsers over labelled fixtures; pure, portable
-    'unit/test_protocols_parsers_ssh.cpp',               # certificates protocols: sshd_config/ssh_config parser on the shared lexer (Match/Host scopes, first value wins, references); pure, portable
-    'unit/test_protocols_parsers_ipsec.cpp',             # certificates protocols: swanctl/ipsec.conf/OpenVPN/NetworkManager/wpa_supplicant/WLAN XML/macOS plist parsers + the secret non-disclosure checks; pure, portable
-    'unit/test_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/command/clock boundaries; pure, portable
+    'unit/test_certificates_protocols_parsers_tls.cpp',               # certificates protocols: row model, value bound, sink stop rule + OS-level TLS parsers over labelled fixtures; pure, portable
+    'unit/test_certificates_protocols_parsers_servers.cpp',           # certificates protocols: nginx/Apache/IIS(libxml2)/HTTP.sys/RDP/SQL Server parsers over labelled fixtures; pure, portable
+    'unit/test_certificates_protocols_parsers_ssh.cpp',               # certificates protocols: sshd_config/ssh_config parser on the shared lexer (Match/Host scopes, first value wins, references); pure, portable
+    'unit/test_certificates_protocols_parsers_ipsec.cpp',             # certificates protocols: swanctl/ipsec.conf/OpenVPN/NetworkManager/wpa_supplicant/WLAN and wired profile XML parsers + the secret non-disclosure checks; pure, portable
+    'unit/test_certificates_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/clock boundaries; pure, portable
+    'unit/test_certificates_protocols_action.cpp',                    # certificates protocols action: the binding resolver and the paged driver over fake boundaries, injected clock, sealed cursor; pure, portable
+    'unit/test_certificates_protocols_local_dispatcher.cpp',          # certificates protocols: real plugin via LocalDispatcher + execute seam (family=ssh: file sources only), unguarded on every OS
     'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
     'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
     'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS
@@ -904,7 +912,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
-            netprobe_test_args +
+            netprobe_test_args + example_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',
@@ -1039,6 +1047,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
+                example_test_dep,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin by path
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
                 privacy_permissions_plugin_lib,  # Wave 8 PR8.5
@@ -1948,6 +1957,7 @@ if build_server
       'unit/server/test_rbac_admin_predicate.cpp', # A2: is_rbac_administrator/is_self_target
       'unit/server/test_rbac_admin_hint.cpp', # #6034: rbac_admin_hint == the real POST assign / PUT enforcement answer, per persona
       'unit/server/test_rbac_role_assignment.cpp', # A2: POST/DELETE .../rbac/roles/{name}/assignments + MCP twins
+      'unit/server/test_rbac_assignment_chaos.cpp', # Gate 5 chaos: concurrent unassign / enforcement flip / identity-row faults
       'unit/server/test_rbac_enforcement_toggle.cpp', # A1: PUT /api/v1/rbac/enforcement + MCP twin
       'unit/server/test_rbac_enforcement_read.cpp', # #6033: GET /api/v1/rbac/enforcement (REST twin of the enforcement fragment)
       'unit/server/test_rbac_enforcement_read_mcp.cpp', # #6033: MCP get_rbac_enforcement
@@ -1973,6 +1983,8 @@ if build_server
       'unit/server/test_oidc_provider.cpp',
       'unit/server/test_oidc_https.cpp', # #5692: discovery + JWKS over TLS, incl. the handler-thread leg
       'unit/server/test_egress_classifier_parity.cpp', # WP10: server oidc_egress_policy.hpp vs the agent twin outbound_address_policy.hpp over one address table
+      'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
+      'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
@@ -2026,6 +2038,7 @@ if build_server
       'unit/server/test_session_account_active.cpp',
       'unit/server/test_clock_drift_monitor.cpp',
       'unit/server/test_dispatch_chokepoint.cpp',
+      'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
       'unit/server/test_arming_param_escalation.cpp', # sg10: schedule/outbox arming judges the parameter-escalated securable
@@ -4258,6 +4271,18 @@ test('network_config routes definition',
   timeout: 30,
 )
 
+# ADR-3011 (#9310): static lexical gate over the secret-delivery wiring that no unit test can
+# reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
+# audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
+# passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
+# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+test('secret delivery wiring lexical gate (ADR-3011)',
+  _python3_test,
+  args: [files('test_secret_delivery_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate
 # matches the strictest approval.mode any shipped InstructionDefinition
 # declares for that plugin.action pair, and a content-declared pair with no
@@ -5022,6 +5047,17 @@ test('server httplib clients use harden_outbound_client lexical gate (#8209)',
   args: [files('test_server_http_no_decompress_lexical.py')],
   suite: 'docs',
   timeout: 60,
+)
+
+# #8277: every outbound connection construct under server/core/src is classified (guarded by the
+# shared destination guard, own policy, or intentionally fixed with a reason), and the guarded files
+# call the guard, pin the connect and (ClickHouse sink) never follow redirects. Lexical; carries its
+# own mutation self-test.
+test('server outbound destination guard wiring lexical gate (#8277)',
+  _python3_test,
+  args: [files('test_server_outbound_destination_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared

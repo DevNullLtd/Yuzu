@@ -21,10 +21,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <certificates_contained.hpp>
 #include <certificates_discover.hpp>
 
 #include <algorithm>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1183,4 +1185,59 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
     const auto a = run(env_for(req, &plan), req);
     CHECK(a.trailer().starts_with("discover|internal_error|slice_failed|"));
     CHECK(a.result.exit_code == 0);
+}
+
+TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
+          "[certificates_discover]") {
+    int trailers = 0, statuses = 0;
+    const auto count_trailer = [&] { ++trailers; };
+    const auto count_status = [&] { ++statuses; };
+
+    // a throwing run: exactly one trailer, the status call, exit code 1
+    const int thrown = yuzu::certificates::run_contained([]() -> int { throw std::runtime_error("boom"); }, count_trailer,
+                                                         count_status, "test");
+    CHECK(thrown == 1);
+    CHECK(trailers == 1);
+    CHECK(statuses == 1);
+
+    // a throwing allocation is contained the same way
+    trailers = statuses = 0;
+    CHECK(yuzu::certificates::run_contained([]() -> int { throw std::bad_alloc(); }, count_trailer, count_status, "test") == 1);
+    CHECK(trailers == 1);
+
+    // a trailer writer that throws too: exit code 1, no row written, and the status step still runs
+    trailers = statuses = 0;
+    int attempted = 0;
+    const int both = yuzu::certificates::run_contained(
+        []() -> int { throw std::runtime_error("boom"); },
+        [&] {
+            ++attempted; // counted before it throws, so "no row" is observed, not assumed
+            throw std::runtime_error("the output callback threw");
+        },
+        count_status, "test");
+    CHECK(both == 1);
+    CHECK(attempted == 1);
+    CHECK(statuses == 1);
+
+    // a status step that throws: the trailer was already written, the exit code is still 1, nothing escapes
+    trailers = 0;
+    int status_attempts = 0;
+    const int status_threw = yuzu::certificates::run_contained(
+        []() -> int { throw std::runtime_error("boom"); }, count_trailer,
+        [&] {
+            ++status_attempts;
+            throw std::runtime_error("the status call threw");
+        },
+        "test");
+    CHECK(status_threw == 1);
+    CHECK(trailers == 1);
+    CHECK(status_attempts == 1);
+
+    // a clean run returns its own code untouched, whatever it is, and writes nothing
+    trailers = statuses = 0;
+    CHECK(yuzu::certificates::run_contained([] { return 0; }, count_trailer, count_status, "test") == 0);
+    CHECK(yuzu::certificates::run_contained([] { return 1; }, count_trailer, count_status, "test") == 1); // `invalid`
+    CHECK(yuzu::certificates::run_contained([] { return 7; }, count_trailer, count_status, "test") == 7);
+    CHECK(trailers == 0);
+    CHECK(statuses == 0);
 }

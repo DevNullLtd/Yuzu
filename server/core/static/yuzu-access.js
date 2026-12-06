@@ -62,10 +62,12 @@
 
   // ---- request paths ----
 
-  // One path segment from a stored string, or null when it cannot be sent safely.
+  // One path segment from a stored string, or null when it cannot be sent safely. A browser
+  // resolves the dot segments "." and ".." away even when percent-encoded, so those two are
+  // refused; "..." and longer are ordinary segments and are sent as they are.
   function seg(s) {
     s = String(s === undefined || s === null ? '' : s);
-    if (s === '' || /^\.+$/.test(s)) return null;
+    if (s === '' || /^\.{1,2}$/.test(s)) return null;
     return encodeURIComponent(s);
   }
 
@@ -78,6 +80,14 @@
     if (bad) bad.textContent = kind === 'bad' ? text : '';
     // The line sits above the panels; a refusal from a panel further down must not stay off-screen.
     if (kind === 'bad' && bad && bad.scrollIntoView) bad.scrollIntoView({ block: 'nearest' });
+  }
+
+  // Clear the page-top note only (#acc-msg). say() also blanks the red line (#acc-alert), which
+  // holds refusals and the audit-gap warning of an earlier action; the toggle leaves that line as
+  // it is, and the next say() call replaces it.
+  function clearNote() {
+    var ok = document.getElementById('acc-msg');
+    if (ok) ok.textContent = '';
   }
 
   function audit(r) {
@@ -198,6 +208,16 @@
   // ---- role assignments ----
 
   var NAME = /^[A-Za-z0-9._-]+$/;
+  // A single sign-on principal id: an exact lower-case oidc: or saml: prefix and a remainder. The
+  // server's own validator is the authority; this only decides which address form to use.
+  var SSO = /^(oidc|saml):./;
+
+  // True only when the enforcement panel is drawn with a known Off state. The renderer draws no
+  // switch for an unconfirmed or unreadable setting, so an unknown state never reads as Off.
+  function enforcementOff() {
+    var sw = document.querySelector('#acc-enforcement input.sw');
+    return !!sw && !sw.checked;
+  }
 
   ACTS.assign = function (btn) {
     var roles = (btn.dataset.roles || '').split(',').filter(Boolean);
@@ -206,8 +226,10 @@
     return window.YuzuDialog.form({
       title: 'Assign role',
       fields: [
-        { name: 'principal_id', label: 'Username', type: 'text', autocomplete: 'off', required: true,
-          hint: 'The account does not need to exist yet.' },
+        { name: 'principal_id', label: 'Username or SSO id', type: 'text', autocomplete: 'off', required: true,
+          hint: 'A local username, or a single sign-on id such as oidc:<issuer>#<subject> or ' +
+                'saml:<entity>#<nameid>. The account does not need to exist yet. A SAML id is accepted ' +
+                'but is never counted by the last-Administrator guard.' },
         { name: 'role', label: 'Role', type: 'select', value: roles.indexOf('Viewer') >= 0 ? 'Viewer' : roles[0],
           options: roles.map(function (r) { return { value: r, label: r }; }),
           hint: 'ITServiceOwner is not offered: it needs a management group.' }
@@ -230,10 +252,13 @@
     }).then(function (v) {
       if (!v) return;
       var d = created && created.data && created.data.data;
-      var prov = d && d.target_provisioned === 'false' ? ' The account has not signed in yet.'
+      var saml = d && typeof d.principal_id === 'string' && d.principal_id.indexOf('saml:') === 0;
+      var prov = d && d.target_provisioned === 'false'
+        ? (saml ? ' A SAML id has no account record to check.' : ' The account has not signed in yet.')
         : d && d.target_provisioned === 'unknown' ? ' The server could not check that the account exists.' : '';
-      say('ok', 'Role assigned.' + prov +
-                ' It may take a moment to appear on other servers.');
+      say('ok', 'Role assigned.' +
+                (enforcementOff() ? ' Enforcement is off, so the grant has no effect until it is enabled.' : '') +
+                prov + ' It may take a moment to appear on other servers.');
       reload('acc-assignments');
     });
   };
@@ -241,18 +266,30 @@
   ACTS.unassign = function (btn) {
     var tr = btn.closest('tr');
     var role = tr && tr.dataset.role, id = tr && tr.dataset.principalId;
-    // Both land in the request path: a plain segment, re-checked here whatever the server drew.
-    if (!role || !id || !NAME.test(role) || !NAME.test(id) || !seg(role) || !seg(id))
+    // The role always lands in the request path: a plain segment, re-checked here whatever the
+    // server drew. The id is a plain segment too (path form) unless it is a single sign-on id (or
+    // the name "." or ".."), which a path segment cannot carry and goes in the query form instead.
+    var plain = !!id && NAME.test(id) && !!seg(id);
+    if (!role || !id || !NAME.test(role) || !seg(role) || !(NAME.test(id) || SSO.test(id)))
       return say('bad', 'That assignment cannot be removed from here.');
+    var url = plain
+      ? '/api/v1/rbac/roles/' + seg(role) + '/assignments/' + seg(id)
+      : '/api/v1/rbac/roles/' + encodeURIComponent(role) + '/assignments?principal_id=' + encodeURIComponent(id);
     return window.YuzuDialog.confirm({
       title: 'Remove role assignment',
       body: 'Remove ' + role + ' from "' + id + '"? They keep their account and any other roles.',
       confirmLabel: 'Remove', danger: true
     }).then(function (ok) {
       if (!ok) return;
-      return window.YuzuDialog.request('DELETE', '/api/v1/rbac/roles/' + seg(role) + '/assignments/' + seg(id), {})
+      return window.YuzuDialog.request('DELETE', url, {})
         .then(function (r) {
-          if (r.ok) { say('ok', 'Removed ' + role + ' from ' + id + '. It may take a moment to disappear on other servers.'); audit(r); }
+          if (r.ok) {
+            // `removed` false: the call changed nothing (the grant was already gone).
+            var gone = r.data && r.data.data && r.data.data.removed === false;
+            say('ok', gone ? role + ' was not held by ' + id + ', so nothing was removed.'
+              : 'Removed ' + role + ' from ' + id + '. It may take a moment to disappear on other servers.');
+            audit(r);
+          }
           else say('bad', failure(r));
           // A 5xx can mean the change took effect: the list always shows what the store holds.
           if (r.ok || unknown(r)) reload('acc-assignments');
@@ -426,6 +463,7 @@
                      ' Other servers may take a few seconds to follow.' +
                      (typeof d.post_transition_administrators === 'number'
                        ? ' Administrators who keep access: ' + d.post_transition_administrators + '.' : '');
+          clearNote(); // an earlier Assign note may say enforcement is off
           return sayAfterSwap('acc-enforcement', 'ok', text);
         }
         if (unknown(r)) {

@@ -4832,6 +4832,31 @@ groups:
         annotations:
           summary: "Secret blob failed GCM authentication (tamper signal)"
 
+      # ADR-3011: a dispatch that names a secret was refused because the secret could not be READ
+      # (the store was closed or timed out, a statement failed, the sealed blob was empty or failed
+      # to decrypt, or the plugin_secret.deliver evidence row could not be stored). It is the
+      # operator-facing twin of the two decrypt alerts above: those say the codec failed, this says
+      # a delivery was refused because of it (or because the store itself is down). A reference
+      # that is merely not configured is `secret_not_configured`, a caller mistake that never
+      # pages. The series is pre-seeded to 0 at boot, so `increase()` sees the first refusal.
+      - alert: YuzuSecretDeliveryUnavailable
+        expr: |
+          sum by (job) (increase(yuzu_server_dispatch_denied_total{reason="secret_unavailable"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatches naming a secret are being refused: the secret could not be read"
+          description: >-
+            Over the last 5 minutes, {{ $value }} dispatch(es) that name a plugin secret were
+            refused with reason secret_unavailable: the server could not read the secret (the
+            plugin config store is unavailable, the sealed value is empty or does not decrypt,
+            or the plugin_secret.deliver audit row could not be stored). Nothing was sent to any
+            agent. Check the yuzu-postgres alerts first, then YuzuSecretDecryptKekUnresolvable
+            and YuzuSecretDecryptTamperSignal and the secret.decrypt_failure audit rows for the
+            plugin_config_store. A reference with no configured secret is a different refusal
+            (secret_not_configured) and does not raise this alert.
+
       # ── #2530 KEK rotation-runaway hardening ────────────────────────────
       # yuzu_server_kek_op_lock_held is sampled every 15s off
       # health_recompute_thread_ (server.cpp), filtered to THIS server's own
@@ -8335,10 +8360,11 @@ groups:
   #     #     enable within the first hour after a fleet-wide prefer_spark flip - or
   #     #     widen the threshold / `for:` for that window. Measure the real cold-pass
   #     #     time in the flip validation stage (CH-C) before picking final numbers.
-  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Windows
-  #     #     counts suspended time, Linux does not), so a morning wake-wave of laptops
-  #     #     can transiently breach the threshold across many endpoints at once with
-  #     #     no worker fault. `for: 10m` absorbs a single machine, not a wave.
+  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Linux
+  #     #     does not count suspended time; Windows is not measured here), so a
+  #     #     morning wake-wave of laptops can transiently breach the threshold across many
+  #     #     endpoints at once with no worker fault. `for: 10m` absorbs a single machine,
+  #     #     not a wave.
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
@@ -8665,9 +8691,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 40 ordinary step-up routes, and also lets SAML sessions through
+      # on the 41 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 40, and the central
+      # 503 still apply; approve and reject are two of the 41, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -8681,11 +8707,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 40 ordinary
+            so the stale-proof requirement is disabled on the 41 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 40:
+            and are recorded. Approval approve and reject are two of the 41:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep

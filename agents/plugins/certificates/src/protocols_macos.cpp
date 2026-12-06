@@ -1,11 +1,11 @@
 /**
  * protocols_macos.cpp -- the macOS boundaries of the protocol report. Every decision, including the
  * /etc, /var and /tmp to /private alias (macos_private_alias), is in protocols_legs.hpp; the file and
- * directory binding is shared (protocols_linux.cpp).
+ * directory binding is shared (protocols_reader.cpp).
  *
- * No argv runner exists in this stage: mac.profiles makes no call and reports `profiles_not_readable` until
- * its spike proves `/usr/bin/profiles show -output stdout-xml`; the runner is then added together with its
- * sink-manifest row (docs/agent-spawn-sink-manifest.md).
+ * No process is spawned: mac.profiles and mac.managed_prefs are unsupported sources (a closed reason in
+ * their coverage rows) and make no call. A runner would be added together with its row in
+ * docs/agent-spawn-sink-manifest.md.
  */
 #include "protocols_legs.hpp"
 
@@ -29,6 +29,7 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     b.list_dir = [ops, mounts](const std::string& dir, std::size_t max) {
         return list_config_dir(*ops, dir, max, mounts, read_chunk_call);
     };
+    b.read_cert_file = make_cert_file_reader(mounts, deadline);
     b.out_of_time = [deadline] { return steady_now() >= deadline; };
     return b;
 }

@@ -1022,6 +1022,19 @@ TEST_CASE("workflow execute: every zero-reach cause is named per step with an ho
              o.denied = detail::DispatchDenial{detail::DispatchDenialReason::Forbidden,
                                                "Infrastructure", authz::Operation::Write};
          }},
+        // GOV-B1 (ADR-3011): a denial that is not a permission verdict carries its OWN token and
+        // its class decides the retry flag: a secret store fault is retried by the step's policy,
+        // an unknown reference never is.
+        {"secret_not_configured", false,
+         [](auto& o) {
+             o.denied = detail::DispatchDenial{detail::DispatchDenialReason::SecretNotConfigured,
+                                               "PluginSecret", authz::Operation::Read};
+         }},
+        {"secret_unavailable", true,
+         [](auto& o) {
+             o.denied = detail::DispatchDenial{detail::DispatchDenialReason::SecretUnavailable,
+                                               "PluginSecret", authz::Operation::Read};
+         }},
         {"no_agents_reached", true, [](auto&) {}},
     };
     for (const auto& r : rows) {
@@ -3864,7 +3877,18 @@ TEST_CASE("workflow execute: the zero-reach status list is closed, matches what 
     for (const char* own : {"late_denied", "definition_changed", "deadline_exceeded", "run_failed"})
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          std::string_view(own)) == 1);
-    CHECK(kWorkflowZeroReachStatuses.size() == 14);
+    // The four chokepoint denials that are not permission refusals carry their own token.
+    for (const auto reason : {detail::DispatchDenialReason::Unclassified,
+                              detail::DispatchDenialReason::Ambiguous,
+                              detail::DispatchDenialReason::SecretNotConfigured,
+                              detail::DispatchDenialReason::SecretUnavailable}) {
+        const auto token = detail::to_string(reason);
+        INFO(token);
+        CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
+                         token) == 1);
+        CHECK(zero_reach_denial(reason).token == token);
+    }
+    CHECK(kWorkflowZeroReachStatuses.size() == 18);
 
     // The three remediation texts that used to say a step with no command_id was never sent.
     CHECK(std::string(kStepNotProvenUnsentText).find("may still have been sent") !=
@@ -3918,7 +3942,7 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
                          WorkflowRunOutcome::kAborted})
         tokens.emplace(std::string(workflow_run_outcome_token(o)));
     CHECK(outcomes == tokens);
-    CHECK(series.size() == 31);
+    CHECK(series.size() == 39);
     // Each zero-reach cause the dispatch can note is a `failed` AND an `aborted` reason; `invalid_scope`
     // is not (a workflow names its agents).
     for (const auto cause : {ZeroReachCause::Denied, ZeroReachCause::ContainmentUnreadable,
@@ -3930,6 +3954,11 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
         INFO(t);
         CHECK(seen.count({"failed", std::string(t)}) == 1);
         CHECK(seen.count({"aborted", std::string(t)}) == 1);
+    }
+    for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable"}) {
+        INFO(t);
+        CHECK(seen.count({"failed", t}) == 1);
+        CHECK(seen.count({"aborted", t}) == 1);
     }
     CHECK(seen.count({"failed", std::string(zero_reach_token(ZeroReachCause::InvalidScope))}) == 0);
     // Every reason the zero-reach status list names for a run is in the vocabulary (the list is
