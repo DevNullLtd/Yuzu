@@ -2,8 +2,8 @@
 # scripts/ci/sweep-test-databases.sh against a fake psql that answers the way
 # Windows psql.exe does, with CRLF line endings (#8231). Before the fix, every
 # name but the last in a multi-row pass kept a trailing \r, the bash charset
-# guard refused it with a warning, and the run still exited 0: Wee Tam dropped
-# one database per pass. Also checks that a name the bash guard refuses turns
+# guard refused it with a warning, and the run still exited 0: Wee Tam would
+# have dropped one database per pass. Also checks that a name the bash guard refuses turns
 # the run red.
 #
 # Hermetic: no Postgres, no docker. A fake docker on PATH keeps the script's

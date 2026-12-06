@@ -35,13 +35,16 @@
 #
 # Failure contract (SRE gate 6): per-instance failures never stop the loop —
 # every remaining instance is still swept — but the script exits 1 at the end
-# when any instance failed, a pass query errored, or a precondition was
-# degraded (psql missing with a DB present), so the weekly run goes red as
+# when any instance failed, a pass query errored, a listed name failed the
+# bash charset guard, or a precondition was degraded (psql missing with a DB
+# present), so the weekly run goes red as
 # the alert channel instead of degradation hiding in an unread cron log.
 # A box with genuinely nothing to sweep stays green. Usage errors exit 2.
 # Never touches a database whose name doesn't both start with yuzu_test_ and
 # match ^[a-z0-9_]+$ (names are spliced into DROP statements — same charset
 # guard as the C++ sweeper).
+# Clock-guard disposition (no cap, no anchor, and why): the
+# docs/clock-guarded-retention.md register row for this script.
 #
 # Accepted trade-off (governance 2026-07-13): the DSN — password included —
 # is passed to psql as argv, briefly readable via /proc/*/cmdline by
@@ -167,7 +170,7 @@ run_psql_dsn() { # dsn sql
   # psql.exe ends every row with CRLF, and MSYS2 bash strips only the last
   # line ending from $(...). Without the tr, every name but the last in a
   # multi-row list kept a \r and the charset guard refused it, so Wee Tam
-  # dropped one database per pass (#8231). pipefail keeps psql's status.
+  # would have dropped one database per pass (#8231). pipefail keeps psql's status.
   timeout 60 "$PSQL" "$1" -X -tA -v ON_ERROR_STOP=1 -c "$2" | tr -d '\r'
 }
 
