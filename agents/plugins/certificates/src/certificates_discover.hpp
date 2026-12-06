@@ -177,6 +177,8 @@ struct Chunk {
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
+    /// The action's stop cut this read: nothing was delivered, and `end_position` is where the next slice starts.
+    bool interrupted = false;
 };
 
 using ReadFn = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
@@ -549,6 +551,9 @@ inline constexpr std::size_t kWalkDepth = 2;
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
 /// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
 inline constexpr std::size_t kMaxCertsPerContainer = 4096;
+/// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
+/// by the next slice, and the third cut consumes the file with a gap.
+inline constexpr std::uint32_t kMaxReadTries = 3;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
@@ -647,6 +652,7 @@ struct FilePos {
     fsr::Position pos;
     std::size_t skip = 0;
     std::optional<rd::FileStamp> stamp;
+    std::uint32_t tries = 0; ///< reads of this position the action's stop has cut
 };
 
 inline constexpr fsr::QueryHash kZeroQuery{};
@@ -675,12 +681,13 @@ inline constexpr fsr::QueryHash kZeroQuery{};
 }
 
 [[nodiscard]] inline std::string encode_file_pos(const FilePos& p) {
-    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp)
+    if (p.pos == fsr::Position{} && p.skip == 0 && !p.stamp && p.tries == 0)
         return {};
     fsr::Cursor c;
     c.query_hash = kZeroQuery;
     c.position = p.pos;
-    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" + (p.stamp ? stamp_text(*p.stamp) : std::string{});
+    return fsr::encode_cursor(c) + "|" + std::to_string(p.skip) + "|" + (p.stamp ? stamp_text(*p.stamp) : std::string{}) +
+           "|" + std::to_string(p.tries);
 }
 
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
@@ -689,7 +696,8 @@ inline constexpr fsr::QueryHash kZeroQuery{};
         return out;
     const std::size_t a = t.find('|');
     const std::size_t b = a == std::string_view::npos ? a : t.find('|', a + 1);
-    if (b == std::string_view::npos)
+    const std::size_t c = b == std::string_view::npos ? b : t.find('|', b + 1);
+    if (c == std::string_view::npos)
         return std::nullopt;
     const auto cursor = fsr::decode_cursor(t.substr(0, a), kZeroQuery);
     const auto skip = sc::detail::parse_i64(t.substr(a + 1, b - a - 1));
@@ -697,11 +705,15 @@ inline constexpr fsr::QueryHash kZeroQuery{};
         return std::nullopt;
     out.pos = cursor->position;
     out.skip = static_cast<std::size_t>(*skip);
-    if (const auto text = t.substr(b + 1); !text.empty()) {
+    if (const auto text = t.substr(b + 1, c - b - 1); !text.empty()) {
         out.stamp = parse_stamp(text);
         if (!out.stamp)
             return std::nullopt;
     }
+    const auto tries = sc::detail::parse_i64(t.substr(c + 1));
+    if (!tries || *tries < 0 || *tries >= kMaxReadTries)
+        return std::nullopt;
+    out.tries = static_cast<std::uint32_t>(*tries);
     return out;
 }
 
@@ -772,6 +784,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             std::optional<rd::FileStamp> stamp;
         };
         std::optional<Found> found;
+        bool stop_seen = false; // the walker's own check of the stop answered true
+        bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
         fsw::WalkLimits limits;
         limits.max_depth = root.depth; // a directory is listed whole: paged_dirs waits for #9314
         const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
@@ -793,6 +807,16 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
         // objects or a gap).
+        // True: the walk stops at this file. The stop predicate cut its read: the next slice starts at the same
+        // position with the count raised, and the third cut consumes the file as a gap.
+        const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
+        const auto cut = [&](const std::string& path) {
+            if (tries_remain()) {
+                retry = true;
+                return true;
+            }
+            return emit_gap(path, {"partial", "deadline_exceeded"});
+        };
         const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
@@ -804,8 +828,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                         return emit_gap(path, *gap);
                     return false;
                 }
-                // out of time or stopped before the window was read: the file is neither read nor skipped for good
-                if (sniff.stop == rd::ReadStop::budget_time || sniff.stop == rd::ReadStop::stopped)
+                // stopped before the window was read: the file is neither read nor skipped for good; its own deadline
+                // ran out: it is consumed
+                if (sniff.stop == rd::ReadStop::stopped)
+                    return cut(path);
+                if (sniff.stop == rd::ReadStop::budget_time)
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
                     return false;
@@ -825,9 +852,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             const WipeOnExit wipe_read{read.bytes};
             Found f;
             f.path = path;
+            if (read.stop == rd::ReadStop::stopped) // what a cut read held is read again, never parsed in part
+                return cut(path);
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
                 // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
-                if (read.stop == rd::ReadStop::budget_time || read.stop == rd::ReadStop::stopped)
+                if (read.stop == rd::ReadStop::budget_time)
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
@@ -839,7 +868,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                         return emit_gap(path, *gap);
                     return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
                 }
-                if (again.stop == rd::ReadStop::budget_time || again.stop == rd::ReadStop::stopped)
+                if (again.stop == rd::ReadStop::stopped)
+                    return cut(path);
+                if (again.stop == rd::ReadStop::budget_time)
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 if (again.stop != read.stop || again.bytes != read.bytes) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
@@ -851,12 +882,17 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             } else {
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                f.parsed = [&] {
-                    ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
-                    for (auto& g : f.parsed.gaps)
-                        parsed.gaps.push_back(std::move(g));
-                    return parsed;
-                }();
+                ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
+                // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
+                // is parsed whole by a later slice, not in part now
+                if (tries_remain() &&
+                    std::ranges::any_of(parsed.gaps, [](const SourceStatus& g) { return g.reason == "deadline_exceeded"; })) {
+                    retry = true;
+                    return true;
+                }
+                for (auto& g : f.parsed.gaps)
+                    parsed.gaps.push_back(std::move(g));
+                f.parsed = std::move(parsed);
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
@@ -885,7 +921,19 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         };
         const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + std::chrono::seconds(20),
                                            visit, fsw::kMaxOrderedRetainedBytes,
-                                           [&] { return found.has_value() || (leg.stop && leg.stop()); });
+                                           [&] {
+                                               if (found.has_value() || retry)
+                                                   return true;
+                                               if (leg.stop && leg.stop())
+                                                   stop_seen = true;
+                                               return stop_seen;
+                                           });
+        if (retry) { // nothing from this walk is kept: the next slice walks to the same file from the same position
+            chunk.interrupted = true;
+            chunk.finished = false;
+            chunk.end_position = detail::encode_file_pos({resume->pos, resume->skip, resume->stamp, resume->tries + 1});
+            return chunk;
+        }
         for (const fsw::OrderedGap& g : res.gaps)
             detail::push_unique(chunk.gaps, {"partial", std::string(detail::gap_reason(g.cause))});
         if (res.gaps_dropped != 0)
@@ -894,6 +942,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
         if (!found) {
             chunk.finished = res.stop == fsw::Stop::complete;
+            chunk.interrupted = !chunk.finished && stop_seen;
             return chunk;
         }
         chunk.finished = false; // the next read finds what follows, or nothing
@@ -1446,6 +1495,13 @@ struct SourceRun {
                         break;
                     if (chunk.finished) {
                         source_done = true;
+                    } else if (chunk.interrupted) { // the action's stop cut this read: the next slice starts where it says
+                        next.source_index = static_cast<std::uint32_t>(si);
+                        next.position = chunk.end_position;
+                        next.pending_occ = pending;
+                        next.pending_row = pending_row;
+                        run.continues = true;
+                        ended = true;
                     } else if (chunk.items.empty() && chunk.end_position == position) {
                         run.status = {"partial", "no_progress"}; // a read that gives nothing and moves nowhere
                         ++gaps;

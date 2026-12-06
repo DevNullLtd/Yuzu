@@ -1506,3 +1506,49 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     CHECK(device.trailer().starts_with("discover|busy|device_busy|"));
     CHECK(built == 1);
 }
+
+TEST_CASE("discover slices: an interrupted chunk ends the slice where it says, and a read that moves nowhere is no_progress",
+          "[certificates_discover][interrupted]") {
+    int reads = 0;
+    cd::Source cut;
+    cut.id = "fake:cut";
+    cut.kind = "machine";
+    cut.read = [&reads](const std::string& position, std::size_t, std::size_t) {
+        ++reads;
+        cd::Chunk c;
+        if (position.empty()) {
+            c.finished = false;
+            c.interrupted = true; // the action's stop cut the read: the next slice starts at p1
+            c.end_position = "p1";
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {cut};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    const Answer one = run(env, req);
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(reads == 1); // the slice ended at the interrupted chunk: no second read
+    CHECK(cd::decode_cursor(one.cursor(), test_key())->position == "p1");
+    REQUIRE(one.count("coverage") == 1);
+    CHECK(col(one.rows[0])[3] == "partial");
+    CHECK(col(one.rows[0])[4] == "slice_continues");
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    CHECK(two.cursor().empty());
+    CHECK(col(two.rows[0])[3] == "complete");
+
+    // the control: a read that gives nothing and moves nowhere, with no interrupted flag, is partial|no_progress
+    cd::Source stuck;
+    stuck.id = "fake:stuck";
+    stuck.kind = "machine";
+    stuck.read = [](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.finished = false;
+        c.end_position = position;
+        return c;
+    };
+    std::vector<cd::Source> stuck_plan = {stuck};
+    const Answer none = run(env_for(req, &stuck_plan), req);
+    CHECK(col(none.rows[0])[3] == "partial");
+    CHECK(col(none.rows[0])[4] == "no_progress");
+}

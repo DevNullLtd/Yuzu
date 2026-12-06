@@ -88,6 +88,7 @@ struct FakeTree {
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
+    std::set<std::string> unanswered; ///< paths whose every read the reader never answers
     std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
 
@@ -126,6 +127,10 @@ struct FakeTree {
             }
             if (deny.contains(path)) {
                 c.status = cd::rd::ReadStatus::permission_denied;
+                return c;
+            }
+            if (unanswered.contains(path)) {
+                c.status = cd::rd::ReadStatus::unanswered;
                 return c;
             }
             ++reads[path];
@@ -171,9 +176,8 @@ struct Walked {
     std::vector<cd::SourceStatus> gaps;
 };
 
-Walked walk_all(const cd::ReadFn& read) {
+Walked walk_all_from(const cd::ReadFn& read, std::string position = {}) {
     Walked out;
-    std::string position;
     for (int guard = 0; guard < 1000; ++guard) {
         cd::Chunk c = read(position, 256, 1u << 24);
         REQUIRE(c.ok);
@@ -187,6 +191,10 @@ Walked walk_all(const cd::ReadFn& read) {
     }
     FAIL("the walk did not finish");
     return out;
+}
+
+Walked walk_all(const cd::ReadFn& read) {
+    return walk_all_from(read);
 }
 
 cd::Request request_with(std::map<std::string, std::string> params, std::span<const std::string_view> kinds) {
@@ -339,22 +347,28 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         CHECK(walked.gaps[0].state == "partial");
         CHECK(walked.gaps[0].reason == "store_changed_during_read");
     }
-    SECTION("the second read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+    SECTION("the second read is cut by the stop: the file is read again by the next slice, never a content change") {
         bool stop = false;
         tree.mutate = [&](const std::string&, std::size_t read_number, std::string&) {
             if (read_number == 2)
-                stop = true; // the clock runs out as the second read begins
+                stop = true; // the action's clock runs out as the second read begins
         };
         cd::FileLeg leg = tree.leg();
         leg.stop = [&] { return stop; };
         const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(c.ok);
         CHECK(c.items.empty());
-        REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "deadline_exceeded");
+        CHECK(c.gaps.empty()); // no store_changed_during_read, and no deadline gap on the first or second cut
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.finished);
+        // the next slice has a whole budget: the file is delivered, once
+        stop = false;
+        tree.mutate = {};
+        const Walked next = walk_all_from(cd::file_reader(root, tree.leg()), c.end_position);
+        CHECK(next.items.size() == 1);
+        CHECK(next.gaps.empty());
     }
-    SECTION("the first read is cut by the deadline: deadline_exceeded, not a content change, and no object") {
+    SECTION("the first read is cut by the stop: no content change, no object, and the file is not read a second time") {
         FakeTree longer;
         longer.files["/r/big.pem"] = padded_pem(2560 * 1024); // three chunk calls
         bool fired = false;
@@ -369,9 +383,8 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(c.ok);
         CHECK(c.items.empty());
-        REQUIRE(c.gaps.size() == 1);
-        CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "deadline_exceeded");
+        CHECK(c.gaps.empty());
+        CHECK(c.interrupted);
         CHECK(longer.reads_from_zero == 1); // it was not read a second time
     }
     SECTION("the second read fails: its own reason, not a content change, and no object") {
@@ -508,47 +521,174 @@ TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when i
     }
 }
 
-TEST_CASE("scan stop: a stop inside the tier 2 sniff or the read is a gap for that file, never a clean miss",
-          "[certificates_scan][stop][sniff]") {
-    // a tier 2 PEM file and a tier 1 PKCS#12: the stop turns true from the K-th call of a slice on, for every K. Every
-    // slice that made no progress is retried with no stop, as the driver retries a slice with a fresh clock.
-    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
-    bool saw_cut = false;
-    bool saw_whole = false;
-    for (int from = 1; from <= 24; ++from) {
-        FakeTree tree;
-        tree.files["/r/app.conf"] = leaf;
-        tree.files["/r/store.p12"] = fx::kP12ModernKey;
-        std::vector<cd::Item> items;
-        std::vector<cd::SourceStatus> gaps;
-        std::string position;
-        bool limited = true;
-        for (int slice = 0; slice < 100; ++slice) {
-            int calls = 0;
-            cd::FileLeg sliced = tree.leg();
-            sliced.stop = [&, limited] { return limited && ++calls >= from; };
-            const cd::Chunk c = scan::scan_source({"/r", 2}, sliced).read(position, 256, 1u << 24);
-            REQUIRE(c.ok);
-            for (const auto& g : c.gaps)
-                gaps.push_back(g);
-            for (const auto& i : c.items)
-                items.push_back(i);
-            if (c.finished)
-                break;
-            limited = c.end_position != position; // a slice that went nowhere is retried with no stop
-            position = c.end_position;
-        }
-        const bool cut = std::ranges::any_of(gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; });
-        // every file is parsed or reported: the answer is both certificates, or a gap says what was cut
-        CHECK((items.size() == 2 || !gaps.empty()));
-        saw_cut = saw_cut || cut;
-        saw_whole = saw_whole || (items.size() == 2 && gaps.empty());
-    }
-    CHECK(saw_cut);   // the sweep did reach a cut sniff or read (the negative is exercised)
-    CHECK(saw_whole); // and a stop that came too late to cut anything left a clean answer (the control)
+namespace {
+
+/// Every certificate a walk delivered, by where it is and what it is: two runs that find the same things are equal.
+std::vector<std::string> identities(const Walked& w) {
+    std::vector<std::string> out;
+    for (const auto& i : w.items)
+        out.push_back(i.occ.store_or_path + "#" + i.id + "#" + std::to_string(i.occ.ordinal));
+    std::ranges::sort(out);
+    return out;
 }
 
-TEST_CASE("scan stop: a sniff that is stopped answers deadline_exceeded for that file", "[certificates_scan][stop][sniff]") {
+} // namespace
+
+TEST_CASE("scan stop: the stop fired once at the n-th call of a run loses no certificate and delivers none twice",
+          "[certificates_scan][stop][sweep]") {
+    // a tier 2 PEM file (a sniff, then the read), a file of two chunk calls (read twice and compared), and a PKCS#12
+    // (a key derivation): the stop turns true at call `fire_at` of the whole run and at no other. #9558: a file the
+    // stop cut is read again by the next slice, and no root ends partial|no_progress.
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto run_with = [&](int fire_at, int& calls_made) {
+        FakeTree tree;
+        tree.files["/r/app.conf"] = leaf;
+        tree.files["/r/big.pem"] = padded_pem(1536 * 1024);
+        tree.files["/r/store.p12"] = fx::kP12ModernKey;
+        int calls = 0;
+        cd::FileLeg leg = tree.leg();
+        leg.stop = [&] { return ++calls == fire_at; };
+        const Walked walked = walk_all(scan::scan_source({"/r", 2}, leg).read);
+        calls_made = calls;
+        return walked;
+    };
+    int clean_calls = 0;
+    const Walked clean = run_with(0, clean_calls);
+    REQUIRE(clean.items.size() >= 3);
+    REQUIRE(clean.gaps.empty());
+    REQUIRE(clean_calls > 10); // the sniff, the reads, the key derivation and the walker's checks are all positions
+    for (int n = 1; n <= clean_calls + 2; ++n) {
+        INFO("the stop fires at call " << n);
+        int calls = 0;
+        const Walked cut = run_with(n, calls);
+        CHECK(identities(cut) == identities(clean)); // each certificate once
+        CHECK(cut.gaps.empty());                      // no deadline_exceeded, no no_progress
+    }
+}
+
+TEST_CASE("scan stop: the third cut at one position consumes the file as deadline_exceeded and the next file is read",
+          "[certificates_scan][stop][tries]") {
+    FakeTree tree;
+    tree.files["/r/a.conf"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    bool cutting = false;
+    cd::FileLeg leg = tree.leg();
+    leg.stop = [&] { return cutting; };
+    cd::FileRoot root = scan_root("/r");
+    // the stop is true while a.conf is being decided, false for every other file and at each slice's start
+    root.admit = [&](const std::string& name) {
+        cutting = name == "a.conf";
+        return scan::candidate(name);
+    };
+    const auto read = cd::file_reader(root, leg);
+    std::string position;
+    for (int slice = 1; slice <= 2; ++slice) { // the first and the second cut are tried again
+        cutting = false;
+        const cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.empty());
+        CHECK(c.gaps.empty());
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.finished);
+        CHECK(c.end_position != position);
+        position = c.end_position;
+    }
+    cutting = false;
+    const cd::Chunk third = read(position, 256, 1u << 24);
+    REQUIRE(third.ok);
+    CHECK(third.items.empty());
+    CHECK_FALSE(third.interrupted);
+    REQUIRE(third.gaps.size() == 1);
+    CHECK(third.gaps[0].state == "partial");
+    CHECK(third.gaps[0].reason == "deadline_exceeded");
+    cutting = false;
+    const Walked rest = walk_all_from(read, third.end_position);
+    REQUIRE(rest.items.size() == 1); // the next file is read, and the count did not carry to it
+    CHECK(rest.items[0].occ.store_or_path == "/r/b.pem");
+    CHECK(rest.gaps.empty());
+}
+
+TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once, never tried again",
+          "[certificates_scan][stop][deadline]") {
+    FakeTree tree;
+    tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
+    auto clock = std::chrono::steady_clock::now();
+    cd::FileLeg leg = tree.leg();
+    leg.now = [&] { return clock; };
+    const auto inner = leg.read_chunk;
+    leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+        auto c = inner(path, offset, max_bytes);
+        clock += cd::kFileReadDeadline + std::chrono::seconds(1); // the file's own deadline passes after one chunk
+        return c;
+    };
+    const cd::Chunk c = cd::file_reader(scan_root("/r"), leg)("", 256, 1u << 24);
+    REQUIRE(c.ok);
+    CHECK_FALSE(c.interrupted); // the positive control of the retry: the file's own deadline is not the action's stop
+    REQUIRE_FALSE(c.gaps.empty());
+    CHECK(c.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, and the third cut keeps what parsed",
+          "[certificates_scan][stop][parse]") {
+    FakeTree tree;
+    tree.files["/r/store.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/z.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    bool cut_parse = true;
+    int parses = 0;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string& bytes) {
+        cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
+        if (name == "store.pem") {
+            ++parses;
+            if (cut_parse) // the stop cut the derivations after some certificates were parsed
+                parsed.gaps.push_back({"partial", "deadline_exceeded"});
+        }
+        return parsed;
+    };
+    const auto read = cd::file_reader(root, tree.leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    CHECK(first.items.empty()); // what parsed in part is not delivered: the file is read again
+    CHECK(first.gaps.empty());
+    CHECK(first.interrupted);
+    // the next slice finishes the parse: the certificate is delivered once
+    cut_parse = false;
+    const Walked whole = walk_all_from(read, first.end_position);
+    CHECK(identities(whole).size() == 2);
+    CHECK(whole.gaps.empty());
+    CHECK(parses == 2);
+
+    // a parse that is cut on three tries in a row delivers what parsed, with the gap, and moves on
+    cut_parse = true;
+    parses = 0;
+    std::string position;
+    cd::Chunk last;
+    for (int slice = 0; slice < 3; ++slice) {
+        last = read(position, 256, 1u << 24);
+        position = last.end_position;
+    }
+    CHECK(parses == 3);
+    CHECK_FALSE(last.interrupted);
+    CHECK(last.items.size() == 1);
+    REQUIRE(last.gaps.size() == 1);
+    CHECK(last.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("scan unanswered: a read the reader never answered is a gap for that file, and the next file is read",
+          "[certificates_scan][unanswered]") {
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.unanswered.insert("/r/a.pem");
+    const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/b.pem");
+    REQUIRE(walked.gaps.size() == 1);
+    CHECK(walked.gaps[0].state == "partial");
+    CHECK(walked.gaps[0].reason == "unreadable_file"); // never a clean miss, and the root is never complete
+}
+
+TEST_CASE("scan stop: a sniff that is stopped is read again, and nothing was read when the cut came first",
+          "[certificates_scan][stop][sniff]") {
     FakeTree tree;
     tree.files["/r/app.conf"] = pem_of(raw_of(corpus::kRsaLeafHex));
     cd::FileLeg leg = tree.leg();
@@ -564,9 +704,8 @@ TEST_CASE("scan stop: a sniff that is stopped answers deadline_exceeded for that
     const cd::Chunk c = cd::file_reader(root, leg)("", 256, 1u << 24);
     REQUIRE(c.ok);
     CHECK(c.items.empty());
-    REQUIRE_FALSE(c.gaps.empty());
-    CHECK(c.gaps[0].state == "partial");
-    CHECK(c.gaps[0].reason == "deadline_exceeded");
+    CHECK(c.gaps.empty());
+    CHECK(c.interrupted);
     CHECK(tree.reads.empty()); // nothing was read: the cut came first
 }
 
