@@ -1420,9 +1420,11 @@ place, **Hardware** and **Software**, each its own page:
     with no dispatch record the server can match, stay on the waiting note and then the
     timeout note, as for a command with no reply yet. That note now reads "No result is shown
     for this command. The action may have run: check Executions before running it again."
-    A service-scoped API token never sees a result here for the same reason (its dispatch
-    records no owner), and on this page it is not refused up front: the action is dispatched
-    and the card then times out, so check Executions. The `__sync__-` result poll of the same
+    A service-scoped API token cannot start an action from this page: the Run button posts
+    to `/api/command`, which refuses a service-scoped token by default (403, an error
+    toast, nothing dispatched and no result card). Only a poll URL opened directly with such
+    a token reaches the poll, never binds (a service-scoped session owns no record) and ends
+    in the timeout note. The `__sync__-` result poll of the same
     page is not bound this way. This limits the poll only, not the stored rows: the generic
     response readers (`GET /api/v1/responses/{id}`, `/fragments/results`, the MCP
     `query_responses` tool) still return them by command id to a holder of `Response:Read`,

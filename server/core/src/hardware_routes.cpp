@@ -1487,9 +1487,10 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // an unwired seam, a service-scoped session, which owns nothing) reads NO row and so
         // renders what a command with no rows yet renders: the pending card, then the timeout.
         // Hardware actions have no run arm in this class (the `hwRunAction` page helper POSTs
-        // `/api/command`), so there is no dispatch here to refuse a service-scoped session before;
-        // refusing service-scoped tokens on that generic API is a separate decision, so such a
-        // session simply never binds and polls to the timeout. The `__sync__-` poll above is a
+        // `/api/command`). That route already refuses a service-scoped token (default-deny:
+        // `kServiceScopeGlobalSafe` is empty), so the page flow ends in a 403 toast with no
+        // dispatch and no poll. Only a poll URL opened directly with such a token reaches this
+        // arm: it never binds and polls to the timeout. The `__sync__-` poll above is a
         // fixed system command and is deliberately not bound (design ruling 5).
         bool bound = false;
         if (deps_.auth_fn) {

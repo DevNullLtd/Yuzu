@@ -654,7 +654,7 @@ The third frame on the `/echo` page shows a **per-host process tree for one hour
 
 A poll now depends on the dispatch record having been written. If a card stays on the waiting note and ends in the timeout note (on the Hardware Actions card: "No result is shown for this command. The action may have run: check Executions before running it again."), the usual causes are:
 
-- The command id belongs to another operator, or you are using a service-scoped token (which has no owner).
+- The command id belongs to another operator, or you opened the poll directly with a service-scoped token (which has no owner; on the Hardware Actions page such a token is refused when it clicks Run, so no card starts).
 - The record write degraded when the command was dispatched, so no record exists for it.
 - The command was dispatched by an older build, so its record has no owner.
 - Your account name cannot be stored as an owner (see the last limitation above), so every record you dispatch has an empty owner.

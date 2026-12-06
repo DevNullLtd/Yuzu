@@ -30,7 +30,8 @@ it: `ServerImpl::derive_dispatch_caller` sets `DispatchCaller::record_owner` thr
 `record_owner_of(execution_owner_key(session))`, so a dispatch made through that function (for example
 `/api/command`) records its operator. Every hand-built caller records `''`: the scheduler and the
 other stored-username callers (`caller_for_stored_username`), the outbox replay, deployments, the
-bundle steps, and the system callers behind the device live cards and the DEX polls. A record whose
+bundle steps, the REST v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`), and
+the system callers behind the device live cards and the DEX polls. A record whose
 owner is `''` owns nothing: `ExecutionOwnerKey::owns(const CommandRecord&)` is false for it, so it never
 renders to a poll that binds an owner. `record_owner` is read at one place, the record call in
 `build_classified_command`, and is never an authorization input.
