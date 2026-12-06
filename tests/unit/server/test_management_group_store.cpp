@@ -1817,6 +1817,15 @@ public:
     }
     void commit() { finish("COMMIT"); }
     void rollback() { finish("ROLLBACK"); }
+    /// Run one more statement in the open transaction. False when it failed; the SQLSTATE of the
+    /// failure is then `last_sqlstate()` (the transaction is aborted and `rollback()` ends it).
+    bool try_statement(const std::string& sql) {
+        PgResult r{PQexec(lease_.get(), sql.c_str())};
+        const char* st = r.get() ? PQresultErrorField(r.get(), PG_DIAG_SQLSTATE) : nullptr;
+        last_sqlstate_ = st ? st : "";
+        return r.ok();
+    }
+    [[nodiscard]] const std::string& last_sqlstate() const { return last_sqlstate_; }
 
 private:
     void finish(const char* sql) noexcept {
@@ -1829,6 +1838,7 @@ private:
     }
     PgPool::Lease lease_;
     bool open_{false};
+    std::string last_sqlstate_;
 };
 
 std::string grant_insert_sql(const std::string& group, const std::string& who) {
@@ -2648,4 +2658,509 @@ TEST_CASE("ManagementGroupStore: count_members_checked counts in SQL and reports
         REQUIRE(store.add_member(gid, "agent-b").has_value());
         CHECK(*store.count_members_checked(gid) == 2);
     }
+}
+
+// ── #8703: the membership deletes are bounded, ordered and classified ───────────────────────────
+
+namespace {
+
+using namespace std::chrono_literals;
+
+double member_fault_count(yuzu::MetricsRegistry& m, const char* method, const char* reason) {
+    return m
+        .counter("yuzu_server_mgmt_group_member_write_fault_total",
+                 {{"method", method}, {"reason", reason}})
+        .value();
+}
+
+/// Every series of the fault family, summed (a test that expects NO fault asserts this is zero).
+double member_fault_total(yuzu::MetricsRegistry& m) {
+    double sum = 0;
+    for (const auto method : ManagementGroupStore::kMemberWriteMethods)
+        for (const auto reason : ManagementGroupStore::kMemberFaultReasons)
+            sum += member_fault_count(m, std::string(method).c_str(), std::string(reason).c_str());
+    return sum;
+}
+
+std::string member_row_lock_sql(const std::string& group, const std::string& agent) {
+    return "SELECT 1 FROM management_group_store.management_group_members WHERE group_id = '" +
+           group + "' AND agent_id = '" + agent + "' FOR UPDATE";
+}
+
+std::string group_row_lock_sql(const std::string& group) {
+    return "SELECT 1 FROM management_group_store.management_groups WHERE id = '" + group +
+           "' FOR UPDATE";
+}
+
+/// A group with a caller-chosen id (so a test controls the ascending lock order).
+std::string mg_group_with_id(ManagementGroupStore& store, const std::string& id,
+                             const std::string& name, const std::string& parent = {}) {
+    ManagementGroup g;
+    g.id = id;
+    g.name = name;
+    g.parent_id = parent;
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto made = store.create_group(g);
+    REQUIRE(made.has_value());
+    return *made;
+}
+
+/// The value of a setting on a connection leased from `pool`.
+std::string show_setting(PgPool& pool, const char* name) {
+    auto lease = pool.try_acquire_for(2s);
+    REQUIRE(lease);
+    PgResult r{PQexec(lease.get(), (std::string("SHOW ") + name).c_str())};
+    REQUIRE(r.ok());
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+std::size_t member_rows_of(PgPool& pool, const std::string& agent) {
+    auto lease = pool.try_acquire_for(2s);
+    REQUIRE(lease);
+    PgResult r{PQexec(lease.get(),
+                      ("SELECT count(*) FROM management_group_store.management_group_members "
+                       "WHERE agent_id = '" +
+                       agent + "'")
+                          .c_str())};
+    REQUIRE(r.ok());
+    return static_cast<std::size_t>(std::atoi(PQgetvalue(r.get(), 0, 0)));
+}
+
+} // namespace
+
+static_assert(ManagementGroupStore::kMemberLockTimeout == 2000ms);
+static_assert(ManagementGroupStore::kMemberStatementTimeout == 3000ms);
+static_assert(ManagementGroupStore::kMemberFaultReasons.size() == 6);
+static_assert(ManagementGroupStore::kMemberWriteMethods.size() == 2);
+
+TEST_CASE("ManagementGroupStore: delete_agent and remove_member end at the lock bound, never report "
+          "success, and leave the rows",
+          "[pg][management_group][members][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics; // before the store, which holds a pointer to it
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto f = seed_delete_agent(store);
+    const auto all_a1 = sorted_ids({f.root, f.s1, f.s2, f.dyn});
+    // The production bound (2 s), not the test seam: a row held by another transaction ends the
+    // call at about that bound, far below the pool's 10 s lock_timeout it would wait otherwise.
+    constexpr auto kBound = ManagementGroupStore::kMemberLockTimeout;
+
+    SECTION("delete_agent") {
+        OpenTxn locker(pool, member_row_lock_sql(f.s1, "a1"));
+        std::vector<std::string> removed{"stale"};
+        std::size_t removed_count = 99;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = store.delete_agent("a1", &removed, &removed_count);
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        CHECK_FALSE(ok);
+        CHECK(elapsed >= kBound - 150ms);
+        CHECK(elapsed < kBound + 6s); // generous slack: a held row on a healthy connection
+        CHECK(removed.empty());
+        CHECK(removed_count == 0);
+        CHECK(member_fault_count(metrics, "delete_agent", "lock_timeout") == 1.0);
+        CHECK(member_fault_count(metrics, "remove_member", "lock_timeout") == 0.0);
+        locker.rollback();
+        // The transaction rolled back as a whole: every membership of a1 is still there.
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+        CHECK(store.delete_agent("a1")); // the retry after the lock clears succeeds
+        CHECK(store.get_agent_groups("a1").value().empty());
+    }
+    SECTION("remove_member") {
+        OpenTxn locker(pool, member_row_lock_sql(f.s1, "a1"));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = store.remove_member(f.s1, "a1");
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "remove_member failed: lock_timeout");
+        CHECK(mgmt_group_error_is_store_fault(r.error()));
+        CHECK(elapsed >= kBound - 150ms);
+        CHECK(elapsed < kBound + 6s);
+        CHECK(member_fault_count(metrics, "remove_member", "lock_timeout") == 1.0);
+        locker.rollback();
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1); // row still present
+        const auto retry = store.remove_member(f.s1, "a1");
+        REQUIRE(retry.has_value());
+        CHECK(*retry);
+    }
+}
+
+TEST_CASE("ManagementGroupStore: a statement timeout below the lock bound ends the call as "
+          "query_canceled",
+          "[pg][management_group][members][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto f = seed_delete_agent(store);
+    store.set_member_timeouts_for_test(5000ms, 300ms);
+
+    OpenTxn locker(pool, member_row_lock_sql(f.s1, "a1"));
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(store.delete_agent("a1"));
+    const auto removed = store.remove_member(f.s1, "a1");
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    REQUIRE_FALSE(removed.has_value());
+    CHECK(removed.error() == "remove_member failed: query_canceled");
+    CHECK(elapsed < 4s); // two statement timeouts of 300 ms, not the 5 s lock bound
+    CHECK(member_fault_count(metrics, "delete_agent", "query_canceled") == 1.0);
+    CHECK(member_fault_count(metrics, "remove_member", "query_canceled") == 1.0);
+    CHECK(member_fault_count(metrics, "delete_agent", "lock_timeout") == 0.0);
+}
+
+TEST_CASE("ManagementGroupStore: delete_agent waiting at a GROUP row lock holds no member row",
+          "[pg][management_group][members][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto f = seed_delete_agent(store);
+    store.set_member_timeouts_for_test(20s, 30s); // the locker, not the bound, ends the wait
+
+    OpenTxn group_locker(pool, group_row_lock_sql(f.s1));
+    bool ok = false;
+    std::vector<std::string> removed;
+    yuzu::test::Workers workers([&] { group_locker.rollback(); });
+    workers.add([&] { ok = store.delete_agent("a1", &removed); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
+
+    // The call is parked on the group row, so it holds no member row yet: NOWAIT row locks on
+    // every member row of a1 succeed. (A delete that took the member rows first would make this
+    // statement fail with 55P03.)
+    {
+        auto lease = pool.try_acquire_for(2s);
+        REQUIRE(lease);
+        PgResult begin{PQexec(lease.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        PgResult nowait{PQexec(lease.get(),
+                               "SELECT 1 FROM management_group_store.management_group_members "
+                               "WHERE agent_id = 'a1' FOR UPDATE NOWAIT")};
+        INFO(PQresultErrorMessage(nowait.get()));
+        CHECK(nowait.ok());
+        CHECK(PQntuples(nowait.get()) == 4);
+        PgResult end{PQexec(lease.get(), "ROLLBACK")};
+        CHECK(end.ok());
+    }
+    group_locker.rollback();
+    workers.join_all();
+    CHECK(ok);
+    CHECK(sorted_ids(removed) == sorted_ids({f.root, f.s1, f.s2, f.dyn}));
+    CHECK(store.get_agent_groups("a1").value().empty());
+}
+
+TEST_CASE("ManagementGroupStore: delete_agent against the real subtree delete waits behind it and "
+          "neither deadlocks",
+          "[pg][management_group][members][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    store.set_member_timeouts_for_test(20s, 30s);
+    const auto parent = dg_group(store, "nd-parent");
+    const auto c1 = dg_group(store, "nd-c1", parent);
+    const auto c2 = dg_group(store, "nd-c2", parent);
+    const auto other = dg_group(store, "nd-other");
+    for (const auto& g : {parent, c1, c2, other})
+        REQUIRE(store.add_member(g, "a1").has_value());
+    REQUIRE(store.add_member(c1, "a2").has_value());
+    std::vector<std::string> subtree{parent, c1, c2};
+    std::sort(subtree.begin(), subtree.end());
+    const std::string last = subtree.back();
+
+    // The group delete locks the subtree in id order and is parked at the LAST id by a held grant
+    // insert, so it already holds the earlier ids when delete_agent starts. delete_agent must wait
+    // at the first subtree group it needs and hold nothing the delete wants.
+    OpenTxn holder(pool, grant_insert_sql(last, "holder"));
+    std::expected<ManagementGroupStore::DeletedGroupGrants, std::string> res;
+    bool agent_ok = false;
+    std::vector<std::string> removed;
+    yuzu::test::Workers workers([&] { holder.rollback(); });
+    workers.add([&] { res = store.delete_group_recording_grants(parent, 100); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
+    workers.add([&] { agent_ok = store.delete_agent("a1", &removed); });
+    REQUIRE(wait_for_transaction_waiters(pool, 2)); // the delete on the holder, delete_agent on it
+    holder.commit();
+    workers.join_all();
+
+    REQUIRE(res.has_value());
+    CHECK(res->outcome == ManagementGroupStore::DeleteOutcome::kCommitted);
+    CHECK(agent_ok);
+    // The subtree's member rows went with the cascade; delete_agent removed the one it still saw.
+    CHECK(removed == std::vector<std::string>{other});
+    CHECK(member_fault_total(metrics) == 0.0); // in particular no deadlock
+    CHECK(store.get_agent_groups("a1").value().empty());
+    CHECK(store.get_agent_groups("a2").value().empty()); // c1 was deleted with the parent
+    CHECK(store.get_group(other).has_value());
+}
+
+TEST_CASE("ManagementGroupStore: a group that joins the subtree during a lock pass can deadlock "
+          "with delete_agent; exactly one side fails and the state stays consistent",
+          "[pg][management_group][members][member_bounds][deadlock]") {
+    using Outcome = ManagementGroupStore::DeleteOutcome;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 10}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    store.set_member_timeouts_for_test(20s, 30s); // a lock bound must not pre-empt the detector
+    // Ids chosen so the ascending order is A < B < P: the delete's first pass locks {B, P}.
+    const std::string A = mg_group_with_id(store, "aa0000000001", "dl-a");
+    const std::string P = mg_group_with_id(store, "cc0000000001", "dl-p");
+    const std::string B = mg_group_with_id(store, "bb0000000001", "dl-b", P);
+    REQUIRE(store.add_member(A, "a1").has_value());
+    REQUIRE(store.add_member(B, "a1").has_value());
+
+    // 1. The group delete locks B (pass 1) and parks at P behind a held grant insert.
+    OpenTxn holder(pool, grant_insert_sql(P, "holder"));
+    std::expected<ManagementGroupStore::DeletedGroupGrants, std::string> res;
+    bool agent_ok = false;
+    std::vector<std::string> removed;
+    yuzu::test::Workers workers([&] { holder.rollback(); });
+    workers.add([&] { res = store.delete_group_recording_grants(P, 100); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
+    // 2. delete_agent locks A (KEY SHARE) and waits for B, which the delete holds.
+    workers.add([&] { agent_ok = store.delete_agent("a1", &removed); });
+    REQUIRE(wait_for_transaction_waiters(pool, 2));
+    // 3. A is re-parented under P: the delete's pass 1 never saw it.
+    auto a_group = store.get_group(A);
+    REQUIRE(a_group.has_value());
+    a_group->parent_id = P;
+    const auto moved = store.update_group(*a_group);
+    REQUIRE(moved.has_value());
+    // 4. The holder lets go: the delete locks P, its next pass sees A under P and wants A, which
+    //    delete_agent holds while it waits for B: a cycle the database must break.
+    holder.commit();
+    workers.join_all();
+
+    const bool agent_failed = !agent_ok;
+    const bool group_failed = !res.has_value();
+    INFO("agent_failed=" << agent_failed << " group_failed=" << group_failed);
+    // Neither failing is the inconclusive case (the interleaving did not form the cycle): fail
+    // loudly instead of passing. Both failing would be a second fault.
+    REQUIRE(agent_failed != group_failed);
+    if (agent_failed) {
+        CHECK(member_fault_count(metrics, "delete_agent", "deadlock") == 1.0);
+        CHECK(removed.empty());
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kCommitted);
+        CHECK_FALSE(store.get_group(P).has_value());
+        CHECK_FALSE(store.get_group(A).has_value()); // A was under P when P was deleted
+        CHECK(store.delete_agent("a1")); // retry: nothing left, idempotent
+    } else {
+        CHECK(mgmt_group_error_is_store_fault(res.error()));
+        CHECK(member_fault_total(metrics) == 0.0);
+        CHECK(sorted_ids(removed) == sorted_ids({A, B}));
+        // The delete rolled back: P, B and A (now under P) are all still there.
+        CHECK(store.get_group(P).has_value());
+        CHECK(store.get_group(B).has_value());
+        REQUIRE(store.get_group(A).has_value());
+        CHECK(store.get_group(A)->parent_id == P);
+        const auto retry = store.delete_group_recording_grants(P, 100);
+        REQUIRE(retry.has_value());
+        CHECK(retry->outcome == Outcome::kCommitted);
+    }
+    CHECK(member_rows_of(pool, "a1") == 0);
+}
+
+TEST_CASE("ManagementGroupStore: delete_agent reports a deadlock with a transaction it does not "
+          "control as the deadlock reason",
+          "[pg][management_group][members][member_bounds][deadlock]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    store.set_member_timeouts_for_test(20s, 30s);
+    const std::string A = mg_group_with_id(store, "aa0000000002", "dd-a");
+    const std::string B = mg_group_with_id(store, "bb0000000002", "dd-b");
+    REQUIRE(store.add_member(A, "a1").has_value());
+    REQUIRE(store.add_member(B, "a1").has_value());
+
+    // The locker holds B's row FOR UPDATE; delete_agent takes A's KEY SHARE and waits on B. The
+    // locker then asks for A FOR UPDATE: a cycle. The call that waited first is the one whose
+    // detector fires first, but either side may be chosen, so the case accepts either and requires
+    // exactly one failure.
+    OpenTxn locker(pool, group_row_lock_sql(B));
+    bool agent_ok = false;
+    yuzu::test::Workers workers([&] { locker.rollback(); });
+    workers.add([&] { agent_ok = store.delete_agent("a1"); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
+    const bool locker_failed = !locker.try_statement(group_row_lock_sql(A));
+    locker.rollback();
+    workers.join_all();
+    INFO("agent_ok=" << agent_ok << " locker_failed=" << locker_failed);
+    REQUIRE((!agent_ok) != locker_failed);             // exactly one side failed
+    if (!agent_ok) {
+        CHECK(member_fault_count(metrics, "delete_agent", "deadlock") == 1.0);
+        CHECK(member_rows_of(pool, "a1") == 2);
+    } else {
+        CHECK(locker.last_sqlstate() == "40P01");
+        CHECK(member_rows_of(pool, "a1") == 0);
+    }
+}
+
+TEST_CASE("ManagementGroupStore: every membership-write fault is counted under its own reason",
+          "[pg][management_group][members][member_bounds]") {
+    using Fault = ManagementGroupStore::CommitFaultForTest;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    // The store's pool has ONE connection, so the settings check after a fault reads the same
+    // connection the failed transaction ran on; a second pool holds the lockers.
+    PgPool lock_pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(lock_pool.valid());
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto f = seed_delete_agent(store);
+    const auto all_a1 = sorted_ids({f.root, f.s1, f.s2, f.dyn});
+    const std::string lock_before = show_setting(pool, "lock_timeout");
+    const std::string stmt_before = show_setting(pool, "statement_timeout");
+
+    SECTION("lock_timeout, and the bounds are back to the pool's values afterwards") {
+        store.set_member_timeouts_for_test(300ms, 5000ms);
+        {
+            OpenTxn locker(lock_pool, member_row_lock_sql(f.s1, "a1"));
+            CHECK_FALSE(store.delete_agent("a1"));
+            CHECK_FALSE(store.remove_member(f.s1, "a1").has_value());
+        }
+        CHECK(member_fault_count(metrics, "delete_agent", "lock_timeout") == 1.0);
+        CHECK(member_fault_count(metrics, "remove_member", "lock_timeout") == 1.0);
+        CHECK(show_setting(pool, "lock_timeout") == lock_before);
+        CHECK(show_setting(pool, "statement_timeout") == stmt_before);
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    }
+    SECTION("other: an id the database refuses (an embedded NUL) is a fault, never a truncation") {
+        CHECK_FALSE(store.delete_agent(std::string_view("a1\0x", 4)));
+        const auto r = store.remove_member(f.s1, std::string("a1\0x", 4));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "remove_member failed: other");
+        CHECK(member_fault_count(metrics, "delete_agent", "other") == 1.0);
+        CHECK(member_fault_count(metrics, "remove_member", "other") == 1.0);
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    }
+    SECTION("no_connection: the only pooled connection is held") {
+        auto held = pool.try_acquire_for(2s);
+        REQUIRE(held);
+        CHECK_FALSE(store.delete_agent("a1"));
+        const auto r = store.remove_member(f.s1, "a1");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "remove_member failed: no_connection");
+        CHECK(mgmt_group_error_is_store_fault(r.error()));
+        held = {};
+        CHECK(member_fault_count(metrics, "delete_agent", "no_connection") == 1.0);
+        CHECK(member_fault_count(metrics, "remove_member", "no_connection") == 1.0);
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    }
+    SECTION("commit_unconfirmed, the transaction rolled back: nothing removed") {
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete);
+        CHECK_FALSE(store.delete_agent("a1"));
+        const auto r = store.remove_member(f.s1, "a1");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "remove_member failed: commit_unconfirmed");
+        CHECK(member_fault_count(metrics, "delete_agent", "commit_unconfirmed") == 1.0);
+        CHECK(member_fault_count(metrics, "remove_member", "commit_unconfirmed") == 1.0);
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    }
+    SECTION("commit_unconfirmed, the commit landed: false, the ids are logged as PROVISIONAL") {
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit);
+        std::vector<std::string> removed{"stale"};
+        std::size_t removed_count = 99;
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        const bool ok = store.delete_agent("a1", &removed, &removed_count);
+        cap.stop();
+        CHECK_FALSE(ok);                  // not confirmed
+        CHECK(removed.empty());           // never published without a confirmed commit
+        CHECK(removed_count == 0);
+        CHECK(cap.text().find("PROVISIONAL") != std::string::npos);
+        CHECK(cap.text().find("(first 4 of 4)") != std::string::npos);
+        for (const auto& gid : {f.root, f.s1, f.s2, f.dyn})
+            CHECK(cap.text().find(gid) != std::string::npos); // the ids the DELETE returned
+        CHECK(cap.text().find("reason=commit_unconfirmed") != std::string::npos);
+        CHECK(member_fault_count(metrics, "delete_agent", "commit_unconfirmed") == 1.0);
+        CHECK(store.get_agent_groups("a1").value().empty()); // the rows ARE gone
+        store.set_commit_fault_for_test(Fault::kNone);
+        CHECK(store.delete_agent("a1")); // the retry is a clean no-op
+    }
+    SECTION("an exception inside the transaction rolls it back as an other fault") {
+        store.set_commit_fault_for_test(Fault::kThrowAfterDelete);
+        CHECK_FALSE(store.delete_agent("a1"));
+        const auto r = store.remove_member(f.s1, "a1");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "remove_member failed: other");
+        CHECK(member_fault_count(metrics, "delete_agent", "other") == 1.0);
+        CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    }
+    SECTION("no fault counts nothing") {
+        CHECK(store.delete_agent("a1"));
+        CHECK(member_fault_total(metrics) == 0.0);
+    }
+}
+
+TEST_CASE("ManagementGroupStore: a membership committed after the lock statement is not removed by "
+          "that delete_agent call",
+          "[pg][management_group][members][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_member_timeouts_for_test(20s, 30s);
+    const std::string A = mg_group_with_id(store, "aa0000000003", "lm-a");
+    const std::string B = mg_group_with_id(store, "bb0000000003", "lm-b");
+    const std::string C = mg_group_with_id(store, "cc0000000003", "lm-c");
+    REQUIRE(store.add_member(A, "a1").has_value());
+    REQUIRE(store.add_member(B, "a1").has_value());
+
+    // delete_agent locks A and parks on B. While it waits, a1 joins C: the lock statement's
+    // snapshot (A, B) is already fixed, so C is not in the set the DELETE is restricted to.
+    OpenTxn locker(pool, group_row_lock_sql(B));
+    bool ok = false;
+    std::vector<std::string> removed;
+    yuzu::test::Workers workers([&] { locker.rollback(); });
+    workers.add([&] { ok = store.delete_agent("a1", &removed); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
+    REQUIRE(store.add_member(C, "a1").has_value());
+    locker.rollback();
+    workers.join_all();
+
+    CHECK(ok);
+    CHECK(sorted_ids(removed) == sorted_ids({A, B}));
+    CHECK(sorted_ids(store.get_agent_groups("a1").value()) == std::vector<std::string>{C});
+}
+
+TEST_CASE("ManagementGroupStore: a lock fault on delete_group_recording_grants is a store fault, "
+          "not 'group not found'",
+          "[pg][management_group][delete_grants][member_bounds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    // A short pool lock_timeout: the group delete waits the POOL value (its own waits are not
+    // bounded by kMemberLockTimeout).
+    PgPool pool{{.conninfo = db.dsn(), .size = 6, .lock_timeout_ms = 500}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = dg_group(store, "lt-delete");
+    OpenTxn writer(pool, grant_insert_sql(gid, "holder")); // KEY SHARE on the group row
+    const auto res = store.delete_group_recording_grants(gid, 10);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(mgmt_group_error_is_store_fault(res.error()));
+    CHECK(res.error() != "group not found");
+    writer.rollback();
+    CHECK(store.get_group(gid).has_value()); // rolled back: nothing deleted
 }
