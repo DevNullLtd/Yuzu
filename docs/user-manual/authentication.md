@@ -1076,7 +1076,15 @@ at the moment of issuing:
 - A refusal is `403 token issuance refused; if this persists, ask your
   administrator to confirm your account and the calling token are active`, the
   same message for every cause. A check that cannot complete is a retryable
-  `503` with `Retry-After: 2`; retry. A refused or failed issuance is audited
+  `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body; retry.
+  That is the REST and MCP behaviour. The dashboard create form answers HTTP
+  `200` in both cases, because the dashboard drops an error status for that
+  section: the refusal or `Token store unavailable, please retry.` is shown as a
+  message in the page (a store fault also sets `Retry-After: 2`). The same holds
+  for an entropy failure on that form (`Retry-After: 5`). A load balancer or SLO
+  rule keyed on 5xx therefore does not see a dashboard-form store or entropy
+  fault; the `yuzu_secure_random_failure_total` counter (entropy) and the audit
+  row remain. A refused or failed issuance is audited
   (see the `api_token.create` and `api_token.rotate` rows of the
   [audit log](audit-log.md)).
 
@@ -1094,9 +1102,11 @@ Stated plainly, this does not cover:
   poll is failing. A SCIM deprovision sweeps the principal's tokens a second
   time once the account is removed and the SCIM resource is deactivated or
   deleted, which also revokes a token minted in that
-  window by a session that was still cached. A mint that lands after that
+  window by a session that was still cached. A second sweep that does not
+  persist answers `500`; retrying the deprovision request runs it again. A
+  mint that lands after that
   second sweep, inside the same cache bound, is the residual: if a
-  deprovision completed with an error, revoke the principal's remaining
+  deprovision completed with another error, revoke the principal's remaining
   tokens after the window has passed (an administrator can revoke any token by
   id with `DELETE /api/v1/tokens/{token_id}`).
 - Engine credential mint and rotate are not covered by these checks.

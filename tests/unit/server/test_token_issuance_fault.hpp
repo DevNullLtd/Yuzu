@@ -13,11 +13,12 @@
 
 #include "pg/pg_raii.hpp"
 
-#include <libpq-fe.h>
-
 #include <catch2/catch_test_macros.hpp>
 
+#include <libpq-fe.h>
+
 #include <string>
+#include <utility>
 
 namespace yuzu::test {
 
@@ -37,9 +38,13 @@ public:
         if (!armed_)
             return;
         armed_ = false;
-        // Best effort and noexcept-safe: it also runs from the destructor.
-        (void)run("ALTER TABLE api_token_store.api_tokens RENAME COLUMN lifetime_origin_at_fault "
-                  "TO lifetime_origin_at");
+        // Best effort: it also runs from the destructor, so a failure cannot REQUIRE (that would
+        // throw out of a destructor). It is never silent: a column left renamed breaks every later
+        // use of the database, so the log must say why.
+        if (!run("ALTER TABLE api_token_store.api_tokens RENAME COLUMN lifetime_origin_at_fault "
+                 "TO lifetime_origin_at"))
+            WARN("IssuanceStoreFault: could not restore api_tokens.lifetime_origin_at; the test "
+                 "database is left with the column renamed");
     }
 
 private:

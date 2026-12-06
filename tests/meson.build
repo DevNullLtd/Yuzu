@@ -6421,8 +6421,8 @@ test('token issuance tripwire selftest',
   _python3_test,
   args: [files('test_token_issuance_tripwire.py'), '--selftest'],
   suite: 'docs',
-  # One scan of the tree plus a re-scan per mutation: about 2 minutes on a loaded runner, so it
-  # carries the same bound as the owner-key selftest.
+  # One scan of the tree plus a re-scan of just the pinned files per mutation: about 25 seconds on
+  # an idle machine. It keeps the same generous bound as the owner-key selftest for a loaded runner.
   timeout: 300,
 )
 

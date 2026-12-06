@@ -974,7 +974,7 @@ that production API-token issuance goes through the checked `create_token_for` /
 `rotate_token_for` forms with `IssuanceCaller::from_session_fields`, that the issuance gate is
 wired and asserted at the serve point, and that the bearer recheck runs under the principal
 advisory lock; an alias or a rename can slip past it. It runs as a step of the
-`docs-lint-wiring-tripwires` job. Its `--selftest` (about 77 s of CPU) mutates the server sources
+`docs-lint-wiring-tripwires` job. Its `--selftest` (about 25 seconds of CPU) mutates the server sources
 in memory and requires every mutation to be caught; it is its own advisory job,
 `token-issuance-selftest` (check name "Token issuance tripwire self-test"), for the same run-time
 reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`

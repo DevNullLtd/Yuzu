@@ -26,8 +26,14 @@ CHECK 3 (gate wiring). server.cpp calls `set_issuance_gate(` exactly once, with 
   it); api_token_store.cpp calls `run_issuance_gate(` from both `create_token_impl` and
   `rotate_token_impl`.
 CHECK 4 (the recheck is under the lock). In `create_token_impl` and `rotate_token_impl` the
-  `pg_advisory_xact_lock(` statement precedes the first `recheck_bearer_caller(` call, which
-  precedes the INSERT.
+  `lock_principal_read_committed(` call (the pin-and-lock helper) precedes the first
+  `recheck_bearer_caller(` call, which precedes the INSERT.
+CHECK 7 (every principal lock goes through the pin). In api_token_store.cpp the only
+  `pg_advisory_xact_lock(hashtext(` is inside `lock_principal_read_committed`, which runs
+  `pin_read_committed(` (`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`) BEFORE the lock, and the
+  helper is called from at least 8 sites (mint, rotate, token and engine confirm, engine rotate,
+  the pair resolution after a revoke, the sweep re-assert, `revoke_for_principal`): a bare lock
+  at a database default of REPEATABLE READ or SERIALIZABLE takes its snapshot before it waits.
 CHECK 6 (the counters reach /metrics). server.cpp describes each of the five issuance counters once
   and publishes each from its own accessor (`gauge("<name>").set(static_cast<double>(
   api_token_store_->issuance_<x>()))`), so a counter that is incremented in the store but never
@@ -229,14 +235,39 @@ def check(read=_read_disk, files=None) -> list[str]:
             continue
         if not re.search(r"\brun_issuance_gate\s*\(", body):
             fails.append(f"CHECK 3: {fn} does not call run_issuance_gate(")
-        lock = body.find("pg_advisory_xact_lock(")
+        lock = body.find("lock_principal_read_committed(")
         rech = body.find("recheck_bearer_caller(")
         ins = body.find("INSERT INTO api_token_store.api_tokens")
         gate = body.find("run_issuance_gate(")
         if min(lock, rech, ins, gate) < 0:
-            fails.append(f"CHECK 4: {fn} lost the lock, the recheck, the gate or the INSERT")
+            fails.append(f"CHECK 4: {fn} lost the pinned lock, the recheck, the gate or the INSERT")
         elif not (gate < lock < rech < ins):
-            fails.append(f"CHECK 4: {fn} order must be gate < advisory lock < recheck < INSERT")
+            fails.append(f"CHECK 4: {fn} order must be gate < pinned advisory lock < recheck < INSERT")
+
+    # CHECK 7
+    helper = _function_body(store, r"PrincipalLock\s+lock_principal_read_committed\s*\(")
+    if helper is None:
+        fails.append("CHECK 7: could not find lock_principal_read_committed in api_token_store.cpp")
+    else:
+        pin = helper.find("pin_read_committed(")
+        lk = helper.find("pg_advisory_xact_lock(hashtext(")
+        if pin < 0 or lk < 0 or pin > lk:
+            fails.append("CHECK 7: lock_principal_read_committed must call pin_read_committed( "
+                         "BEFORE pg_advisory_xact_lock(hashtext(")
+        if "SET TRANSACTION ISOLATION LEVEL READ COMMITTED" not in (
+                _function_body(store, r"\bbool\s+pin_read_committed\s*\(") or ""):
+            fails.append("CHECK 7: pin_read_committed must run SET TRANSACTION ISOLATION LEVEL "
+                         "READ COMMITTED")
+        rest = store.replace(helper, "", 1)
+        bare = len(re.findall(r"pg_advisory_xact_lock\s*\(\s*hashtext\s*\(", rest))
+        if bare:
+            fails.append(f"CHECK 7: {bare} bare pg_advisory_xact_lock(hashtext( outside "
+                         "lock_principal_read_committed; take the principal lock through the helper")
+        # The definition's own head ("PrincipalLock lock_principal_read_committed(") is not a call.
+        calls = len(re.findall(r"(?<!PrincipalLock )\block_principal_read_committed\s*\(", rest))
+        if calls < 8:
+            fails.append(f"CHECK 7: lock_principal_read_committed is called from {calls} sites, "
+                         "expected at least 8 (every principal-lock transaction)")
 
     # CHECK 6
     srv_live = live.get(SERVER_CPP, "")
@@ -266,10 +297,15 @@ def _selftest() -> list[str]:
     def run(mut_file: str, fn) -> list[str]:
         src = dict(real)
         src[mut_file] = fn(src[mut_file])
-        return check(read=lambda rel: src[rel], files=list(src))
+        return check(read=lambda rel: src[rel], files=[f for f in pinned if f in src])
 
     base = check(read=lambda rel: real[rel], files=list(real))
     problems = [f"baseline fails: {f}" for f in base]
+    # Every mutation below targets a file the checks pin by name. The baseline above scans the whole
+    # tree (CHECK 1 needs that); the mutated runs scan just the pinned files, which keeps the
+    # selftest well inside its meson timeout (re-lexing the whole tree for each mutation did not).
+    pinned = sorted({k[0] for k in UNCHECKED_CALLS} | {k[0] for k in CHECKED_CALLS} |
+                    {STORE_CPP, STORE_HPP, CALLER_HPP, SERVER_CPP, AUTH_ROUTES_CPP})
     mutations = [
         ("new unchecked create_token on a route", SRC + "settings_routes.cpp",
          lambda s: s + "\nvoid x(){ api_token_store_->create_token(a,b,c); }\n", "CHECK 1"),
@@ -288,8 +324,20 @@ def _selftest() -> list[str]:
         ("SCIM-disabled null store dropped from the gate", SERVER_CPP,
          lambda s: s.replace("cfg_.scim_enable ? scim_store_.get() : nullptr", "scim_store_.get()", 1),
          "CHECK 3"),
-        ("advisory lock removed from the issuance transaction", STORE_CPP,
-         lambda s: s.replace("SELECT pg_advisory_xact_lock(hashtext($1))", "SELECT 1", 1), "CHECK 4"),
+        ("pinned lock removed from the issuance transaction", STORE_CPP,
+         lambda s: s.replace("switch (lock_principal_read_committed(", "switch (lock_principal_removed(", 1),
+         "CHECK 4"),
+        ("a bare principal advisory lock outside the helper", STORE_CPP,
+         lambda s: s + '\nvoid x(){ exec("SELECT pg_advisory_xact_lock(hashtext($1))"); }\n', "CHECK 7"),
+        ("the helper stops pinning READ COMMITTED before the lock", STORE_CPP,
+         lambda s: s.replace("if (!pin_read_committed(conn))", "if (false)", 1), "CHECK 7"),
+        ("the pin stops being READ COMMITTED", STORE_CPP,
+         lambda s: s.replace("SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", 1), "CHECK 7"),
+        ("a principal-lock site stops using the helper", STORE_CPP,
+         lambda s: s.replace("lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired",
+                             "lock_principal_removed(conn, principal_id) != PrincipalLock::Acquired", 1),
+         "CHECK 7"),
         ("a counter is no longer published", SERVER_CPP,
          lambda s: s.replace('metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")',
                              'metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total_x")', 1),

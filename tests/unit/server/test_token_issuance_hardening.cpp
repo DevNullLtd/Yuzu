@@ -219,6 +219,13 @@ auto run_parked(ApiTokenStore& store, Mint&& mint, WhileParked&& while_parked) {
     auto reached_f = reached.get_future();
     auto release_f = release.get_future().share();
     std::atomic<bool> released{false};
+    // Declared BEFORE the future, so it is destroyed AFTER the future has joined the worker: on an
+    // unwind the hook (which captures this frame's promises) is cleared only once no thread can
+    // still be running it, and never outlives this frame.
+    struct ClearHookOnExit {
+        ApiTokenStore& store;
+        ~ClearHookOnExit() { store.test_hook_after_issuance_lock_ = nullptr; }
+    } clear_hook{store};
     store.test_hook_after_issuance_lock_ = [&] {
         reached.set_value();
         release_f.wait();
@@ -236,9 +243,7 @@ auto run_parked(ApiTokenStore& store, Mint&& mint, WhileParked&& while_parked) {
     while_parked();
     if (!released.exchange(true))
         release.set_value();
-    auto result = fut.get();
-    store.test_hook_after_issuance_lock_ = nullptr;
-    return result;
+    return fut.get();
 }
 
 // One autocommit statement on a connection of its own (never the store's pool), committed before
@@ -257,6 +262,24 @@ void set_database_default_isolation(const std::string& dsn, const std::string& l
         dsn, "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = "
              "%L', current_database(), '" +
                  level + "'); END $$");
+}
+
+// True once a backend of THIS test database is waiting on an advisory lock (the queued revoke or
+// confirm). Scoped to the test database: advisory locks of other databases show in pg_locks.
+// Polled against a deadline, never a fixed sleep.
+bool wait_for_advisory_waiter(const std::string& dsn) {
+    for (int i = 0; i < 100; ++i) {
+        PgConn conn{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(),
+                          "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                          "AND database = (SELECT oid FROM pg_database WHERE datname = "
+                          "current_database())")};
+        if (r.ok() && PQntuples(r.get()) == 1 && std::string(PQgetvalue(r.get(), 0, 0)) != "0")
+            return true;
+        std::this_thread::sleep_for(50ms);
+    }
+    return false;
 }
 
 std::string default_isolation_seen_by(PgPool& pool) {
@@ -378,21 +401,7 @@ TEST_CASE("issuance: a revoke_for_principal queues behind a parked issuance on t
         [&] {
             // The revoke arrives while the issuance holds the lock: it must queue, not slip past.
             revoke = std::async(std::launch::async, [&] { return a.revoke_for_principal(principal); });
-            for (int i = 0; i < 100 && !saw_waiter; ++i) {
-                PgConn conn{PQconnectdb(db.dsn().c_str())};
-                REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-                // Scoped to THIS test database: advisory locks of other databases show in pg_locks.
-                PgResult r{PQexec(
-                    conn.get(),
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
-                    "AND database = (SELECT oid FROM pg_database WHERE datname = "
-                    "current_database())")};
-                if (r.ok() && PQntuples(r.get()) == 1 &&
-                    std::string(PQgetvalue(r.get(), 0, 0)) != "0")
-                    saw_waiter = true;
-                else
-                    std::this_thread::sleep_for(50ms);
-            }
+            saw_waiter = wait_for_advisory_waiter(db.dsn());
             still_blocked = revoke.wait_for(0ms) == std::future_status::timeout;
         });
     CHECK(saw_waiter);
@@ -402,6 +411,103 @@ TEST_CASE("issuance: a revoke_for_principal queues behind a parked issuance on t
     REQUIRE(revoked.has_value());
     CHECK(*revoked == 2); // the bearer AND the token it just minted
     CHECK(a.list_active_for_principal(principal).empty());
+}
+
+TEST_CASE("issuance: a revoke_for_principal queued behind a parked mint covers the minted token "
+          "at every default isolation level (the revoker takes the lock at READ COMMITTED too)",
+          "[pg][token][issuance][isolation][revoke]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    // Read committed is the control. At a REPEATABLE READ or SERIALIZABLE database default a
+    // revoker whose transaction took its snapshot at the lock SELECT (before it waited) would not
+    // see the row the mint commits while it waits, and would report success over a live token.
+    const std::string level = GENERATE(as<std::string>{}, "read committed", "repeatable read",
+                                       "serializable");
+    INFO("database default_transaction_isolation = " << level);
+    set_database_default_isolation(db.dsn(), level);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}}; // opened after the ALTER
+    REQUIRE(pool.valid());
+    REQUIRE(default_isolation_seen_by(pool) == level);
+    ApiTokenStore a{pool};
+    ApiTokenStore b{pool};
+
+    const std::string principal = "dave-revoker";
+    auto raw = a.create_token("bearer", principal, now_s() + 30 * kDay);
+    REQUIRE(raw.has_value());
+    const ApiToken bearer = resolve(b, *raw);
+
+    std::future<std::expected<std::size_t, std::string>> revoke;
+    bool saw_waiter = false;
+    auto minted = run_parked(
+        b,
+        [&] {
+            return b.create_token_for(IssuanceCaller::bearer(bearer.token_id), "parked", principal,
+                                      now_s() + 30 * kDay);
+        },
+        [&] {
+            revoke = std::async(std::launch::async, [&] { return a.revoke_for_principal(principal); });
+            saw_waiter = wait_for_advisory_waiter(db.dsn());
+        });
+    CHECK(saw_waiter);
+    REQUIRE(minted.has_value()); // ordered before the revoke
+    auto revoked = revoke.get();
+    REQUIRE(revoked.has_value());
+    CHECK(*revoked == 2); // the bearer AND the token minted while the revoke waited
+    CHECK(a.list_active_for_principal(principal).empty());
+    const auto rows = all_rows(a, principal);
+    REQUIRE(rows.size() == 2);
+    for (const auto& r : rows)
+        CHECK(r.revoked);
+    CHECK_FALSE(a.validate_token(*minted).has_value()); // and the minted secret no longer works
+}
+
+TEST_CASE("issuance: a rotation confirm queued behind a parked mint sees a revoke committed while it "
+          "waited, at every default isolation level (the confirm takes the lock at READ COMMITTED)",
+          "[pg][token][issuance][isolation][rotation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    const std::string level = GENERATE(as<std::string>{}, "read committed", "repeatable read",
+                                       "serializable");
+    INFO("database default_transaction_isolation = " << level);
+    set_database_default_isolation(db.dsn(), level);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    REQUIRE(default_isolation_seen_by(pool) == level);
+    ApiTokenStore a{pool};
+    ApiTokenStore b{pool};
+
+    const std::string principal = "dora-confirm";
+    auto old_raw = a.create_token("old", principal, now_s() + 30 * kDay);
+    REQUIRE(old_raw.has_value());
+    const ApiToken old_tok = resolve(a, *old_raw);
+    auto succ_raw = a.rotate_token_for(IssuanceCaller::interactive(), old_tok.token_id, 7 * kDay,
+                                       now_s(), principal, "", "");
+    REQUIRE(succ_raw.has_value());
+    const ApiToken succ = resolve(a, *succ_raw); // the in-flight rotation pair is old + succ
+
+    std::future<std::expected<void, std::string>> confirm;
+    bool saw_waiter = false;
+    auto minted = run_parked(
+        b,
+        [&] { return b.create_token_for(IssuanceCaller::interactive(), "parked", principal, 0); },
+        [&] {
+            confirm = std::async(std::launch::async, [&] {
+                return a.confirm_token_rotation(succ.token_id, *succ_raw, principal, "", "");
+            });
+            saw_waiter = wait_for_advisory_waiter(db.dsn());
+            // A write another replica commits AFTER the confirm is queued (so after any snapshot
+            // it took at its first statement) and before it gets the lock.
+            commit_on_separate_connection(
+                db.dsn(), "UPDATE api_token_store.api_tokens SET revoked = TRUE WHERE token_id = '" +
+                              succ.token_id + "'");
+        });
+    CHECK(saw_waiter);
+    REQUIRE(minted.has_value());
+    auto confirmed = confirm.get();
+    // The confirm reads the successor as revoked: the group has one live credential left and
+    // nothing is confirmed. A snapshot taken before the wait would still see the pair and go on to
+    // confirm (or fail on the concurrent update) instead.
+    REQUIRE_FALSE(confirmed.has_value());
+    CHECK(confirmed.error().find("unresolved rotation metadata") != std::string::npos);
+    CHECK_FALSE(row_named(a, principal, "old").revoked); // the predecessor was not retired
 }
 
 // ── Lineage lifetime across rotation ──────────────────────────────────────

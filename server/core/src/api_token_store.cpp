@@ -614,15 +614,33 @@ template <typename F> ScopeExit(F) -> ScopeExit<F>;
     return token_mcp_tier == caller_mcp_tier && token_scope_service == caller_scope_service;
 }
 
-// First statement of every issuance transaction. The under-lock caller recheck is exact only
-// at READ COMMITTED: at a higher isolation level (a server, role or DSN default) the snapshot
-// is taken by the first query, the lock SELECT, BEFORE it waits, so a revoke committed while
-// this transaction was parked behind the principal lock would stay invisible to the recheck
-// and a revoked bearer would still mint. BEGIN and SET TRANSACTION take no snapshot, so this
-// must run before anything else in the transaction.
+// First statement of every principal-locked transaction. Everything done under the principal
+// lock is exact only at READ COMMITTED: at a higher isolation level (a server, role or DSN
+// default) the snapshot is taken by the first query, the lock SELECT, BEFORE it waits, so a
+// write committed while this transaction was parked behind the lock would stay invisible to
+// it. For an issuance that means a revoked bearer could still mint; for a revoke it means a
+// token minted during the wait survives a revoke that reports success. BEGIN and SET
+// TRANSACTION take no snapshot, so the pin must run before anything else in the transaction.
 [[nodiscard]] bool pin_read_committed(PGconn* conn) {
     pg::PgResult res{PQexec(conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")};
     return res.status() == PGRES_COMMAND_OK;
+}
+
+enum class PrincipalLock { Acquired, PinFailed, LockFailed };
+
+// THE way to take the per-principal advisory lock (`pg_advisory_xact_lock(hashtext(principal))`,
+// the one mint, revoke, rotate, confirm and the rotation sweep all serialize on): the READ
+// COMMITTED pin and the lock are one call so they can never be separated again. On a failure
+// PQerrorMessage(conn) is the failed statement's text. No other site may take this lock
+// directly (pinned by tests/test_token_issuance_tripwire.py).
+[[nodiscard]] PrincipalLock lock_principal_read_committed(PGconn* conn,
+                                                          const std::string& principal_id) {
+    if (!pin_read_committed(conn))
+        return PrincipalLock::PinFailed;
+    pg::PgResult lock_res = pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
+                                            std::vector<std::string>{principal_id});
+    return lock_res.status() == PGRES_TUPLES_OK ? PrincipalLock::Acquired
+                                                : PrincipalLock::LockFailed;
 }
 
 } // namespace
@@ -637,7 +655,7 @@ void ApiTokenStore::note_issuance_store_unavailable(std::string_view site,
     if (issuance_log_throttle_.should_warn(key)) {
         spdlog::error("[{}] token issuance store failure at {} (principal {}): {}", kStoreName,
                       site, ::yuzu::log_key_token(principal_id),
-                      ::yuzu::log_key_token(std::string(detail)));
+                      ::yuzu::log_key_token(detail));
     } else {
         spdlog::debug("[{}] token issuance store failure at {} (throttled)", kStoreName, site);
     }
@@ -823,7 +841,10 @@ std::optional<std::string> ApiTokenStore::run_issuance_gate(const std::string& p
     case IssuanceVerdict::kRefused:
         issuance_gate_refused_.fetch_add(1, std::memory_order_relaxed);
         // The counter and the caller's audit row are per refusal; only the log line is throttled.
-        if (issuance_log_throttle_.should_warn("gate_refused:" + principal_id))
+        // One fixed throttle key: a per-principal key would let a mass offboarding fill the
+        // throttle's table and demote another site's first error line. The principal stays in
+        // the line itself.
+        if (issuance_log_throttle_.should_warn("gate_refused"))
             spdlog::warn("[{}] token issuance refused by the principal-state gate (principal {})",
                          kStoreName, ::yuzu::log_key_token(principal_id));
         return std::string(kIssuanceRefusedMsg);
@@ -933,6 +954,13 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
     if (!raw_result.has_value())
         return std::unexpected(raw_result.error());
     auto raw = std::move(*raw_result);
+    // The secret exists before the transaction; scrub it on every return that does not hand it
+    // to the caller (an under-lock refusal, a failed lock, a failed INSERT, a lost COMMIT).
+    bool handed_to_caller = false;
+    ScopeExit scrub_raw{[&] {
+        if (!handed_to_caller)
+            yuzu::secure_zero(raw);
+    }};
     auto hash = sha256_hex(raw);
     auto token_id = hash.substr(0, 24); // Display ID — 24 hex chars (96 bits, collision-resistant)
     auto now = now_epoch();
@@ -944,18 +972,17 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
     // lifetime_origin_at reuses $8 (created_at): a fresh mint starts its own lineage.
     std::string error_msg;
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        // FIRST statement, before the lock SELECT: see pin_read_committed.
-        if (!pin_read_committed(conn)) {
+        // The SAME principal-scoped advisory lock revoke_for_principal, rotate_token, confirm
+        // and the rotation sweep take, so a mint and a revoke for one principal serialize; the
+        // READ COMMITTED pin rides with it (see lock_principal_read_committed).
+        switch (lock_principal_read_committed(conn, principal_id)) {
+        case PrincipalLock::Acquired:
+            break;
+        case PrincipalLock::PinFailed:
             note_issuance_store_unavailable("isolation_pin", principal_id, PQerrorMessage(conn));
             error_msg = kIssuanceStoreFailedMsg;
             return false;
-        }
-        // The SAME principal-scoped advisory lock revoke_for_principal, rotate_token, confirm
-        // and the rotation sweep take, so a mint and a revoke for one principal serialize.
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        case PrincipalLock::LockFailed:
             note_issuance_store_unavailable("lock", principal_id, PQerrorMessage(conn));
             error_msg = kIssuanceLockUnavailableMsg;
             return false;
@@ -993,6 +1020,7 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         }
         return std::unexpected(error_msg);
     }
+    handed_to_caller = true;
     return raw; // Return the raw token (shown once to user)
 }
 
@@ -1507,10 +1535,7 @@ void ApiTokenStore::resolve_rotation_pair_after_revoke(const std::string& princi
     // becomes a plain standalone credential and (crucially) drops out of the
     // sweep's predecessor scan (overlap_expires_at -> 0).
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK)
+        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired)
             return false;
         pg::PgResult r = pg::exec_params(
             conn,
@@ -1700,10 +1725,7 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
     // effect (or its absence), never an interleaved half-state. The ≤2
     // ceiling therefore holds under concurrency.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
             error_msg = "failed to acquire rotation lock";
             return false;
         }
@@ -1919,10 +1941,7 @@ ApiTokenStore::confirm_rotation(const std::string& principal_id, const std::stri
     // atomically in this same transaction, and can't race a concurrent
     // rotate/confirm/sweep for the same principal.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
             error_msg = "failed to acquire rotation lock";
             return false;
         }
@@ -2353,17 +2372,15 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
     // token-scoped lock, or a concurrent rotate for a DIFFERENT token owned
     // by the same principal could race this one.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        // FIRST statement, before the lock SELECT: see pin_read_committed.
-        if (!pin_read_committed(conn)) {
+        switch (lock_principal_read_committed(conn, principal_id)) {
+        case PrincipalLock::Acquired:
+            break;
+        case PrincipalLock::PinFailed:
             note_issuance_store_unavailable("rotate_isolation_pin", principal_id,
                                             PQerrorMessage(conn));
             error_msg = kIssuanceStoreFailedMsg;
             return false;
-        }
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        case PrincipalLock::LockFailed:
             note_issuance_store_unavailable("rotate_lock", principal_id, PQerrorMessage(conn));
             error_msg = "failed to acquire rotation lock";
             return false;
@@ -2383,8 +2400,9 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         // never the pre-txn snapshot above.
         auto lookup = read_token_by_id_on_conn(conn, predecessor_token_id);
         if (!lookup.ok) {
-            // Ambiguous with a swallowed read failure — mirrors the engine
-            // arm's 0-active rejection wording, which classifies Transient
+            // The SELECT itself failed (a clean empty result is `ok` with no row and is the
+            // benign concurrent revoke/confirm case handled below: no counter, no log). The
+            // wording mirrors the engine arm's 0-active rejection, which classifies Transient
             // for exactly this reason.
             note_issuance_store_unavailable("rotate_predecessor_reread", principal_id,
                                             PQerrorMessage(conn));
@@ -2675,10 +2693,7 @@ ApiTokenStore::confirm_token_rotation(const std::string& successor_token_id,
     std::string confirmed_group;
 
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
             error_msg = "failed to acquire rotation lock";
             return false;
         }
@@ -3385,10 +3400,8 @@ ApiTokenStore::SweepResult ApiTokenStore::sweep_expired_rotations(int64_t now) {
         // so this sweep can't race a concurrent manual rotate/confirm for
         // the same principal.
         const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
-            pg::PgResult lock_res =
-                pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                                std::vector<std::string>{predecessor.principal_id});
-            if (lock_res.status() != PGRES_TUPLES_OK) {
+            if (lock_principal_read_committed(conn, predecessor.principal_id) !=
+                PrincipalLock::Acquired) {
                 pair_outcome = PairRevokeOutcome::kFailed;
                 return false;
             }
@@ -3679,10 +3692,7 @@ ApiTokenStore::revoke_for_principal(const std::string& principal_id) {
     // needed; the UPDATE's own WHERE clause is the authoritative "what
     // changed" answer (#1033).
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult lock_res =
-            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                            std::vector<std::string>{principal_id});
-        if (lock_res.status() != PGRES_TUPLES_OK) {
+        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
             error_msg = "failed to acquire rotation lock";
             return false;
         }
