@@ -48,7 +48,7 @@ inline constexpr std::size_t kConfirmAbove = 100;
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
 /// Store calls that did not answer, in one tick (an unreadable device or response read, a record
-/// that did not apply), before the tick ends and the next one tries again. A store that is not
+/// the store could not write), before the tick ends and the next one tries again. A store that is not
 /// answering makes every later call wait the pool's own timeout, so the tick stops and does not
 /// spend it job by job. The same number, for the same reason, as kMaxArmingUnavailablePerTick
 /// (schedule_arming_check.hpp). A claim that could not answer ends the tick at the first.

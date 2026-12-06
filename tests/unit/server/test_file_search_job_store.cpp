@@ -182,6 +182,10 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     const auto claimed = store.claim_for_dispatch("j", "a", 0, "e", 1, {});
     REQUIRE_FALSE(claimed.has_value()); // a fault, never "not claimed"
     CHECK(claimed.error() == FileSearchJobStore::StoreReadError::store_not_open);
+    const auto recorded =
+        store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", "", 0}, {}, 1);
+    CHECK_FALSE(recorded.applied);
+    CHECK(recorded.failed); // a fault, never "not applied"
 }
 
 TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason",
@@ -246,6 +250,7 @@ TEST_CASE("FileSearchJobStore counts a write that could not run and never a guar
         CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1", 1));                // not in flight
         const auto stale = fx.store().record_answer("j1", "a1", "e1", answer("done"), {}, 1);
         CHECK_FALSE(stale.applied);
+        CHECK_FALSE(stale.failed);
         CHECK(all_writes() == 0.0);
     }
 
@@ -678,6 +683,7 @@ TEST_CASE("FileSearchJobStore record_answer: stale and replayed answers change n
 
     const auto stale = fx.store().record_answer("j1", "a", "x0", answer("done"), {"match|1"}, 1900);
     CHECK_FALSE(stale.applied);
+    CHECK_FALSE(stale.failed); // a guarded miss, not a store failure
     CHECK(match_count(fx, "j1", "a") == "0");
     CHECK(device(fx, "j1", "a").state == "in_flight");
     // Only the four answer states are accepted.
@@ -814,7 +820,9 @@ TEST_CASE("FileSearchJobStore: a failure between two writes undoes them all",
         return fx.store().record_answer("j1", "a", "x1", answer("done", "tok"), {"match|1"}, 1900);
     };
 
-    CHECK_FALSE(record().applied);
+    const auto faulted = record();
+    CHECK_FALSE(faulted.applied);
+    CHECK(faulted.failed); // the store could not write it, which is not a guarded miss
     CHECK(match_count(fx, "j1", "a") == "0");
     CHECK(device_rows() == "a|in_flight|||0;b|pending|||0");
 

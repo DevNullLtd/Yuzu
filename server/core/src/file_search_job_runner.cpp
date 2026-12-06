@@ -336,8 +336,9 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
             fsj::next_device_step(view_of(device), answer);
         if (!step)
             continue; // still pending
-        // Every match row goes to the store, which de-duplicates and caps them. A
-        // record that is not applied changes nothing and is judged again.
+        // Every match row goes to the store, which de-duplicates and caps them. A record that
+        // is not applied changes nothing and is judged again. A guarded miss (another writer
+        // settled the device first) is not a store failure and is not counted.
         const FileSearchJobStore::RecordResult recorded = d_.store->record_answer(
             job.job_id, device.agent_id, device.execution_id,
             {.next_state = std::string(fsj::to_token(step->next_state)),
@@ -348,7 +349,7 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
              .reason = step->reason,
              .busy = step->busy},
             answer.matches, pass.now);
-        if (!recorded.applied)
+        if (recorded.failed)
             store_failed(pass);
     }
     return true;

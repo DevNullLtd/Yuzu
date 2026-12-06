@@ -120,6 +120,9 @@ public:
         std::string state;   ///< the stored state (`capped` is decided here)
         int matches{0};      ///< rows now stored for the device
         int dropped{0};      ///< distinct new rows that did not fit
+        /// The store could not answer. `applied` false with `failed` false is a guarded miss: a
+        /// stale execution id or a device already settled, which another writer won.
+        bool failed{false};
     };
 
     /// The leader epoch a claim is fenced on (`LeaderElector::epoch_fence_sql`).

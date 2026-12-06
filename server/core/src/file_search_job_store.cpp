@@ -591,7 +591,9 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
     const std::string& next = update.next_state;
     if (!open_) {
         note_degrade(Dir::write, kReasonNotOpen);
-        return {};
+        RecordResult fault;
+        fault.failed = true;
+        return fault;
     }
     if (next != "pending" && next != "done" && next != "unknown" && next != "failed")
         return {};
@@ -603,6 +605,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
     const std::string incoming = pg::to_text_array(rows);
 
     RecordResult out;
+    bool missed = false; // the stale guard found no row: a guarded miss, not a store failure
     const bool committed = run_txn([&](PGconn* conn) -> bool {
         // (1) Stale guard. Its row lock serialises every writer of this device, so
         // the next statement sees all matches already committed for it.
@@ -617,8 +620,12 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
                                      std::to_string(update.stalls), std::to_string(update.restarts),
                                      update.coverage, update.reason, std::to_string(now_ms),
                                      std::to_string(update.busy)});
-        if (!changed(Dir::write, "record_answer", r1))
+        if (!checked(Dir::write, "record_answer", r1))
             return false;
+        if (PQntuples(r1.get()) == 0) {
+            missed = true;
+            return false;
+        }
         // (2) Rows not already held, compared by FULL text (md5 only prefilters),
         // repeats inside the answer once, in answer order, until the device is full.
         // Returns (rows now stored, new rows that did not fit).
@@ -664,7 +671,11 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
         out = RecordResult{true, state, stored, dropped};
         return true;
     });
-    return committed ? out : RecordResult{};
+    if (committed)
+        return out;
+    RecordResult none;
+    none.failed = !missed;
+    return none;
 }
 
 } // namespace yuzu::server

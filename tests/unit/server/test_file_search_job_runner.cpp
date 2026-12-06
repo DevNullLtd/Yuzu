@@ -915,6 +915,31 @@ TEST_CASE("FileSearchJobRunner: records the store cannot apply stop collection a
     CHECK(fx.job(job).status == "complete");
 }
 
+TEST_CASE("FileSearchJobRunner: records that lose to another writer are not store failures",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+
+    // Another writer settles each device between its read and its record, so every record is a
+    // guarded miss. None of them counts toward the bound of three, and all five devices are read.
+    fx.on_read = [&](const std::string& execution_id) {
+        fx.exec("UPDATE file_search_job_store.job_device SET state = 'unknown', reason = 'raced' "
+                "WHERE execution_id = '" +
+                execution_id + "'");
+    };
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == 5);
+    CHECK(fx.count_state(job, "unknown") == 5);
+    CHECK(fx.job(job).status == "complete");
+}
+
 TEST_CASE("FileSearchJobRunner: response reads the store cannot answer stop collection after three",
           "[pg][file_search_job]") {
     RunnerPg fx;
