@@ -788,13 +788,15 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
 /// Exact-row pin for the certificates rows: every one is on the existing `Security` securable at
 /// its own gate and every one carries the Forensics read flag, because the tier is per plugin. `discover`
 /// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
-/// cursor is the agent's, never retained by the server).
+/// cursor is the agent's, never retained by the server). `scan` is a read at Medium risk gated
+/// AdminOrApproval (it opens files nobody named) and declares no continuation parameter either: a spent
+/// ticket covers one dispatch, a resumed slice is another.
 /// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
 /// row would only surface as a boot refusal.
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 4);
+    REQUIRE(rows.size() == 6);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
                               ExecuteGate gate) {
@@ -815,9 +817,12 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
     for (const auto& r : rows) {
         const auto classified = registry.classify(r.plugin, r.action);
         REQUIRE(classified.has_value());
-        if (r.action == "list" || r.action == "details" || r.action == "discover")
+        if (r.action == "list" || r.action == "details" || r.action == "discover" || r.action == "protocols")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
                       authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
+        else if (r.action == "scan")
+            check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
+                      authz::RiskTier::Medium, ExecuteGate::AdminOrApproval);
         else
             check_row(*classified, r.action, DispatchClass::Destructive, Mutability::Irreversible,
                       authz::Operation::Delete, authz::RiskTier::High, ExecuteGate::AdminOrApproval);
@@ -1206,7 +1211,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 6); // file_search.search and .package_files, and the four certificates rows
+    CHECK(flagged_rows == 8); // file_search.search and .package_files, and the six certificates rows
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

@@ -1,6 +1,7 @@
 /**
  * test_file_search_volumes.cpp -- the volume plan, the fsv1 cursor and its transition rule of the
- * on-demand file search plugin (agents/plugins/file_search/src/file_search_volumes.hpp). Pure: a mount
+ * on-demand file search plugin. The plan lives in agents/shared/file_search_volume_plan.hpp and the
+ * plugin header (agents/plugins/file_search/src/file_search_volumes.hpp) re-exports it. Pure: a mount
  * table is parsed from text and planned; nothing opens a path.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
