@@ -155,17 +155,18 @@ struct ClockGuardedPruneSpec {
     /// delete succeeded, with `$1` bound to the delete's cutoff (a decimal bigint in
     /// the column's unit, after any `cutoff_align`). Default empty = none. Compile-time
     /// constant text only (see the TRUSTED-CONSTANTS CONTRACT). It must be a command
-    /// (INSERT, UPDATE or DELETE), not a query; any failure rolls back the delete too. Used to
-    /// raise a claim (device_inventory_store) and to remove a parent row whose child rows the
-    /// delete just took (file_search_job_store).
+    /// (INSERT, UPDATE or DELETE), not a query; any failure rolls back the delete too. Its
+    /// two users: raising a claim (device_inventory_store) and removing a parent row whose child
+    /// rows the delete just took (file_search_job_store).
     std::string_view after_delete_sql = {};
     /// Optional statement run INSIDE the prune transaction on every pass that holds the lock
     /// and was not declined, after the anomaly decision and before the nothing-expired early
     /// return, with `$1` bound to the pass's `now_unit` (decimal bigint, the column's unit).
     /// Default empty = none (most adopters). Compile-time constant text only (see the
     /// TRUSTED-CONSTANTS CONTRACT). A command (INSERT, UPDATE or DELETE), not a query; any
-    /// failure rolls the whole pass back. Used to repair a bookkeeping row (device_inventory_store)
-    /// and to remove a parent row left without child rows (file_search_job_store).
+    /// failure rolls the whole pass back. Its two users: repairing a bookkeeping row
+    /// (device_inventory_store) and removing a parent row left without child rows
+    /// (file_search_job_store).
     std::string_view every_pass_sql = {};
     /// Optional lock wait bound in milliseconds, default 0 = none (every other adopter keeps
     /// whatever lock_timeout its connection has: the pool's own 10 s unless the DSN's `options`
