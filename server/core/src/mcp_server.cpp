@@ -9484,6 +9484,14 @@ McpServer::HandlerFn McpServer::build_handler(
 
         // ── tools/call ────────────────────────────────────────────────────
         if (method == "tools/call") {
+            // `params` is read as sent (an absent one is `{}`): `.value()` on an array, a scalar
+            // or null throws, and nothing above this handler catches. Refuse it first, as invalid
+            // params. No audit row: there is no tool name yet to name one.
+            if (!params.is_object()) {
+                res.set_content(error_response(id, kInvalidParams, "params must be a JSON object"),
+                                "application/json"); // retry-hint-exempt: caller-input rejection
+                return;
+            }
             auto tool_name = param_str(params, "name");
             auto args = params.value("arguments", nlohmann::json::object());
 
@@ -12371,6 +12379,30 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
             }
 
+            // ── `arguments` must be a JSON object, for EVERY tool ────────
+            // ONE central shape check, placed after knownness, C7, C8 (service-scope, tier,
+            // approval) and before any per-tool handler, so a tier-denied caller still gets its
+            // tier error first (the #2405 ordering) and an approval-gated tool's schema check
+            // (which already refuses a non-object) still answers first. Absent `arguments` is
+            // `{}`; `{}` is accepted; null, an array or a scalar is refused here, so no handler
+            // ever sees one (a direct `args.value(...)` on a non-object throws). This proves
+            // is_object() ONLY: it is not the #2405 schema check, so a non-approval-gated tool
+            // still validates its own keys and values. Deliberately no metric:
+            // yuzu_mcp_tool_args_invalid_total bounds `tool` to the approval-gated set
+            // (docs/user-manual/metrics.md).
+            if (!args.is_object()) {
+                const std::string cid = yuzu::server::detail::make_correlation_id();
+                const bool audit_ok =
+                    mcp_audit("denied", "arguments must be a JSON object correlation_id=" + cid);
+                res.set_content(
+                    a4_error(kInvalidParams, "arguments must be a JSON object",
+                             "pass `arguments` as a JSON object matching this tool's tools/list "
+                             "inputSchema and re-call",
+                             -1, cid, audit_ok),
+                    "application/json");
+                return;
+            }
+
             // ── Registry-resident tools (mcp_tool_registry.hpp) ──────────
             // Placed AFTER the C8 block on purpose: knownness, C7, service-scope,
             // tier and approval above have already run, so tier-before-RBAC holds for
@@ -12378,31 +12410,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // tier_allows/perm_fn pair runs after them (a confined read gated by
             // ToolDeps::fleet_read_fn runs neither). The #2405 input-schema check
             // above runs ONLY inside the approval-gated branch; the central check
-            // below guarantees `args` is a JSON object, but a non-gated registry
+            // above guarantees `args` is a JSON object, but a non-gated registry
             // handler must still validate the keys and values itself. A legacy tool
             // has no handler here and falls through to the chain below.
             if (const ToolHandler registry_handler = catalogue().handler(tool_name)) {
-                // ONE central shape check for every registry tool: `arguments` must be a
-                // JSON object. Placed after knownness, C7, C8, tier and approval (a
-                // tier-denied caller still gets its tier error first, the #2405 ordering)
-                // and before the context is built, so no handler ever sees a scalar,
-                // array or null `arguments`. This proves is_object() ONLY: it is not the
-                // #2405 schema check, so enum/minimum/maximum in the advertised schema are
-                // still the handler's own job for a non-approval-gated tool. Deliberately
-                // no metric: yuzu_mcp_tool_args_invalid_total bounds `tool` to the
-                // approval-gated set (docs/user-manual/metrics.md).
-                if (!args.is_object()) {
-                    const std::string cid = yuzu::server::detail::make_correlation_id();
-                    const bool audit_ok =
-                        mcp_audit("denied", "arguments must be a JSON object correlation_id=" + cid);
-                    res.set_content(
-                        a4_error(kInvalidParams, "arguments must be a JSON object",
-                                 "pass `arguments` as a JSON object matching this tool's tools/list "
-                                 "inputSchema and re-call",
-                                 -1, cid, audit_ok),
-                        "application/json");
-                    return;
-                }
                 // The two per-request lambdas are bound into std::functions; default
                 // arguments do not survive that, so a handler passes every argument.
                 const ToolCallContext::AuditFn ctx_audit = [&](const std::string& result_status,

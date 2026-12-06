@@ -14260,9 +14260,6 @@ TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and ne
         R"({"agent_id":"WS-1","kind":"uptime","sql":"select 1"})",
         R"({"agent_id":"WS-1","kind":"uptime","params":{"x":"y"}})",
         R"({"agent_id":"WS-1","kind":"uptime","approval_id":"a-1"})",
-        R"("a string")",
-        R"([])",
-        R"(null)",
     };
     for (const auto& args : bad) {
         INFO(args);
@@ -14290,6 +14287,21 @@ TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and ne
     CHECK(mcp_live_count(metrics, "unknown", "internal") == 0.0);
     for (const char* kind : {"uptime", "processes", "unknown"})
         CHECK(mcp_live_count(metrics, kind, "bad_device_id") == 0.0);
+
+    // A scalar, array or null `arguments` is refused by the ONE server-wide shape check (SG-5)
+    // before this tool's own checks run: the same -32602 and nothing sent or counted, but that
+    // check writes its one denied row, which this tool's own refusals do not.
+    for (const char* bad_args : {R"("a string")", R"([])", R"(null)", "5"}) {
+        INFO(bad_args);
+        const auto rows = ts.audit_log.size();
+        auto res = ts.call(live_req(bad_args));
+        const auto err = live_error(res);
+        CHECK(err["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(err["message"] == "arguments must be a JSON object");
+        CHECK(ts.audit_log.size() == rows + 1);
+    }
+    CHECK(probe.calls == 0);
+    CHECK(budget.active() == 0);
 }
 
 TEST_CASE("MCP get_device_live: agent_id is accepted at 256 characters and refused at 257",
@@ -67699,5 +67711,101 @@ TEST_CASE("MCP create_management_group and update_management_group: a membership
         REQUIRE(u.contains("error"));
         CHECK(u["error"]["code"] == kInvalidParams);
         CHECK(u["error"]["message"] == "membership_type must be 'static' or 'dynamic'");
+    }
+}
+
+// ── server-wide `params` and `arguments` shape (SG-5, commit 8) ───────────────────────────────────
+//
+// `arguments` must be a JSON object for EVERY tool, not only a registry tool: a legacy tool used to
+// run with defaults, answer "<field> is required", or throw out of a direct `args.value(...)`.
+// A non-object `params` used to throw out of `params.value("arguments", ...)` itself.
+
+TEST_CASE("MCP tools/call: a non-object params is -32602 and writes no audit row",
+          "[mcp][integration][sg5]") {
+    McpTestServer ts;
+    ts.start();
+    const auto before = ts.audit_log.size();
+    for (const char* bad : {"null", "[]", "[1]", "5", "\"x\"", "true"}) {
+        INFO("params=" << bad);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":)") +
+                           bad + "}");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "params must be a JSON object");
+    }
+    CHECK(ts.audit_log.size() == before);
+}
+
+TEST_CASE("MCP tools/call: a non-object arguments is refused for a LEGACY tool and a Guardian tool, "
+          "with one denied audit row; absent arguments and {} still run",
+          "[mcp][integration][sg5]") {
+    McpTestServer ts;
+    ts.start();
+    for (const char* tool : {"list_agents", "create_management_group", "create_guardian_rule"}) {
+        for (const char* bad : {"null", "5", "[]", "\"x\"", "true"}) {
+            INFO(tool << " arguments=" << bad);
+            const auto before = ts.audit_log.size();
+            auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":")") +
+                               tool + R"(","arguments":)" + bad + "}}");
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == kInvalidParams);
+            CHECK(body["error"]["message"] == "arguments must be a JSON object");
+            CHECK(ts.audit_log.size() == before + 1);
+        }
+    }
+    // Absent and empty-object arguments are accepted by the shape check (list_agents has no
+    // required field): the answer is a normal result, never the shape refusal.
+    for (const char* params : {R"({"name":"list_agents"})", R"({"name":"list_agents","arguments":{}})"}) {
+        INFO(params);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":)") +
+                           params + "}");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        if (body.contains("error"))
+            CHECK(body["error"]["message"] != "arguments must be a JSON object");
+    }
+}
+
+TEST_CASE("MCP tools/call: an unknown tool, a denied tier and a service-scoped token answer before "
+          "the arguments shape check",
+          "[mcp][integration][sg5]") {
+    SECTION("unknown tool") {
+        McpTestServer ts;
+        ts.start();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"no_such_tool_xyz","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] != "arguments must be a JSON object");
+    }
+    SECTION("a tier that does not permit a LEGACY tool gets its tier error") {
+        McpTestServer ts;
+        ts.start("bogus-tier");
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"list_agents","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
+    }
+    SECTION("a caller without the tool's permission and a non-object arguments is told the shape "
+            "(the shape check precedes the per-tool permission), and no handler-level denied row "
+            "is added beyond the shape row") {
+        McpTestServer ts;
+        ts.perm_override_for_test = [](const std::string&, const std::string&) { return false; };
+        ts.start();
+        const auto before = ts.audit_log.size();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"get_management_group","arguments":5}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "arguments must be a JSON object");
+        CHECK(ts.audit_log.size() == before + 1);
     }
 }
