@@ -567,6 +567,38 @@ TEST_CASE("walk windows: the profile list is judged whole before any record is d
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), good_list())));
 }
 
+TEST_CASE("walk windows: a profile path that is not the walker's spelling (an empty, dot or dot-dot component) walks no drive",
+          "[certificates_walk][profiles]") {
+    // the controls: the plain path, with or without a trailing separator, is the walker's own label
+    CHECK(cw::profile_label("C:\\Users\\alice") == "/C:/Users/alice");
+    CHECK(cw::profile_label("C:\\Users\\alice\\") == "/C:/Users/alice");
+    CHECK(cw::profile_label("d:/Profiles/bob") == "/d:/Profiles/bob");
+    for (const char* spelling : {"C:\\Users\\\\alice", "C:\\\\Users\\alice", "C://Users/alice", "C:\\Users\\.\\alice",
+                                 "C:\\Users\\alice\\.", "C:\\Users\\..\\Users\\alice", "C:\\Users\\alice\\.."}) {
+        INFO(spelling);
+        CHECK_FALSE(cw::profile_label(spelling).has_value());
+        auto facts = good_list();
+        facts.records[1].path = spelling;
+        const auto v = cw::windows_volumes(drives(), facts);
+        CHECK(walks_no_drive(v)); // the profile is neither walked nor left unnamed: the plan is failed
+        const auto* n = note_named(v, "walk:profiles");
+        REQUIRE(n != nullptr);
+        CHECK(n->status.state == "inaccessible");
+        CHECK(n->status.reason == "read_failed");
+        CHECK(v.user_roots.empty());
+    }
+    // a record on a drive no unit reaches is still judged: the list is judged whole
+    auto elsewhere = good_list();
+    elsewhere.records.push_back(profile("S-1-5-21-1-1007", "Z:\\Users\\\\erin"));
+    CHECK(walks_no_drive(cw::windows_volumes(drives(), elsewhere)));
+    // the control: the plain path with a trailing separator is one label and the drive is walked
+    auto plain = good_list();
+    plain.records[1].path = "C:\\Users\\alice\\";
+    const auto p = cw::windows_volumes(drives(), plain);
+    CHECK_FALSE(walks_no_drive(p));
+    CHECK(p.user_roots == std::vector<std::string>{"/C:/Users/alice", "/D:/Profiles/bob"});
+}
+
 TEST_CASE("walk windows: a truncated list walks no drive and exactly the cap with a probe that found the end is fine",
           "[certificates_walk][profiles]") {
     auto cut = good_list();

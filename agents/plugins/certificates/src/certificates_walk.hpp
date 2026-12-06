@@ -219,7 +219,10 @@ struct ProfileListFacts {
     std::vector<ProfileFact> records;
 };
 
-/// `C:\Users\alice` as the label `/C:/Users/alice`; nullopt for a path with no drive letter or no component.
+/// `C:\Users\alice` as the label `/C:/Users/alice`, the spelling the walker gives the same directory. nullopt for a path
+/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\alice`,
+/// `C:\Users\.\alice`): such a label is not the walker's, so the profile it names would be walked while a note says it is
+/// not. A trailing separator is trimmed.
 [[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
     std::string label = "/";
     for (const char c : path)
@@ -230,6 +233,13 @@ struct ProfileListFacts {
                        label[2] == ':' && label[3] == '/';
     if (!drive)
         return std::nullopt;
+    for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
+        const std::size_t end = std::min(label.find('/', at), label.size());
+        const std::string_view part = std::string_view(label).substr(at, end - at);
+        if (part.empty() || part == "." || part == "..")
+            return std::nullopt;
+        at = end + 1;
+    }
     return label;
 }
 
