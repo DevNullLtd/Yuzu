@@ -567,7 +567,9 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
     if (outcome.sent == 0) {
         cancel_execution();
         const auto cause = classify_zero_reach(outcome, yuzu::protective::is_protective_action(plugin, action));
-        const auto reply = zero_reach_reply(cause, outcome.scope_parse_error.value_or(std::string{}));
+        const auto reply = zero_reach_reply(cause, outcome.scope_parse_error.value_or(std::string{}),
+                                            outcome.denied ? &*outcome.denied : nullptr, plugin,
+                                            action);
         (void)detail::emit_behavioral_audit(
             audit, req, res, "command.dispatch", "failure", "command", outcome.command_id,
             detail_of(reply.reason) + " execution_id=" + audit_token(execution_id));
@@ -696,16 +698,36 @@ std::optional<BoundViolation> check_command_v1_request(const nlohmann::json& bod
     return std::nullopt;
 }
 
-ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error) {
+ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error,
+                                const detail::DispatchDenial* denial, const std::string& plugin,
+                                const std::string& action) {
     const std::string token(zero_reach_token(cause));
     ZeroReachReply r{503, zero_reach_token(cause), std::nullopt, {}, {}};
     if (zero_reach_retryable(cause))
         r.retry_after_ms = kRetryAfterMs;
     switch (cause) {
     case ZeroReachCause::Denied:
-        // #7114: the chokepoint refused the pair before targeting (the admission dry run passed, so
-        // this is a race: the caller's grant or the action's gate moved between the two). A
-        // permission-class refusal, never "unreachable".
+        // #7114: the chokepoint refused the pair before targeting. The admission dry run passes no
+        // parameters, so a refusal that depends on one (ADR-3011: a secret reference that is not
+        // configured, a secret that could not be read) arrives ONLY here; any other reason is a
+        // race (the caller's grant or the action's gate moved between the two). The answer follows
+        // the refusal's CLASS: a caller mistake is a 400 and a failed read a retryable 500, each
+        // with the denial's own reason token and the shared wording; a permission-class refusal
+        // keeps the 403 `dispatch_denied`, never "unreachable".
+        if (denial != nullptr) {
+            const auto z = zero_reach_denial(denial->reason);
+            if (z.cls != DispatchDenialClass::kPermissionDenied) {
+                const auto text = describe_dispatch_denial(denial->reason, plugin, action, *denial,
+                                                           DenialSurface::kRest);
+                r.status = z.status;
+                r.reason = z.token;
+                r.retry_after_ms = z.retryable ? std::optional<std::int64_t>(kRetryAfterMs)
+                                               : std::nullopt;
+                r.message = text.message;
+                r.remediation = text.remediation;
+                break;
+            }
+        }
         r.status = 403;
         r.message = "No agents reached: the dispatch chokepoint refused this command for the "
                     "caller. This is an authorization denial, not unreachability.";

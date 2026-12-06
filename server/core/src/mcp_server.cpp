@@ -87,6 +87,7 @@
 #include "mgmt_group_owner_gate.hpp"        // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp"       // A2: is_rbac_administrator/is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp"      // A2: kRbacAssignableRoles/is_rbac_assignable_role — closed 7-role set
+#include "rbac_assignable_principal.hpp"  // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
 #include "dex_window.hpp"               // dex_window_to_days / dex_iso_since / dex_normalize_os_filter (pure, store-free/httplib-free window resolver — narrower than dex_routes.hpp, which this file no longer needs)
 #include "deployment_routes.hpp"        // deploy_preview_json (shared REST/MCP builder, #4036)
 #include "preflight_routes.hpp"         // preflight_run_row_json (shared REST/MCP builder, #4036)
@@ -1584,8 +1585,13 @@ static const ToolDef kTools[] = {
      "\"quarantined\", \"plugin_not_found\", \"kill_switched_os\", \"no_targets\", "
      "\"target_resolution_failed\", \"late_denied\", "
      "\"definition_changed\", \"deadline_exceeded\" (the 60 second budget ended the run before "
-     "any step reached an agent) or \"run_failed\" (the engine closed the run without a single "
-     "dispatch attempt). This call always carries an idempotency_key and the key is bound to the "
+     "any step reached an agent), \"run_failed\" (the engine closed the run without a single "
+     "dispatch attempt), or one of four chokepoint refusals that are not a permission verdict, "
+     "each under its own token: \"secret_not_configured\" (a step's action takes a stored secret "
+     "and its reference names none), \"secret_unavailable\" (the stored secret could not be "
+     "read: the step's retry policy tries again before the run reports it), \"unclassified\" and "
+     "\"ambiguous\" (the action left the catalogue between the check and the send). This call "
+     "always carries an idempotency_key and the key is bound to the "
      "run, so EVERY one of them has retryable false, retry_after_ms null and remediation \"use a "
      "new idempotency key (MCP: a new approval)\": repeating the call replays this run (status failed, or "
      "aborted when the stored steps show a deadline stop, a send-time refusal or a definition "
@@ -1604,7 +1610,7 @@ static const ToolDef kTools[] = {
      R"j("idempotent_replay":{"type":"boolean","description":"Present (true) only when the idempotency_key was already bound to a run and this call sent nothing: the other fields then describe that run, thinly (status, started_at, message), and steps and late_denied are absent"},)j"
      R"j("started_at":{"type":"integer","description":"Present only on an idempotent replay: when the run started, epoch seconds"},)j"
      R"j("workflow_id":{"type":"string"},)j"
-     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
+     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, secret_not_configured, secret_unavailable, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
      R"j("late_denied":{"type":"boolean","description":"True when a step was refused at send time because its definition changed after the precheck"},)j"
      R"j("steps":{"type":"array","items":{"type":"object","properties":{"instruction_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"The 1-based send attempt of this step this entry records: a retry has the next number and the next step starts again at 1. A step is judged by its last attempt"},"command_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":0},"reason":{"type":"string","description":"Present when agents_reached is 0"},"retryable":{"type":"boolean"},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["instruction_id","command_id","agents_reached"]}},)j"
      R"j("remediation":{"type":"string","description":"Present on an idempotent replay of every status but completed and running, and when no step reached any agent (use a new idempotency key (MCP: a new approval) for another run). A replay's text says a step recorded pending or skipped may still have been sent"},)j"
@@ -3118,6 +3124,13 @@ static const ToolDef kTools[] = {
      "change. "
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
+     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
+     "authorization check above passed) always carries a reason, one of the eight denial reasons: "
+     "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
+     "reference you named is not a configured secret: a caller mistake) and "
+     "\"secret_unavailable\" (the stored secret could not be read). It is PERMANENT "
+     "(retry_after_ms null) except \"secret_unavailable\", which is transient "
+     "(retry_after_ms 5000); its message holds the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
      "PERMANENT: retrying "
      "the same request will not help (retry_after_ms is null on all four) - \"kill_switched_os\" "
@@ -3186,6 +3199,7 @@ static const ToolDef kTools[] = {
      // mixed failure never has to infer a count from which branch matched.
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"plugin":{"type":"string"},"action":{"type":"string"}},"required":["command_id","execution_id","agents_reached","plugin","action"],"additionalProperties":false},)j"
+     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"invalid_scope"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":null},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"containment_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"route_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
@@ -3249,7 +3263,13 @@ static const ToolDef kTools[] = {
      "ZERO AGENTS: a SUCCESS result with agents_reached 0 carries a status to branch on, not "
      "message text: dispatch_denied (the dispatch chokepoint refused the command for you at send "
      "time), invalid_scope, quarantined, plugin_not_found, kill_switched_os and no_targets are "
-     "PERMANENT (retry_after_ms is null; retrying the same request cannot help); "
+     "PERMANENT (retry_after_ms is null; retrying the same request cannot help), with one "
+     "exception: a dispatch_denied whose reason is secret_unavailable (the stored secret the "
+     "action takes could not be read) is transient (retry_after_ms 5000). A dispatch_denied "
+     "that is not a permission verdict also carries a reason key, and its message holds the "
+     "remediation: secret_not_configured (the secret reference names no configured secret, a "
+     "caller mistake), secret_unavailable, and unclassified or ambiguous (the action left the "
+     "catalogue between the check and the send); only secret_unavailable is retryable. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
      "dispatch to matched (scope and broadcast consider only connected agents). A dispatch-authorization denial is a JSON-RPC error whose "
@@ -3289,7 +3309,7 @@ static const ToolDef kTools[] = {
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"audit_persisted":{"const":false}},"required":["command_id","execution_id","agents_reached","definition_id","plugin","action"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"pending_approval"},"approval_id":{"type":"string"},"approval_mode":{"type":"string"},"definition_id":{"type":"string"},"audit_persisted":{"const":false}},"required":["status","approval_id","approval_mode","definition_id"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
+     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
      R"j(]})j"},
 
     // ── Live-query bundle (ADR-0011) — MCP/REST parity for /api/v1/bundles ─────
@@ -3972,13 +3992,22 @@ static const ToolDef kTools[] = {
      "REJECTED for this fleet-wide surface — its confinement model requires a "
      "management-group scope this tool does not carry; use the management-group role route "
      "instead. A role that is not a built-in role but holds a built-in role's name is "
-     "refused with invalid params and nothing is assigned. Assigning to a username with "
+     "refused with invalid params and nothing is assigned. principal_id is a local username "
+     "or the exact lower-case oidc: or saml: id of a single sign-on user (engine:, ad: and "
+     "upper-case prefixes are refused). Assigning to a principal with "
      "no existing account is allowed "
-     "(pre-provisioning) and reported via target_provisioned. Requires Security:Write "
+     "(pre-provisioning) and reported via target_provisioned; for a single sign-on id, "
+     "target_provisioned true does not show that the person is still in the identity "
+     "provider's administrator group, and SCIM deprovisioning revokes credentials without "
+     "deactivating the row. While RBAC enforcement is off a "
+     "grant is recorded but has no effect on token or route authority. A SAML administrator "
+     "grant is accepted but is never counted by the last-Administrator guard (a SAML principal "
+     "has no sign-in row) and cannot use these routes. Requires Security:Write "
      "(supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{)j"
      R"j("principal_type":{"type":"string","enum":["user"],"description":"Must be \"user\" — group-scoped assignment is not supported yet"},)j"
-     R"j("principal_id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,64}$","description":"Target username"},)j"
+     R"j("principal_id":{"type":"string",)j"
+     R"j("pattern":"^([A-Za-z0-9._-]{1,64}|(oidc|saml):[^\\x00-\\x20\\x7f;=\\\\'\"`]{1,250})$","maxLength":255,"description":"Target principal: a local username, or the exact lower-case oidc: or saml: id a single sign-on user carries (get_me or GET /api/v1/me shows it). Engine and directory prefixes and upper-case prefixes are refused"},)j"
      R"j("role":{"type":"string","enum":["Administrator","PlatformEngineer","Operator","ApiTokenManager","Viewer","Reviewer","ForensicsAnalyst"],"description":"One of the 7 fleet-wide-assignable built-in roles — see discover_permissions for the full role/securable catalog, including non-assignable roles like ITServiceOwner"})j"
      R"j(},"required":["principal_type","principal_id","role"]})j",
      R"j({"type":"object","properties":{"assigned":{"type":"boolean"},"principal_type":{"const":"user"},"principal_id":{"type":"string"},"role":{"type":"string"},)j"
@@ -3994,7 +4023,10 @@ static const ToolDef kTools[] = {
 
     {"unassign_rbac_role",
      "Revoke a FLEET-WIDE RBAC role grant from a human user, immediately removing the "
-     "standing authority it currently grants. Requires the CALLER to hold a durable "
+     "standing authority it currently grants. principal_id is a local username or the exact "
+     "lower-case oidc: or saml: id of a single sign-on user; a plain id longer than 64 bytes is "
+     "refused, and a stored one can be removed only through the REST path form "
+     "(DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}). Requires the CALLER to hold a durable "
      "Administrator role. A caller may NOT remove their own Administrator assignment through "
      "this tool (self-lockout guard); removing the fleet's LAST remaining authenticatable "
      "Administrator grant is refused even by another admin, by a check in the same "
@@ -4004,7 +4036,9 @@ static const ToolDef kTools[] = {
      "deactivated, soft-deleted, or group-held "
      "principal is never counted as a surviving Administrator, so a refusal can happen even "
      "when other Administrator grants nominally exist. "
-     "Idempotent: unassigning a role the principal did not hold still returns success. "
+     "Idempotent: unassigning a role the principal did not hold still returns success, with "
+     "removed=false; check removed, because a mistyped or truncated principal_id removes "
+     "nothing and leaves the real grant live. "
      "Removing a user's Administrator grant also ends that user's JIT elevation window "
      "in the same transaction: the removal and the clear commit together, and if the clear "
      "fails the removal is rolled back (an internal error with a retry hint; after a lost "
@@ -4031,14 +4065,15 @@ static const ToolDef kTools[] = {
      "Destructive — verify the target doesn't need this role before calling. Requires "
      "Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{)j"
-     R"j("principal_id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,64}$","description":"Target username"},)j"
+     R"j("principal_id":{"type":"string",)j"
+     R"j("pattern":"^([A-Za-z0-9._-]{1,64}|(oidc|saml):[^\\x00-\\x20\\x7f;=\\\\'\"`]{1,250})$","maxLength":255,"description":"Target principal: a local username, or the exact lower-case oidc: or saml: id a single sign-on user carries. Engine and directory prefixes and upper-case prefixes are refused"},)j"
      R"j("role":{"type":"string","minLength":1,"maxLength":64,"description":"The role name to revoke. Any role name is accepted, including one granted out of band (e.g. ITServiceOwner or a custom role assigned by direct SQL), not only the 7 assignable names; the one exception is a name containing a NUL, another control byte (0x01-0x1F) or DEL, which is refused as invalid params"})j"
      R"j(},"required":["principal_id","role"]})j",
-     R"j({"type":"object","properties":{"unassigned":{"type":"boolean"},"principal_id":{"type":"string"},"role":{"type":"string"})j"
+     R"j({"type":"object","properties":{"unassigned":{"type":"boolean","description":"Always true on success; unassigning a role that is not held is not an error"},"removed":{"type":"boolean","description":"True when a grant row was removed, false when none matched (the call changed nothing)"},"principal_id":{"type":"string"},"role":{"type":"string"})j"
      // audit_persisted deliberately NOT documented here — see
      // assign_rbac_role's identical schema comment above for why (fail
      // closed, never a success payload with audit_persisted:false).
-     R"j(},"required":["unassigned","principal_id","role"]})j"},
+     R"j(},"required":["unassigned","removed","principal_id","role"]})j"},
 
     // ── A1: RBAC enforcement enable/disable toggle — MCP twin of
     // PUT /api/v1/rbac/enforcement.
@@ -4056,7 +4091,7 @@ static const ToolDef kTools[] = {
      "check. Requires Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean","description":"true to enable RBAC enforcement, false to disable it"}},"required":["enabled"]})j",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean"},"previous_enabled":{"type":"boolean"},"changed":{"type":"boolean"},)j"
-     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by currently-active local accounts; after disabling: active local accounts holding the admin role"},)j"
+     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal has no row and is never counted; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
      R"j("audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"})j"
      R"j(},"required":["enabled","previous_enabled","changed","post_transition_administrators"]})j"},
 
@@ -23603,7 +23638,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                 if (os_state == live::LiveOsState::kOffline) {
                                     // Answered as every other kind answers an unreachable device.
                                     const auto reply = command_v1::zero_reach_reply(
-                                        ZeroReachCause::Generic, std::string{});
+                                        ZeroReachCause::Generic, std::string{}, nullptr,
+                                        std::string{}, std::string{});
                                     res.set_content(
                                         a4_error(kInternalError, reply.message, reply.remediation,
                                                  static_cast<long>(reply.retry_after_ms.value_or(
@@ -23695,7 +23731,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         const auto cause = classify_zero_reach(
                             dispatched, yuzu::protective::is_protective_action(lk->plugin, lk->action));
                         const auto reply = command_v1::zero_reach_reply(
-                            cause, dispatched.scope_parse_error.value_or(std::string{}));
+                            cause, dispatched.scope_parse_error.value_or(std::string{}),
+                            dispatched.denied ? &*dispatched.denied : nullptr, lk->plugin,
+                            lk->action);
                         outcome = live::live_outcome_for(cause);
                         const std::string token(zero_reach_token(cause));
                         const bool row_ok = domain_row("failure", "reason=" + token);
@@ -26484,8 +26522,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     // six reasons on a request whose RBAC/approval/
                     // kill-switch state is unchanged between the dry run and
                     // the real dispatch a moment later — the residual race
-                    // (state changing in that narrow window) still folds into
-                    // `no_agents_reached` below, same as before #3424/#3511.
+                    // (state changing in that narrow window) is read by the
+                    // `dispatch_denied` arm first below (#7114) and answers
+                    // status `dispatch_denied` with its reason, never
+                    // `no_agents_reached`. The same arm carries the two ADR-3011
+                    // secret refusals, which the dry run cannot see (it
+                    // evaluates no parameters), so eight reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -26503,7 +26545,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     std::string zero_status;
                     std::string zero_message;
                     std::string zero_retry_after_ms_json = "null";
-                    if (dispatch_outcome.scope_parse_error) {
+                    if (dispatch_outcome.denied) {
+                        // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): the
+                        // chokepoint refused at BUILD time, which would otherwise read as
+                        // the no-agents catch-all. The dry run above evaluates no parameters, so
+                        // a refusal that depends on one (ADR-3011: a secret reference that is not
+                        // configured, or a secret that could not be read) arrives only here. It is
+                        // worded by the shared describe_dispatch_denial, never by hand. A failed
+                        // read is retryable; every other reason is a permanent refusal.
+                        const auto& denial = *dispatch_outcome.denied;
+                        const auto text = describe_dispatch_denial(denial.reason, plugin, action,
+                                                                   denial, DenialSurface::kMcp);
+                        zero_status = "dispatch_denied";
+                        zero_message = text.message + ". " + text.remediation;
+                        zero_retry_after_ms_json =
+                            zero_reach_denial(denial.reason).retryable ? "5000" : "null";
+                    } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by
                         // wire_and_dispatch_confined for a malformed Scope-arm
@@ -26642,23 +26699,26 @@ McpServer::HandlerFn McpServer::build_handler(
                     // branch (not only the branch each count "belongs" to)
                     // so `status` is a hint a caller can act on immediately,
                     // never the only source of truth for a mixed failure.
-                    const std::string zero_payload =
-                        JObj()
-                            .add("status", zero_status)
-                            .add("command_id", command_id)
-                            .add("execution_id", execution_id)
-                            .add("agents_reached", 0)
-                            .add("plugin", plugin)
-                            .add("action", action)
-                            .add("message", zero_message)
-                            .raw("retry_after_ms", zero_retry_after_ms_json)
-                            .add("agents_quarantined",
-                                 static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
-                            .add("agents_unknown_plugin",
-                                 static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
-                            .add("agents_kill_switched_os",
-                                 static_cast<int64_t>(dispatch_outcome.kill_switched_os_count))
-                            .str();
+                    JObj zero_obj;
+                    zero_obj.add("status", zero_status)
+                        .add("command_id", command_id)
+                        .add("execution_id", execution_id)
+                        .add("agents_reached", 0)
+                        .add("plugin", plugin)
+                        .add("action", action)
+                        .add("message", zero_message)
+                        .raw("retry_after_ms", zero_retry_after_ms_json)
+                        .add("agents_quarantined",
+                             static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
+                        .add("agents_unknown_plugin",
+                             static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
+                        .add("agents_kill_switched_os",
+                             static_cast<int64_t>(dispatch_outcome.kill_switched_os_count));
+                    if (dispatch_outcome.denied)
+                        zero_obj.add("reason",
+                                     std::string(yuzu::server::detail::to_string(
+                                         dispatch_outcome.denied->reason)));
+                    const std::string zero_payload = zero_obj.str();
                     mcp_audit("failure",
                               zero_status + " execution_id=" + execution_id + approval_audit_join);
                     res.set_content(
@@ -32865,17 +32925,19 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // Governance BLOCKING #2 (audit-log-injection, CWE-117):
                 // every audit call below uses `audit_target_id`, never raw
-                // `principal_id`, as its target_id — matches this file's
-                // established `audit_token`/`log_token` convention
-                // (web_utils.hpp).
-                const std::string audit_target_id = audit_token(principal_id);
-                // Strict username charset — validated BEFORE the
-                // principal_type check below and BEFORE any other audit
-                // call (governance BLOCKING #2's "ordering bug") — matches
-                // the REST route's own reasoning (nothing accepted here is
-                // unreachable via the DELETE twin's URL-path-captured
-                // principal_id).
-                if (!is_valid_username(principal_id)) {
+                // `principal_id`, as its target_id. rbac_audit_target
+                // neutralises it exactly as `audit_token`/`log_token`
+                // (web_utils.hpp) do and bounds it to 256 bytes plus its length,
+                // so a stored over-length id cannot fail the audit write.
+                const std::string audit_target_id = rbac_audit_target(principal_id);
+                // principal_id shape (rbac_assignable_principal.hpp: a strict
+                // local username, or an exact lower-case oidc:/saml: id) is
+                // validated BEFORE the principal_type check below and BEFORE
+                // any other audit call (governance BLOCKING #2's "ordering
+                // bug"). The schema `pattern` already refuses most bad input
+                // at the supervised tier; this is the authority, and the
+                // REST route uses the same helper.
+                if (!is_rbac_assignable_principal(principal_id)) {
                     (void)audit_fn(req, "rbac.role.assigned", "denied", "User", audit_target_id,
                                    "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
@@ -33002,7 +33064,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!audit_ok) {
                     // #3937: fail closed (parity with REST #2466). The grant
                     // committed but its audit row did not persist —
-                    // reconcile via a read, do not retry.
+                    // reconcile via a read, do not retry. The line below makes the gap
+                    // reconcilable from the server log (parity with the REST route).
+                    spdlog::warn("rbac.role.assigned audit row not persisted after commit: "
+                                 "actor={} role={} target={}",
+                                 audit_token(session->username.substr(0, 256)),
+                                 audit_token(role_name.substr(0, 256)), audit_target_id);
                     mcp_audit("error", "audit_persist_failed");
                     res.set_content(
                         a4_error(503,
@@ -33117,8 +33184,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     res.set_content(
                         a4_error(kPermissionDenied,
                                  "unassign_rbac_role requires an MCP-tier bearer token; use "
-                                 "DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id} "
-                                 "instead",
+                                 "DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=<id> "
+                                 "instead (it also addresses an SSO id)",
                                  "use the equivalent REST v1 route from an authenticated browser "
                                  "session, or mint an MCP bearer token with an appropriate tier"),
                         "application/json");
@@ -33133,7 +33200,13 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!is_valid_username(principal_id)) {
+                if (!is_rbac_assignable_principal(principal_id)) {
+                    // rbac_audit_target: the refused value is caller text (CWE-117) and
+                    // may be long; it is neutralised and bounded. At the supervised
+                    // tier the input-schema gate refuses an over-length plain id
+                    // before this handler runs, so the bound is defence in depth here.
+                    (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
+                                   rbac_audit_target(principal_id), "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
                                     "application/json");
                     return;
@@ -33143,7 +33216,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // An unknown but well-formed name stays an idempotent no-op.
                 if (!rbac_text_is_clean(role_name)) {
                     (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
-                                   audit_token(principal_id), "invalid_role_name");
+                                   rbac_audit_target(principal_id), "invalid_role_name");
                     res.set_content(
                         error_response(id, kInvalidParams,
                                        "invalid role format: role name must be valid text "
@@ -33156,7 +33229,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     return stored ? stored->name : role_name;
                 }();
                 // Governance BLOCKING #2 (audit-log-injection, CWE-117):
-                // principal_id is charset-safe past is_valid_username above.
+                // principal_id passed is_rbac_assignable_principal above, which admits no
+                // control byte but is still neutralised and bounded by rbac_audit_target
+                // before it reaches an audit row (a log line uses audit_token/log_token).
                 // role_name is free text within the clean-text rule (no NUL,
                 // no C0 control byte, no DEL: rbac_text_is_clean above; schema:
                 // maxLength:64, no enum/charset, unlike assign_rbac_role's
@@ -33166,7 +33241,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // still neutralised with `audit_token` before it reaches an
                 // audit row. Matches this file's established
                 // `audit_token`/`log_token` convention (web_utils.hpp).
-                const std::string audit_target_id = audit_token(principal_id);
+                const std::string audit_target_id = rbac_audit_target(principal_id);
                 const std::string audit_role = audit_token(role_id);
 
                 // Self-target guard (#397/#403 — third call site; shared via
@@ -33249,6 +33324,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     audit_ok = audit_ok && revoked_ok;
                 }
                 if (!audit_ok) {
+                    // The removal is committed and at least one of its audit rows is not: leave an
+                    // actor-attributed line so the gap can be reconciled from the server log
+                    // (parity with the REST route). audit_target_id is neutralised and bounded.
+                    spdlog::warn("rbac.role.unassigned audit row(s) not persisted after commit: "
+                                 "actor={} role={} target={} removed={}",
+                                 audit_token(session->username.substr(0, 256)),
+                                 audit_token(role_name.substr(0, 256)), audit_target_id,
+                                 result->removed ? "true" : "false");
                     mcp_audit("error", "audit_persist_failed");
                     res.set_content(
                         a4_error(503,
@@ -33259,8 +33342,12 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                nlohmann::json payload = {
-                    {"unassigned", true}, {"principal_id", principal_id}, {"role", role_id}};
+                // `unassigned` stays true (idempotent, additive contract); `removed` is the store's
+                // own flag, the one already written to the audit row above.
+                nlohmann::json payload = {{"unassigned", true},
+                                          {"removed", result->removed},
+                                          {"principal_id", principal_id},
+                                          {"role", role_id}};
                 mcp_audit("success");
                 res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
                                 "application/json");
