@@ -348,8 +348,7 @@ at least four times the worst healthy enumeration measured on the lab hosts, rep
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401); a read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus and disk load are measured on the lab hosts and reported in the pull
-request. To reverse the continuation declaration, remove the row's `continuation_param`, its `static_assert` and the second
-declaring row of the capability test: one approval is then spent per slice.
+request.
 
 ## Consequences
 
