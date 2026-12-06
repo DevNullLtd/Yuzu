@@ -47,29 +47,53 @@
           "support": "supported"
         }
       }
+    },
+    {
+      "action": "secret_check",
+      "definition_ids": [],
+      "legs": {
+        "linux": {
+          "fallback": "",
+          "mechanism": "in-process",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "",
+          "mechanism": "in-process",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "",
+          "mechanism": "in-process",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
     }
   ],
   "caveats": [
-    "**No definition YAML — unreachable via MCP/REST.** No file under `content/definitions/` sets `plugin: example`; the capability rows exist (`server/core/src/capability_decls/plugin_action_catalogue_b.hpp:703,714`) but nothing wires `ping`/`echo` to a `definition_id`, so the two actions can only be exercised by loading the plugin directly.",
+    "**No definition YAML — unreachable via MCP/REST.** No file under `content/definitions/` sets `plugin: example`; the capability rows exist (`server/core/src/capability_decls/plugin_action_catalogue_b.hpp`) but nothing wires the actions to a `definition_id`, so they can only be exercised by loading the plugin directly or, for `secret_check`, through `POST /api/command`.",
     "**`echo` always shows the default in the samples.** All three captures show `echo: (no message)` because the capture driver calls `execute()` with no `message` parameter — the samples don't exercise the parameter-passing path they exist to demonstrate.",
     "**No result status is ever set.** `execute()` never calls a result-status API; every sample reports `UNDECLARED / UNKNOWN /`.",
-    "**No tests.** No file under `tests/` references this plugin.",
+    "**Tests.** `tests/unit/test_command_secrets.cpp` loads this plugin and drives `secret_check` through `LocalDispatcher` inside and outside a secret scope; `ping` and `echo` have no test of their own. `secret_check`'s sample is `[not captured] agent-context`: the secret exists only when the agent delivers one with a command, which `plugin-capture` cannot do, so no present-path row is shown and none is invented.",
     "**Reference/template purpose only.** The file header states its purpose is to be a \"starting point for writing real plugins\" (`example_plugin.cpp:1-6`) — it deliberately does no OS interaction, matching its role as an ABI smoke/reference implementation rather than a functional collector."
   ],
   "definitions": [],
-  "description": "Reference example plugin — responds to 'ping'",
-  "how_it_works": "`execute()` dispatches on the action name with no OS syscalls, subprocess, or file/network I/O (`example_plugin.cpp:63-77`). `ping` writes the literal string `pong` and returns 0 — no parameters, no host state read (`example_plugin.cpp:64-67`). `echo` reads one parameter, `message`, defaulting to `(no message)` when omitted, and writes it back prefixed with `echo: ` (`example_plugin.cpp:69-73`). Any other action name writes `unknown action: <name>` and returns 1 (`example_plugin.cpp:75-76`). `init()` and `shutdown()` are both no-ops — there is no state to set up or tear down (`example_plugin.cpp:56-61`). The plugin deliberately reads or changes no host state; its file header states its purpose is to be a starting point for writing real plugins (`example_plugin.cpp:1-6`), and its capability comment notes every leg is rung 1 \"in-process\" with no OS interaction at all (`example_plugin.cpp:15-17`). No file under `content/definitions/` declares `plugin: example`, so today the plugin cannot be dispatched through a definition id — only a direct plugin load (capture, tooling) reaches it.",
+  "description": "Reference example plugin — responds to 'ping'; 'secret_check' is the reference consumer of per-command secret delivery",
+  "how_it_works": "`execute()` dispatches on the action name with no OS syscalls, subprocess, or file/network I/O (`example_plugin.cpp:91-116`). `ping` writes the literal string `pong` and returns 0 — no parameters, no host state read (`example_plugin.cpp:92-95`). `echo` reads one parameter, `message`, defaulting to `(no message)` when omitted, and writes it back prefixed with `echo: ` (`example_plugin.cpp:97-101`). `secret_check` is the reference consumer of per-command secret delivery (ADR-3011): it reads one parameter, `secret_ref`, which names a secret KEY (a reference, never a value), asks `PluginContext::get_secret` for it on the execute thread and writes `secret_check|<key>|present|<length>` or `secret_check|<key>|absent|0` — never the value (`example_plugin.cpp:103-112`). The secret exists only for the command that names it: the agent delivers it with that command, scoped to this plugin, and the pointer is valid until `execute` returns. Any other action name writes `unknown action: <name>` and returns 1 (`example_plugin.cpp:114-115`). `init()` keeps the plugin's C context so `execute` can call `get_secret`, and `shutdown()` leaves it alone, because a write there would race an `execute` still running on a pool thread (`example_plugin.cpp:81-89`). The plugin deliberately reads or changes no host state; its file header states its purpose is to be a starting point for writing real plugins (`example_plugin.cpp:1-11`), and its capability comment notes every leg is rung 1 \"in-process\" with no OS interaction at all. No file under `content/definitions/` declares `plugin: example`, so today the plugin cannot be dispatched through a definition id — only a direct plugin load (capture, tooling) reaches it.",
   "inputs": [],
   "kind": {
     "collector": true,
     "gathered": false,
     "mutating": false
   },
-  "leg_hash": "23dda8161132",
+  "leg_hash": "550edcb6d369",
   "manifest_version": 1,
   "name": "example",
   "outputs": [],
-  "outputs_note": "Each action writes exactly one line of plain text via `ctx.write_output()` (`example_plugin.cpp:65,71,75`) — there is no pipe-delimited row schema, discriminator field, or empty-row placeholder convention as used by the collector-style plugins. A call on a known action name always produces one output line and returns 0; an unrecognized action name writes `unknown action: <action>` and returns 1 (`example_plugin.cpp:75-76`).",
+  "outputs_note": "Each action writes exactly one line of plain text via `ctx.write_output()` (`example_plugin.cpp:93,99,109,114`). `secret_check` writes `secret_check|<key>|<present|absent>|<length>`: the key is the reference the caller named, restricted to letters, digits, `_`, `.` and `-` (anything else is shown as `?`, so a reference cannot forge another row), and the length is the byte length of the delivered secret, `0` when none arrived. The value is never written. A call on a known action name always produces one output line and returns 0; an unrecognized action name writes `unknown action: <action>` and returns 1 (`example_plugin.cpp:114-115`).",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -77,8 +101,8 @@
   },
   "privileges": [
     {
-      "grant": "None — no OS call is made (`example_plugin.cpp:63-77`)",
-      "if_refused": "n/a — no external resource is read; both actions return rc 0 for a known action name",
+      "grant": "None — no OS call is made (`example_plugin.cpp:91-116`)",
+      "if_refused": "n/a — no external resource is read; every action returns rc 0 for a known action name",
       "measured": "2026-09-07, bare-metal, Windows NT 10.0.26200.0 x64 (`docs/samples/windows.txt:1`)",
       "os": "Windows",
       "runs_as": "no `docs/agent-privilege-model.md` row; sample captured as `SYSTEM`"
@@ -134,12 +158,22 @@
             "echo: (no message)"
           ],
           "truncated": false
+        },
+        {
+          "action": "secret_check",
+          "not_captured": "agent-context: the secret exists only when the agent delivers one with a command over a server stream, which plugin-capture does not provide; without one the action answers absent",
+          "params": "",
+          "rc": 0,
+          "result_status": null,
+          "row_count": 0,
+          "rows": [],
+          "truncated": false
         }
       ],
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "23dda8161132",
+        "leg_hash": "550edcb6d369",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0"
@@ -178,12 +212,22 @@
             "echo: (no message)"
           ],
           "truncated": false
+        },
+        {
+          "action": "secret_check",
+          "not_captured": "agent-context: the secret exists only when the agent delivers one with a command over a server stream, which plugin-capture does not provide; without one the action answers absent",
+          "params": "",
+          "rc": 0,
+          "result_status": null,
+          "row_count": 0,
+          "rows": [],
+          "truncated": false
         }
       ],
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "23dda8161132",
+        "leg_hash": "550edcb6d369",
         "os": "macos",
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501 (jsmith)"
@@ -222,12 +266,22 @@
             "echo: (no message)"
           ],
           "truncated": false
+        },
+        {
+          "action": "secret_check",
+          "not_captured": "agent-context: the secret exists only when the agent delivers one with a command over a server stream, which plugin-capture does not provide; without one the action answers absent",
+          "params": "",
+          "rc": 0,
+          "result_status": null,
+          "row_count": 0,
+          "rows": [],
+          "truncated": false
         }
       ],
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "23dda8161132",
+        "leg_hash": "550edcb6d369",
         "os": "windows",
         "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
         "privilege": "SYSTEM"
@@ -252,6 +306,15 @@
       "operation": "Read",
       "risk_tier": "Low",
       "securable": "Inventory"
+    },
+    {
+      "action": "secret_check",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "AdminOrApproval",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Medium",
+      "securable": "Inventory"
     }
   ],
   "source": {
@@ -268,9 +331,10 @@
   },
   "version": "0.1.0",
   "where_the_data_goes": [
-    "**MCP / REST.** No definition YAML exists for `example` (no file under `content/definitions/` sets `plugin: example`), so there is no `definition_id` to discover via `discover_instructions`/`get_definition` or run via `execute_instruction` today — `ping` and `echo` are unreachable from the MCP/REST surface until a definition is authored. The only paths that load this plugin today are the plugin-capture driver (`PluginHandle::load` + `LocalDispatcher::run`, used for the samples below) and direct test/tooling loads of the shared library.",
+    "**MCP / REST.** No definition YAML exists for `example` (no file under `content/definitions/` sets `plugin: example`), so there is no `definition_id` to discover via `discover_instructions`/`get_definition` or run via `execute_instruction` today. `ping` and `echo` are unreachable from the MCP/REST surface until a definition is authored; `secret_check` is dispatched by plugin and action through `POST /api/command` (a gated action: an administrator or an approval, and, when `secret_ref` is supplied, `PluginSecret:Read`). The only paths that load this plugin today are the plugin-capture driver (`PluginHandle::load` + `LocalDispatcher::run`, used for the samples below) and direct test/tooling loads of the shared library.",
     "**Not consumed by** daily-sync, the Echo warehouse, DEX, or metrics — nothing schedules this plugin; it runs only when explicitly loaded.",
-    "**Sensitivity.** Both actions carry no host state — `ping`'s row is a fixed literal and `echo`'s row is only the operator-supplied `message` parameter echoed back; nothing about the device, an account, or installed software is read or reported.",
+    "**Secrets (ADR-3011).** `secret_check` is the reference a second plugin author copies. Configure a secret under the `example` plugin (`PUT /api/v1/plugin-config/example/<key>/secret`), then dispatch `example.secret_check` with `secret_ref=<key>` to a directly connected agent whose Subscribe stream presented its own enrolled certificate. Secret keys this plugin reads: whatever key `secret_ref` names, in the `example` namespace only; no key is read unless the caller names it. The action reports only that the secret arrived and its length, so the plugin is not a way to read a secret back. Gateway-routed and certificate-less agents are refused by the server and never receive one.",
+    "**Sensitivity.** No action carries host state — `ping`'s row is a fixed literal, `echo`'s row is only the operator-supplied `message` parameter echoed back, and `secret_check`'s row is the operator-supplied reference plus a length; nothing about the device, an account, or installed software is read or reported, and a secret's value is never written.",
     "**Siblings:** none — a standalone ABI/host reference plugin, not part of an inventory family (`example_plugin.cpp:1-6`)."
   ]
 }

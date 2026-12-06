@@ -2142,12 +2142,28 @@ public:
                           "operator-thrown emergency stop, deliberately distinct from the "
                           "`forbidden` authorization verdict. `POST` and `DELETE "
                           "/api/v1/quarantine` (#6065) are a third emitter: each runs the "
-                          "same pre-dispatch check before writing or releasing a record.",
+                          "same pre-dispatch check before writing or releasing a record. "
+                          "`secret_not_configured` and `secret_unavailable` (ADR-3011) are a "
+                          "refusal to attach the secret a dispatch named: the reference is not a "
+                          "configured secret, or the secret could not be read (or its evidence "
+                          "row could not be stored).",
                           "counter");
-        for (auto reason : {"unclassified", "ambiguous", "anonymous_operator", "forbidden",
-                            "approval_required", "kill_switched"}) {
-            metrics_.counter("yuzu_server_dispatch_denied_total", {{"reason", reason}});
+        for (auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
+            metrics_.counter("yuzu_server_dispatch_denied_total",
+                             {{"reason", std::string(yuzu::server::detail::to_string(reason))}});
         }
+        metrics_.describe("yuzu_server_secret_delivery_refused_total",
+                          "Secret-bearing commands (ADR-3011) the send path refused to deliver, "
+                          "by reason: `gateway_route` (the target is gateway-routed or only "
+                          "reachable through the directory, where the server cannot see the "
+                          "agent's certificate) and `unbound_stream` (the direct stream did not "
+                          "present the agent's own verified client certificate: a plaintext "
+                          "listener, a certificate-less or legacy session, a mismatched or "
+                          "foreign-CA certificate). Zero means no secret-bearing command was refused: "
+                          "either none was sent or every one was delivered.",
+                          "counter");
+        for (auto reason : {"gateway_route", "unbound_stream"})
+            metrics_.counter("yuzu_server_secret_delivery_refused_total", {{"reason", reason}});
         metrics_.describe("yuzu_server_dispatch_tag_invalid_total",
                           "ClassifiedCommands whose dispatch_tag failed to decode at the send "
                           "path - a defensive check behind the type invariant, so any non-zero "
@@ -3425,10 +3441,11 @@ public:
                           "mechanism (file / registry / service) as registered and not inert. No "
                           "series while the OS has agents in yuzu_fleet_spark_reporting means none "
                           "of them lists it: unsupported on that OS or build (e.g. no file on "
-                          "linux), failed to register, failed at start, degraded at runtime (File "
-                          "worker, Registry sweeper), its Service worker (Linux or Windows) is dead "
-                          "or stalled, or (Linux Service) the system bus is lost or has no "
-                          "systemd1 owner and no reconnect has yet passed", "gauge");
+                          "linux), failed to register, failed at start, degraded at runtime or "
+                          "stalled (File worker), degraded at runtime (Registry sweeper), its "
+                          "Service worker (Linux or Windows) is dead or stalled, or (Linux Service) "
+                          "the system bus is lost or has no systemd1 owner and no reconnect has yet "
+                          "passed", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
@@ -7142,6 +7159,28 @@ public:
                              // plaintext, DEK or key bytes (secret_codec.hpp).
                              .detail = detail_json,
                              .result = failure ? "failure" : "success"});
+                    });
+            }
+
+            // ADR-3011: the plugin-config codec is the one that now DECRYPTS for delivery, so its
+            // decrypt failures (a tampered or wrong-KEK blob) must reach the audit log like the
+            // auth codec's do. Same shape, same lifetime rule: it reads `audit_store_` at call
+            // time and `stop()` clears it before the codec is destroyed.
+            if (plugin_config_secret_codec_) {
+                plugin_config_secret_codec_->set_audit_hook(
+                    [this](std::string_view verb, const std::string& detail_json) {
+                        if (!audit_store_ || !audit_store_->is_open())
+                            return;
+                        const bool failure = (verb == "secret.decrypt_failure");
+                        (void)audit_store_->log({.timestamp = std::time(nullptr),
+                                                 .principal = "system:secret-codec",
+                                                 .principal_role = "system",
+                                                 .action = std::string(verb),
+                                                 .target_type = "Secret",
+                                                 .target_id = "plugin_config_store",
+                                                 // identifiers only (secret_codec.hpp)
+                                                 .detail = detail_json,
+                                                 .result = failure ? "failure" : "success"});
                     });
             }
 
@@ -13191,11 +13230,11 @@ public:
         // auth_key_provider_ auth_secret_codec_ above borrows — so both
         // stores/codecs must be gone before auth_key_provider_.reset()
         // (docs/postgres-store-playbook.md:112 destruct-before-pool, applied
-        // transitively to the shared key provider too). No audit hook to
-        // clear: PluginConfigStore's SecretCodec is never wired to
-        // audit_store_ (its own audit trail runs through
-        // plugin_config_routes.cpp's rest_audit.hpp calls, not the codec's
-        // ADR-0010 audit hook).
+        // transitively to the shared key provider too). Since ADR-3011 the
+        // codec IS wired to audit_store_ (decrypt failures on the delivery
+        // path): clear its hook first, as for auth_secret_codec_ above.
+        if (plugin_config_secret_codec_)
+            plugin_config_secret_codec_->set_audit_hook({});
         // EnablementStore borrows pg_pool_ too (its own PgPool&), so it goes first.
         enablement_store_.reset();
         plugin_config_store_.reset();
@@ -15689,24 +15728,74 @@ private:
                       })
                 : yuzu::server::detail::KillSwitchFn{},
             plugin, action, command_id, parameters, payload, stagger_seconds, delay_seconds,
-            target_arm, execution_id);
+            target_arm, execution_id,
+            // ADR-3011: the ONE production opener of a secret's plaintext. An unwired store is an
+            // empty opener, and a dispatch that names a secret is then refused (fail closed).
+            plugin_config_store_ != nullptr
+                ? yuzu::server::detail::SecretOpenFn(
+                      [this](std::string_view p, std::string_view k)
+                          -> std::expected<SecureBuffer, yuzu::server::detail::SecretOpenError> {
+                          auto opened = plugin_config_store_->open_secret_for_dispatch(p, k);
+                          if (opened)
+                              return std::move(*opened);
+                          using E = PluginConfigStore::Error;
+                          return std::unexpected(
+                              (opened.error() == E::NotFound || opened.error() == E::InvalidInput)
+                                  ? yuzu::server::detail::SecretOpenError::NotConfigured
+                                  : yuzu::server::detail::SecretOpenError::Unavailable);
+                      })
+                : yuzu::server::detail::SecretOpenFn{});
 
         if (!finalized) {
-            // The only denial `finalize_classified_command` can produce is
-            // KillSwitched — classification/authorization already succeeded
-            // above. #1398 hardening (Gate 4 consistency-auditor, INFO): route
-            // through the shared to_string() rather than a hand-duplicated
-            // literal — the exact drift this helper exists to prevent.
+            // `finalize_classified_command` refuses for the kill switch (#1398 hardening: the
+            // shared to_string(), never a hand-duplicated literal) and, since ADR-3011, for a
+            // secret it could not attach. Classification and authorization already succeeded
+            // above, so the reason is read from the denial, never assumed.
+            const std::string_view reason_label =
+                yuzu::server::detail::to_string(finalized.error().reason);
             metrics_
-                .counter("yuzu_server_dispatch_denied_total",
-                         {{"reason", std::string(yuzu::server::detail::to_string(
-                                        yuzu::server::detail::DispatchDenialReason::KillSwitched))}})
+                .counter("yuzu_server_dispatch_denied_total", {{"reason", std::string(reason_label)}})
                 .increment();
-            spdlog::warn("dispatch denied: {}:{} reason=kill_switched caller={}", plugin, action,
+            spdlog::warn("dispatch denied: {}:{} reason={} caller={}", plugin, action, reason_label,
                          caller.system ? std::string("system")
                                        : (caller.principal.empty() ? std::string("(anonymous)")
                                                                    : caller.principal));
             return std::unexpected(finalized.error());
+        }
+
+        // ADR-3011: the evidence row for a secret delivery, written BEFORE anything is sent and
+        // failing closed: a delivery that cannot be recorded is not made. It names the key and
+        // the command only, never a value (`redact_secret_for_audit` has no value parameter).
+        if (yuzu::server::detail::carries_secrets(finalized->wire())) {
+            const auto& wire = finalized->wire();
+            const yuzu::server::plugin_config::PluginKey pk{wire.plugin(), wire.secrets(0).key()};
+            bool recorded = false;
+            if (audit_store_ && audit_store_->is_open()) {
+                AuditEvent ev;
+                ev.timestamp = std::time(nullptr);
+                ev.principal = caller.system ? std::string("system") : caller.principal;
+                ev.principal_role = caller.system ? std::string("system") : caller.principal_role;
+                ev.action = "plugin_secret.deliver";
+                ev.target_type = "PluginSecret";
+                ev.target_id = yuzu::server::plugin_config::canonical_plugin_key(pk);
+                ev.detail = yuzu::server::plugin_config::redact_secret_for_audit(pk) +
+                            " action=" + wire.action() + " command_id=" + command_id;
+                ev.result = "attempted";
+                recorded = audit_store_->log(ev);
+            }
+            if (!recorded) {
+                const auto reason =
+                    yuzu::server::detail::DispatchDenialReason::SecretUnavailable;
+                metrics_
+                    .counter("yuzu_server_dispatch_denied_total",
+                             {{"reason", std::string(yuzu::server::detail::to_string(reason))}})
+                    .increment();
+                spdlog::warn("dispatch denied: {}:{} reason={} (the plugin_secret.deliver "
+                             "evidence row could not be stored)",
+                             plugin, action, yuzu::server::detail::to_string(reason));
+                return std::unexpected(yuzu::server::detail::DispatchDenial{
+                    reason, "PluginSecret", yuzu::server::authz::Operation::Read});
+            }
         }
 
         // #4990 (UP-7): the SERVER's record of this dispatch, written once, here, at the one
@@ -15744,7 +15833,8 @@ private:
                                                finalized->wire().action(), execution_id,
                                                record_latch);
 
-        return *finalized;
+        // Moved, never copied: a copy would hold a second plaintext of any delivered secret.
+        return std::move(*finalized);
     }
 
     /// A-3: the `ConfinedDispatchSink` literal both `dispatch_confined` and
@@ -16147,6 +16237,9 @@ private:
         audit_kill_switched_os_dispatch("dispatch_closure", caller.principal,
                                         caller.principal_role, command_id, plugin,
                                         outcome.kill_switched_os_count);
+        // ADR-3011 D4: targets the send path refused a delivered secret to, as ONE aggregate row.
+        audit_secret_route_refused("dispatch_closure", caller.principal, caller.principal_role,
+                                   command_id, plugin, classified->secret_refusals());
         if (outcome.os_gate_unreadable)
             audit_os_gate_unreadable(caller.principal, caller.principal_role, command_id, plugin);
 
@@ -17194,6 +17287,22 @@ private:
                                        std::size_t count) {
         audit_dispatch_withheld(route, principal, principal_role, command_id, plugin, count,
                                 yuzu::server::kReasonUnknownPlugin, "plugin_not_found");
+    }
+
+    // ADR-3011 D4: the secret-route sibling. The send path already counted and logged each refused
+    // target (`yuzu_server_secret_delivery_refused_total{reason}`, `refuse_secret_route`), so this
+    // adds no second metric: ONE aggregate `command.dispatch_withheld` row per dispatch, in the
+    // same `reason=<token> agents=N` grammar, so a refusal is audited as well as counted. The
+    // row carries the command id, which joins it to the dispatch's `plugin_secret.deliver` row
+    // (written `attempted`, before any send). `route` is unused: there is no per-route metric.
+    void audit_secret_route_refused(std::string_view /*route*/, const std::string& principal,
+                                    const std::string& principal_role,
+                                    const std::string& command_id, const std::string& plugin,
+                                    std::size_t count) {
+        if (count == 0)
+            return;
+        write_withheld_row(principal, principal_role, command_id, plugin,
+                           "secret_route_refused agents=" + std::to_string(count));
     }
 
     // #5294: the per-OS kill-switch sibling -- same aggregate row and metric,
@@ -20199,6 +20308,13 @@ private:
                                const std::string& plugin, std::size_t count) {
                         audit_kill_switched_os_dispatch(route, principal, principal_role,
                                                         command_id, plugin, count);
+                    },
+                    .audit_secret_route_refused_fn =
+                        [this](std::string_view route, const std::string& principal,
+                               const std::string& principal_role, const std::string& command_id,
+                               const std::string& plugin, std::size_t count) {
+                        audit_secret_route_refused(route, principal, principal_role, command_id,
+                                                   plugin, count);
                     },
                     .audit_os_gate_unreadable_fn =
                         [this](const std::string& principal, const std::string& principal_role,

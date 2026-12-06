@@ -751,7 +751,7 @@ Eight roles are created automatically and cannot be deleted:
 | `Workflow` | Multi-step workflow definitions and executions |
 | `ProductPack` | Installed product packs |
 | `PluginConfig` | Per-plugin configuration and kill switches |
-| `PluginSecret` | Per-plugin secret material — never Operator-readable |
+| `PluginSecret` | Per-plugin secret material — never Operator-readable. `Write` sets or rotates a secret, `Delete` removes it, and `Read` authorises a dispatch that names a stored secret (ADR-3011): the secret is sent to the plugin with that one command, never returned by a route or tool |
 | `UploadGrant` | Upload-grant mint/revoke lifecycle |
 | `PowerManagement` | `power_health.set_power_plan`, the plugin surface's only destructive power action |
 | `Directory` | AD/Entra-synced user and group data |

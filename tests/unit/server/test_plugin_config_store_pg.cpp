@@ -29,6 +29,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -334,6 +335,119 @@ TEST_CASE("A set secret decrypts under the deterministic scope_key AAD — the r
     // Overwrite: a fresh DEK, same scope_key AAD, still decrypts.
     REQUIRE(w.store.set_secret("email", "smtp.password", "second-value", "bob").has_value());
     CHECK(decrypt_stored("email", "smtp.password") == "second-value");
+}
+
+// ── open_secret_for_dispatch (ADR-3011): the one plaintext reader ────────
+
+namespace {
+std::string as_string(const yuzu::server::SecureBuffer& b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+}
+} // namespace
+
+TEST_CASE("[pg][plugin_config][secret_open] set then open returns the exact bytes",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "first-0123456789", "alice").has_value());
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE(got.has_value());
+    CHECK(as_string(*got) == "first-0123456789");
+
+    // A rotation is read at the next open: no cache.
+    REQUIRE(w.store.set_secret("example", "it_a", "second", "alice").has_value());
+    auto again = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE(again.has_value());
+    CHECK(as_string(*again) == "second");
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a key never set, a deleted key and another plugin's key "
+          "are NotFound",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    auto missing = w.store.open_secret_for_dispatch("example", "never_set");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error() == PluginConfigStore::Error::NotFound);
+
+    // Scoping: the same key name under another plugin is a different secret.
+    REQUIRE(w.store.set_secret("status", "it_a", "status-only", "alice").has_value());
+    auto other = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error() == PluginConfigStore::Error::NotFound);
+
+    REQUIRE(w.store.delete_secret("status", "it_a").has_value());
+    auto deleted = w.store.open_secret_for_dispatch("status", "it_a");
+    REQUIRE_FALSE(deleted.has_value());
+    CHECK(deleted.error() == PluginConfigStore::Error::NotFound);
+
+    auto bad = w.store.open_secret_for_dispatch("Bad Plugin", "it_a");
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error() == PluginConfigStore::Error::InvalidInput);
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a row with an emptied sealed value is an error, never "
+          "NotFound or an empty secret",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "value", "alice").has_value());
+    exec_sql(db.dsn(), "UPDATE plugin_config_store.secrets SET sealed_value = ''::bytea "
+                       "WHERE plugin = 'example' AND key = 'it_a'");
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::SecretUnavailable);
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a tampered blob fails, is counted and fires the audit hook",
+          "[pg][store][plugin_config][secret_open]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    std::vector<std::string> verbs;
+    w.codec.set_audit_hook(
+        [&verbs](std::string_view verb, const std::string&) { verbs.emplace_back(verb); });
+    REQUIRE(w.store.set_secret("example", "it_a", "value-to-tamper", "alice").has_value());
+    exec_sql(db.dsn(),
+             "UPDATE plugin_config_store.secrets "
+             "SET sealed_value = set_byte(sealed_value, length(sealed_value) - 1, "
+             "get_byte(sealed_value, length(sealed_value) - 1) # 255) "
+             "WHERE plugin = 'example' AND key = 'it_a'");
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    w.codec.set_audit_hook({}); // the hook captures a local: clear it before it goes away
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::SecretUnavailable);
+    CHECK_FALSE(w.codec.decrypt_failure_counts().empty());
+    CHECK(std::find(verbs.begin(), verbs.end(), "secret.decrypt_failure") != verbs.end());
+}
+
+TEST_CASE("[pg][plugin_config][secret_open] a closed store and an exhausted lease are Unavailable, "
+          "never NotFound",
+          "[pg][store][plugin_config][secret_open]") {
+    {
+        PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent connect_timeout=1",
+                         .size = 1,
+                         .connect_timeout_s = 1}};
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PluginConfigStore closed{bad_pool, codec};
+        REQUIRE_FALSE(closed.is_open());
+        auto got = closed.open_secret_for_dispatch("example", "it_a");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error() == PluginConfigStore::Error::Unavailable);
+    }
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_secret("example", "it_a", "value", "alice").has_value());
+    std::vector<PgPool::Lease> held;
+    for (std::size_t i = 0; i < w.pool.size(); ++i) {
+        auto lease = w.pool.try_acquire_for(std::chrono::milliseconds{1000});
+        REQUIRE(lease);
+        held.push_back(std::move(lease));
+    }
+    auto got = w.store.open_secret_for_dispatch("example", "it_a");
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == PluginConfigStore::Error::Unavailable);
 }
 
 TEST_CASE("set_secret rejects an empty or oversized plaintext as InvalidInput",
