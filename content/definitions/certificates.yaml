@@ -1101,10 +1101,10 @@ spec:
         description: >
           The token of the cursor row of the previous slice of this same walk; leave empty for
           the first slice. A cursor is valid only in the agent process that issued it, for this
-          request (source kinds, filters and as_of): a token the agent did not issue, one from
-          before an agent restart, one from the discover or scan action and one carried to a changed
-          request or to a changed list of local disks are refused with bad_cursor before any
-          certificate is read.
+          request (source kinds, filters and as_of): a token the agent did not issue, one sealed
+          under a key this agent process does not hold (an agent restart draws a new key), one from the
+          discover or scan action and one carried to a changed request or to a changed list of local
+          disks are refused with bad_cursor before any certificate is read.
         validation:
           maxLength: 65408
       issuer:
