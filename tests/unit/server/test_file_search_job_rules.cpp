@@ -331,8 +331,11 @@ TEST_CASE("a match row over the byte bound makes the answer unknown, nothing rea
     const std::string over = row_of(kMaxMatchRowBytes + 1);
     const std::string exact = row_of(kMaxMatchRowBytes);
 
-    // No match and no cursor is read out of an answer that holds one.
-    check_unknown(judge({kMatch, over, "cursor|c", trailer("ok")}), "match_row_too_large");
+    // No match and no cursor is read out of an answer that holds one: the match and the cursor
+    // rows sit before the over-bound row, so each is already read when the row is reached.
+    const SliceAnswer refused = judge({kMatch, "cursor|c", over, trailer("ok")});
+    check_unknown(refused, "match_row_too_large");
+    CHECK(refused.cursor.empty());
     const SliceAnswer kept = judge({exact, "cursor|c", trailer("ok")});
     CHECK(kept.outcome == SliceOutcome::ok);
     CHECK(kept.matches == std::vector<std::string>{exact});
