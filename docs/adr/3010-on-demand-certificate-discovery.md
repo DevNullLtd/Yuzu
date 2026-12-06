@@ -281,8 +281,10 @@ A second read that fails or is cut is that, never a change; the one exception is
 gone, or a link or another non-regular file in its place, which is `store_changed_during_read`. The rule is keyed on how the bytes were
 assembled, never on file size, and a tier 2 file that hits the sniff is read from offset 0 again through the same
 path. It cannot see a rewrite that lands identically twice. A listing the walker could not finish before it entered
-a directory, completed an entry or restarted, or one that ended with an exception, is tried again, and the third such cut at one position skips the
-innermost directory of the position, or ends the root, with `partial` and `no_progress`. `paged_dirs` is off for
+a directory, completed an entry or restarted is tried again, and the third such cut at one position skips the
+innermost directory of the position, or ends the root, with `partial` and `no_progress`; a walk that ends with an
+exception outside a listing is counted the same way. A listing that ends with an exception is that directory's gap,
+`partial` with `unreadable_directory`, and the walk goes on. `paged_dirs` is off for
 `discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
 
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
