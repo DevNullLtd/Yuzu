@@ -426,7 +426,7 @@ def wipe_guard_findings(name: str, src: str) -> list[str]:
 
 
 def shell_pace_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D11: the governor paces every listing and read. The four shells that build a file leg for discover or
+    """ADR-3010 D12: the governor paces every listing and read. The four shells that build a file leg for discover or
     scan build it through `paced(..., ctx.pace)`, so a walk's discover and scan stages are paced (no unit test links
     a shell). The walk's own shells are paced by walk_stages and are not named here."""
     if name not in PACED_SHELLS:

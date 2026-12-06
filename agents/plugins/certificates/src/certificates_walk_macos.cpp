@@ -1,4 +1,4 @@
-// certificates_walk_macos.cpp -- the macOS shell of the certificates `walk` action (ADR-3010 D11): the mount table and
+// certificates_walk_macos.cpp -- the macOS shell of the certificates `walk` action (ADR-3010 D12): the mount table and
 // the leg of one unit. Which mounts are units, which are refused and which are pruned is decided by
 // agents/shared/file_search_volume_plan.hpp's build_plan and certificates_walk.hpp's volumes_of, tested on every OS;
 // this file only reads the table and builds the leg. The user directories are not walked (ADR-3010 D10a).

@@ -17,7 +17,7 @@
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
 /// named, so a dispatch needs an administrator or an approval; `walk` reads every local disk after those
-/// places (ADR-3010 D11), gated the same way and the one row here that declares a continuation parameter, so one
+/// places (ADR-3010 D12), gated the same way and the one row here that declares a continuation parameter, so one
 /// approval covers the slices of one walk; `delete` removes a certificate from a system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
@@ -114,7 +114,7 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
         .plugin = "certificates",
         .action = "walk",
         // Reads `discover`'s stores and `scan`'s locations first, then every local disk, for certificate files and
-        // keystores (ADR-3010 D11), and reports the certificates in them. It writes nothing, never parses or
+        // keystores (ADR-3010 D12), and reports the certificates in them. It writes nothing, never parses or
         // returns a private key and fetches no secret. Gated AdminOrApproval like `scan`, at High risk: it opens
         // files on every local disk nobody named. It declares `cursor` as its continuation parameter, like
         // `file_search.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under

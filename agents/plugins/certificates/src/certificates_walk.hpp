@@ -1,4 +1,4 @@
-// certificates_walk.hpp -- the pure plan of the certificates `walk` action (ADR-3010 D11): find certificates anywhere
+// certificates_walk.hpp -- the pure plan of the certificates `walk` action (ADR-3010 D12): find certificates anywhere
 // on the local disks, after the likely places. No OS call, no file, no process: the shells
 // (certificates_walk_{linux,macos,win}.cpp) read the mount table or the drive list and build the leg of each unit, and
 // everything they hand over is judged here, on every OS.

@@ -1247,7 +1247,7 @@ TEST_CASE("walk stages: discover, then scan, then the notes, then the units, eac
     CHECK(coverage_ids(all) == std::vector<std::string>{"discover:one", "scan:one", "walk:/proc", "walk:/r"});
     CHECK(all.count("cert") == 1);
     CHECK(all.cursor().empty());
-    // ADR-3010 D11: a walk that was refused a mount reads partial at the trailer, wherever the refusal sits
+    // ADR-3010 D12: a walk that was refused a mount reads partial at the trailer, wherever the refusal sits
     CHECK(all.trailer().find("coverage=partial") != std::string::npos);
     CHECK(all.trailer().find("coverage=complete") == std::string::npos);
     // the control: the same walk with no refused mount and no note reads complete
@@ -1745,7 +1745,7 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
 
 TEST_CASE("walk acceptance: a file reached by two stages is reported by each, as two occurrences of one certificate",
           "[certificates_walk][acceptance][stages]") {
-    // ADR-3010 D11: the scan stage walks /r/s and the disk unit walks /r, which holds /r/s: the same file is read by both
+    // ADR-3010 D12: the scan stage walks /r/s and the disk unit walks /r, which holds /r/s: the same file is read by both
     Rig rig;
     rig.add("/r/s/a.pem", leaf_pem());
     cw::WalkCtx ctx;

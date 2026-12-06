@@ -1,4 +1,4 @@
-// certificates_walk_linux.cpp -- the Linux shell of the certificates `walk` action (ADR-3010 D11): the mount table
+// certificates_walk_linux.cpp -- the Linux shell of the certificates `walk` action (ADR-3010 D12): the mount table
 // and the leg of one unit. Which mounts are units, which are refused and which are pruned is decided by
 // agents/shared/file_search_volume_plan.hpp's build_plan and certificates_walk.hpp's volumes_of, tested on every OS;
 // this file only reads the table and builds the leg. No home is pruned: Linux homes are read.
