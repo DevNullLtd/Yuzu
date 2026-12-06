@@ -2836,8 +2836,8 @@ three JIT-elevation routes keep their own handler gate. What an operator or scri
   credential cannot be resolved by the pre-routing authentication (it reads the store on every
   request; a cookie session is still served from the validation cache for about 30 seconds of a
   stall, and only once that cache lapses is it in the same position), so the request is answered
-  as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api/`, `/events` and `/mcp/`
-  paths; other paths, such as `/fragments/`, get a redirect or `HX-Redirect` instead), with no
+  as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and
+  the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect` instead), with no
   step-up envelope, no engine quota and no step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit,
   the `401` for no session, the engine quota `429`) and the `503` of a server with no wired
   authentication store, which every caller class gets. An engine principal cannot satisfy a TOTP
