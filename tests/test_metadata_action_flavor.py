@@ -13,8 +13,9 @@ No other test catches a regression: tests/test_image_publish.py writes
 runs only on a tag. A dropped `flavor`, or a new metadata-action step without
 one, would first fail at the next stable tag, after the full build matrix.
 
-The threat is an accidental edit, not hostile YAML: a committer able to hide a
-step could as easily edit this test. The files are read with PyYAML, so
+The threat is an accidental edit, not hostile YAML or a disguised script: a
+committer able to hide a step, or a write to TAGS, could as easily edit this
+test (owner ruling, 2026-12-06, #9273). The files are read with PyYAML, so
 quoting, escapes, anchors and aliases, folded scalars and flow style resolve
 to the values GitHub sees (an earlier stdlib line reader could not keep up;
 owner decision 2026-11-30). The loader refuses non-scalar keys everywhere and
@@ -107,7 +108,7 @@ What it pins in those files:
   resolves them; the `steps['<id>']` index form is refused) for the id of
   one of the job's own metadata-action steps (an id that is not read as text,
   such as `id: true`, is refused by name), and its `run` reads `$TAGS` and
-  does not write TAGS itself (an assignment such as `TAGS=`, `TAGS+=` or
+  names TAGS only to read it, so it cannot write TAGS itself (an assignment such as `TAGS=`, `TAGS+=` or
   `TAGS[0]=`, with or without `export`, `local` or `declare`, or `read`,
   `mapfile`, `readarray`, `unset`, `printf -v`, `declare -n` or `for` naming
   it). The rule is a whitelist, so it fails closed: every mention of the name
@@ -145,8 +146,14 @@ name (`docker/metadata-action${{ env.AT_REF }}`); a wrapper given the
 owner and the repository as separate inputs; a Tag step whose script reads
 `$TAGS` but also, or instead, passes a hand-typed tag, or writes TAGS in a
 form that does not spell the name (`eval`, a name built by expansion such as
-`declare ${T}GS=...` or a computed nameref, a quoting split such as `T''AGS`,
-a sourced script, a `BASH_ENV` or a `shell:` override on the step)
+`declare ${T}GS=...` or a computed nameref, a quoting split such as `T''AGS`);
+more generally, anything bash runs that is not the run's literal text: a
+sourced script, an alias (its text is read again as source, so one ending in
+a backslash can join the next line into the name), code delivered through the
+environment (`BASH_ENV`, a `BASH_FUNC_*` function, `PS4` under `set -x`,
+`BASHOPTS` or `SHELLOPTS`), whether set on the step or by an earlier step
+through `GITHUB_ENV`, and a `shell:` set on the step or as a job or workflow
+`defaults.run.shell`
 (image-publish.sh's distinct-tags check refuses a second `:latest` on a stable
 release only; on a prerelease a hand-typed `:latest` is the only one, and it
 is accepted: #9638); a tag mover not spelled `image-publish.sh tag`, in a new
