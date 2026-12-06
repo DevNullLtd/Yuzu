@@ -51,6 +51,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **What it never does.** It never parses or returns a private key; the buffer a read returns and each decrypted safe are wiped when the parse ends, while the file reader's own copies of the bytes, what it held when a read failed and OpenSSL's copy of a decoded PKCS#12 are freed, not wiped; the keystore passwords it tries are none, the empty password and `changeit`, and a row says which opened a keystore, never the password. The per-user profile directories of Windows and macOS are not read (a `not_attempted` coverage row with `user_dir_unmeasured`).
 - **What you need to do:** nothing; to use it, run the instruction with an administrator or an approval.
 
+## New action: `certificates.walk` (a gated read that walks the local disks)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** The `certificates` plugin gains `walk` (the `security.certificates.walk` instruction): `discover`'s stores, then `scan`'s locations, then every local disk, for certificate files and keystores. It reuses `discover`'s rows, filters and cursor under its own cursor label and a third source kind, `disk`. See the [plugin README](../../agents/plugins/certificates/README.md) for the stages, the disks walked and the bounds.
+- **It is gated, and one approval covers a walk.** `walk` dispatches under `Security:Read` at High risk and is gated to an administrator or an approval. It is the second action whose catalogue row declares a continuation parameter (`cursor`): over raw MCP one approval covers the slices of one walk on one device for 24 hours from its first use. On the REST API and in the UI each slice needs its own approval, and a walk over a fleet needs one approval per device. A first call that answers `busy` has used its approval. A policy check on it shows `blocked` with reason `gated`. Every `walk` row is in the Forensics read tier like every other `certificates` row.
+- **It ships on.** The server seeds no kill switch for it. To turn it off, `PUT /api/v1/plugin-config/certificates/kill-switch?action=walk {"enabled":false}` (`PluginConfig:Write`), or add `&os=windows` for one OS.
+- **What it never does.** It never parses or returns a private key and fetches no secret (the keystore passwords tried are those of `scan`). It does not walk a network or pseudo filesystem, a private namespace, a second mount of one filesystem or a mount beneath a network mount, and the per-user profile directories of Windows and macOS are not read; each is a coverage row, `not_attempted` (`partial` for the macOS data volume), so a walk from the root of a system reads `partial` wherever a mount is refused. One walk runs at a time on a device.
+- **What you need to do:** nothing; to use it, run the instruction with an administrator or an approval.
+
 ## Behaviour change: the gateway's memory reclaim waits for a reconnect storm to settle
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

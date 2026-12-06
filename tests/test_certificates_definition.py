@@ -589,6 +589,61 @@ class CertificatesWalkDefinition(unittest.TestCase):
             self.assertIn(name, re.findall(r"[a-z0-9.]+", listing.group(2)), name)
 
 
+class CertificatesWalkReadme(unittest.TestCase):
+    """The README's closed reason list is the header's, and its walk section states what the code holds."""
+
+    def _walk_section(self) -> str:
+        text = _text(README)
+        start = text.index("### Walk: stages, disks and limits")
+        end = text.index("### Diagrams")
+        return " ".join(text[start:end].split())
+
+    def test_the_closed_reason_list_is_the_header_table_element_for_element(self):
+        coverage = next(line for line in _text(README).splitlines() if line.startswith("- **Coverage rows.**"))
+        listing = coverage[coverage.index("The reasons are a closed set:"):coverage.index("`-` means none")]
+        named = [word for word in re.findall(r"`(\w+)`", listing) if word not in ("scan", "walk")]  # the actions it names
+        self.assertEqual(named, _coverage_reasons())
+
+    def test_the_walk_section_states_the_constants_the_agent_holds(self):
+        section = self._walk_section()
+        self.assertIn(f"{_int_constant(WALK, 'kWalkDiskDepth')} directory levels", section)
+        self.assertIn(f"{_int_constant(WALK, 'kMaxWalkPathBytes')} bytes", section)
+        walker = _text(SHARED / "fs_walk.hpp")
+        entries = int(re.search(r"max_dir_entries\{([0-9']+)\}", walker).group(1).replace("'", ""))
+        self.assertIn(f"{entries:,} entries", section)
+        budget = int(re.search(r"kWalkActionBudget\{(\d+)\}", _text(WALK)).group(1))
+        self.assertIn(f"{budget} second", section)
+        listing = int(re.search(r"kListDeadline\{(\d+)\}", _text(DISCOVER)).group(1))
+        read = int(re.search(r"kFileReadDeadline\{(\d+)\}", _text(DISCOVER)).group(1))
+        self.assertIn(f"list deadline ({listing} seconds)", section)
+        self.assertIn(f"read deadline ({read})", section)
+        self.assertLessEqual(listing + read, budget)
+        self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} KiB", section)
+        for reason in ("network_mount", "fstype_not_allowed", "private_namespace", "duplicate_mount", "behind_network_mount",
+                       "firmlinks_only", "user_dir_unmeasured", "reparse_point_not_read", "root_is_link", "walk_budget",
+                       "no_progress", "deadline_exceeded", "unreadable_file", "read_failed"):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, section)
+                self.assertIn(reason, _coverage_reasons() + _constant_list(DISCOVER, "kCoverageStates"))
+        for source in ("walk:user_directories", "walk:volumes", "walk:mounts", "walk:disks", "walk:profiles"):
+            self.assertIn(source, section)
+        self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=walk", section)
+        self.assertIn("AdminOrApproval", section)
+        self.assertIn("continuation parameter", section)
+        self.assertIn("#8502", section)
+        self.assertNotIn("yuzu_ctx_get_secret", section)
+
+    def test_the_walk_section_makes_none_of_the_claims_the_code_does_not_hold(self):
+        section = self._walk_section().lower()
+        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk",
+                       "a skipped directory is named"):
+            with self.subTest(forbidden=phrase):
+                self.assertNotIn(phrase, section)
+        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
+
+
 class CertificatesReadmeKeyTable(unittest.TestCase):
     def test_the_readme_key_table_is_the_key_table_of_the_header(self):
         lines = _text(README).splitlines()

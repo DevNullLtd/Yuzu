@@ -305,7 +305,7 @@ dispatched itself from a fixed non-Forensics plugin (the pre-flight check collat
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers that used to read the store unfiltered now apply the tier
 through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of seven of these
-plugins has an execute gate and the policy shows `blocked`; a check on a `certificates` read action is dispatched and shows `unknown`, while one on `certificates.scan` is gated and shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
+plugins has an execute gate and the policy shows `blocked`; a check on a `certificates` read action is dispatched and shows `unknown`, while one on `certificates.scan` or `certificates.walk` is gated and shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
