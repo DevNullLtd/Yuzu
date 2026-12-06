@@ -106,6 +106,19 @@ class ContractShapedParameters(unittest.TestCase):
         self.assertEqual(scan, {"source_kinds": "file"})
         self.assertEqual(ir._contract_string("source_kinds", "security.certificates.discover"), "trust")
 
+    def test_certificates_walk_never_gets_the_disk_kind_so_a_runner_pass_starts_no_disk_stage(self):
+        # the accepted set is read from the header that enforces it, never seeded from the value under test
+        header = (ROOT / "agents" / "plugins" / "certificates" / "src" / "certificates_walk.hpp").read_text(encoding="utf-8")
+        match = re.search(r"kWalkSourceKinds\s*=\s*\{([^}]*)\}", header)
+        self.assertTrue(match, "kWalkSourceKinds not found in certificates_walk.hpp")
+        accepted = re.findall(r'"(\w+)"', match.group(1))
+        self.assertIn("disk", accepted)
+        walk = ir.synthesise_params(self.real("security.certificates.walk").parameters,
+                                    def_id="security.certificates.walk")
+        self.assertEqual(walk, {"source_kinds": "trust"})
+        self.assertIn(walk["source_kinds"], accepted)
+        self.assertNotIn(walk["source_kinds"], ("disk", ""))
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.
