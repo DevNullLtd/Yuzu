@@ -1741,3 +1741,124 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exce
         CHECK(logged.find(form) == std::string::npos);
     }
 }
+
+// ---- a part-delivered keystore read again when the delivered password changes what it gives ----
+
+namespace {
+
+/// The four certificates of the rotation fixture, in the file's order: two in encrypted safes, two in plain ones.
+const std::string kRotE1 = raw_of(corpus::kRsaLeafHex);
+const std::string kRotE2 = raw_of(corpus::kRsaCaHex);
+const std::string kRotP1 = raw_of(corpus::kEcCaHex);
+const std::string kRotP2 = raw_of(corpus::kEd25519Hex);
+
+std::string rotation_file() {
+    constexpr int kEnc = NID_pbe_WithSHA1And3_Key_TripleDES_CBC;
+    return op::build_p12(op::kPassword, 2048, {{kRotE1, kEnc}, {kRotE2, kEnc}, {kRotP1, -1}, {kRotP2, -1}});
+}
+
+/// One slice over the tree's root with the given password and cursor ("" for the first slice).
+Slice rotation_slice(FakeTree& tree, const char* password, const std::string& cursor, std::size_t slice_bytes,
+                     std::size_t tail_reserve) {
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+    std::map<std::string, std::string> params;
+    if (!cursor.empty())
+        params["cursor"] = cursor;
+    return run_slice_rows(std::move(plan), request_with(params, cd::kScanSourceKinds), slice_bytes, tail_reserve);
+}
+
+std::string cursor_of(const Slice& s) {
+    for (const std::string& row : s.rows)
+        if (row.starts_with("cursor|"))
+            return row.substr(7, row.find('|', 7) - 7);
+    return {};
+}
+
+/// The object id (the SHA-256 of the exact bytes) of every occurrence a slice wrote, in order.
+std::vector<std::string> object_ids_of(const Slice& s) {
+    std::vector<std::string> out;
+    for (const std::string& row : s.rows)
+        if (row.starts_with("occ|"))
+            out.push_back(split_columns(row)[1]);
+    return out;
+}
+
+std::string id_of(const std::string& der) {
+    return sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()});
+}
+
+/// Slice 1 ends inside the file's second object: the first is complete and the cursor's position says the file gave
+/// that many blocks. Slice 2 is as large as a slice gets. The budget that does it is searched for.
+struct Rotation {
+    Slice first;
+    Slice second;
+};
+
+Rotation rotate(const char* first_password, const char* second_password) {
+    FakeTree tree;
+    tree.files["/r/rot.p12"] = rotation_file();
+    decltype(cd::SliceEnv{}.key) key;
+    key.fill(0x42);
+    Rotation r;
+    std::string cursor;
+    for (std::size_t kib = 10; kib <= 96 && cursor.empty(); kib += 2) {
+        r.first = rotation_slice(tree, first_password, {}, kib << 10, 8u << 10);
+        const auto decoded = cd::decode_cursor(cursor_of(r.first), key);
+        if (decoded && decoded->pending_row > 0 && object_ids_of(r.first).size() == 2)
+            cursor = cursor_of(r.first);
+    }
+    REQUIRE_FALSE(cursor.empty()); // the first slice ended inside the second object of the file
+    r.second = rotation_slice(tree, second_password, cursor, sc::kSliceBytes, sc::kTailReserve);
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("scan rotation: with one password for both slices the second resumes without a restart and nothing repeats",
+          "[certificates_scan][rotation]") {
+    const Rotation r = rotate(op::kPassword, op::kPassword);
+    CHECK(object_ids_of(r.first) == std::vector<std::string>{id_of(kRotE1), id_of(kRotE2)});
+    CHECK(object_ids_of(r.second) == std::vector<std::string>{id_of(kRotP1), id_of(kRotP2)}); // E2 continues, no second occ row
+    CHECK(r.second.trailer.starts_with("discover|ok|"));
+}
+
+TEST_CASE("scan rotation: a password that stops opening the file restarts it, so no readable certificate is left out",
+          "[certificates_scan][rotation]") {
+    const Rotation r = rotate(op::kPassword, op::kWrongPassword);
+    REQUIRE(object_ids_of(r.first) == std::vector<std::string>{id_of(kRotE1), id_of(kRotE2)});
+    // slice 2 gets two objects (the plain safes) where the delivered block came from four: from the start, P1 included
+    CHECK(object_ids_of(r.second) == std::vector<std::string>{id_of(kRotP1), id_of(kRotP2)});
+    CHECK(has_coverage(coverage_of(r.second), "partial", "keystore_locked"));
+}
+
+TEST_CASE("scan rotation: a password that starts opening the file restarts it, so no certificate is left out",
+          "[certificates_scan][rotation]") {
+    const Rotation r = rotate(op::kWrongPassword, op::kPassword);
+    REQUIRE(object_ids_of(r.first) == std::vector<std::string>{id_of(kRotP1), id_of(kRotP2)});
+    CHECK(has_coverage(coverage_of(r.first), "partial", "keystore_locked"));
+    // slice 2 gets four objects where the delivered block came from two: from the start, E1 and E2 included
+    CHECK(object_ids_of(r.second) ==
+          std::vector<std::string>{id_of(kRotE1), id_of(kRotE2), id_of(kRotP1), id_of(kRotP2)});
+}
+
+TEST_CASE("scan rotation: a position carries a stamp and a count together, or neither", "[certificates_scan][rotation]") {
+    cd::detail::FilePos part;
+    part.skip = 1;
+    part.stamp = yuzu::shared::fs_read::FileStamp{1, 2, 3, 4, 5, 6, 7};
+    part.count = 4;
+    const std::string whole = cd::detail::encode_file_pos(part);
+    const auto back = cd::detail::decode_file_pos(whole);
+    REQUIRE(back.has_value());
+    CHECK(back->count == 4);
+    CHECK(back->skip == 1);
+    CHECK(back->stamp == part.stamp);
+    const std::string token = whole.substr(0, whole.find('|'));
+    const std::string stamp = whole.substr(token.size() + 3, whole.rfind('|') - token.size() - 3);
+    CHECK(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value()); // the control: the spelling is right
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp).has_value());       // a stamp and no count
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1||4").has_value());              // a count and no stamp
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|x").has_value()); // a count that is no number
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|-1").has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|").has_value());
+}
