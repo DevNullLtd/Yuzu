@@ -167,7 +167,7 @@ B64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 HINTS = {
     "home-path": "use a placeholder account such as /home/jsmith/ or C:\\Users\\jsmith\\",
     "windows-sid": "use the placeholder S-1-5-21-1111111111-2222222222-3333333333",
-    "tailnet-ip": "use a 100.64.0.x placeholder (100.64.0.0/24) or 100.100.100.100",
+    "tailnet-ip": "use a 100.64.0.x placeholder (100.64.0.0/24), 100.100.100.100 or the public cloud-metadata 100.100.100.200",
     "mac-address": "use a documentation MAC 00:00:5e:00:53:xx or a locally administered 02:xx:..",
     "private-key": "never commit a private key; generate it at test time",
     "personal-email": "use user@example.com or an example.org / .test address",
@@ -225,7 +225,11 @@ def tailnet_v4_synthetic(ip: str) -> bool:
         a = ipaddress.IPv4Address(ip)
     except ValueError:
         return True
-    return a in ipaddress.IPv4Network("100.64.0.0/24") or ip == "100.100.100.100"
+    # 100.100.100.100 is the Tailscale MagicDNS resolver; 100.100.100.200 is the Alibaba Cloud
+    # instance-metadata endpoint (public, documented, and refused by the outbound destination
+    # guard). Neither identifies a person or a tailnet node. Neighbours stay flagged.
+    return (a in ipaddress.IPv4Network("100.64.0.0/24")
+            or ip in ("100.100.100.100", "100.100.100.200"))
 
 
 def tailnet_v6_synthetic(ip: str) -> bool:

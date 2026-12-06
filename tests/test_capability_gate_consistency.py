@@ -165,6 +165,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp",
 ]
 # 4 + 5 + 45 + 55 + 34 + 42 + 2 + 3 + 4 — see command_capability.hpp's fragment
 # doc comments and the #1398 design doc's verified row-count audit. The 2 is
@@ -256,7 +257,8 @@ FRAGMENT_FILES = [
 # to a baseline.
 # SAM-22 component_inventory.native: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of SAM-39's 252
 # = 253, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding to a
-# baseline. It ships off through an action-level kill-switch seed, not through its gate.
+# baseline. It ships off through an action-level kill-switch seed, not through its gate (until the
+# on-by-default change removed the seed).
 # process_introspect (inspect, +1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (process_introspect + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
@@ -264,7 +266,12 @@ FRAGMENT_FILES = [
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # component_inventory.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 259 (component_inventory.sweep) = 260, re-derived by running this test. Ships enabled: no kill-switch seed.
-EXPECTED_TOTAL_ROWS = 260
+# certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# certificates.protocols: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 263 (certificates.scan) = 264, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
+# ADR-3011 example.secret_check: +1 (ReadOnly/None, Inventory:Read escalated to PluginSecret on `secret_ref`, Medium, gate AdminOrApproval) on top of 264 (certificates.protocols) = 265, re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 265
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

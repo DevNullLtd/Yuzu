@@ -185,6 +185,8 @@ the paged shape and the export mode is recorded here rather than as a separate r
 
 **Known asymmetry on purl and vers (SAM-43).** The `purl` and `vers` filters of `GET /api/v1/inventory/software` and the `vers` filter of `GET /api/v1/inventory/software/components` (and the 23rd CSV column) are REST-only until SAM-44: `query_installed_software` accepts no `purl` or `vers` argument and `query_software_components` accepts no `vers`. The `purl` row field is returned by `query_installed_software`, because both surfaces use one row builder. The row stays `twinned` on the paged shape; the gap is recorded here so it is not silent. Tracked by issue #7749 (revisit by 2026-12-31); the exception is recorded as the 2026-11-14 entry of the exception ledger in `docs/adr/1005-headless-platform-use-case-engines.md`.
 
+**Known asymmetry on the component coverage filter.** The `component_coverage` and `component_kind` filters of `GET /api/v1/inventory/software/hosts` (the devices whose component inventory is incomplete) are REST-only: `list_software_hosts` accepts neither parameter and refuses them as unknown arguments. The row stays `twinned` on the paged shape; the gap is recorded here so it is not silent. Tracked by issue #8793 (revisit by 2027-01-31); the exception is recorded as the 2026-11-29 entry of the exception ledger in `docs/adr/1005-headless-platform-use-case-engines.md`.
+
 **Components lookup (SAM-17, SAM-21).** `GET /api/v1/inventory/software/components` (components found inside applications: instances, devices, last poll, status) has the MCP twin `query_software_components`, which calls the same lookup core as the route (`software_list::lookup_components`), so the MCP result is the REST `data` object. The ledger keys no row on it: only legacy and fragment routes carry rows, and a REST v1 route is tracked by the OpenAPI check (it is in `paths`). The tool is strict where REST clamps (an unknown argument or an out-of-range value is refused) and takes no `format` argument: the CSV export stays on REST.
 
 **On-demand sync status (SAM-20, SAM-21).** `GET /api/v1/hardware/sync/{execution_id}` (how an on-demand software sync run is going: the frames accepted, the agents that armed it or failed, the spread and an estimated completion) has the MCP twin `get_software_sync_status`, and `sync_hardware_software` advertises `confirm`, `last_synced_before` and the five result fields of `POST /api/v1/hardware/sync`. The ledger keys no row on the route: only legacy and fragment routes carry rows, and a REST v1 route is tracked by the OpenAPI check (it is in `paths`). The status tool and the route call one function (`software_sync::sync_status`) for the visibility rule and the body. Two differences are by design. The status tool's security row is `Execution:Read` and its handler enforces `Execution:Execute` through the permission gate, so a supervised-tier MCP token reads a run's status without an approval ticket where the REST route refuses that token. A whole-fleet run launched over MCP writes its pre-dispatch audit row under `software_estate.sync.fleet_wide`, as REST does, so one audit query finds a run from either surface.
@@ -214,6 +216,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **Known asymmetry on the management-group members pair.** `GET /fragments/groups/members` is `twinned` to `GET /api/v1/management-groups/{id}` / `get_management_group`, but the twins are not equivalent: the fragment narrows its rows to the caller's scope, while the REST read and the MCP tool return the whole member list under the global `ManagementGroup:Read` permission. No confined principal reaches the unfiltered twins today (a caller whose only grant is management-group-scoped, or a service-scoped token, is refused). The row stays `twinned`; narrowing the twins to match, or untwinning the row, is tracked by `#6722` (revisit by 2026-11-12).
 
+**Policy fragment re-approve with its twins pending (WP06 F4).** `POST /api/policy-fragments/{id}/reapprove` (replace the record of the `plugin.action` each of a fragment's instructions is approved for) is a legacy route with no v1 or MCP twin. `scripts/ci/api-parity/compliance-policy.json` carries an `exception:#4334 revisit:2027-03-31` row for it, pinned in `STRICT_EXCEPTION_PINS`; its twins follow the policy-family twin work in #4334. The row counts untwinned (the baseline rose from 195 to 196); the exception is the 2026-12-02 entry of the exception ledger in `docs/adr/1005-headless-platform-use-case-engines.md`.
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->
@@ -233,7 +237,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | executions | 6 | 0 | 6 |
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
-| compliance-policy | 22 | 5 | 17 |
+| compliance-policy | 23 | 5 | 18 |
 | settings | 30 | 11 | 19 |
 | rbac | 17 | 6 | 11 |
 | auth-mfa | 7 | 0 | 7 |
@@ -244,11 +248,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 82 | 34 | 48 |
-| **Total** | **354** | **159** | **195** |
+| **Total** | **355** | **159** | **196** |
 
-Registered `/api/vN/*` routes: 310. OpenAPI `paths` entries: 309. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 253.
+Registered `/api/vN/*` routes: 311. OpenAPI `paths` entries: 310. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 253.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 195. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 68.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 196. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 68.
 
 <!-- END GENERATED -->
 

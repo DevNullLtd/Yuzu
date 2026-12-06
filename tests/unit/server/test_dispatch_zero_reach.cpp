@@ -14,12 +14,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <string_view>
 
 using yuzu::server::classify_zero_reach;
 using yuzu::server::ConfinedDispatchOutcome;
+using yuzu::server::DispatchDenialClass;
+using yuzu::server::zero_reach_denial;
 using yuzu::server::zero_reach_retryable;
 using yuzu::server::zero_reach_token;
 using yuzu::server::ZeroReachCause;
@@ -299,4 +302,47 @@ TEST_CASE("zero_reach: denied wins over every other flag", "[dispatch_zero_reach
     // Without it the same outcome falls back to the next cause (invalid_scope).
     o.denied.reset();
     CHECK(classify_zero_reach(o, false) == ZeroReachCause::InvalidScope);
+}
+
+// GOV-B1 / CF-1-1: a denial is answered by its CLASS, not as one permanent authorization verdict.
+// Every reason is in the table, so a reason added to the enum without a row here fails the size
+// check below; a reason added without a class already fails the build in dispatch_denial_class.
+TEST_CASE("zero_reach_denial: all eight reasons answer by their class, token and retry flag",
+          "[dispatch_zero_reach][security]") {
+    using R = DispatchDenialReason;
+    struct Row {
+        R reason;
+        DispatchDenialClass cls;
+        int status;
+        bool retryable;
+        std::string_view token;
+    };
+    constexpr std::array<Row, 8> table{{
+        {R::Unclassified, DispatchDenialClass::kInvalidParams, 400, false, "unclassified"},
+        {R::Ambiguous, DispatchDenialClass::kInvalidParams, 400, false, "ambiguous"},
+        {R::AnonymousOperator, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
+        {R::Forbidden, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
+        {R::ApprovalRequired, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
+        {R::KillSwitched, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
+        {R::SecretNotConfigured, DispatchDenialClass::kInvalidParams, 400, false,
+         "secret_not_configured"},
+        {R::SecretUnavailable, DispatchDenialClass::kInternal, 500, true, "secret_unavailable"},
+    }};
+    for (const auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
+        const auto it = std::find_if(table.begin(), table.end(),
+                                     [&](const Row& r) { return r.reason == reason; });
+        INFO(yuzu::server::detail::to_string(reason));
+        REQUIRE(it != table.end()); // every reason has a row
+        const auto z = zero_reach_denial(reason);
+        CHECK(z.cls == it->cls);
+        CHECK(z.status == it->status);
+        CHECK(z.retryable == it->retryable);
+        CHECK(z.token == it->token);
+    }
+    // The permission token is the one the classifier already names for a denial.
+    CHECK(zero_reach_token(ZeroReachCause::Denied) == "dispatch_denied");
+    // A failed secret read is the ONLY retryable denial: it is a server fault, never a permission
+    // verdict and never a "will not help" 403.
+    CHECK(zero_reach_denial(R::SecretUnavailable).status != 403);
+    CHECK(zero_reach_denial(R::SecretNotConfigured).status != 403);
 }

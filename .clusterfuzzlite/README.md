@@ -2,7 +2,7 @@
 
 `cflite-pr.yml` builds this directory's `Dockerfile` + `build.sh` on any PR
 touching the fuzzed compile closure — the parser families under `server/core/src/`
-and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library (ELF and Mach-O) adapter under
+and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the component_inventory ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/component_inventory/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
@@ -41,6 +41,8 @@ download-miss warnings in the job logs.
 | `fuzz_file_search_names` | the reversible name encoding of result rows | file names are attacker-chosen bytes and must round-trip exactly |
 | `fuzz_file_search_glob` | the leaf-name pattern compiler and matcher | operator patterns meet attacker-chosen file names; matching must stay bounded |
 | `fuzz_file_search_volume_cursor` | the search's volume cursor (`fsv1` token, wrapping the `fs1:` cursor) | caller-supplied bytes choose which mount a search resumes on; a forged token must be refused before any filesystem call |
+| `fuzz_cert_der` | the DER reader, the certificate walk with its extension records, typed extension decoders and value spans, and certificate-only PEM framing | a planted file's bytes decide what the agent reads from a certificate; every offset, length and nesting depth is attacker-chosen, and a block with any other label must never be decoded |
+| `fuzz_cert_keystore` | the JKS, JCEKS and BKS layout readers of the certificate scan (entry walk, certificate views, the ranges an integrity value covers) | the bytes of a keystore found on disk decide every length, count and string length the reader follows; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and no view may leave the input |
 | `fuzz_ntfs_usn` | the NTFS enumeration output (`FSCTL_ENUM_USN_DATA` records), the hard-link information buffer and the volume-name grammar | lengths, offsets and file names come from the volume and from whoever created a file; each decoder must be total, all-or-nothing and inside its limits |
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |
 | `fuzz_yaml_scan` | the in-tree YAML-subset scanner | only runtime consumer of `yaml_source`; authorization-load-bearing since #1215 |

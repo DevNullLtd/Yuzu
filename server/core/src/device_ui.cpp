@@ -475,6 +475,9 @@ std::string render_device_live_shell(const std::string& agent_id) {
              "</div></div></details>";
         return c;
     };
+    // The non-lazy cards below, with the hidden uptime loader above, poll at once on page load:
+    // the alert YuzuLiveResultRecordLookupDegraded (docs/prometheus/yuzu-alerts.yml) sizes its
+    // bound from this count, so revisit it when a card is added, removed or made lazy.
     h += card("process_tree", "Processes", "", "tree &middot; SHA-256 &middot; network");
     h += card("services", "Services", "", "run state");
     h += card("users", "Logged-in users", "", "sessions");

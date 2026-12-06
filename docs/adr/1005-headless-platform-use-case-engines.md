@@ -1323,7 +1323,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
       (`mfa_proof_unavailable`) until `yuzu-server --mfa-reset <user>` has been
       run for them from a host shell, which needs the Postgres DSN and the keys
       directory, so an affected operator cannot recover alone. The refusal
-      applies to the step-up routes as follows: the 40 ordinary rows (approve
+      applies to the step-up routes as follows: the 41 ordinary rows (approve
       and reject among them) refuse only while `--mfa-step-up-window-secs` is
       above 0, whereas approve and reject, the 2 factor-credential routes and
       the 3 JIT-elevation routes refuse regardless of the window. An operator
@@ -2205,6 +2205,35 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-11-29 - the hosts read gains a component coverage filter (REST
+     only, the MCP twin is a recorded exception).** `GET
+     /api/v1/inventory/software/hosts` gains `component_coverage=incomplete`,
+     which lists the devices that report installed software but have no
+     `component_inventory` facet row reading `current` (a device that never
+     sent the section, one whose collector is disabled, one whose last section
+     was status-only or carried a partial marker, and a newly enrolled device
+     until its second collection), and `component_kind` (java, native, python
+     or node), which also lists the devices whose current section marks that
+     kind partial, off or not applicable. It is a filter on the existing read,
+     not a route: the response shape and the audit verb `inventory.software.hosts`
+     are unchanged. The MCP tool `list_software_hosts` accepts neither
+     parameter.
+     - **No MCP twin of the filter - tracked follow-up, not a permanent
+       exception.** Why REST first: the owner ruled (2026-11-26) that the REST
+       leg rides with the change that turns the component producer on, so a
+       partial inventory is never invisible; the MCP twin and the UI follow.
+       Tracked by issue **#8793**. **Revisit by 2027-01-31.** This entry retires
+       when `list_software_hosts` accepts the two parameters; the unit test that
+       pins the refusal is then replaced by the REST equality check. The parity
+       ledger (`docs/api-parity-ledger.md`, "Known asymmetry on the component
+       coverage filter") points here.
+     - **The exception relaxes no control.** The route keeps `Inventory:Read`
+       through the fleet-read check as its sole gate, the composed
+       management-group and service scope is applied to every page, the cursor
+       is bound to the filter, a degraded read is a `503`, and the audit row now
+       names the filter (`component_coverage=incomplete`, `component_kind=<kind>`).
+       Wire reference: the OpenAPI operation `getInventorySoftwareHosts`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
    - **2026-11-28 - the per-device live read serves eleven of the 22 kinds on REST
      and MCP (nine more), with a typed `result_status` and bounded `notes` on
@@ -2559,6 +2588,74 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        Rulings 1 to 8 are also posted on #2146 (issue comment 7316506606,
        2026-12-01).
        Defaults marked "owner may overrule" above remain the author's.
+   - **2026-12-05 - the per-Guard drilldown and the legacy per-policy compliance
+     read apply the caller's scope (#4041, #4333).** The 2026-11-02 entry above
+     left both open: `GET /fragments/guardian/guard/{id}/page` had no
+     confinement, and the legacy `GET /api/compliance/{id}` had no confinement
+     and no audit. The legacy route now gates on `fleet_read_fn_` alone, as
+     `GET /api/v1/compliance/{id}` and MCP `get_policy_agent_statuses` do, builds
+     its rows and summary from the confined set through the shared builders, and
+     writes a fail-closed `compliance.agent_statuses.view` row
+     (`surface=rest-legacy`). The guard page gates on the list-read closure that
+     `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and MCP
+     `get_guardian_rule_status` use; a confined caller gets a reduced page whose
+     device rows are those twins' rows, without the not-implemented rows (which
+     only a deployed Guard has). Each row also shows the device's hostname and
+     online or offline state from the server's device registry, which the twins
+     do not return; both cover in-scope devices only, and the page carries no
+     data about devices outside the caller's scope.
+     The 2026-11-02 entry is left as written; this entry supersedes its "still
+     open" sentence for these two surfaces.
+
+     What changed for a caller: an admission widening, not the closure of a
+     disclosure. A caller whose grant comes only through a management group was
+     refused 403 and now gets its own devices. Global grants and RBAC off read the
+     same body and page as before, except during an authorization-store outage,
+     which moves them from 403 (or, under RBAC off, a served read) to a retryable
+     503: on the compliance route when the RBAC or management-group store is
+     unavailable, on the guard page only when the RBAC store cannot be read. A
+     service-scoped token stays refused on both. Every other Guardian panel and
+     the compliance summary routes keep the global-only gate (#3238), and the
+     other MCP reads on a bare global gate listed on #4041 remain open, so this
+     entry does not establish that Guardian reads are scoped as a class.
+
+     The guard page stays a dashboard fragment with REST and MCP twins; the
+     legacy compliance route stays unversioned beside its v1 twin. Neither row of
+     `docs/presentation-core-split-delivery-matrix.md` changes status beyond
+     the gap note it carried. Wire reference:
+     `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`;
+     upgrade note: `docs/user-manual/upgrading.md`.
+
+   - **2026-12-02 - policy fragment re-approve (`POST
+     /api/policy-fragments/{id}/reapprove`) is a legacy route only; its v1 REST
+     and MCP twins are owed and recorded as an exception.** The route replaces
+     the record of the `plugin.action` each of a fragment's instructions is
+     approved for, which policy evaluation compares at every dispatch (WP06 F4,
+     #8695). It is the recovery from `instruction_pair_mismatch` and
+     `snapshot_missing`, so a headless worker needs it; the routed invariant
+     is "REST and MCP, or a recorded ledger exception", and this entry is the
+     exception.
+     - **A dated exception, tracked by #4334.** The twins follow the
+       policy-family twin work in **#4334** (the v1 and MCP twins of the policy
+       and fragment routes; fragment create has neither today), so the
+       re-approve twin is built with its family rather than ahead of it. The
+       row `post.api-policy-fragments-param-reapprove` in
+       `scripts/ci/api-parity/compliance-policy.json` reads
+       `exception:#4334 revisit:2027-03-31`, pinned in
+       `STRICT_EXCEPTION_PINS`; it counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (195 to 196). The row is retired, and
+       the baseline lowered, when the twins land. What the twins carry over is
+       recorded on #4334 (issue comment 7359699929).
+     - **The exception relaxes no control.** The route requires
+       `Policy:Write` and authority over every instruction the fragment names,
+       is compare-and-set, writes an `attempted` audit row before the change
+       and refuses (`503`, `audit_unavailable`) when that row cannot be stored.
+       Wire reference: `docs/user-manual/rest-api.md` ("POST
+       /api/policy-fragments/{id}/reapprove"); operator procedure:
+       `docs/user-manual/policy-engine.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Raised by fjarvis in review of #9285 (review 6159980953). Recorded by
+       the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 

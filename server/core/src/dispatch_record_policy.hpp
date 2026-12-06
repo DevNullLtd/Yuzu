@@ -4,10 +4,10 @@
 /// #4990: the bound on the dispatch-record write for a loop that builds ONE command per target.
 ///
 /// `ServerImpl::build_classified_command` writes the server's record of every dispatch (command id
-/// -> plugin, execution id) before the command is sent. The write is best-effort: a failure never
-/// refuses the dispatch or holds it beyond a short bound, it only means this command's responses are
-/// labelled `~unverified` (response_provenance.hpp, the documented fail-closed outcome) and the
-/// failure is counted (`yuzu_exec_correlation_write_degrade_total`).
+/// -> plugin, action, execution id) before the command is sent. The write is best-effort: a failure
+/// never refuses the dispatch or holds it beyond a short bound, it only means this command's
+/// responses are labelled `~unverified` (response_provenance.hpp, the documented fail-closed
+/// outcome) and the failure is counted (`yuzu_exec_correlation_write_degrade_total`).
 ///
 /// A single dispatch pays for that write once, so it keeps the tracker's ordinary lease budget
 /// (`ExecutionTracker`'s `kWriteTimeout`, 2 s). A loop that mints one command per agent (today:

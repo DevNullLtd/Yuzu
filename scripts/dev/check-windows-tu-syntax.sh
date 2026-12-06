@@ -77,8 +77,12 @@ tus=(
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
     agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
+    agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report
+    agents/plugins/certificates/src/protocols_reader.cpp # the bounded content read every protocols shell binds
+    agents/core/src/win_cert_store_read.cpp # the Windows system-store reads: the page walk and the find by SHA-1 thumbprint
     agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
+    agents/core/src/file_content_read.cpp # the bounded file content read: the shared Windows leg's attribute-only probe, data open and ranged ReadFile
     agents/core/src/dism_bounded_call.cpp
     agents/core/src/battery_read.cpp # the Windows battery read power_health and the load check share
     agents/core/src/device_load_read.cpp # the Windows branch of the device load reading
@@ -149,11 +153,9 @@ for tu in "${tus[@]}"; do
         fi
         extra_inc+=(-I "$nlohmann_include")
     fi
-    # file_search compiles the walker of component_inventory into itself (one recorded lateral
-    # include, see agents/plugins/file_search/meson.build), so its portable headers include
-    # component_walk.hpp from that directory; its shell includes agent core's device_load_read.hpp.
+    # file_search's shell includes agent core's device_load_read.hpp (its walker is agents/shared/fs_walk*.hpp).
     case "$tu" in
-        agents/plugins/file_search/*) extra_inc+=(-I agents/plugins/component_inventory/src -I agents/core/src) ;;
+        agents/plugins/file_search/*) extra_inc+=(-I agents/core/src) ;;
     esac
     if grep -lq "libxml/parser.h" "$src_dir"/*.hpp "$src_dir"/*.cpp 2>/dev/null; then
         if [ -z "$libxml2_include" ]; then

@@ -2925,6 +2925,71 @@ TEST_CASE("REST execute: zero reach maps to 400 (invalid_scope) or 503 with an h
     }
 }
 
+TEST_CASE("execute: a build-time denial is worded by its class on the core, the REST twin and the "
+          "MCP twin, never as one permanent permission verdict (GOV-B1, ADR-3011)",
+          "[instruction_execute][rest][zero_reach][dispatch_secrets]") {
+    struct Case {
+        DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retry;
+        bool shared_text; // not a permission verdict: the shared message and remediation
+    };
+    const Case cases[] = {
+        {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
+        {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
+        // The permission class keeps today's answer.
+        {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
+    };
+    for (const auto& c : cases) {
+        INFO(c.token);
+        ConfinedDispatchOutcome o;
+        o.sent = 0;
+        o.command_id = "cmd-z";
+        o.denied = DispatchDenial{c.reason, "PluginSecret", authz::Operation::Read};
+
+        // The core: the denial rides on the outcome, the audit row names the right token.
+        Rig r;
+        r.defs["d"] = make_def("d");
+        r.stub_outcome = o;
+        auto out = run(r.request("d", json::object(), make_caller("u", true)), r.ports(), r.audit());
+        const auto* z = as_zero(out);
+        REQUIRE(z);
+        CHECK(z->cause == ZeroReachCause::Denied);
+        REQUIRE(z->denial);
+        CHECK(z->denial->reason == c.reason);
+        CHECK(z->remediation.empty() == !c.shared_text);
+        CHECK((z->message.find("chokepoint") == std::string::npos) == c.shared_text);
+        REQUIRE_FALSE(r.audits.empty());
+        CHECK(r.audits.back().detail.find(std::string("reason=") + c.token) != std::string::npos);
+
+        // The MCP twin: the status stays dispatch_denied; a non-permission denial names its reason,
+        // carries the remediation in the message, and only a failed read is retryable.
+        const auto rendered = yuzu::server::mcp::instruction_definition::render_outcome(out, "cid");
+        REQUIRE_FALSE(rendered.is_error);
+        const auto m = json::parse(rendered.payload_json);
+        CHECK(m["status"] == "dispatch_denied");
+        CHECK(m.contains("reason") == c.shared_text);
+        if (c.shared_text) {
+            CHECK(m["reason"] == c.token);
+            CHECK(m["message"].get<std::string>().find(z->remediation) != std::string::npos);
+        }
+        CHECK(m["retry_after_ms"].is_null() == !c.retry);
+
+        // The REST twin: the class decides the status, the token and the retry hint.
+        RouteRig rr;
+        rr.core.defs["d"] = make_def("d");
+        rr.core.stub_outcome = o;
+        auto res = rr.post("d", "{}");
+        REQUIRE(res);
+        CHECK(res->status == c.status);
+        const auto j = json::parse(res->body);
+        CHECK(j["error"]["reason"] == c.token);
+        CHECK(j["error"]["retry_after_ms"].is_null() == !c.retry);
+        CHECK(j["error"].contains("remediation") == c.shared_text);
+    }
+}
+
 TEST_CASE("REST execute: a dropped best-effort audit sets Sec-Audit-Failed on a 200",
           "[instruction_execute][rest][audit]") {
     RouteRig r;

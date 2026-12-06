@@ -25,12 +25,16 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <yuzu/plugin.h> // YuzuResultStatus / YuzuResultCompleteness (ABI4)
+
+#include <outbound_address_policy.hpp> // #8277: the per-address rule the sweep judges every host by
 
 namespace yuzu::discovery {
 
@@ -190,6 +194,63 @@ inline DegradeReport hostname_lookup_degraded() {
             "dns:hostname_lookup_degraded",
             "one or more reverse-DNS lookups timed out or were throttled — affected hosts "
             "report an unknown hostname"};
+}
+
+// ── Destination guard over the swept hosts (#8277) ───────────────────────────
+
+/**
+ * The sweep pings EVERY host of the requested subnet, so the destination rule is applied to every
+ * host address, never to the CIDR base: single-address cloud metadata endpoints (100.100.100.200,
+ * 168.63.129.16) sit inside otherwise-allowed /24s. Each host goes through the shared
+ * `outbound::judge` under `policy` (never-probeable tier; loopback only with the endpoint-wide
+ * opt-in). An unparseable host fails closed (dropped, counted). Returns the hosts that may be
+ * probed, in order; `refused` counts the rest. Pure.
+ */
+struct HostFilter {
+    std::vector<std::string> allowed;
+    std::size_t refused{0};
+};
+
+inline bool parse_dotted_quad(std::string_view s, shared::outbound::Ipv4& out) {
+    std::size_t idx = 0;
+    unsigned val = 0;
+    bool have_digit = false;
+    for (std::size_t i = 0; i <= s.size(); ++i) {
+        if (i == s.size() || s[i] == '.') {
+            if (!have_digit || idx >= 4 || val > 255)
+                return false;
+            out[idx++] = static_cast<std::uint8_t>(val);
+            val = 0;
+            have_digit = false;
+        } else if (s[i] >= '0' && s[i] <= '9') {
+            val = val * 10 + static_cast<unsigned>(s[i] - '0');
+            if (val > 255)
+                return false;
+            have_digit = true;
+        } else {
+            return false;
+        }
+    }
+    return idx == 4;
+}
+
+inline HostFilter filter_hosts_by_policy(const std::vector<std::string>& hosts,
+                                         const shared::outbound::DestinationPolicy& policy) {
+    HostFilter out;
+    for (const auto& h : hosts) {
+        shared::outbound::Ipv4 a{};
+        if (parse_dotted_quad(h, a) && shared::outbound::judge(policy, shared::outbound::classify_ipv4(a)))
+            out.allowed.push_back(h);
+        else
+            ++out.refused;
+    }
+    return out;
+}
+
+inline DegradeReport destinations_refused_degrade() {
+    return {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+            "scan:destination_refused",
+            "some host addresses of the subnet are not scanned (destination_refused)"};
 }
 
 // ── Merging multiple degrade reports ─────────────────────────────────────
