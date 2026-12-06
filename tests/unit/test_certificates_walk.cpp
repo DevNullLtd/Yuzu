@@ -734,6 +734,34 @@ TEST_CASE("walk prune: a pruned entry is retyped, never erased, and the page kee
     }
 }
 
+TEST_CASE("walk prune: the stop the walker hands to list_page reaches the inner leg through pruned and paced",
+          "[certificates_walk][prune][pace]") {
+    // ADR-3010 D8: a stop cuts a page part-way. The wrappers a unit's leg wears (pruned, then paced) hand the walker's
+    // stop to the shell's list_page unchanged, and its interrupted page back unchanged.
+    bool asked = false;
+    bool answer = false;
+    cd::FileLeg leg;
+    leg.fs.list_page = [&](const std::string&, const fsw::ListFloor&, std::size_t, const std::function<bool()>& stop) {
+        asked = true;
+        answer = stop && stop();
+        return answer ? fsw::interrupted_page() : fsw::ListResult{};
+    };
+    int paces = 0;
+    const auto wrapped = cd::paced(cw::pruned(leg, std::make_shared<const cw::WalkVolumes>()), [&paces] { ++paces; });
+    const auto cut = wrapped.fs.list_page("/r", {}, 10, [] { return true; });
+    CHECK(asked);
+    CHECK(answer);
+    CHECK(cut.interrupted);
+    CHECK(paces == 1);
+    // the control: a stop that is not true is seen as not true, and the page is whole
+    asked = false;
+    const auto whole = wrapped.fs.list_page("/r", {}, 10, [] { return false; });
+    CHECK(asked);
+    CHECK_FALSE(answer);
+    CHECK_FALSE(whole.interrupted);
+    CHECK(paces == 2);
+}
+
 TEST_CASE("walk prune: a first page made only of pruned entries reaches the certificate on the second page",
           "[certificates_walk][prune]") {
     Rig rig;
@@ -1176,6 +1204,26 @@ TEST_CASE("walk stages: discover, then scan, then the notes, then the units, eac
     CHECK(coverage_ids(all) == std::vector<std::string>{"discover:one", "scan:one", "walk:/proc", "walk:/r"});
     CHECK(all.count("cert") == 1);
     CHECK(all.cursor().empty());
+    // ADR-3010 D11: a walk that was refused a mount reads partial at the trailer, wherever the refusal sits
+    CHECK(all.trailer().find("coverage=partial") != std::string::npos);
+    CHECK(all.trailer().find("coverage=complete") == std::string::npos);
+    // the control: the same walk with no refused mount and no note reads complete
+    const auto clean_stages = cw::walk_stages(
+        ctx, [] { return std::vector<cd::Source>{empty_source("discover:one", "machine")}; },
+        [] { return std::vector<cd::Source>{empty_source("scan:one", "file")}; },
+        [] {
+            cw::WalkVolumes v;
+            v.units.push_back({"/r", "/r", {}});
+            return v;
+        },
+        [&rig](const cw::WalkUnit&, const std::function<bool()>& stop) {
+            cd::FileLeg l = rig.leg();
+            l.stop = stop;
+            return l;
+        });
+    const Answer clean = run(walk_env(req, clean_stages), req);
+    CHECK(clean.trailer().find("coverage=complete") != std::string::npos);
+    CHECK(coverage_ids(clean) == std::vector<std::string>{"discover:one", "scan:one", "walk:/r"});
 
     const auto disk_req = request_of({{"source_kinds", "disk"}});
     const Answer disk = run(walk_env(disk_req, stages()), disk_req);
