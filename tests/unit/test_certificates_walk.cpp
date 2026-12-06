@@ -950,16 +950,34 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit_state = columns(row)[3] + "|" + columns(row)[4];
     CHECK(unit_state == "partial|no_progress");
-    // a hook that throws only in a read is that file's gap: the unit is partial, never complete
+    // a hook that throws only in a content read is that file's gap: the unit is partial|unreadable_file and the slice
+    // finishes with no certificate (the root's listing is the first paced call, the read of a.pem the second)
     Rig reads;
     reads.add("/r/a.pem", leaf_pem());
     cw::WalkCtx read_ctx;
+    int paced_calls = 0;
     read_ctx.platform.pace = [&] {
-        if (reads.reads_from_zero == 0 && !reads.touched.empty() && !reads.touched.back().ends_with(".pem")) // after the listings
+        if (++paced_calls == 2)
             throw std::runtime_error("pace");
     };
     const Answer read_answer = run(walk_env(req, stages_over(reads, "/r", read_ctx)), req);
-    CHECK(read_answer.trailer().find("coverage=complete") == std::string::npos);
+    CHECK(read_answer.trailer().find("slice_failed") == std::string::npos);
+    CHECK(read_answer.cursor().empty()); // a finished slice
+    CHECK(read_answer.count("cert") == 0);
+    CHECK(reads.reads_from_zero == 0); // the throw came before the read reached the file
+    std::string read_unit;
+    for (const auto& row : read_answer.rows)
+        if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
+            read_unit = columns(row)[3] + "|" + columns(row)[4];
+    CHECK(read_unit == "partial|unreadable_file");
+    // the control: the same walk with a hook that does not throw delivers the file and the unit is complete
+    Rig fine;
+    fine.add("/r/a.pem", leaf_pem());
+    cw::WalkCtx fine_ctx;
+    fine_ctx.platform.pace = [] {};
+    const Answer fine_answer = run(walk_env(req, stages_over(fine, "/r", fine_ctx)), req);
+    CHECK(fine_answer.count("cert") == 1);
+    CHECK(fine_answer.trailer().find("coverage=complete") != std::string::npos);
 }
 
 namespace {
@@ -1463,7 +1481,7 @@ TEST_CASE("walk cursor: a directory one level below the disk depth is a depth ga
     for (std::size_t i = 1; i <= cw::kWalkDiskDepth; ++i)
         dir += "/d";
     rig.add(dir + "/within.pem", leaf_pem()); // the 45th level: walked
-    rig.add(dir + "/d/beyond.pem", synthetic("beyond").empty() ? std::string{} : pem_of(synthetic("beyond"))); // the 46th: not
+    rig.add(dir + "/d/beyond.pem", pem_of(synthetic("beyond"))); // the 46th: not
     const auto req = request_of();
     const auto answers = run_walk(rig, "/r", req);
     std::string all;
@@ -1698,6 +1716,30 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     }
     CHECK(std::ranges::find(open.touched, "/r/secret.key") != open.touched.end());
     CHECK(std::ranges::find(open.touched, "/r/cert8.db") != open.touched.end());
+}
+
+TEST_CASE("walk acceptance: a request that names no disk kind starts no disk read",
+          "[certificates_walk][acceptance][kinds]") {
+    // the runner's safety claim (source_kinds `trust`) rests on this: no leg call reaches a path
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    cw::WalkCtx ctx;
+    for (const char* kinds : {"trust", "machine,file", "trust,user,service,policy,enterprise"}) {
+        INFO(kinds);
+        const auto req = request_of({{"source_kinds", kinds}});
+        REQUIRE(req.error.empty());
+        const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+        CHECK(rig.touched.empty()); // no listing, no root check, no read
+        CHECK(rig.reads_from_zero == 0);
+        CHECK(coverage_ids(a).empty()); // and no unit's coverage row
+        CHECK(a.cursor().empty());
+    }
+    // the control: the same walk with `disk` among the kinds opens the unit
+    const auto with_disk = request_of({{"source_kinds", "trust,disk"}});
+    const Answer a = run(walk_env(with_disk, stages_over(rig, "/r", ctx)), with_disk);
+    CHECK_FALSE(rig.touched.empty());
+    CHECK(a.count("cert") == 1);
+    CHECK(coverage_ids(a) == std::vector<std::string>{"walk:/r"});
 }
 
 TEST_CASE("walk acceptance: a certificate inside a 50,001-entry directory is found across two pages and two slices",
