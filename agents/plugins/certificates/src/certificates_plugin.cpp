@@ -2326,7 +2326,7 @@ int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) 
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [platform, scan] {
-        return scan ? yuzu::certificates_scan::build_scan_plan(platform) : cd::build_platform_plan(platform);
+        return scan ? yuzu::certificates_scan::build_scan_plan(platform, nullptr) : cd::build_platform_plan(platform);
     };
     env.key = discover_key(); // a draw that failed at init is tried again here
     env.device_busy = [] { return discover_device_busy(); };

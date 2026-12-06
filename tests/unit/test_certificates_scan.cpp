@@ -6,6 +6,12 @@
  * Every test runs over an injected listing and reader (no temp tree, no OS call, no process), so the suite costs
  * the same on every host and counts the calls it cares about.
  *
+ * THE OPERATOR PASSWORD (a keystore password the scan action read by reference): [passwords] pins that every reader
+ * gets it through scan_source, one file at a time; [nondisclosure] pins that no row, cursor, log line or error text
+ * carries it, on both throw paths (the per-file catch of the slice driver, and the recovery at the plugin ABI seam,
+ * which is the template of certificates_contained.hpp); each carries positive controls, so an empty capture or a run
+ * that read nothing fails the case instead of passing it.
+ *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - kinds: discover accepting `file`, or scan accepting one of discover's six, fails [kinds].
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
@@ -24,12 +30,15 @@
  *  - rows: a keystore opened with the default password whose rows (or cursor) hold the password's text, an alias
  *    with | or a newline or a control byte that reaches a row raw, a read failure that is not a gap, or a scan cursor
  *    that discover believes fails [rows].
+ *  - passwords: a reader that is not handed the delivered password, or a text, digest or hex of it in a row, a
+ *    cursor or the log of either throw path, fails [passwords] and [nondisclosure].
  *  - stop and throw: a sniff cut by the deadline that reads as a clean miss, or a throw from the reader or the parser
  *    of one file that ends the slice instead of being that file's gap, fails [stop][throw].
  */
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
 #include "certificates_scan.hpp"
 
@@ -37,6 +46,8 @@
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
+#include "certificates_operator_password_fixtures.hpp"
+#include "test_log_capture.hpp"
 
 
 #include <openssl/pkcs7.h>
@@ -60,6 +71,7 @@ namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
 namespace fx = yuzu::test::certkeystore;
+namespace op = yuzu::test::certopw;
 
 namespace {
 
@@ -527,7 +539,7 @@ TEST_CASE("scan stop: a stop inside the tier 2 sniff or the read is a gap for th
             int calls = 0;
             cd::FileLeg sliced = tree.leg();
             sliced.stop = [&, limited] { return limited && ++calls >= from; };
-            const cd::Chunk c = scan::scan_source({"/r", 2}, sliced).read(position, 256, 1u << 24);
+            const cd::Chunk c = scan::scan_source({"/r", 2}, sliced, nullptr).read(position, 256, 1u << 24);
             REQUIRE(c.ok);
             for (const auto& g : c.gaps)
                 gaps.push_back(g);
@@ -950,7 +962,7 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     // a PKCS#7 holding the leaf, the CA and the leaf again, through the real file source
     FakeTree tree;
     tree.files["/r/chain.p7b"] = pkcs7_of(3);
-    const Walked walked = walk_all(scan::scan_source({"/r", 2}, tree.leg()).read);
+    const Walked walked = walk_all(scan::scan_source({"/r", 2}, tree.leg(), nullptr).read);
     REQUIRE(walked.items.size() == 3);
     const auto id_of = [&](std::size_t i) { return sc::occ_id(walked.items[i].id, walked.items[i].occ); };
     CHECK(walked.items[0].id == walked.items[2].id);    // the same certificate twice
@@ -1079,7 +1091,7 @@ TEST_CASE("scan roots: every root of every OS table is a valid root, and the inv
 TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificates_scan][roots]") {
     FakeTree tree;
     tree.files["/a/../refused/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex)); // would be listed by a walk of that spelling
-    const cd::Source bad = scan::scan_source({"/a/../refused", 2}, tree.leg());
+    const cd::Source bad = scan::scan_source({"/a/../refused", 2}, tree.leg(), nullptr);
     const cd::Chunk chunk = bad.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
     CHECK(chunk.failure.state == "inaccessible");
@@ -1088,7 +1100,7 @@ TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificat
     // the control: the same tree under a valid spelling is walked and read
     FakeTree good;
     good.files["/refused/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    const Walked walked = walk_all(scan::scan_source({"/refused", 2}, good.leg()).read);
+    const Walked walked = walk_all(scan::scan_source({"/refused", 2}, good.leg(), nullptr).read);
     CHECK(walked.items.size() == 1);
     CHECK(good.reads.contains("/refused/c.pem"));
 }
@@ -1177,7 +1189,7 @@ TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine 
     tree.files["/home/alice/.mozilla/firefox/profile/cert.pem"] = leaf;
     tree.files["/etc/ssl/machine.pem"] = leaf;
     // the rows of each root through the real scan source, the way the shell builds them
-    const auto rows_of = [&](const scan::ScanRoot& root) { return walk_all(scan::scan_source(root, tree.leg()).read).items; };
+    const auto rows_of = [&](const scan::ScanRoot& root) { return walk_all(scan::scan_source(root, tree.leg(), nullptr).read).items; };
     const auto user_rows = rows_of({"/home/alice/.mozilla/firefox", 2, "alice"});
     REQUIRE(user_rows.size() == 1);
     CHECK(user_rows[0].occ.user == "alice");
@@ -1237,7 +1249,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
 
 std::vector<cd::Source> one_root(FakeTree& tree) {
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, tree.leg()));
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), nullptr));
     return plan;
 }
 
@@ -1308,7 +1320,7 @@ TEST_CASE("scan rows: a read failure and an unreadable directory are gaps, never
         return r;
     };
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, leg));
+    plan.push_back(scan::scan_source({"/r", 2}, leg, nullptr));
     CHECK(any_row_has(run_slice_rows(std::move(plan), req), "partial|unreadable_directory"));
     // a directory over the entry cap
     FakeTree capped;
@@ -1319,7 +1331,7 @@ TEST_CASE("scan rows: a read failure and an unreadable directory are gaps, never
         return r;
     };
     std::vector<cd::Source> capped_plan;
-    capped_plan.push_back(scan::scan_source({"/r", 2}, cap_leg));
+    capped_plan.push_back(scan::scan_source({"/r", 2}, cap_leg, nullptr));
     const Slice c = run_slice_rows(std::move(capped_plan), req);
     CHECK(any_row_has(c, "partial|walk_budget"));
     CHECK_FALSE(any_row_has(c, "|complete|"));
@@ -1489,7 +1501,7 @@ TEST_CASE("scan rows: a changed list of local users is a changed plan, and the c
     const auto plan_for = [](const std::vector<scan::LocalUser>& users, FakeTree& tree) {
         std::vector<cd::Source> plan;
         for (const scan::ScanRoot& root : scan::linux_roots(users))
-            plan.push_back(scan::scan_source(root, tree.leg()));
+            plan.push_back(scan::scan_source(root, tree.leg(), nullptr));
         return plan;
     };
     const std::vector<scan::LocalUser> homes_a = {{"alice", "/home/alice"}};
@@ -1525,4 +1537,207 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(chunk.failure.state == "not_attempted");
     CHECK(chunk.failure.reason == "user_dir_unmeasured");
     CHECK(cd::known_reason(chunk.failure.reason));
+}
+
+// ---- the operator password through the scan source ----
+
+namespace {
+
+const std::string kOpLeaf = raw_of(corpus::kRsaLeafHex);
+const std::string kOpCa = raw_of(corpus::kRsaCaHex);
+
+/// Every `occ` row of the rows, as {occ_id, store_or_path}, and every ks.opened_with property by occ_id.
+struct Occurrences {
+    std::map<std::string, std::string> path;   ///< occ_id -> the place the occurrence was found
+    std::map<std::string, std::string> opened; ///< occ_id -> ks.opened_with
+};
+
+Occurrences occurrences_of(const std::vector<std::string>& rows) {
+    Occurrences out;
+    for (const std::string& row : rows) {
+        const auto c = split_columns(row);
+        if (c[0] == "occ" && c.size() > 6)
+            out.path[c[2]] = c[6];
+        else if (c[0] == "prop" && c.size() > 5 && c[3] == "ks.opened_with")
+            out.opened[c[2]] = c[5];
+    }
+    return out;
+}
+
+/// The ks.opened_with of every occurrence whose place names `file`.
+std::vector<std::string> opened_for(const Occurrences& occ, std::string_view file) {
+    std::vector<std::string> out;
+    for (const auto& [id, path] : occ.path)
+        if (path.find(file) != std::string::npos)
+            out.push_back(occ.opened.contains(id) ? occ.opened.at(id) : std::string("<none>"));
+    return out;
+}
+
+/// The password, its UTF-16BE bytes and its lowercase hex: every form a leak could take.
+std::vector<std::string> password_forms(const char* password) {
+    std::string hex;
+    for (const char c : std::string_view(password)) {
+        static constexpr char kDigits[] = "0123456789abcdef";
+        hex += kDigits[(static_cast<unsigned char>(c) >> 4) & 0xF];
+        hex += kDigits[static_cast<unsigned char>(c) & 0xF];
+    }
+    return {password, op::utf16be_of_ascii(password), hex};
+}
+
+cd::Source source_of(cd::FileRoot root, FakeTree& tree) {
+    cd::Source source;
+    source.id = "scan:/r";
+    source.kind = "file";
+    source.read = cd::file_reader(std::move(root), tree.leg());
+    return source;
+}
+
+} // namespace
+
+TEST_CASE("scan passwords: the delivered password reaches every keystore reader, each file's own occurrence says so",
+          "[certificates_scan][passwords]") {
+    FakeTree tree;
+    tree.files["/r/a.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    tree.files["/r/b.jks"] = op::reseal_java(fx::kJksChangeit, op::utf16be_of_ascii(op::kPassword));
+    tree.files["/r/c.jceks"] = op::reseal_java(fx::kJceksChangeit, op::utf16be_of_ascii(op::kPassword));
+    tree.files["/r/d.bks"] = op::reseal_bks(fx::kBks2Changeit, op::kPassword);
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const auto run = [&](const char* password) {
+        std::vector<cd::Source> plan;
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        return run_slice_rows(std::move(plan), req);
+    };
+    const Slice with = run(op::kPassword);
+    REQUIRE(with.trailer.starts_with("discover|ok|"));
+    const Occurrences occ = occurrences_of(with.rows);
+    // asserted per file, never as a set of tokens over the root: a call site that drops the argument fails one of them
+    for (const char* file : {"a.p12", "b.jks", "c.jceks", "d.bks"}) {
+        const auto tokens = opened_for(occ, file);
+        INFO(file);
+        REQUIRE_FALSE(tokens.empty());
+        CHECK(std::ranges::all_of(tokens, [](const std::string& t) { return t == "operator_password"; }));
+    }
+    // the control: the same tree with no delivered password reports no operator_password token anywhere
+    const Slice without = run(nullptr);
+    CHECK_FALSE(any_row_has(without, "operator_password"));
+    CHECK(any_row_has(without, "not_verified")); // the Java stores are read and say they were not verified
+}
+
+TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line when one file's parse throws",
+          "[certificates_scan][nondisclosure][passwords]") {
+    FakeTree tree;
+    tree.files["/r/a_open.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    tree.files["/r/b_locked.p12"] = op::build_p12(op::kWrongPassword, 2048, {{kOpCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    tree.files["/r/c_throws.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    for (int i = 0; i < 40; ++i) // enough certificate files that a small slice ends with a cursor
+        tree.files["/r/d" + std::to_string(100 + i) + ".pem"] = pem_of(kOpLeaf);
+    constexpr const char* kStopMarker = "stop-marker-4417";
+    const auto make_plan = [&] {
+        cd::FileRoot root = scan_root("/r");
+        root.parse = [](const std::string& name, std::string& bytes) {
+            // the real parser; one file's stop predicate throws while the delivered password is the live candidate
+            const std::function<bool()> stop = name == "c_throws.p12" ? std::function<bool()>([]() -> bool {
+                throw std::runtime_error(kStopMarker);
+            }) : std::function<bool()>{};
+            return scan::parse_scan_file(name, bytes, stop, op::kPassword);
+        };
+        std::vector<cd::Source> plan;
+        plan.push_back(source_of(std::move(root), tree));
+        return plan;
+    };
+    decltype(cd::SliceEnv{}.key) key;
+    key.fill(0x42);
+    std::vector<std::string> rows;
+    std::vector<std::string> positions;
+    std::string cursor;
+    yuzu::test::LogCapture log;
+    for (int slice = 0; slice < 20; ++slice) {
+        const Slice s = run_slice_rows(make_plan(), request_with(cursor.empty() ? std::map<std::string, std::string>{}
+                                                                                 : std::map<std::string, std::string>{{"cursor", cursor}},
+                                                                    cd::kScanSourceKinds),
+                                       24u << 10, 8u << 10);
+        REQUIRE(s.exit_code == 0);
+        rows.insert(rows.end(), s.rows.begin(), s.rows.end());
+        cursor.clear();
+        for (const std::string& row : s.rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7, row.find('|', 7) - 7);
+        if (cursor.empty())
+            break;
+        const auto decoded = cd::decode_cursor(cursor, key);
+        REQUIRE(decoded.has_value());
+        positions.push_back(decoded->position);
+    }
+    log.stop();
+    const std::string logged = log.text();
+    // positive controls: the run read and used the password, a cursor was issued and decoded, and the capture is live
+    const Occurrences occ = occurrences_of(rows);
+    CHECK(opened_for(occ, "a_open.p12") == std::vector<std::string>{"operator_password"});
+    CHECK(has_coverage(coverage_of(Slice{rows, {}, 0}), "partial", "keystore_locked")); // a source reports its first gap only
+    REQUIRE_FALSE(positions.empty());
+    CHECK(logged.find("a file's read or parse threw") != std::string::npos);
+    CHECK(logged.find(kStopMarker) != std::string::npos); // the exception text reaches the log: why no throw may carry the password
+    // the password, its UTF-16BE bytes and its hex are in no row, no decoded cursor position and no log line
+    for (const std::string& form : password_forms(op::kPassword)) {
+        INFO("form of length " << form.size());
+        for (const std::string& row : rows)
+            CHECK(row.find(form) == std::string::npos);
+        for (const std::string& position : positions)
+            CHECK(position.find(form) == std::string::npos);
+        CHECK(logged.find(form) == std::string::npos);
+    }
+}
+
+TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs the exception text and never the password",
+          "[certificates_scan][nondisclosure][passwords]") {
+    FakeTree tree;
+    tree.files["/r/a_open.p12"] = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    constexpr const char* kMarker = "seam-marker-7731";
+    std::vector<std::string> rows;
+    std::vector<std::string> recovery;
+    int statuses = 0;
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    yuzu::test::LogCapture log;
+    // the real slice is the `run`; its output callback throws on the trailer row, which run_slice writes outside every catch
+    const int code = yuzu::certificates::run_contained(
+        [&] {
+            cd::SliceEnv env;
+            env.request = &req;
+            env.make_plan = [&] {
+                std::vector<cd::Source> plan;
+                plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+                return plan;
+            };
+            env.key.fill(0x42);
+            env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+                return yuzu::certificates_x509::decode_x509(der, as_of);
+            };
+            return cd::run_slice(env, [&](std::string_view row) {
+                       if (row.starts_with("discover|"))
+                           throw std::runtime_error(kMarker);
+                       rows.emplace_back(row);
+                   }).exit_code;
+        },
+        [&] {
+            recovery.push_back(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000", std::nullopt, false));
+        },
+        [&] { ++statuses; }, "scan");
+    log.stop();
+    const std::string logged = log.text();
+    // positive controls, all required: the recovery ran, the secret was live and used, the capture is live and the
+    // exception text does reach the log
+    CHECK(code == 1);
+    REQUIRE(recovery.size() == 1);
+    CHECK(recovery[0].starts_with("discover|internal_error|action_failed|"));
+    CHECK(statuses == 1);
+    CHECK(any_row_has(Slice{rows, {}, 0}, "operator_password"));
+    CHECK(logged.find(std::string("ended with an escaping exception (internal_error): ") + kMarker) != std::string::npos);
+    // the password, its UTF-16BE bytes and its hex are in no emitted row, not in the recovery trailer, not in the log
+    for (const std::string& form : password_forms(op::kPassword)) {
+        INFO("form of length " << form.size());
+        for (const std::string& row : rows)
+            CHECK(row.find(form) == std::string::npos);
+        CHECK(recovery[0].find(form) == std::string::npos);
+        CHECK(logged.find(form) == std::string::npos);
+    }
 }

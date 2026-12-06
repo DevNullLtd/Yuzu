@@ -119,6 +119,21 @@ PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 PLUGIN_FILE = "certificates_plugin.cpp"
 SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
 
+# The one keystore password a scan delivers (ADR-3010 D10c, ADR-3011): a `const char*` named `operator_password`,
+# handed from the action to the keystore readers and nowhere else. Its identifier is allowed in these files only, and
+# no statement that names it (or the resolved `pw` of a reader) formats, logs, throws, stores, returns it in a row or
+# builds a std::string from it. The UTF-16BE form a JKS digest needs is OpenSSL's own conversion, owned on the next
+# line by a PlainDeleter built with the length the call returned (a cleanse that cannot be a no-op).
+OPERATOR_PASSWORD = re.compile(r"(?<![\w:])operator_password\b")
+RESOLVED_PASSWORD = re.compile(r"\bpw\b")
+OPERATOR_FILES = {"certificates_plugin.cpp", "certificates_scan.hpp", "certificates_scan_linux.cpp",
+                  "certificates_scan_macos.cpp", "certificates_scan_win.cpp", KEYSTORE_FILE}
+PASSWORD_FORBIDDEN = re.compile(
+    r"\b(?:spdlog|fmt|format|format_to|snprintf|sprintf|printf|write_output|text_prop|throw|trailer_row|"
+    r"coverage_row|cursor_row|static|thread_local|std::to_string|std::ostringstream|std::stringstream)\b")
+PASSWORD_STRING = re.compile(r"std::string(?:_view)?\s*[({]|std::string(?:_view)?\s+\w+\s*[({=]")
+UTF82UNI = re.compile(r"\bOPENSSL_utf82uni\s*\(")
+
 # ---- 2. Windows ----
 WIN_KEY_API = re.compile(
     r"\b(?:NCrypt\w+|CryptAcquire\w+|CryptReleaseContext|CryptExportKey|CryptGetUserKey|CryptImportKey|"
@@ -315,6 +330,69 @@ def containment_findings(name: str, ident: str) -> list[str]:
     return out
 
 
+def _whole_statement(code: str, pos: int) -> str:
+    """The statement or block header holding `pos`, from the previous ; { or } to the next one."""
+    start = max(code.rfind(";", 0, pos), code.rfind("{", 0, pos), code.rfind("}", 0, pos)) + 1
+    ends = [i for i in (code.find(c, pos) for c in ";{}") if i != -1]
+    return code[start:min(ends) if ends else len(code)]
+
+
+def operator_password_findings(name: str, ident: str) -> list[str]:
+    """The delivered keystore password stays a pointer: named in the files that hand it down and read it, and in no
+    statement that could copy, format, log, throw or keep it."""
+    out = []
+    names = [(m.start(), "operator_password") for m in OPERATOR_PASSWORD.finditer(ident)]
+    if name == KEYSTORE_FILE:
+        names += [(m.start(), "pw") for m in RESOLVED_PASSWORD.finditer(ident)]
+    if names and name not in OPERATOR_FILES:
+        out.append(f"{name}: names operator_password (the delivered keystore password is read by the scan action "
+                   f"and handed to the keystore readers only: {', '.join(sorted(OPERATOR_FILES))})")
+        return out
+    seen = set()
+    for pos, ident_name in names:
+        text = _whole_statement(ident, pos)
+        for m in PASSWORD_FORBIDDEN.finditer(text):
+            key = (text, m.group(0))
+            if key not in seen:
+                seen.add(key)
+                out.append(f"{name}: a statement that names {ident_name} also names {m.group(0)} (the password is "
+                           "never formatted, logged, thrown, stored or put in a row)")
+    for pattern in (rf"std::string(?:_view)?\s*[({{][^;]*(?<![\w:])operator_password\b",
+                    rf"std::string(?:_view)?\s+\w+\s*[({{=][^;]*(?<![\w:])operator_password\b"):
+        for m in re.finditer(pattern, ident):
+            out.append(f"{name}: builds a std::string from operator_password (no copy of the password is ever made)")
+    if name == KEYSTORE_FILE:
+        for m in re.finditer(r"std::string(?:_view)?\s*[({][^;]*\bpw\b|std::string(?:_view)?\s+\w+\s*[({=][^;]*\bpw\b", ident):
+            out.append(f"{name}: builds a std::string from the resolved password pw (no copy of the password is ever made)")
+    return out
+
+
+def utf16_owner_findings(name: str, ident: str) -> list[str]:
+    """Every OPENSSL_utf82uni call is followed, in the next statement, by a std::unique_ptr whose PlainDeleter is built
+    with the length the call wrote (the identifier of its fourth argument inside the deleter's braces), over the
+    pointer the call wrote."""
+    out = []
+    for m in UTF82UNI.finditer(ident):
+        args = _call_args(ident, m.start())
+        if len(args) != 4:
+            out.append(f"{name}: OPENSSL_utf82uni is called with {len(args)} arguments (four)")
+            continue
+        pointer, length = args[2].lstrip("&").strip(), args[3].lstrip("&").strip()
+        close = _matching_paren(ident, ident.index("(", m.start()))
+        semi = ident.find(";", close)
+        end = ident.find(";", semi + 1)
+        nxt = ident[semi + 1:end] if semi != -1 and end != -1 else ""
+        owner = re.search(r"std::unique_ptr\s*<[^>]*PlainDeleter\s*>", nxt)
+        braces = re.search(r"PlainDeleter\s*\{(.*)\}\s*\)\s*$", nxt, re.S)
+        if not owner or not braces:
+            out.append(f"{name}: OPENSSL_utf82uni is not followed by a std::unique_ptr with a PlainDeleter built "
+                       "with the returned length (the UTF-16 form of a password is owned on the next line)")
+        elif not re.search(rf"\b{re.escape(length)}\b", braces.group(1)) or not re.search(rf"\b{re.escape(pointer)}\b", nxt[:braces.start()]):
+            out.append(f"{name}: the PlainDeleter after OPENSSL_utf82uni is not built from {length} over {pointer} "
+                       "(the length the call wrote)")
+    return out
+
+
 def password_constant_findings(src: str) -> list[str]:
     """Once the keystore file holds the default-password constant, its literal appears exactly once (whole-file rule)."""
     code = lexh.lex(src)
@@ -343,6 +421,8 @@ def findings(name: str, src: str) -> list[str]:
     for m in PROVIDER_LOWER.finditer(ident):
         out.append(f"{name}: names {m.group(0)} (no provider is ever loaded: the reader uses the default provider "
                    "in a private context)")
+    out.extend(operator_password_findings(name, ident))
+    out.extend(utf16_owner_findings(name, ident))
     if name == PLUGIN_FILE:
         out.extend(containment_findings(name, ident))
     if name == KEYSTORE_FILE:
@@ -670,6 +750,57 @@ def self_check() -> list[str]:
                 contained_good.replace("  return run_contained(", "  run_contained([] {}, [] {}, [] {}, \"y\");\n  return run_contained(")):
         if not findings(PLUGIN_FILE, bad):
             errs.append(f"self-check: did not flag the containment mutation {bad!r}")
+    # the delivered keystore password stays a pointer (a positive control first, then every forbidden spelling)
+    pointer_good = ("void f(const char* operator_password) {\n"
+                    "  const char* pw = password_of(candidate, operator_password);\n"
+                    "  // operator_password is never logged: spdlog::warn(operator_password)\n"
+                    "  auto doc = \"operator_password never throw std::string(operator_password)\";\n"
+                    "  return OpenedWith::operator_password;\n"
+                    "}\n")
+    for good_file in sorted(OPERATOR_FILES):
+        snippet = (contained_good if good_file == PLUGIN_FILE else "") + pointer_good  # the plugin file must hold its containment
+        if findings(good_file, snippet):
+            errs.append(f"self-check: flagged the good pointer use in {good_file}: {findings(good_file, snippet)}")
+    if not findings("certificates_discover.hpp", pointer_good.replace("  // operator_password", "  g(operator_password); //")):
+        errs.append("self-check: did not flag operator_password in certificates_discover.hpp")
+    for other in ("certificates_protocols.hpp", "certificates_plugin_other.cpp", "certificates_keystore_nss.hpp"):
+        if not findings(other, "void g(const char* operator_password) {}\n"):
+            errs.append(f"self-check: did not flag operator_password in {other}")
+    spellings = (
+        'spdlog::info("x {}", operator_password);', 'auto s = std::format("{}", operator_password);',
+        'ctx.write_output(operator_password);', 'auto p = text_prop("k", operator_password);',
+        'throw std::runtime_error(operator_password);', 'auto r = trailer_row(operator_password);',
+        'auto r = coverage_row(operator_password);', 'static const char* kept = operator_password;',
+        'thread_local const char* kept = operator_password;', 'std::string copy(operator_password);',
+        'std::string copy = operator_password;', 'auto copy = std::string(operator_password);',
+        'std::string_view v{operator_password};', 'auto n = std::to_string(operator_password);',
+        'snprintf(buf, 9, "%s", operator_password);',
+    )
+    for bad in spellings:
+        for bad_file in (PLUGIN_FILE, "certificates_scan.hpp", KEYSTORE_FILE):
+            prefix = contained_good if bad_file == PLUGIN_FILE else ""  # the containment rule is judged elsewhere
+            if not findings(bad_file, prefix + f"void g(const char* operator_password) {{ {bad} }}\n"):
+                errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
+        if not findings(KEYSTORE_FILE, f"void g(const char* pw) {{ {bad.replace('operator_password', 'pw')} }}\n"):
+            errs.append(f"self-check: did not flag {bad.replace('operator_password', 'pw')!r} (the resolved pw) in {KEYSTORE_FILE}")
+    # the UTF-16BE form of a password: the call's next statement owns it with the length it wrote
+    utf16_good = ("void f(const char* pw) {\n"
+                  "  unsigned char* raw = nullptr;\n"
+                  "  int len = 0;\n"
+                  "  OPENSSL_utf82uni(pw, -1, &raw, &len);\n"
+                  "  const std::unique_ptr<unsigned char, detail::PlainDeleter> wide(\n"
+                  "      raw, detail::PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0});\n"
+                  "}\n")
+    if findings(KEYSTORE_FILE, utf16_good):
+        errs.append(f"self-check: flagged the good UTF-16 owner: {findings(KEYSTORE_FILE, utf16_good)}")
+    owner_line = utf16_good[utf16_good.index("  const std::unique_ptr"):utf16_good.index("}\n", utf16_good.index("  const std::unique_ptr"))]
+    for what, bad in (("the deleter removed", utf16_good.replace(owner_line, "  use(raw);\n")),
+                      ("PlainDeleter{0}", utf16_good.replace("PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0}", "PlainDeleter{0}")),
+                      ("a length the call did not write", utf16_good.replace("PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0}", "PlainDeleter{other}")),
+                      ("a unique_ptr with no PlainDeleter", utf16_good.replace("detail::PlainDeleter>", "detail::MdCtxDeleter>")),
+                      ("a foreign pointer", utf16_good.replace("wide(\n      raw,", "wide(\n      other,"))):
+        if not findings(KEYSTORE_FILE, bad):
+            errs.append(f"self-check: did not flag the UTF-16 owner mutation: {what}")
     # no paging (#9314), and SQLite only on :memory: in the NSS reader
     if not findings("certificates_scan.hpp", "root.paged_dirs = true;\n"):
         errs.append("self-check: did not flag paged_dirs")

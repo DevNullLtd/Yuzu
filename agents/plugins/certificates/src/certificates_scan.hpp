@@ -223,9 +223,11 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
 /// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
-/// The caller wipes `bytes` (cd::parse_and_wipe).
+/// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
+/// delivered (null when none was named): a pointer for this call only, handed to the three keystore readers and kept
+/// by nothing.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes, KdfBudget& budget,
-                                                    std::string& scratch) {
+                                                    std::string& scratch, const char* operator_password) {
     cd::ParsedFile out;
     // A tier 2 file is read only because its first bytes looked like something; when no reader claims it, it says
     // nothing (a binary file that merely starts with a SEQUENCE is not a finding). A tier 1 name is a promise of a
@@ -257,7 +259,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             detail::set_format(*p7, "pkcs7");
             return std::move(*p7);
         }
-        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch)) {
+        if (auto p12 = keystore::parse_pkcs12(bytes, budget, scratch, operator_password)) {
             detail::set_format(*p12, "pkcs12");
             return std::move(*p12);
         }
@@ -271,7 +273,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             unsupported();
             return out;
         }
-        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store));
+        out = detail::java_objects(store->entries, keystore::verify_java_integrity(*store, operator_password));
         detail::set_format(out, store->jceks ? "jceks" : "jks");
         detail::gap_of_end(out, store->end, store->tally.foreign);
         return out;
@@ -310,7 +312,7 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     }
     if (detail::has_keystore_extension(name)) {
         if (const auto store = keystore::read_bks_store(detail::as_bytes(bytes), cd::kMaxCertsPerContainer)) {
-            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store);
+            const keystore::OpenedWith opened = keystore::verify_bks_integrity(budget, *store, operator_password);
             out = detail::java_objects(store->entries, opened);
             detail::set_format(out, "bks");
             detail::gap_of_end(out, store->end, store->tally.foreign);
@@ -322,18 +324,20 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     return out;
 }
 
-/// The same, for one file with a fresh budget that asks `stop` before every derivation.
+/// The same, for one file with a fresh budget that asks `stop` before every derivation (tests: no password).
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes,
-                                                    const std::function<bool()>& stop = {}) {
+                                                    const std::function<bool()>& stop = {},
+                                                    const char* operator_password = nullptr) {
     KdfBudget budget(stop);
     std::string scratch;
-    return parse_scan_file(name, bytes, budget, scratch);
+    return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
 
-/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate.
-[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop) {
-    return [stop = std::move(stop)](const std::string& name, std::string& bytes) {
-        return parse_scan_file(name, bytes, stop);
+/// The FileParser of a scan root: each file is parsed with a budget of its own and the action's stop predicate. The
+/// closure holds `operator_password` for as long as the plan lives, which is the execute call that read it.
+[[nodiscard]] inline cd::FileParser scan_parser(std::function<bool()> stop, const char* operator_password) {
+    return [stop = std::move(stop), operator_password](const std::string& name, std::string& bytes) {
+        return parse_scan_file(name, bytes, stop, operator_password);
     };
 }
 
@@ -539,7 +543,7 @@ struct LocalUsers {
 /// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
 /// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
 /// failed source, never a walk of wherever it resolves.
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg) {
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return status_source(id, {"inaccessible", "read_failed"});
@@ -548,7 +552,7 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = scan_parser(leg.stop);
+    fr.parse = scan_parser(leg.stop, operator_password);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = candidate;
@@ -564,6 +568,6 @@ struct LocalUsers {
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it
 /// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
 /// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
-[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx);
+[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password);
 
 } // namespace yuzu::certificates_scan
