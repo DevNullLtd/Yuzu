@@ -62,6 +62,8 @@ class FileSearchJobStore {
 public:
     /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
     static constexpr int kMaxMatchRows = 50;
+    /// Active jobs `list_active` returns in one page.
+    static constexpr int kActivePageRows = 200;
 
     struct JobRow {
         std::string job_id;
@@ -160,9 +162,19 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
 
-    /// Every `canary` and `running` job, oldest first. `std::unexpected` is a store
-    /// failure, NOT "no jobs": an idle store answers an empty vector.
-    [[nodiscard]] std::expected<std::vector<JobRow>, StoreReadError> list_active();
+    /// Where a walk of the active jobs resumes: the last job it finished.
+    struct ActiveCursor {
+        std::int64_t created_at_ms{0};
+        std::string job_id;
+    };
+
+    /// A page of the `canary` and `running` jobs, oldest first (by creation time, then job id), at
+    /// most `limit`, the ones after `after` when it is set. A cursor past the last job answers an
+    /// empty page. `std::unexpected` is a store failure, NOT "no jobs": an idle store answers an
+    /// empty vector.
+    [[nodiscard]] std::expected<std::vector<JobRow>, StoreReadError>
+    list_active(const std::optional<ActiveCursor>& after = std::nullopt,
+                int limit = kActivePageRows);
 
     /// A job's devices in `state` (empty = every state), canary devices first,
     /// then by agent id, at most `limit` (not clamped further). nullopt = the

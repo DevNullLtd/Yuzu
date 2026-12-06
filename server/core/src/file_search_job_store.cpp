@@ -326,7 +326,7 @@ FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string
 }
 
 std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>
-FileSearchJobStore::list_active() {
+FileSearchJobStore::list_active(const std::optional<ActiveCursor>& after, int limit) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
         return std::unexpected(StoreReadError::store_not_open);
@@ -336,12 +336,18 @@ FileSearchJobStore::list_active() {
         note_degrade(Dir::read, kReasonPoolTimeout);
         return std::unexpected(StoreReadError::pool_acquire_timeout);
     }
-    // No LIMIT: an active job left off this list would never be advanced or finished.
-    const std::string sql = std::string("SELECT ") + kJobCols +
-                            " FROM file_search_job_store.jobs "
-                            "WHERE status IN ('canary','running') "
-                            "ORDER BY created_at_ms, job_id";
-    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+    // A page, in the order of jobs_active_idx. An active job left off this page is reached by a
+    // later one: the runner walks the pages across ticks from a resume point.
+    std::vector<std::string> params{std::to_string(std::max(limit, 0))};
+    std::string sql = std::string("SELECT ") + kJobCols +
+                      " FROM file_search_job_store.jobs WHERE status IN ('canary','running') ";
+    if (after) {
+        sql += "AND (created_at_ms, job_id) > ($2::bigint, $3::text) ";
+        params.push_back(std::to_string(after->created_at_ms));
+        params.push_back(after->job_id);
+    }
+    sql += "ORDER BY created_at_ms, job_id LIMIT $1::int";
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
     if (!checked(Dir::read, "list_active", res))
         return std::unexpected(StoreReadError::query_error);
     const int rows = PQntuples(res.get());

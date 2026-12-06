@@ -15,7 +15,35 @@
 /// stops, to try again at the next, at the first claim the store could not answer, and after
 /// `kMaxStoreFailuresPerTick` other store calls that did not.
 ///
-/// Authority, asked again on every tick. Both answers are three-state:
+/// The tick is also bounded by time, COOPERATIVELY. `kTickBudgetMs` of monotonic time
+/// (`Deps::mono_ms`), counted from after the first page of active jobs is read, is looked at
+/// before each turn, before each stored-answer read, after a job's collection and before each
+/// claim, and the tick yields when it is spent. It never interrupts work in progress, so a tick
+/// ends within one page read (made before the budget starts), the budget, and the one stretch in
+/// progress when it ran out. The stretches are: one stored-answer read, up to
+/// ceil(kMaxAnswerChunks / kAnswerPageRows) = 21 page reads of the response store; one job's
+/// verdict and admission calls, at most six store calls (for a job on trial that passes: its
+/// trial rows, the window write, the advance, the completion probe, the in-flight count and the
+/// ready read); and one claim with its dispatch and its revert. Each store call is a pool wait (2
+/// s for a read, 3 s for a write) and then statements the pool's `statement_timeout` bounds (30 s
+/// by default, pg/pg_pool.hpp). A database that is slow and still answers can therefore hold the
+/// schedule thread well past the budget: only failures, not slowness, trip the failure bound.
+///
+/// The active jobs are read a page at a time (`FileSearchJobStore::kActivePageRows`), oldest
+/// first, from a resume point the runner keeps in memory. The point moves past a job when that
+/// job's turn ends whole. A turn the budget or the failure bound cuts leaves it where it is, so
+/// that job is first in the next tick with the whole budget; unless it was already first in this
+/// one, when the point moves past it, so one job that cannot finish inside a budget never holds
+/// the others. A short page walked to its end, or an empty one, sends the next tick back to the
+/// oldest job, and so does a process that starts afresh. A page that cannot be read keeps the
+/// point. Because admission is part of each turn, a tick that yields discards no admission.
+///
+/// An authority answer is reused only inside one tick. A job is ended by a revocation at its next
+/// turn, which with more active jobs than one tick covers is a later tick; between its turns a job
+/// reads nothing and dispatches nothing, and slices already sent keep running on their devices.
+///
+/// Authority, asked again on every tick (once per creator, however many of its jobs are active).
+/// Both answers are three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
 ///     administrator.
@@ -127,6 +155,12 @@ public:
         /// One job's turn threw: its job id and the exception text. The turn ends there and the
         /// pass goes on. Unset = ignored.
         std::function<void(const std::string& job_id, const std::string& what)> on_job_error;
+        /// Monotonic milliseconds, for the one in-process duration, the tick budget. Unset = the
+        /// steady clock. Every durable time stays on `now_ms`.
+        std::function<std::int64_t()> mono_ms;
+        /// Active jobs read per page; 0 = `FileSearchJobStore::kActivePageRows`. A page size for
+        /// tests, as `read_slice_chunks` takes its bounds.
+        int active_page_rows{0};
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -140,7 +174,8 @@ public:
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator);
 
-    /// One scheduler cycle over every active job.
+    /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
+    /// within the budget.
     void tick();
 
 private:
@@ -171,6 +206,8 @@ private:
                              const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
 
     Deps d_;
+    /// The last job whose turn ended whole; the next page starts after it. Tick-only state.
+    std::optional<FileSearchJobStore::ActiveCursor> resume_after_;
 };
 
 } // namespace yuzu::server

@@ -53,6 +53,11 @@ inline constexpr int kMaxDeviceStalls = 3;
 /// spend it job by job. The same number, for the same reason, as kMaxArmingUnavailablePerTick
 /// (schedule_arming_check.hpp). A claim that could not answer ends the tick at the first.
 inline constexpr int kMaxStoreFailuresPerTick = 3;
+/// The time a tick spends starting work before it yields to the next pass: one outbox period
+/// (5 s), since the tick shares its thread with schedule evaluation and outbox delivery. The
+/// budget is COOPERATIVE: it is read at a few points and never interrupts work in progress (see
+/// the runner's header).
+inline constexpr std::int64_t kTickBudgetMs = 5'000;
 /// Busy answers in a row that end a device `unknown` with reason `busy_limit`. A device answers
 /// `busy` while it runs another slice, and two jobs on one device make the later one read `busy`
 /// for as many slices as the earlier one needs (one slice a tick, so 120 is about an hour of
@@ -71,6 +76,13 @@ inline constexpr int kAnswerPageRows = 200;
 inline constexpr std::size_t kMaxAnswerChunks = 4096;
 /// Twice the plugin's 8 MiB slice row budget (file_search_rows.hpp, kSliceRowBytes); reasoned.
 inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
+
+/// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
+/// clock for both; zero is a valid reading).
+[[nodiscard]] constexpr bool tick_budget_spent(std::int64_t started_ms,
+                                               std::int64_t now_ms) noexcept {
+    return now_ms - started_ms >= kTickBudgetMs;
+}
 
 // ---- states ----
 

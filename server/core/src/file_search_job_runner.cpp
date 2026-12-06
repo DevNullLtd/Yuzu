@@ -44,6 +44,8 @@ struct Authority {
 /// What one tick carries from job to job.
 struct FileSearchJobRunner::Pass {
     std::int64_t now{0};
+    /// The monotonic reading the budget counts from.
+    std::int64_t started_mono{0};
     int store_failures{0};
     /// Set by the store-failure bound, and by a claim the store could not answer.
     bool halted{false};
@@ -105,6 +107,14 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.fence = [] { return FileSearchJobStore::Fence{}; };
     if (!d_.on_job_error)
         d_.on_job_error = [](const std::string&, const std::string&) {};
+    if (!d_.mono_ms) {
+        d_.mono_ms = [] {
+            return static_cast<std::int64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        };
+    }
 }
 
 std::expected<std::string, std::string>
@@ -152,7 +162,8 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
 }
 
 bool FileSearchJobRunner::spent(const Pass& pass) const {
-    return pass.halted || d_.should_stop();
+    return pass.halted || d_.should_stop() ||
+           fsj::tick_budget_spent(pass.started_mono, d_.mono_ms());
 }
 
 void FileSearchJobRunner::store_failed(Pass& pass) const {
@@ -174,20 +185,43 @@ void FileSearchJobRunner::tick() {
     if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
         !d_.admin_for || !d_.read_chunks || d_.should_stop())
         return;
+    const int page_rows =
+        d_.active_page_rows > 0 ? d_.active_page_rows : FileSearchJobStore::kActivePageRows;
     // A store that could not answer is not an idle store: hold this tick (no collect,
-    // settle, deadline-fail or dispatch). The store has counted and logged the degrade.
-    auto active = d_.store->list_active();
-    if (!active)
+    // settle, deadline-fail or dispatch) and keep the resume point. The store has counted and
+    // logged the degrade.
+    auto page = d_.store->list_active(resume_after_, page_rows);
+    if (!page)
         return;
-    std::vector<FileSearchJobStore::JobRow> jobs = std::move(*active);
-    if (jobs.empty())
+    if (page->empty() && resume_after_) {
+        // Past the last active job: begin again at the oldest, in this same tick.
+        resume_after_.reset();
+        page = d_.store->list_active(std::nullopt, page_rows);
+        if (!page)
+            return;
+    }
+    if (page->empty())
         return;
     Pass pass;
     pass.now = d_.now_ms();
-    for (FileSearchJobStore::JobRow& job : jobs) {
-        if (spent(pass) || !turn(job, pass))
+    // The budget counts from here, after the page read, so the first turn always has all of it.
+    pass.started_mono = d_.mono_ms();
+    for (std::size_t i = 0; i < page->size(); ++i) {
+        FileSearchJobStore::JobRow& job = (*page)[i];
+        if (spent(pass))
+            return;
+        const bool whole = turn(job, pass);
+        // The point moves past a job whose turn ended whole. A turn that was cut leaves it, so
+        // that job is first at the next tick with the whole budget; unless it was already first
+        // in this one, when it is passed, so one job that cannot finish in a budget does not hold
+        // the others.
+        if (whole || i == 0)
+            resume_after_ = FileSearchJobStore::ActiveCursor{job.created_at_ms, job.job_id};
+        if (!whole)
             return;
     }
+    if (page->size() < static_cast<std::size_t>(page_rows))
+        resume_after_.reset(); // a short page walked to its end: begin again at the oldest
 }
 
 bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {

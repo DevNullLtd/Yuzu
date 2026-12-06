@@ -332,6 +332,43 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
                     "AND column_name = 'canary_deadline_ms'") == "YES");
 }
 
+TEST_CASE("FileSearchJobStore list_active pages the jobs and resumes after a cursor",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    // Two jobs share a creation time, so the job id breaks the tie; created out of order.
+    const auto make = [&](const char* id, std::int64_t created) {
+        auto job = make_job(id);
+        job.created_at_ms = created;
+        REQUIRE(fx.store().create_job(job, {"a"}, {}) == CreateResult::created);
+    };
+    make("j2", 1000);
+    make("j1", 1000);
+    make("j3", 1001);
+    const auto ids = [](const auto& page) {
+        REQUIRE(page.has_value());
+        std::vector<std::string> out;
+        for (const auto& job : *page)
+            out.push_back(job.job_id);
+        return out;
+    };
+
+    const auto first = fx.store().list_active(std::nullopt, 2);
+    CHECK(ids(first) == std::vector<std::string>{"j1", "j2"});
+    const FileSearchJobStore::ActiveCursor after{first->back().created_at_ms, first->back().job_id};
+    CHECK(ids(fx.store().list_active(after, 2)) == std::vector<std::string>{"j3"});
+
+    // A cursor past the last job is an empty page, not a fault.
+    const auto past = fx.store().list_active(FileSearchJobStore::ActiveCursor{1001, "j3"}, 2);
+    REQUIRE(past.has_value());
+    CHECK(past->empty());
+    CHECK(ids(fx.store().list_active()) == std::vector<std::string>{"j1", "j2", "j3"});
+
+    // A job that finished is skipped, and the cursor does not need it to exist.
+    REQUIRE(fx.store().finish_job("j2", "canary", "cancelled", "", 5000));
+    CHECK(ids(fx.store().list_active(after, 2)) == std::vector<std::string>{"j3"});
+    CHECK(ids(fx.store().list_active()) == std::vector<std::string>{"j1", "j3"});
+}
+
 TEST_CASE("FileSearchJobStore is not open on a migration failure", "[pg][store][file_search_job]") {
     YUZU_REQUIRE_PG_MIGRATION_DB(db);
     {

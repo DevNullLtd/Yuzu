@@ -216,6 +216,10 @@ public:
     int fence_reads{0};
     std::vector<std::pair<std::string, std::string>> errors; ///< on_job_error: job id, text
     std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
+    std::int64_t mono{0};      ///< the monotonic clock: each reading advances it by `mono_step`
+    std::int64_t mono_step{0}; ///< zero: the tick budget is never spent
+    int mono_reads{0};
+    int page_rows{0}; ///< active jobs per page; set before make_runner(); 0 = the store's default
 
     FileSearchJobRunner make_runner() {
         return FileSearchJobRunner{FileSearchJobRunner::Deps{
@@ -276,6 +280,14 @@ public:
                 [this](const std::string& job_id, const std::string& what) {
                     errors.emplace_back(job_id, what);
                 },
+            .mono_ms =
+                [this] {
+                    ++mono_reads;
+                    const std::int64_t reading = mono;
+                    mono += mono_step;
+                    return reading;
+                },
+            .active_page_rows = page_rows,
         }};
     }
 
@@ -588,6 +600,140 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     CHECK(fx.job(first).status == "running");
 }
 
+TEST_CASE("FileSearchJobRunner: a budget that never covers the list still reaches every job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    fx.page_rows = 2;
+    // A turn that has one slice to send looks at the budget three times (before the turn, after
+    // its collection, before its claim): 4,500 of the 5,000 ms. A second turn never starts.
+    fx.mono_step = 1500;
+    auto runner = fx.make_runner();
+    std::vector<std::string> jobs;
+    for (int i = 0; i < 5; ++i) {
+        jobs.push_back(fx.create(runner, agents(1, "d" + std::to_string(i) + "-")));
+        fx.now += 1;
+    }
+
+    runner.tick();
+    CHECK(fx.sent.size() == 1); // fewer than five
+    for (int tick = 2; tick <= 10 && fx.sent.size() < jobs.size(); ++tick) {
+        fx.now += 1000;
+        runner.tick();
+    }
+    CHECK(fx.sent.size() == jobs.size());
+    for (const auto& job : jobs)
+        CHECK(fx.count_state(job, "in_flight") == 1);
+}
+
+TEST_CASE("FileSearchJobRunner: a turn the budget cuts is first in the next pass and finishes",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto a = fx.create(runner, agents(1, "a-"), "alice");
+    fx.now += 1;
+    const auto b = fx.create(runner, agents(1, "b-"), "bob");
+    fx.now += 1;
+    const auto c = fx.create(runner, agents(1, "c-"), "carol");
+    runner.tick(); // all three send, with no budget pressure
+    REQUIRE(fx.sent.size() == 3);
+
+    // B's answer is waiting, and its stored-answer read costs the whole budget once.
+    fx.answer(fsj::slice_execution_id(b, "b-1000", 1), ok_answer(match_rows(0, 1)));
+    bool spent_once = false;
+    fx.on_read = [&](const std::string& execution_id) {
+        if (!spent_once && execution_id.find(b) != std::string::npos) {
+            spent_once = true;
+            fx.mono += fsj::kTickBudgetMs;
+        }
+    };
+
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick();
+    // B's answer was recorded, but its turn was cut before a verdict, and C was never reached.
+    CHECK(fx.resolver_asked == std::vector<std::string>{"alice", "bob"});
+    CHECK(fx.device(b, "b-1000").state == "done");
+    CHECK(fx.job(b, "bob").status == "running");
+
+    // The cut turn is first in the next pass, with the whole budget; C follows.
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.resolver_asked == std::vector<std::string>{"bob", "carol"});
+    CHECK(fx.job(b, "bob").status == "complete");
+    CHECK(fx.job(c, "carol").status == "running");
+    CHECK(fx.job(a).status == "running");
+}
+
+TEST_CASE("FileSearchJobRunner: an oldest job that always spends the budget starves no one",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto oldest = fx.create(runner, agents(1, "a-"), "alice");
+    runner.tick();
+    REQUIRE(fx.sent.size() == 1);
+    fx.now += 1;
+    const auto behind = fx.create(runner, agents(1, "b-"), "bob"); // nothing sent for it yet
+
+    // Every read of the oldest job's answer costs the whole budget.
+    fx.answer(fsj::slice_execution_id(oldest, "a-1000", 1), ok_answer(match_rows(0, 1)));
+    fx.on_read = [&](const std::string& execution_id) {
+        if (execution_id.find(oldest) != std::string::npos)
+            fx.mono += fsj::kTickBudgetMs;
+    };
+
+    fx.now += 1000;
+    // The oldest records its answer and is cut; it was already first, so it is passed.
+    runner.tick();
+    CHECK(fx.device(oldest, "a-1000").state == "done");
+    CHECK(fx.sent.size() == 1);
+    CHECK(fx.job(oldest).status == "running");
+
+    fx.now += 1000;
+    runner.tick(); // the job behind it is admitted
+    CHECK(fx.sent.size() == 2);
+    CHECK(fx.count_state(behind, "in_flight") == 1);
+
+    // The oldest has nothing left to read, so it completes in its turn.
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(oldest).status == "complete");
+}
+
+TEST_CASE("FileSearchJobRunner: a creator who loses Forensics:Read between passes is asked afresh",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    fx.page_rows = 2;
+    auto runner = fx.make_runner();
+    std::vector<std::string> jobs;
+    for (int i = 0; i < 3; ++i) {
+        jobs.push_back(fx.create(runner, agents(1, "d" + std::to_string(i) + "-")));
+        fx.now += 1;
+    }
+    runner.tick(); // the first page: the first two jobs
+    REQUIRE(fx.sent.size() == 2);
+
+    fx.visibility.insert_or_assign("alice", denied());
+    fx.resolver_asked.clear();
+    fx.now += 1000;
+    runner.tick(); // the second page: only the third job, asked afresh
+    CHECK(fx.resolver_asked == std::vector<std::string>{"alice"});
+    CHECK(fx.job(jobs[2]).status == "failed");
+    CHECK(fx.job(jobs[2]).reason == "forensics_read_denied");
+    CHECK(fx.sent.size() == 2); // nothing was sent for it
+    // The first two did nothing in that tick: nothing was asked of them, read or recorded.
+    CHECK(fx.job(jobs[0]).status == "running");
+    CHECK(fx.job(jobs[1]).status == "running");
+    CHECK(fx.count_state(jobs[0], "in_flight") == 1);
+    CHECK(fx.count_state(jobs[1], "in_flight") == 1);
+
+    fx.now += 1000;
+    runner.tick(); // back at the oldest: the revocation is seen
+    CHECK(fx.job(jobs[0]).status == "failed");
+    CHECK(fx.job(jobs[1]).status == "failed");
+    CHECK(fx.job(jobs[0]).reason == "forensics_read_denied");
+}
+
 TEST_CASE("FileSearchJobRunner: a creator's authority is asked once per tick, however many jobs",
           "[pg][file_search_job]") {
     RunnerPg fx;
@@ -826,6 +972,7 @@ TEST_CASE("FileSearchJobRunner: with no active job the tick calls nothing",
     CHECK(fx.reads == 0);
     CHECK(fx.callers == 0);
     CHECK(fx.clock_reads == 0);
+    CHECK(fx.mono_reads == 0); // an idle store reads neither clock
     CHECK(fx.fence_reads == 0);
 }
 
@@ -850,6 +997,7 @@ TEST_CASE("FileSearchJobRunner: a store that cannot list its active jobs holds t
     CHECK(fx.sent.empty());
     CHECK(fx.reads == 0);
     CHECK(fx.clock_reads == 0);
+    CHECK(fx.mono_reads == 0);
     CHECK(fx.fence_reads == 0);
 
     // Nothing was decided while the store could not answer.

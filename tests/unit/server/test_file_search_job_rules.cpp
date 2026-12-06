@@ -79,6 +79,16 @@ void check_unknown(const SliceAnswer& a, std::string_view reason) {
 
 } // namespace
 
+TEST_CASE("the tick budget is spent at its length and not before", "[file_search_job]") {
+    // Zero is a valid reading of a monotonic clock, so a start of zero spends nothing early.
+    CHECK_FALSE(tick_budget_spent(0, 0));
+    CHECK_FALSE(tick_budget_spent(0, kTickBudgetMs - 1));
+    CHECK(tick_budget_spent(0, kTickBudgetMs));
+    CHECK(tick_budget_spent(0, kTickBudgetMs + 1));
+    CHECK_FALSE(tick_budget_spent(7'000, 7'000 + kTickBudgetMs - 1));
+    CHECK(tick_budget_spent(7'000, 7'000 + kTickBudgetMs));
+}
+
 TEST_CASE("state tokens round-trip and refuse anything else", "[file_search_job]") {
     // The store's status CHECK and the runner's string comparisons depend on these spellings.
     CHECK(to_token(JobStatus::canary) == "canary");
