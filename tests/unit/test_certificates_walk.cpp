@@ -1513,6 +1513,49 @@ TEST_CASE("walk acceptance: a certificate in a directory no table lists is found
     CHECK(columns(*occ)[3] == "disk"); // the row says which stage found it
 }
 
+TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate rule admits; a name it recognises is reported, never read",
+          "[certificates_walk][acceptance][admit]") {
+    Rig rig;
+    rig.add("/r/ok.pem", leaf_pem());
+    rig.add("/r/secret.key", leaf_pem()); // an extension the rule skips, holding certificate content: never opened
+    rig.add("/r/dump.log", leaf_pem());
+    rig.add("/r/cert8.db", "legacy database bytes"); // recognised by name, never read
+    cw::WalkCtx ctx;
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, stages_over(rig, "/r", ctx)), req);
+    const auto read = [&](const char* path) { return std::ranges::find(rig.touched, path) != rig.touched.end(); };
+    CHECK(read("/r/ok.pem"));
+    CHECK_FALSE(read("/r/secret.key"));
+    CHECK_FALSE(read("/r/dump.log"));
+    CHECK_FALSE(read("/r/cert8.db"));
+    CHECK(a.count("cert") == 1); // the .pem only
+    std::string unit;
+    for (const auto& row : a.rows)
+        if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
+            unit = columns(row)[3] + "|" + columns(row)[4];
+    CHECK(unit == "unsupported|format_unsupported"); // cert8.db is named and not read
+    // the control: a walk with no rule (what discover does) opens every file, so the rule is what kept these three shut
+    Rig open;
+    open.add("/r/secret.key", leaf_pem());
+    open.add("/r/cert8.db", "legacy database bytes");
+    cd::FileRoot root;
+    root.id = "walk:/r";
+    root.kind = "disk";
+    root.root = "/r";
+    root.store_id = "/r";
+    root.parse = scan::scan_parser({});
+    const cd::ReadFn read_all = cd::file_reader(root, open.leg());
+    for (std::string position;;) {
+        const cd::Chunk c = read_all(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        if (c.finished)
+            break;
+        position = c.end_position;
+    }
+    CHECK(std::ranges::find(open.touched, "/r/secret.key") != open.touched.end());
+    CHECK(std::ranges::find(open.touched, "/r/cert8.db") != open.touched.end());
+}
+
 TEST_CASE("walk acceptance: a certificate inside a 50,001-entry directory is found across two pages and two slices",
           "[certificates_walk][acceptance]") {
     Rig rig;
