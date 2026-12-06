@@ -2,6 +2,7 @@
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auth_db.hpp>
 
+#include "analytics_sink_destination.hpp" // parse_clickhouse_url (#8277)
 #include "audit_store.hpp"
 #include "bulk_read_slots.hpp" // kMaxBulkReadSlots (--hardware-ci-read-concurrency bound)
 #include <yuzu/server/server.hpp>
@@ -574,7 +575,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 40 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the 41 ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -1131,7 +1132,9 @@ int main(int argc, char* argv[]) {
                    "Path for JSON Lines analytics output file")
         ->envname("YUZU_ANALYTICS_JSONL");
     app.add_option("--clickhouse-url", cfg.clickhouse_url,
-                   "ClickHouse HTTP URL (e.g. http://localhost:8123)")
+                   "ClickHouse HTTP URL, http or https only, no embedded credentials "
+                   "(e.g. http://localhost:8123); credentials go in --clickhouse-user and "
+                   "--clickhouse-password")
         ->envname("YUZU_CLICKHOUSE_URL");
     app.add_option("--clickhouse-database", cfg.clickhouse_database,
                    "ClickHouse database name (default: yuzu)")
@@ -1346,9 +1349,9 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 40 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 41 ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 40 a stale or absent proof is neither "
+            "routes keep their own 300 s window). On those 41 a stale or absent proof is neither "
             "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
             "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "
@@ -1387,6 +1390,28 @@ int main(int argc, char* argv[]) {
     } else {
         std::cerr << "Invalid --csp-extra-sources: " << validated.error() << "\n";
         return EXIT_FAILURE;
+    }
+
+    // ── Validate the ClickHouse analytics sink destination (#8277) ──
+    // Always runs, also under --no-analytics: a bad value is a configuration error whichever way
+    // analytics is switched. Syntax and never-allowed literals only; a name is judged at delivery
+    // (no DNS at startup). Not a CLI11 ->check(): CLI11 drops an env value that fails a check
+    // silently. The error names the reason, never the value (it may carry credentials).
+    if (!cfg.clickhouse_url.empty()) {
+        if (auto target = yuzu::server::parse_clickhouse_url(cfg.clickhouse_url); !target) {
+            std::cerr << "Invalid --clickhouse-url: " << target.error() << "\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_database, false, true)) {
+            std::cerr << "Invalid --clickhouse-database: use letters, digits, underscore and hyphen "
+                         "only\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_table, true)) {
+            std::cerr << "Invalid --clickhouse-table: use letters, digits, underscore and at most one interior dot "
+                         "only\n";
+            return EXIT_FAILURE;
+        }
     }
 
     // ── Validate --gateway-cluster-addr (HA WS-4 4.3) ──

@@ -2242,7 +2242,7 @@ curl -s -X POST \
 
 `audit_emitted` and the `Sec-Audit-Failed: true` header have the same semantics as the session-revoke routes above — `false` means the unlock completed but the audit row was lost, degrading the CC6.3 evidence chain for that request.
 
-**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 40 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
+**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 41 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
 
 **Audit:** a successful unlock emits `auth.lockout.cleared` with `result=ok`, `target_type=User`, `target_id=<username>`, `detail=admin_unlock`. The same statement also lifts the second-factor (MFA) failure lock. A failed write emits the same verb with `result=error`. Note that a lockout cleared automatically (no operator action) emits `auth.lockout.cleared` with `result=ok` and `detail=reset_on_successful_login` when the user next logs in successfully; the threshold crossing itself emits `auth.lockout.applied`. These two verbs are the durable CC6.3 evidence; blocked-while-locked attempts are tracked only via the `yuzu_auth_lockout_blocked_total` metric (no per-attempt audit row **or** analytics event) to avoid amplification under a sustained brute-force.
 
@@ -3861,7 +3861,7 @@ supervised-tier + approval-ticket gate ([#520](https://github.com/Tr3kkR/Yuzu/is
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `principal_type` | string | Yes | Must be `"user"` — group-scoped fleet-wide assignment is not supported yet. |
-| `principal_id` | string | Yes | The target username. Charset-constrained (alphanumeric + `._-`, 1–64 chars) — same set the `DELETE` twin's URL-path segment is limited to. A username with no existing `auth.users` row is accepted (pre-provisioning). |
+| `principal_id` | string | Yes | The target: a local username (alphanumeric + `._-`, 1–64 chars; the `DELETE` path form accepts the same characters but applies no length check of its own, only the request-target limit (8192 bytes for the whole request target, so the id itself is a little under 8 KB, and a longer request answers `414`, up to the HTTP library's 32768-byte request line, beyond which it is refused before it reaches routing)) or an exact lower-case `oidc:` or `saml:` principal id (valid UTF-8, at most 255 bytes; no control byte, space, `;`, `=`, backslash, quote or backtick). `engine:` and `ad:` ids and upper- or mixed-case prefixes are `400`. An id with no existing `auth.users` row is accepted (pre-provisioning); `target_provisioned` says whether one exists. Find an SSO administrator's id in `GET /api/v1/me` (`username`) after they sign in. |
 
 **Response (201):**
 
@@ -3888,6 +3888,13 @@ currently-deactivated account; the two are not distinguished by this field
 confirm either way — the third state exists specifically so a degraded read
 is never misreported as "no active account."
 
+**A `201` records the grant; it does not say the grant has any effect.**
+
+- While RBAC enforcement is off (the default) a grant is recorded but has no effect on token or route authority, and only a local or break-glass administrator (an active account whose `role` is `admin`) can make it, because the route's caller check reads the account's `role` column in that regime. Enabling enforcement later makes every grant staged this way live at once, including a grant for an id that has no account row yet. A grant for an id with no row is not listed in the `post_transition_administrators` count of the enable call.
+- A grant is never removed by SCIM deprovisioning, by an account being soft-deleted, or by a later sign-in. Only an explicit unassign removes it (the `DELETE` below, or `unassign_rbac_role`). So a grant made before the person first signs in becomes live at that first sign-in, and an identity provider that reuses a subject, or a SAML NameID that is reused, inherits the grant the earlier holder left.
+- A SAML administrator grant is accepted, but a SAML principal has no `auth.users` row: the last-Administrator guard never counts it and the caller check refuses a SAML session on these routes.
+- An API token minted for an SSO administrator while the grant stood authenticates as that principal, and keeps working on every route its grant admits (these assignment routes included, with no step-up for an API token) until it expires or is revoked, even after the person has left the identity provider. SCIM-linked deprovisioning revokes the person's tokens; nothing else does. To offboard an SSO administrator, unassign the grant first (the query form below, or `unassign_rbac_role`), then revoke the person's tokens.
+
 **Errors:** `400` — invalid JSON, a non-object top-level body (e.g. a JSON
 array or scalar), missing `principal_id`, a `principal_type`/`principal_id`
 field present with the wrong JSON type (degrades to "missing"/"invalid",
@@ -3900,9 +3907,10 @@ any scope), or the
 store rejects the grant for a genuine client-validation reason (a malformed
 or reserved-namespace `principal_id`) — this branch is defensive and not
 reachable via this route today, since `principal_type` is hardcoded `"user"`
-and `principal_id` has already passed the same charset check the DELETE
+and `principal_id` has already passed the same check the DELETE
 route enforces, but stays classified 400 (not 503) for if that ever
-changes; `401` — not authenticated, or MFA
+changes; a refused `principal_id` is audited with its control bytes
+neutralised; `401` — not authenticated, or MFA
 step-up not satisfied; `403` — the caller does not hold a durable
 Administrator role, does not hold authority under the regime that is durably
 true right now, is a service-scoped/engine session, presented an
@@ -3931,15 +3939,39 @@ set never contains them, and this route is refused unconditionally
 regardless of any staleness. This is a real, fail-safe (over-restrictive,
 never permissive) side effect, not a bug — see
 [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182), which also tracks the
-identical SAML gap in the last-Administrator guard. Audited `rbac.role.assigned` — see
+identical SAML gap in the last-Administrator guard. An OpenID Connect
+administrator is not affected: its `oidc:` principal id has an `auth.users`
+row, so it can call this route once it holds a durable `Administrator` grant. Audited `rbac.role.assigned` — see
 `docs/user-manual/audit-log.md`.
 
 ---
 
 #### `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`
+#### `DELETE /api/v1/rbac/roles/{name}/assignments?principal_id={principal_id}`
 
 Revoke a fleet-wide RBAC role grant from a human user. Idempotent —
 unassigning a role the principal did not hold still returns success.
+
+Two address forms, one handler. The path form takes a local username
+(`[A-Za-z0-9._-]`; a local username is 1–64 chars). An OpenID Connect or SAML principal id
+(`oidc:...`, `saml:...`) contains `:`, `/` or `#` and cannot be a path segment, so
+it uses the query form with a percent-encoded `principal_id`; the parameter must
+be present exactly once (otherwise `400`). The query form takes any id the `POST`
+route accepts. The path form applies no length check of its own, so it is also the removal route for a stored plain
+id longer than 64 bytes, which the query form and the `POST` refuse. Permission, MFA step-up, audit rows and the guards below are the same
+for both forms; each form is a separate MFA step-up row.
+
+Percent-encode the whole id, `#` as `%23` (and `:` as `%3A`, `/` as `%2F`, which a client may leave
+literal). A raw `#` in a hand-built URL is a fragment: the client drops it and everything after it, the
+server sees a truncated id, and the call is a no-op. Check `removed` in the response (below) rather than
+relying on the status code alone.
+
+```bash
+# Remove the grant held by the OpenID Connect principal oidc:https://idp.example.com#sub-123
+curl -X DELETE \
+  -H "Authorization: Bearer $YUZU_TOKEN" \
+  "https://yuzu.example.com/api/v1/rbac/roles/Administrator/assignments?principal_id=oidc%3Ahttps%3A%2F%2Fidp.example.com%23sub-123"
+```
 
 **Removing a user's `Administrator` grant also ends that user's JIT elevation
 window**, in the same database transaction as the removal: the removal and the
@@ -3987,10 +4019,17 @@ above (including the MCP-tier-token structural denial), plus MFA step-up.
 **Response:**
 
 ```json
-{ "data": { "unassigned": true }, "meta": { "api_version": "v1" } }
+{ "data": { "unassigned": true, "removed": true }, "meta": { "api_version": "v1" } }
 ```
 
-**Errors:** `401` — not authenticated, or MFA step-up not satisfied; `403` —
+`unassigned` is always `true` on a `200`: the call is idempotent. `removed` says whether a grant row was
+actually deleted. `removed: false` means the call changed nothing: the principal did not hold the role, or
+the id you sent is not the id that holds it (a truncated id, a typo, a `#` lost to a client, a different
+letter case). The grant, if it exists under the intended id, is still live. The same flag is written to the
+audit detail as `removed=`. The body is the same shape for the path form and the query form.
+
+**Errors:** `400`, the query form's `principal_id` is missing, empty or repeated, or the id is not a
+valid principal id (the same rules as the `POST`, including valid UTF-8); `401` — not authenticated, or MFA step-up not satisfied; `403` —
 the caller does not hold a durable Administrator role, does not hold
 authority under the regime that is durably true right now (A1: same fresh
 re-check as the `POST` route above, including its SAML #5182 structural
@@ -4025,7 +4064,7 @@ expired window not yet reaped is counted), its `detail` ends with
 (`detail=reason=administrator_unassign cleared=N role=Administrator`, target the
 user) is written too, either failing to persist giving the same audit-gap `503`.
 A no-op unassign, and a retry after a lost commit acknowledgement, write
-neither addition. The response body is the same in every case. See
+neither addition. The response body has the same shape in every case (only `removed` varies). See
 `docs/user-manual/audit-log.md`.
 
 MCP twins: `assign_rbac_role` / `unassign_rbac_role` — see
@@ -4092,12 +4131,15 @@ with enforcement off, it looks at the caller's local account role (an inactive a
 confirmed absence). So an account whose Administrator authority is not a durable grant on an
 active local account (for example a SAML sign-in, a SCIM-deactivated account, a temporarily
 elevated session, or an Administrator held only through a group) reads `may_not` even when it can
-act as an administrator in some other way. In practice an OpenID Connect principal reads `may_not`
-today: the assignment routes cannot write a grant for an `oidc:` principal id (see
-[#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)), and a first sign-in whose account provisioning
-failed leaves no account row. A grant installed by other means (direct SQL, see "If the guard refuses
-an action you intend" in [RBAC](rbac.md)) on an active provisioned account would read `may` with
-enforcement on. A
+act as an administrator in some other way. An OpenID Connect principal reads `may` with
+enforcement on once it holds a durable `Administrator` grant (assignable through the assignment
+routes, which accept the `oidc:` id) and has an active `auth.users` row; a first sign-in whose
+account provisioning failed leaves no account row and reads `may_not`. A SAML principal has no
+account row and reads `may_not` (see [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)). `may` for
+an OpenID Connect administrator is still not a go signal for turning enforcement off: disabling is refused
+`409` at the destination check unless the caller is an active local account whose `role` is `admin`, so a
+fleet whose administrators are all SSO principals recovers only through a local break-glass administrator
+or direct SQL (see the auth store recovery runbook). A
 just-revoked Administrator reads `may_not` on a fresh read; what can lag on another replica is the
 cached `enabled` value, which only selects which of the two sources applies. On REST an engine
 session reads `may_not` (engines are not Administrators), and so does an MCP-tier token, because
@@ -4219,7 +4261,12 @@ the strings `"true"` and `"false"`, and any other value are `400` and change not
 ```
 
 `post_transition_administrators` reports, after enabling, the number of
-fleet-wide `Administrator` grants held by currently-active local accounts;
+fleet-wide `Administrator` grants held by principals with an active `auth.users` row (local accounts and
+provisioned OpenID Connect principals; a SAML principal has no row and is never counted, and a grant for
+an id with no row is not counted either). An SSO row stays active until something deactivates it, and
+SCIM deprovisioning does not: it revokes the person's tokens, sessions and login but leaves the row, so
+a departed SSO administrator is still counted until the row is deactivated by other means (see
+`docs/ops-runbooks/auth-db-recovery.md`);
 after disabling, the number of active local accounts holding the `admin`
 role. Requesting the current state is idempotent: `changed` is `false` and
 neither the guard nor a write runs.
@@ -5280,7 +5327,13 @@ completeness" above) always carries `last_activity_kind="n/a"` and
 **disabled** user who still holds a live grant is a normal, roster-matched
 row — `source="user"`, `lifecycle_state="disabled"` — never confused with
 an orphan row; it is exactly the kind of finding a periodic access review
-exists to surface.
+exists to surface. For an OpenID Connect
+principal the `lifecycle_state` is the state of its `auth.users` row, which nothing deactivates: SCIM
+deprovisioning revokes the person's tokens and sessions and denies the login but leaves the row, so a departed
+SSO administrator reads `"active"` here until the row is deactivated by other means. Do not read `"active"` on an
+SSO row as proof the person is still in the identity provider; compare the export with the identity provider's
+roster, and offboard by unassigning the grant (see "Fleet-Wide Role Assignment" in `docs/user-manual/rbac.md`).
+A SAML principal has no `auth.users` row, so its grant exports as `source="orphan"`, `lifecycle_state="unknown"`.
 
 #### `GET /api/v1/access-reviews`
 
@@ -5336,7 +5389,7 @@ or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neith
 NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
 empty, over-long or NUL-bearing `principal_type`, `principal_id` or `role_name`, with the message `bad_request: principal_type,
 principal_id and role_name must be 1-1024 bytes without NUL`; or an over-long `scope_group_id`, with `bad_request: scope_group_id must be at most 256 bytes without NUL`), each followed by the first such grant (its position among the frozen grants, one per principal, scope and role and not an export row, and its fields and scope, each cut to 64 bytes, with the lengths of the id and role) and, when there are several, how many in all. No campaign is created and a
-`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`, or ITServiceOwner of that group for an Operator or Viewer row), taking the group id from the export's `scope_group_id`. `403` without `AccessReview:Attest` (or an
+`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`, or ITServiceOwner of that group for an Operator or Viewer row), taking the group id from the export's `scope_group_id`; a fleet-wide grant to a user is removed with `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}` (the path form, which accepts a stored plain id of any length that fits the request-target limit (8192 bytes for the whole request target, so the id itself is a little under 8 KB, and a longer request answers `414`, up to the HTTP library's 32768-byte request line, beyond which it is refused before it reaches routing)). `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
@@ -5515,7 +5568,7 @@ separate, explicit operator action performed after reading this evidence.
 flag ≠ revoke.
 
 The access review itself revokes nothing at either scope. A fleet-wide role is removed with
-`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`. A role granted on a
+`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`, or, for an `oidc:` or `saml:` principal id, with the query form `DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=<percent-encoded id>`. A role granted on a
 management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
 `principal_type`, `principal_id`, `role_name`), which needs the global
 `ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`
@@ -7175,10 +7228,10 @@ Analytics drain configuration and ClickHouse integration settings.
 **Permission:** `AnalyticsConfig:Read`. **Audit:** `settings.analytics.read` (fail-closed) — mixed,
 leans high (embedded-credential risk).
 
-> **`clickhouse_url` is sanitized of embedded userinfo credentials** (a URL of the form
-> `clickhouse://user:pass@host:9000/db` has the `user:pass@` segment stripped) before being
-> returned — this closes a gap where the sibling HTML fragment previously rendered the URL
-> verbatim, masking only the separate `clickhouse_password` field. The raw password is never
+> **`clickhouse_url` is sanitized of embedded userinfo credentials** before being returned. The
+> server refuses to start with a `--clickhouse-url` that carries `user:pass@`, so the sanitiser is
+> defence in depth for a configuration built any other way. The sibling HTML
+> fragment renders the same sanitized URL and masks the separate `clickhouse_password` field. The raw password is never
 > returned at all; only `clickhouse_password_set` (a bool) is.
 
 ```json
@@ -7188,7 +7241,7 @@ leans high (embedded-credential risk).
     "drain_interval_seconds": 10,
     "batch_size": 100,
     "clickhouse_configured": true,
-    "clickhouse_url": "clickhouse://host:9000/yuzu",
+    "clickhouse_url": "http://clickhouse:8123",
     "clickhouse_database": "yuzu",
     "clickhouse_table": "yuzu_events",
     "clickhouse_username": "default",
@@ -7673,7 +7726,7 @@ AD/Entra directory integration (Phase 7). Backed by `DirectorySync` (`directory_
 
 #### `POST /api/directory/sync`
 
-Trigger a directory sync. Requires `Directory:Write`. Also available from **Settings > Integrations > Directory sync**, which sends the tenant, client and secret for that one request and never stores them. A `400` (unparseable body, `invalid_json`; or missing credentials, `missing_credentials`) and a `500` (sync failed, `sync_failed`) are audited as `directory.sync` with result `failure`, and a `409` as `denied`; every detail is a fixed token, never the upstream error text or a credential.
+Trigger a directory sync. Requires `Directory:Write`. Also available from **Settings > Integrations > Directory sync**, which sends the tenant, client and secret for that one request and never stores them. A `400` (unparseable body, `invalid_json`; missing credentials, `missing_credentials`; or a `tenant_id` that is not a GUID or a DNS-style name, `invalid_tenant_id`) and a `500` (sync failed, `sync_failed`) are audited as `directory.sync` with result `failure`, and a `409` as `denied`; every detail is a fixed token, never the upstream error text or a credential.
 
 **Request (`provider: "entra"`):**
 
@@ -7686,7 +7739,7 @@ Trigger a directory sync. Requires `Directory:Write`. Also available from **Sett
 }
 ```
 
-`tenant_id`/`client_id`/`client_secret` are all required for `entra`; a `provider: "ldap"` request instead takes `server`/`port`/`base_dn`/`bind_dn`/`bind_password`/`use_ssl`, but `sync_ldap` is not yet implemented and always returns `501`. Any other `provider` value is `400`.
+`tenant_id`/`client_id`/`client_secret` are all required for `entra`, and `tenant_id` must be a GUID or a DNS-style name (`contoso.onmicrosoft.com`, `common`); a `provider: "ldap"` request instead takes `server`/`port`/`base_dn`/`bind_dn`/`bind_password`/`use_ssl`, but `sync_ldap` is not yet implemented and always returns `501`. Any other `provider` value is `400`.
 
 **Response (200):** `{"status": "completed", "provider": "entra", "user_count": <n>, "group_count": <n>}`
 
@@ -13868,7 +13921,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/recovery-codes`** — Regenerate the 10 recovery codes.
 
 - **Permission:** Admin only. The route does not itself check that the account has an enrolled factor: for an account with no MFA enrolled it writes a set of 10 codes that no sign-in can redeem (redeeming a recovery code requires an enrolled factor).
-- **Step-up:** one of the 42 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 43 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** Atomic DELETE + 10×INSERT inside a Postgres transaction, serialized on the caller's `auth.users` row (`SELECT … FOR UPDATE`) so two concurrent regenerations cannot interleave (#3779). All prior codes (consumed and unconsumed) are invalidated. If the account has been deactivated, the codes are **not** reissued and the request fails.
 - **Response (200):** HTML fragment with the fresh 10 codes as a one-time reveal. Same `Cache-Control: no-store` headers.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (compared under the account's row lock, in the same transaction as the write). Nothing was regenerated and the committed code set is untouched; the fragment asks the user to reload, and the session is not ended. Counted `yuzu_auth_mfa_factor_changed_total{route="recovery_codes"}`.
@@ -13878,7 +13931,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/disable`** — Clear MFA state for the logged-in admin.
 
 - **Permission:** Admin only.
-- **Step-up:** one of the 42 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 43 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** ONE Postgres transaction (`MfaDisableOwner`, #6079) serialised on the caller's `auth.users` row (`SELECT ... FOR UPDATE`), where the factor generation the step-up check admitted is compared (a different value is the `409` below and clears nothing). In that one transaction: UPDATE users (clears `mfa_totp_secret`, `mfa_enrolled_at`; stamps `mfa_disabled_at`), DELETE `mfa_recovery_codes`, DELETE every durable session of the account (with the session write-generation bump) and INSERT the outcome audit row. They all commit or all roll back. **Self-target guard (PR 3):** while `--mfa-enforcement` protects the caller's role (`required` → all roles; `admin-only` → admins), the disable is refused - the operator cannot strip the MFA that policy requires of them. After a successful disable every session of the account is ended, the caller's included, because any of them may hold an MFA proof made under the factor just cleared. API tokens are not ended.
 - **Response (200):** on success an empty body with the `yuzu_session` cookie cleared and `HX-Redirect: /home` (the same exit as logout; the user signs in again). When the self-target guard fires, the unchanged "Enabled" fragment with an inline "MFA is required by policy" message. This route has no REST v1 or MCP twin yet (ledgered exception #6325, `scripts/ci/api-parity/auth-mfa.json`): the self-target-guard refusal is HTTP 200 `text/html` with no machine-readable marker, so an automated caller must read the audit row to tell it from success. There is no longer a cleared-but-sessions-live outcome: a clear whose sessions cannot be ended rolls back whole (see the `503` below for the one lost-COMMIT exception). **Cancel setup** on an enrolment that was never verified clears no usable factor, so it ends no session and does not redirect: the not-enrolled fragment is returned.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (an enrolled account was re-enrolled, or an un-enrolled one finished enrolling, so a cancel cannot strip a factor that did not exist when it was requested). Nothing was cleared and no session was ended; the fragment asks the user to reload. Counted `yuzu_auth_mfa_factor_changed_total{route="disable"}`.
@@ -16063,9 +16116,11 @@ Render the **Capture sources** frame body for `/echo` (ADR-0015): an operator-sc
 
 Self-re-issuing poll that dispatches `echo.status` + `echo.compatibility` to one selected device and renders the per-source toggle table (enable state, hourly row count, per-OS support, category). First call dispatches and returns a polling fragment carrying the two command IDs; subsequent calls (`scmd`/`ccmd`/`n` params) poll until both complete.
 
-**Permission:** `Infrastructure:Read` (scoped to the device) + `Execution:Execute` (the read dispatches a live query). **Audit:** `echo.sources.read` at dispatch.
+**Permission:** `Infrastructure:Read` (scoped to the device) + `Execution:Execute` (the read dispatches a live query). **Audit:** `echo.sources.read` at dispatch; a service-scoped token is refused before dispatch with one `failure` row, `detail` `service_scoped_refused`.
 
 **Query params:** `device` (agent ID); `scmd`/`ccmd`/`n` (poll continuation, server-supplied).
+
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
 
 #### `POST /fragments/echo/capture-sources/push`
 
@@ -16077,15 +16132,17 @@ Apply staged capture-source enable/disable changes. The dashboard stages toggles
 
 **Audit:** `echo.sources.configure`, audit-first. One `attempted` row (`detail` = the validated changes as space-separated `<source>_enabled=<bool>` pairs, one per source, the last value winning) is stored before anything is dispatched; if it cannot be stored the route answers `503` with `Sec-Audit-Failed: true` and dispatches nothing. The permissions are decided and the caller derived again before each source is dispatched; a grant or session withdrawn after that row dispatches nothing, and one withdrawn between two sources stops the rest, each writing a `failure` row with `detail` `permission_revoked sent=<n> <pairs>` (`<n>` the changes that reached an agent so far, `<pairs>` the changes not dispatched). Each dispatched source gets **one outcome row** (set-and-proceed), `detail` = `<source>_enabled=<bool> command_id=<id>`. A dispatch the chokepoint refuses ends the batch with a `failure` row, `detail` `dispatch_denied reason=<token> sent=<n> <pairs>`, and a dispatch that throws ends it with `dispatch_exception sent=<n> <pairs>`. Every row names the principal of the session the handler resolved (resolved again before each source). A request with no valid change writes no row. Every answer after authentication carries its toast in the `HX-Trigger` header; outcomes are counted in `yuzu_echo_sources_push_total{result}`.
 
-**Responses:** `200` (pushed in full or in part, none applied, no valid change, the Execute note, dispatch unavailable, no device); `401` (no session, also the permission gate's own answer when the session ends mid-push); `403` (scoped `Infrastructure:Read` refused, the gate's own answer, or `dispatch_denied`); `500` (`dispatch_denied` with `unclassified` or `ambiguous`, or `dispatch_exception`); `503` with `Sec-Audit-Failed: true` (the `attempted` row was not stored, nothing dispatched).
+**Responses:** `200` (pushed in full or in part, none applied, no valid change, the Execute note, dispatch unavailable, no device, or a service-scoped token, which gets a note and an error toast, one `failure` audit row with `detail` `service_scoped_refused`, and no count or dispatch); `401` (no session, also the permission gate's own answer when the session ends mid-push); `403` (scoped `Infrastructure:Read` refused, the gate's own answer, or `dispatch_denied`); `500` (`dispatch_denied` with `unclassified` or `ambiguous`, or `dispatch_exception`); `503` with `Sec-Audit-Failed: true` (the `attempted` row was not stored, nothing dispatched).
 
 #### `GET /fragments/echo/process-tree/device-net`
 
 Self-re-issuing poll that dispatches read-only `echo.sql` over `$DNS_Hourly` + `$ARP_Hourly` to the selected host, for one hour, and renders the device-level **DNS-cache** and **ARP-table** panels embedded in the process-tree pane (ADR-0015). **Device-level, not per-process** (the DNS cache carries no pid).
 
-**Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only).
+**Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only); a service-scoped token is refused before dispatch with one `failure` row per verb, `detail` `service_scoped_refused`.
 
 **Query params:** `device`; `hour` (the hour bucket start, epoch seconds; omitted = the last 24 hours, newest hour with rows); `dcmd`/`acmd`/`n` (poll continuation, server-supplied).
+
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
 
 ---
 
@@ -16561,11 +16618,11 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 42 named high-risk routes (listed below; 40 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 42 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 43 named high-risk routes (listed below; 41 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 43 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
-- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 40 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 42 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api/`, `/events` and `/mcp/` paths; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 42 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
+- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 41 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 43 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api/`, `/events` and `/mcp/` paths; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 43 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
 - **Binding (#6079).** For an MFA-enrolled local session the check also reads the proof stored with the session and requires it to belong to the factor enrolled now. A session with no stored proof, a proof with no factor generation, and a proof of a factor that has since been replaced (MFA disabled and enrolled again) each get the `401` step-up envelope; the `mfa.step_up.required` audit detail carries `reason=mfa_proof_missing`, `reason=proof_factor_unbound` or `reason=proof_factor_mismatch`. The window is also applied on the database clock to the millisecond, for a local session. This check is skipped while `--mfa-step-up-window-secs` is `0` or less (except on the two factor-credential rows). See [Authentication](authentication.md).
 - **Factor-credential rows (#6079).** `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` accept only a local session: an API-token or MCP-token session, an OIDC session and a SAML session are refused `403` (message `managing an account's second factor requires a local interactive session`, audit `reason=factor_credential_requires_local_session`, no `challenge_url`). They use the approver window, `min(--mfa-step-up-window-secs, 300)` seconds and 300 when that is `0` or less, and are never switched off by the hatch. The factor generation the check admitted is compared again, inside the mutation's own transaction under the account's row lock, so a factor change between the check and the write is refused `409` with nothing written (below).
 - `503` when the server has no wired authentication store (for any caller, including a token caller and a disabled window), or when the store cannot be read or the stored second factor cannot be decrypted (for a local session; API-token and MCP-token callers pass before any store read, and an OIDC session is judged on its identity-provider assertion), or, for an enrolled local session, when its stored proof cannot be read (`reason=mfa_proof_unavailable`: a read fault, the session store's rebind guard not in force, or an account whose factor generation is not positive) or the binding trigger is not observed in force (`reason=mfa_binding_unenforced`). The plain `503` (message "authentication store is temporarily unavailable") still carries `meta.mfa_step_up_required: true`, with no `challenge_url`; the binding `503` that carries a `reason` (message "this account's second-factor state cannot be verified") carries `meta.mfa_step_up_required: false`. Proving again cannot clear either, so a client prompts for a code only on a `401` and treats a `503` as "retry shortly" only when `error.retry_after_ms` is `5000` (a failed read of the enrolment status or of the stored proof). `retry_after_ms: null` means no retry hint, and a client must stop retrying and follow the runbook rather than loop. It is what the refusals an operator must repair carry: an account whose factor generation is not positive (only `yuzu-server --mfa-reset` clears it), and a stored-proof binding the session store reports untrusted. It is also what the unenforced trigger carries, because the gate cannot tell a trigger seen not in force (restart the server per the runbook) from a validation that could not run (which clears by itself); `--mfa-reset` does not repair either. The unwired-store, unsupported-class and internal-fault `503`s carry `null` too, and their remediation reads `contact an administrator`, with no retry advice. Every refusal of the central check carries the `retry_after_ms` key (`null` when it has no hint). Any other failure to read the enrollment state of a local session is a `401` whose remediation names the store.
@@ -16613,7 +16670,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/engine-principals/{id}/transfer-owner` (reassign the responsible owner)
 - `POST /api/approvals/{id}/approve` and `POST /api/approvals/{id}/reject` (decide an approval request; cookie sessions only, API-token and MCP-token sessions get `403 approver_assurance_required:<reason>` instead of passing through, #6061; the caller also needs an enrolled MFA factor with a fresh proof, within `min(--mfa-step-up-window-secs, 300)` seconds, #6079, a stricter rule than this gate)
 - `POST /api/v1/rbac/roles/{name}/assignments` (assign a fleet-wide RBAC role to a human user)
-- `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}` (unassign a fleet-wide RBAC role from a human user)
+- `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}` and `DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=` (unassign a fleet-wide RBAC role from a human user)
 - `PUT /api/v1/rbac/enforcement` (switch RBAC enforcement on or off)
 - `POST /api/v1/users/{username}/elevation-eligibility` and `POST /api/v1/users/elevation-eligibility?username=` (grant or revoke JIT-elevation eligibility)
 - `POST /api/v1/elevate` (activate a JIT admin elevation)

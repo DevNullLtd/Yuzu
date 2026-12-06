@@ -1106,6 +1106,10 @@ device then released, uncontained until the re-verify re-applies it. If you rele
 re-quarantine the same device with a different whitelist, a follow-up `firewall.quarantine_status` check
 is a reasonable sanity step.
 
+## Owner-bound result polls (Echo tree and Hardware Actions)
+
+The Echo tree polls (process tree, DNS, ARP, capture-sources table) and the Hardware Actions result poll render a stored result only to the operator who dispatched the command: the server stores the dispatching operator's account name on its dispatch record and a poll binds only when the record names the polling operator. A service-scoped API token has no such identity and sees nothing. This is a display control for those polls and cards, not an authorization control and not row confidentiality. It applies whether RBAC enforcement is on or off, and it does not restrict the stored rows: the generic response readers (`GET /api/v1/responses/{id}` and its aggregate and export forms, the legacy `/api/responses/*` routes, `/fragments/results` and the MCP `query_responses` tool) still return them by command id to a holder of `Response:Read`, gated by agent visibility and audit, not by the dispatching operator. With RBAC off every operator is effectively an administrator. A refused or unbound poll writes no audit row on Echo, and on Hardware Actions its timeout row is indistinguishable from a slow action. The full list of what is still unbound, and the troubleshooting steps, are under "Known limitations of the result binding" and "Troubleshooting a result that never appears" in [echo.md](echo.md).
+
 ## IOC Checking
 
 The `ioc` plugin supports Indicator of Compromise checking for threat hunting. Execute the `check` action with one or more indicator types to scan an endpoint for signs of compromise.
