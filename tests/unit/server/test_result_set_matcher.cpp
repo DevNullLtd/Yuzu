@@ -92,6 +92,11 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     CHECK(echo_row_count("__schema__|name\n__total__|9999\nhealth") == 1);
     CHECK_FALSE(response_matches(R"({"column":"forged","op":"eq","value":"match"})", kOk,
                                  "__schema__|name\n__schema__|forged\nmatch\n__total__|2"));
+    const yuzu::server::rs_matcher::ParsedMatcher legacy(R"({"column":"name","op":"eq","value":"target"})");
+    CHECK(legacy.evaluate(kOk, "__schema__|name\n__schema__|other\ntarget\n__total__|2") ==
+          yuzu::server::rs_matcher::RowMatch::MalformedValue);
+    CHECK(legacy.evaluate(kOk, "__schema__|name\n__total__|99\ntarget") ==
+          yuzu::server::rs_matcher::RowMatch::MalformedValue);
     const auto display = yuzu::server::split_output_lines("__schema__|real\n__sche\rma__|data");
     REQUIRE(display.size() == 2);
     CHECK(yuzu::server::is_echo_protocol_line(display[0]));

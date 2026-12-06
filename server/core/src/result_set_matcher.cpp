@@ -449,6 +449,18 @@ RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin
                                      source, evidence);
     if (is_quantified_matcher(*matcher_))
         return RowMatch::MalformedValue;
+    // Old producers emitted unescaped data. A second schema or a trailer followed
+    // by more data cannot establish column identity or an authoritative count.
+    if (output.starts_with("__schema__|") && matcher_->is_object() &&
+        (matcher_->contains("column") || (matcher_->contains("kind") && matcher_->at("kind") == "echo_rows_ge"))) {
+        if (output.find("\n__schema__|") != output.npos)
+            return RowMatch::MalformedValue;
+        if (const auto trailer = output.find("\n__total__|"); trailer != output.npos) {
+            const auto after = output.find('\n', trailer + 1);
+            if (after != output.npos && after + 1 < output.size())
+                return RowMatch::MalformedValue;
+        }
+    }
     return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;
 }
 
