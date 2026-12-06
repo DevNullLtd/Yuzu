@@ -148,7 +148,10 @@ holds key material, only metadata; see "Key custody + threat model" below. Table
   `docs/clock-guarded-retention.md`. ADR-0053's update of 2026-12-06 states them in full,
   with what the kept row must hold for ADR-0074 D5's 13-month window and how the signed
   batches (kept in `ca_issuance_batch` and in D5's export) keep it tamper-evident. The PEM
-  pass does not merge before the batch job and the columns D5 needs exist.
+  pass does not merge before the batch job and the columns D5 needs exist. A batch lists
+  only what the job read and verified from each certificate itself, never a row's columns,
+  and is signed by a delegated batch signer issued by an issuing intermediate with a
+  batch-signing extended key usage; a verifier refuses any other signer, every leaf included.
 - One more index, WP01 (migration **v6**): the partial `idx_ca_issued_agent_subject` on
   `(subject, not_after) WHERE purpose = 'agent'`, behind `CaStore::agent_leaf_state`, the
   per-agent identity read every re-registration of an already-enrolled id makes (measured on
@@ -1108,7 +1111,7 @@ PKI / internal CA — `ca_store` (`CaStore`, Postgres schema, ADR-0053; migrated
 
 ### Update (2026-12-06): the invariants under mandatory mutual TLS with post-quantum cryptography
 
-On 2026-12-06 Nathan Dornbrook made mutual TLS, ML-KEM key exchange and ML-DSA certificates mandatory on every Yuzu gRPC hop, with one agent port that requires a client certificate on every connection, enrollment included (ADR-0074, its dated updates of 2026-12-06; ADR-0077). The invariants below are the canonical statement of what replaces, or adds to, the two paragraphs above. Text below marked as the governance review's of 2026-12-06, to be confirmed at the wave 0 sign-off, was confirmed by him on 2026-12-06 (ADR-0074, update of 2026-12-06, item 19, which says what the confirmation covers); the markers stay as provenance. Text changed after commit `0f01ba0501` (invariant 9, the Gate 8 edits to invariants 2 and 3, and the retention paragraph near the `ca_issued` schema) was signed off by him later on 2026-12-06, as of commit `b4ebf3fb9a` (ADR-0074, update of 2026-12-06, item 27).
+On 2026-12-06 Nathan Dornbrook made mutual TLS, ML-KEM key exchange and ML-DSA certificates mandatory on every Yuzu gRPC hop, with one agent port that requires a client certificate on every connection, enrollment included (ADR-0074, its dated updates of 2026-12-06; ADR-0077). The invariants below are the canonical statement of what replaces, or adds to, the two paragraphs above. Text below marked as the governance review's of 2026-12-06, to be confirmed at the wave 0 sign-off, was confirmed by him on 2026-12-06 (ADR-0074, update of 2026-12-06, item 19, which says what the confirmation covers); the markers stay as provenance. Text changed after commit `0f01ba0501` (invariant 9, the Gate 8 edits to invariants 2 and 3, and the retention paragraph near the `ca_issued` schema) was signed off by him later on 2026-12-06, as of commit `b4ebf3fb9a` (ADR-0074, update of 2026-12-06, item 27); its later extension by items 24, 25 and 28 (the signed batches, the metadata delete and package retirement) is his decision, recorded as design text.
 
 **When they bind.** The paragraphs above stay in force, and code follows them, until the flip (ADR-0074's slice S8) merges; from that merge the invariants below replace the clauses each one names. A change before the flip that builds part of this update must break neither set. In particular, no agent listener may refuse a certless peer while installers do not yet carry an enrollment package certificate: that is still the fleet-wide bootstrap outage the clause above guards against.
 
