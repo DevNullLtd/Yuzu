@@ -1046,4 +1046,26 @@ TEST_CASE("healthcheck: --no-https shape probes a plain listener and exits 0 on 
     CHECK(healthcheck_exit_code(out) == 0);
 }
 
+TEST_CASE("healthcheck: a Content-Encoding: br answer is not decoded and still reads as its status (#8209)",
+          "[server][healthcheck][live]") {
+    std::string accept_encoding;
+    std::mutex mu;
+    LoopbackServer srv{std::make_unique<httplib::Server>()};
+    srv.svr->Get("/readyz", [&](const httplib::Request& req, httplib::Response& res) {
+        {
+            std::lock_guard lk(mu);
+            accept_encoding = req.get_header_value("Accept-Encoding");
+        }
+        // Not a valid brotli stream: a client that decoded it would fail the request.
+        res.set_header("Content-Encoding", "br");
+        res.set_content("not-brotli", "application/json");
+    });
+    srv.start();
+
+    const auto out = probe_once(plain_target(srv.port));
+    CHECK(out.status == 200);
+    std::lock_guard lk(mu);
+    CHECK(accept_encoding == "identity");
+}
+
 #endif // !YUZU_HEALTHCHECK_LIVE_TSAN

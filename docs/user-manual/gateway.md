@@ -124,7 +124,7 @@ The gateway source lives in `gateway/apps/yuzu_gw/src/`:
 | `yuzu_grpc`, `yuzu_grpc_stream`, `yuzu_grpc_route`, `yuzu_grpc_runner`, `yuzu_grpc_frame` | The rest of the gRPC layer: context accessors (`peer/1`, `origin/1`, `peer_cert/1`), the stream API handlers use (`send/2`), route table built from the proto modules, handler runner (unary, server-streaming, bidi), and gRPC message framing |
 | `yuzu_gw_telemetry` | Telemetry event definitions and handlers |
 | `yuzu_gw_gauge` | Periodic gauge emission for Prometheus |
-| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops (see "Giving memory back after a drop") |
+| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops or turns over in a reconnect storm or a fast start (see "Giving memory back after a drop") |
 | `yuzu_gw_mem_trim` | Optional loader of the `malloc_trim` NIF, built on glibc Linux only |
 | `yuzu_gw_proto` | Protobuf encode/decode wrappers |
 
@@ -1499,10 +1499,53 @@ still holds is garbage in the long-lived processes whose heaps grew during the s
 collected once they are quiet again. `yuzu_gw_mem_reclaim` reads the agent count
 every `interval_ms` and, when it has fallen by a quarter of its peak and by at least
 1,000 agents, garbage-collects every process holding more than `gc_min_bytes`, so the
-VM can hand that memory back to the OS. It repeats the pass `followup_ms` later,
-because the count falls before the closing connections' processes and buffers have
-gone. On glibc Linux it then also calls `malloc_trim(0)`, which returns the free pages
-of the C allocator (OpenSSL's, for one), after each pass and every `trim_interval_ms`.
+VM can hand that memory back to the OS. It runs a second pass (the follow-up) once
+the count has settled, because the count falls before the closing connections'
+processes and buffers have gone, and because after a reconnect storm the first pass
+runs in the trough, before the reconnecting agents' handshakes have made their
+garbage. The follow-up runs at the first count reading, at least `followup_ms` after
+the first pass ended, at which the last `settle_ticks` + 1 readings differ by at most
+`settle_fraction` of the highest, and at the latest `followup_max_ms` after the first
+pass (never sooner than `followup_ms`). A drain that stays down settles at once, so
+its follow-up comes at the first reading at least `followup_ms` after the first pass
+(with the defaults, 30 to 40 seconds after it; before this release it was exactly
+`followup_ms`); a storm's comes after the agents are back. A residual fleet of under
+about 50 agents that keeps moving by an agent a reading does not count as settled,
+and gets its follow-up at `followup_max_ms`. A new drop while a follow-up is pending
+runs its own pass and replaces that follow-up, so drops repeated more often than
+`followup_max_ms` get one pass each but no follow-up. Settling reads the count only:
+churn that keeps the count steady while agents reconnect counts as settled.
+
+A reconnect storm can be shorter than `interval_ms`: every agent drops and is back
+before the next reading, so the count never shows the fall (at 5,000 agents on
+2026-12-04 it was back in 5.5 s and no pass ran). Each reading therefore also counts
+the agents that registered since the previous one. When that turnover is at least
+`min_drop` and at least `drop_fraction` of the peak, `min_gap_ms` has passed since
+the last pass, and no follow-up is already pending, the follow-up is armed as above,
+without a first pass (the storm's garbage is still being made), timed from that
+reading; it logs `gateway memory reclaim: N agents registered since the last
+reading (M connected); follow-up pass armed`. When the gateway starts, a ramp that
+brings at least `min_drop` agents in one reading, and at least `drop_fraction` (a quarter) of the agents connected
+after that reading, arms one such pass too; if agents are still arriving when it arms,
+it runs once they stop, at the latest at `followup_max_ms`. `followup_ms` `0` turns this trigger off along
+with the follow-up. The count is one scan of the agent table per reading, so a very
+small `interval_ms` costs CPU on a large fleet.
+
+On glibc Linux each pass then also calls `malloc_trim(0)`, which returns the free
+pages of the C allocator (OpenSSL's, for one); it is also called on its own every
+`trim_interval_ms`. The release's VM flags also bear on how much memory comes
+back; see "Idle memory and CPU: the VM settings".
+
+*What a pass cannot return.* Measured on 2026-12-04 at 5,000 agents over TLS, the
+settled pass left memory 7.4% to 11.5% above its pre-storm level two minutes after the
+agents were back (9.5% to 16.2% without it; the range pools the shipped design with
+two variants, a second settled pass and collecting every process, that measured the
+same). Most of the remainder is VM allocator carriers the storm grew (binary, ETS and
+fixed-size allocations, which garbage collection does not move), so neither variant
+changed it measurably. Size gateway memory for that post-storm level, about a tenth
+above the level before the storm at 5,000 agents, not for the pre-storm level. The
+effect at 20,000 agents and above has not been measured: check
+`yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -1512,9 +1555,10 @@ pass is garbage collection only. The first pass on such a build logs one notice,
 `gateway memory reclaim: malloc_trim unavailable (...); garbage collection only`.
 
 *What a pass logs and costs.* Each pass logs one notice line, `gateway memory reclaim:
-#{agents => ..., gc_processes => ..., trim => ..., rss_anon_kb_before => ...,
-rss_anon_kb_after => ..., ms => ...}` (the RSS figures come from `/proc/self/status`
-and are `undefined` off Linux). There is no metric for it. Measured on a transport and
+#{trigger => ..., agents => ..., gc_processes => ..., trim => ...,
+rss_anon_kb_before => ..., rss_anon_kb_after => ..., ms => ...}`, where `trigger` is
+`drop`, `followup` or `manual` (the RSS figures come from `/proc/self/status` and are
+`undefined` off Linux). There is no metric for it. Measured on a transport and
 HTTP/2 probe, not the full gateway (10,000 TLS connections and a 30,000-handshake
 storm, all closed; 2026-10-29): two minutes after the close, the memory held above the
 pre-test level fell from 343 MiB (musl) and 251 MiB (glibc) to about 150 MiB on both
@@ -1536,11 +1580,19 @@ gateway starting.
 | `interval_ms` | How often the agent count is read (a positive integer). | `10000` |
 | `drop_fraction` | The fall below the peak that triggers a pass, as a fraction of the peak (above 0, at most 1). | `0.25` |
 | `min_drop` | The fall must also be at least this many agents. | `1000` |
-| `min_gap_ms` | The shortest time between two passes the count triggers (the follow-up pass is not held back by it). | `60000` |
+| `min_gap_ms` | The shortest time from one pass to the next pass the count triggers, or to a turnover arm (the follow-up pass is not held back by it). | `60000` |
 | `gc_min_bytes` | Only processes holding more than this many bytes are collected. A hibernated agent connection holds a few KB and is skipped. | `32768` |
-| `followup_ms` | The second pass runs this long after the first; `0` runs no second pass. | `30000` |
+| `followup_ms` | The follow-up pass runs no sooner than this after the first; `0` runs no follow-up and turns the turnover trigger off. | `30000` |
+| `settle_ticks` | How many readings before the current one must agree with it before the follow-up runs (each `interval_ms` apart); `0` runs the follow-up at `followup_ms` whatever the count does. | `2` |
+| `settle_fraction` | The readings agree when the highest and lowest differ by at most this fraction of the highest (0 to 1). | `0.02` |
+| `followup_max_ms` | The follow-up runs by this long after the first pass (or the turnover reading) even if the count never settles; never sooner than `followup_ms`. | `90000` |
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
+
+The time values (`interval_ms`, `followup_ms`, `followup_max_ms`, `trim_interval_ms`)
+must be at most 4294967295 (about 49 days); a larger one is ignored with the warning
+above. The count and turnover functions are test seams, not settable from a
+`sys.config` file.
 
 A leftover `{grpcbox, [{servers, ...}]}` block **refuses boot**: nothing reads it, so
 it would configure no listener while the file reads as if it did. The same goes for a
@@ -1987,6 +2039,153 @@ container picked a surprising address):
 4. Default `127.0.0.1` (matches the pre-`#4555` single-node behavior).
 
 See `deploy/docker/gateway-entrypoint.sh` for the exact logic.
+
+### Idle memory and CPU: the VM settings
+
+The release's `vm.args` (from `gateway/config/vm.args.src`, used by every image and
+package) sets six Erlang VM flags for a node whose agents are mostly idle. They tune
+the VM's own allocators and schedulers. The flags are accepted and applied the same
+way on the Alpine (musl) image and on glibc builds; what the C library does with
+memory the VM gives up is not the same (see "Glibc and musl" below).
+
+| Flag | What it does | Why |
+|---|---|---|
+| `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, mapped from the OS, up to 256 per scheduler allocator instance. Past that the carrier comes from the C library's `malloc`. A freed carrier is cached briefly before it is unmapped. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
+| `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
+
+*What the figures cover.* They come from a development build with the kTLS transport
+and hibernating idle connections, not this release's configuration, on one Linux host
+with 16 schedulers (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
+absolute per-agent figures do not. They are single-host figures, not sizing figures,
+and they are idle steady state: size container memory limits for the storm peak, not
+for them. The Alpine image has not been measured.
+
+- *Memory (2026-11-04, two runs, the whole set above together).* About 42 KiB per
+  agent at 5,000 agents and about 35.5 KiB at 20,000, all-in (the process's own memory
+  plus the gateway's share of kernel memory). `+MHsbct 8` alone did most of it: 76.0
+  to 43.0 KiB at 5,000 (two runs, 2026-11-03). Adding `+Muacful de` and `+Mumadtn
+  true` showed no further measurable saving on top of it.
+- *CPU (2026-11-04, two runs each).* At 20,000 idle agents, turning busy-wait off took
+  gateway CPU from 1.45 to 0.65 cores. Memory and the time for all 20,000 agents to
+  reconnect after a mass drop (about 24 s) did not change. Command round-trip time
+  did not change either (p50 about 1.4 ms), measured one command at a time, about 4
+  per second, at 20,000 agents. A gateway with few agents and bursty fan-out was not
+  measured.
+- *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
+  (all-in) was still 15 to 26 percent above its level before the drop, with these
+  flags, and had not recovered at five minutes (measured before the settled
+  follow-up pass of "Giving memory back after a drop", which has been measured at
+  5,000 agents only). The busy-wait flags were compared:
+  two runs with busy-wait on and two with it off stayed above the pre-drop level by
+  the same amount, within run-to-run spread. No run without the allocator flags
+  exists, so it is not known whether they change this. See "Giving memory back after
+  a drop".
+- *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
+  costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
+  grew past 8 KiB at once was about 8 times slower on glibc and up to 13 times on musl
+  (2026-11-05); a burst of small heaps was not slower. This has not been measured on
+  the gateway itself.
+- *Glibc and musl.* Carriers past the cap above come from the C library's `malloc`,
+  and how that memory returns depends on it. On glibc it returns through the
+  `malloc_trim` pass of `yuzu_gw_mem_reclaim`, which is built only for glibc (see
+  "Which builds trim"). On Linux `MADV_DONTNEED` takes pages out of resident memory
+  when it is called; other systems may treat it as a hint.
+
+*Running without a flag.* This replaces the whole file; you cannot subtract one flag.
+The release ships `vm.args.src`, and the start script renders it at every boot into
+`releases/<version>/vm.args`, filling in that boot's advertise address and cookie. A
+copy of `vm.args.src` as it is will not do for the container image (its `-name` still
+holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
+`vm.args` freezes that node's address and cookie. Write the full file, delete the flag,
+and set `VMARGS_PATH` to it. Where the start script renders the file (the systemd
+package, or a `.src` beside it, both below), the file name must have an extension, for
+example `vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.` and
+gets no `.orig`. What the start script then does depends on how the gateway is started
+(relx 4.10.0 `extended_bin`):
+
+- *Container image* (the default Alpine image, `Dockerfile.gateway`).
+  `RELX_REPLACE_OS_VARS` is not set, so a plain file is used as it is, with no
+  substitution. Use the `.src` route below instead: mount your file as
+  `<file>.src` with `-setcookie ${YUZU_GW_COOKIE:-}`, as the shipped file has, into a
+  directory the gateway's user can write (the render writes `<file>` beside it), and
+  set `VMARGS_PATH` to `<file>`. The entrypoint checks `YUZU_GW_COOKIE` before the VM
+  starts (32 to 255 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
+  `+`, not containing the published default) and refuses to start without a good one
+  (the dev/CI override `YUZU_GW_ALLOW_DEFAULT_COOKIE=1` instead swaps an unset or
+  default value for a random per-boot one, and lets through a cookie that contains the
+  published default anywhere but at the start); the render then puts that same checked
+  value into the file. The chiselled image (`Dockerfile.gateway.chisel`) has no
+  entrypoint and so no check before the VM starts: there only the in-VM guard applies,
+  after distribution is listening (see "Distribution Cookie (Required in
+  Production)"). The render creates `<file>` under the container's umask, which
+  leaves it readable by every account (`0644`): create it first as an empty file owned
+  by the gateway's user with mode `0600` (the render keeps an existing file's mode), or
+  keep the directory itself at `0700`. The entrypoint's check reads only the
+  variable, never your file: a literal `-setcookie` in a plain file is not checked
+  before the VM starts, and only the gateway's in-VM check refuses a weak one, after
+  distribution is already listening. If you must keep a literal, make it meet the same
+  rule (for example `openssl rand -hex 32`) and set `YUZU_GW_COOKIE` to the same value,
+  or the entrypoint refuses to start.
+- *systemd package.* The unit sets `RELX_REPLACE_OS_VARS=true`, so the first boot
+  copies the file to `<file>.orig` and renders it from that copy at every boot, which
+  needs the directory to be writable. The unit allows writes only under
+  `/var/log/yuzu` and `/opt/yuzu_gw`, so put the file under `/opt/yuzu_gw`, not
+  `/etc/yuzu`. `${YUZU_GW_COOKIE}` and `${YUZU_GW_ADVERTISE_ADDR:-...}` are filled in
+  from the environment, as in the shipped file. Edit the `.orig` copy afterwards, and
+  only as `yuzu-gw`, for example
+  `sudoedit -u yuzu-gw /opt/yuzu_gw/custom/vm.args.orig`: a change to the file itself
+  is overwritten at the next boot. The unit's pre-start check applies the same rule
+  to `YUZU_GW_COOKIE` in the environment, with no dev/CI override, and never reads the
+  file: keep `-setcookie ${YUZU_GW_COOKIE:-}` in the `.orig` copy, and if you write a
+  literal there instead, it must meet the same rule and equal `YUZU_GW_COOKIE`.
+- *Either.* If `<file>.src` sits beside the file, the start script renders it into
+  `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
+  be writable. That keeps a literal cookie out of the file you keep.
+
+In every case the file the gateway reads holds the distribution cookie: where the
+start script renders it (the `.src` route, and the systemd package) the boot writes the
+real value of `${YUZU_GW_COOKIE}` into it, and in a plain container file you write it
+in yourself. Rendering rewrites the existing file in place, so the
+file keeps the owner and mode it already had; the unit's `UMask=0027` covers only files
+the gateway creates. Other local users could read the cookie from a file left readable.
+So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
+(or `0640`, group `yuzu-gw`). The render also needs `yuzu-gw` to own the file and its
+directory: a root-owned file makes the boot fail with a permission error. The packages
+give `yuzu-gw` the whole of `/opt/yuzu_gw`, so the service account controls that tree;
+write every file there as `yuzu-gw`. For the systemd package, for example (`vm.args` is
+the file you wrote and `/opt/yuzu_gw/custom` an example directory; adjust both):
+
+```bash
+sudo -u yuzu-gw sh -c 'umask 077 && mkdir -p /opt/yuzu_gw/custom && chmod 0700 /opt/yuzu_gw/custom && rm -f /opt/yuzu_gw/custom/vm.args && cat > /opt/yuzu_gw/custom/vm.args && chmod 0600 /opt/yuzu_gw/custom/vm.args' < vm.args
+# only if you keep a .src beside it:
+sudo -u yuzu-gw sh -c 'umask 077 && rm -f /opt/yuzu_gw/custom/vm.args.src && cat > /opt/yuzu_gw/custom/vm.args.src && chmod 0600 /opt/yuzu_gw/custom/vm.args.src' < vm.args.src
+```
+
+The `< vm.args` redirect is opened by your own shell, so the source file can stay where
+you wrote it; every file operation under `/opt/yuzu_gw` runs as `yuzu-gw`, and the new
+files are `yuzu-gw`-owned with mode `0600`. Never run a root command of any kind on any
+path under `/opt/yuzu_gw`, including an editor, `tee`, a shell redirect, `install`,
+`chown`, `chmod` or `cp`. A `.orig` the gateway creates on first boot is already owned
+by `yuzu-gw` with a mode limited by the unit's umask and needs no step; to tighten a
+mode later, run it as the owner, for example
+`sudo -u yuzu-gw chmod 0600 /opt/yuzu_gw/custom/vm.args.orig`.
+
+Then set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. Under systemd the unit
+(`deploy/systemd/yuzu-gateway.service`) reads `EnvironmentFile=-/etc/yuzu/gateway.env`,
+so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
+`Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
+run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
+is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
+world-readable. `YUZU_GW_COOKIE` belongs in `/etc/yuzu/gateway.env` (`root:yuzu-gw`,
+mode `0640`). In a container, mount the `.src` copy as a secret readable only by the
+gateway's user, into a directory that user can write (see the container bullet above).
+Keep the file out of version control.
+
+An upgrade never updates that file, so it also misses flags a later release adds. If
+you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
+busy-wait flags showed nothing harmful in the measurements above.
 
 ### The upstream client
 

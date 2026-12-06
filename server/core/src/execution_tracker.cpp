@@ -668,6 +668,12 @@ const std::vector<pg::PgMigration>& migrations() {
          "  PRIMARY KEY (execution_id, agent_id));"
          "CREATE INDEX IF NOT EXISTS idx_execution_target_open ON execution_target(execution_id) "
          "  WHERE disposition = 'contacted' AND outcome = '';"},
+        // v12 (#9219): the ACTION the server dispatched, beside the plugin v6 added. Rows written
+        // before this migration (and a dispatch recorded with no action) read '', which means
+        // "unknown action" and never satisfies a binding to a named action. Constant default: a
+        // metadata-only ADD COLUMN, no table rewrite.
+        {12,
+         "ALTER TABLE command_execution ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';"},
     };
     return kMigrations;
 }
@@ -3049,7 +3055,7 @@ std::optional<std::int64_t> parse_reap_i64(const std::string& val) {
 } // namespace
 
 bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
-                                               const std::string& plugin,
+                                               const std::string& plugin, const std::string& action,
                                                const std::string& execution_id,
                                                std::optional<std::chrono::milliseconds> lease_timeout) {
     if (!open_)
@@ -3094,7 +3100,8 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     // sweep runs, silently dropping the exact provenance this table exists to carry. Matches
     // session_store's DB-clock-authority precedent (#3715).
     //
-    // ON CONFLICT: the PLUGIN is deliberately NOT updated (first writer wins; see the declaration).
+    // ON CONFLICT: the PLUGIN and the ACTION are deliberately NOT updated (first writer wins; see
+    // the declaration).
     //
     // #3678: the same statement advances `dispatch_seq` (no extra round trip on this synchronous
     // pre-RPC path). It is consumed on a conflicting re-record too, which only over-counts: a
@@ -3103,14 +3110,14 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO execution_tracker.command_execution "
-        "(command_id, plugin, execution_id, created_at) "
-        "SELECT $1::text, $2::text, $3::text, extract(epoch FROM now())::bigint "
+        "(command_id, plugin, action, execution_id, created_at) "
+        "SELECT $1::text, $2::text, $3::text, $4::text, extract(epoch FROM now())::bigint "
         "FROM (SELECT nextval('execution_tracker.dispatch_seq')) AS seq WHERE true "
         "ON CONFLICT (command_id) DO UPDATE SET "
         "execution_id = CASE WHEN EXCLUDED.execution_id = '' "
         "THEN execution_tracker.command_execution.execution_id ELSE EXCLUDED.execution_id END, "
         "created_at = EXCLUDED.created_at",
-        std::vector<std::string>{command_id, plugin, execution_id});
+        std::vector<std::string>{command_id, plugin, action, execution_id});
     if (res.status() != PGRES_COMMAND_OK) {
         if (record_failure_throttle.should_warn("record_command_dispatch_write_failed"))
             spdlog::error("ExecutionTracker::record_command_dispatch: write failed for "
@@ -3161,7 +3168,7 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT plugin, execution_id FROM execution_tracker.command_execution "
+        "SELECT plugin, execution_id, action FROM execution_tracker.command_execution "
         "WHERE command_id = $1",
         std::vector<std::string>{command_id});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -3171,7 +3178,8 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     }
     if (PQntuples(res.get()) == 0)
         return std::nullopt; // genuine miss -- a forged or never-issued id, or a reaped record
-    return CommandRecord{col_str(res.get(), 0, 0), col_str(res.get(), 0, 1)};
+    return CommandRecord{col_str(res.get(), 0, 0), col_str(res.get(), 0, 1),
+                         col_str(res.get(), 0, 2)};
 }
 
 std::expected<CommandExecutionReapOutcome, std::string>

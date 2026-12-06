@@ -109,7 +109,7 @@ struct LiveBusHarness {
 /// mints), so a test can drive a recorded Forensics or ordinary command through the real tracker.
 void record_for_prefix(AgentServiceImpl& svc, const std::string& command_id,
                        const std::string& execution_id) {
-    svc.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')),
+    svc.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), "",
                                 execution_id);
 }
 
@@ -534,7 +534,7 @@ TEST_CASE("tracker error_detail: rows written before the sanitizer are reduced o
         auto id = tracker.create_execution(e);
         REQUIRE(id.has_value());
         if (map_command)
-            REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), *id));
+            REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), "", *id));
         AgentExecStatus s; // a write that skips the ingest-time reduction: raw text, straight to the tracker
         s.agent_id = "agent-1";
         s.status = "failure";
@@ -605,9 +605,9 @@ TEST_CASE("tracker error_detail: rows written before the sanitizer are reduced o
         const auto id = tracker.create_execution(e);
         REQUIRE(id.has_value());
         REQUIRE(tracker.record_command_dispatch(std::string{test::kForensicsPlugin} + "-0m",
-                                                std::string{test::kForensicsPlugin}, *id));
+                                                std::string{test::kForensicsPlugin}, "", *id));
         REQUIRE(tracker.record_command_dispatch(std::string{test::kOrdinaryPlugin} + "-0n",
-                                                std::string{test::kOrdinaryPlugin}, *id));
+                                                std::string{test::kOrdinaryPlugin}, "", *id));
         AgentExecStatus s;
         s.agent_id = "agent-1";
         s.status = "failure";
@@ -668,7 +668,7 @@ TEST_CASE("tracker error_detail: a failed Forensics execution lookup withholds t
     e.agents_targeted = 1;
     const auto id = tracker.create_execution(e);
     REQUIRE(id.has_value());
-    REQUIRE(tracker.record_command_dispatch(std::string{test::kOrdinaryPlugin} + "-0g", std::string{test::kOrdinaryPlugin}, *id));
+    REQUIRE(tracker.record_command_dispatch(std::string{test::kOrdinaryPlugin} + "-0g", std::string{test::kOrdinaryPlugin}, "", *id));
     AgentExecStatus s;
     s.agent_id = "agent-1";
     s.status = "failure";
@@ -735,7 +735,7 @@ TEST_CASE("tracker error_detail: a failed Forensics lookup on the write path nev
         e.agents_targeted = 1;
         const auto id = tracker.create_execution(e);
         REQUIRE(id.has_value());
-        REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), *id));
+        REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), "", *id));
         return *id;
     };
     const auto frame = [](const char* status, const char* error_detail) {
@@ -1511,7 +1511,7 @@ TEST_CASE("tracker error_detail: a stored free-text error of a file_search execu
         e.agents_targeted = 1;
         auto id = tracker.create_execution(e);
         REQUIRE(id.has_value());
-        REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), *id));
+        REQUIRE(tracker.record_command_dispatch(command_id, command_id.substr(0, command_id.find('-')), "", *id));
         AgentExecStatus s; // a write that skips the ingest-time reduction: raw text, straight to the tracker
         s.agent_id = "agent-1";
         s.status = "failure";

@@ -141,7 +141,9 @@ unwound (the owner's destructor blocks in the same call), so a clean test failur
 ending the process with a message replaces a silent hang to the meson timeout. The CI flake classifier
 reports the abnormal exit as unclassifiable, which is correct for a hang. The `[echo][bounded_return]`
 cases in `test_echo_open_retry.cpp` pin the rest of the contract with a recording expiry action; the
-real exit code and stderr text are not covered by a retained test (a unit test never spawns a process).
+real exit code and stderr text are pinned on POSIX by `[5766s1watchdog]` in
+`test_guardian_outbox_drain_worker.cpp` (a forked child expires the real helper); no retained test or
+run exercises that default action on Windows.
 
 ## The gate
 

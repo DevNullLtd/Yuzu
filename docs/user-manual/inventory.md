@@ -440,7 +440,19 @@ cadences.
   an LMDB rpm database or a Berkeley DB hash version other than 9),
   `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
   `symlink_refused` and `not_regular` (the database, its directory or its
-  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error). The daily sync's own
+  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error).
+  The read of one package's file lists (`file_search`'s `package_files` action,
+  which writes the token as its `search` row's reason, with no
+  `installed_apps:` prefix) uses the same sources and causes, and two more
+  cases. It also reads each dpkg package's list file under
+  `/var/lib/dpkg/info`, source `dpkg_list`: `unreadable` (a missing list
+  included), `symlink_refused`, `not_regular`, `corrupt`, `oversized`,
+  `unsupported_format` (an info layout it does not know, or one being
+  upgraded), `row_cap` (more files than the bound), `byte_cap` and `timeout`.
+  And it compares the dpkg roster before and after those reads, so a dpkg run
+  during them answers `dpkg_updates:locked`,
+  `dpkg_status:changed_during_read` or
+  `dpkg_status_d:changed_during_read`, with no file list. The daily sync's own
   constrained token does not carry the reason yet; read it from the agent log
   (where that is, `--log-file` or the console and your service manager, is under
   "Where the lines go" in the Guardian `T_*` log-lines entry of

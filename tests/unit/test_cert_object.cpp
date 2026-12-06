@@ -1,0 +1,293 @@
+/**
+ * test_cert_object.cpp -- PEM framing, object identity and occurrence identity of
+ * agents/shared/cert_object.hpp. Pure: the bytes come from the corpus or are built here.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - framing: decoding the body of a block with another label, or returning it, fails the mixed key and
+ *    certificate case (the key block's body is not base64 and must not matter); skipping a block, reporting
+ *    a wrong offset, or not resuming at the next BEGIN line fails the order and corrupt-block cases.
+ *  - identity: hashing anything but the exact bytes fails the published vector.
+ *  - occurrence identity: leaving alias, ordinal or a property out of the NON-inputs, or a place field out of
+ *    the inputs, fails the stability and difference cases; writing the fields without a length prefix fails
+ *    the moved-byte vectors.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cert_object.hpp>
+
+#include "cert_corpus_fixtures.hpp"
+
+#include <string>
+#include <vector>
+
+namespace cert = yuzu::shared::cert;
+namespace corpus = yuzu::test::certcorpus;
+
+namespace {
+
+using Bytes = std::vector<unsigned char>;
+
+std::string raw_of(const std::string& hex) {
+    std::string out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    return out;
+}
+
+std::string pem(const std::string& label, const std::string& der, const char* eol = "\n") {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN " + label + "-----" + eol;
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + eol;
+    out += "-----END " + label + "-----" + eol;
+    return out;
+}
+
+std::span<const unsigned char> bytes_of(const std::string& s) {
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+
+} // namespace
+
+TEST_CASE("cert_object: every certificate block of a bundle is returned in order with its byte offset",
+          "[cert_object]") {
+    const std::string a = raw_of(corpus::kRsaCaHex), b = raw_of(corpus::kEcCaHex), c = raw_of(corpus::kEd25519Hex);
+    const std::string preamble = "# a bundle\nsome text before\n";
+    const std::string p1 = pem("CERTIFICATE", a), p2 = pem("TRUSTED CERTIFICATE", b + "aux"),
+                      p3 = pem("X509 CERTIFICATE", c);
+    const std::string text = preamble + p1 + "\n" + p2 + p3;
+    const auto scan = cert::scan_pem(text);
+    REQUIRE(scan.blocks.size() == 3);
+    CHECK(scan.other_blocks == 0);
+    CHECK(scan.blocks[0].label == "CERTIFICATE");
+    CHECK(scan.blocks[0].offset == preamble.size());
+    CHECK(scan.blocks[0].length == p1.size() - 1); // up to the end of the END marker, not its newline
+    CHECK(scan.blocks[0].der == std::optional<std::string>{a});
+    CHECK(scan.blocks[1].label == "TRUSTED CERTIFICATE");
+    CHECK(scan.blocks[1].offset == preamble.size() + p1.size() + 1);
+    CHECK(scan.blocks[1].der == std::optional<std::string>{b + "aux"}); // the whole body: certificate and trust data
+    CHECK(scan.blocks[2].label == "X509 CERTIFICATE");
+    CHECK(scan.blocks[2].der == std::optional<std::string>{c});
+    for (const auto& blk : scan.blocks)
+        CHECK(text.substr(blk.offset, 11) == "-----BEGIN ");
+}
+
+TEST_CASE("cert_object: a mixed key and certificate PEM counts the key block and never decodes its body",
+          "[cert_object]") {
+    const std::string cert_der = raw_of(corpus::kEd25519Hex);
+    const std::string text = "-----BEGIN PRIVATE KEY-----\n!!! not base64 at all !!!\n-----END PRIVATE KEY-----\n" +
+                             pem("CERTIFICATE", cert_der) +
+                             "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                             "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n"
+                             "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+    const auto scan = cert::scan_pem(text);
+    CHECK(scan.other_blocks == 4);
+    REQUIRE(scan.blocks.size() == 1);
+    CHECK(scan.blocks[0].der == std::optional<std::string>{cert_der});
+
+    // a file whose only blocks are keys yields no block at all
+    const auto keys_only = cert::scan_pem(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAA\n-----END RSA PRIVATE KEY-----\n");
+    CHECK(keys_only.blocks.empty());
+    CHECK(keys_only.other_blocks == 1);
+
+    // a label that is a prefix of a certificate label is another label
+    const auto near = cert::scan_pem("-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n");
+    CHECK(near.blocks.empty());
+    CHECK(near.other_blocks == 1);
+}
+
+TEST_CASE("cert_object: a corrupt block is reported without a body and the scan recovers at the next block",
+          "[cert_object]") {
+    const std::string good = raw_of(corpus::kEcCaHex);
+    SECTION("a body that is not base64") {
+        const std::string text = "-----BEGIN CERTIFICATE-----\n@@@@\n-----END CERTIFICATE-----\n" + pem("CERTIFICATE", good);
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 2);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        CHECK(scan.blocks[1].der == std::optional<std::string>{good});
+    }
+    SECTION("a block with no END line before the next BEGIN") {
+        const std::string text = "-----BEGIN CERTIFICATE-----\nAAAA\n" + pem("CERTIFICATE", good);
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 2);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        CHECK(scan.blocks[0].offset == 0);
+        CHECK(scan.blocks[0].length == std::string("-----BEGIN CERTIFICATE-----\nAAAA\n").size());
+        CHECK(scan.blocks[1].der == std::optional<std::string>{good});
+    }
+    SECTION("an END line of another label does not close the block") {
+        const std::string text = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END X509 CERTIFICATE-----\n" + pem("CERTIFICATE", good);
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 2);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        CHECK(scan.blocks[1].der == std::optional<std::string>{good});
+    }
+    SECTION("a BEGIN line with no closing dashes, and a truncated last block") {
+        const std::string text = "-----BEGIN CERTIFICATE\nAAAA\n" + pem("CERTIFICATE", good) + "-----BEGIN CERTIFICATE-----\nAAAA";
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 2);
+        CHECK(scan.blocks[0].der == std::optional<std::string>{good});
+        CHECK_FALSE(scan.blocks[1].der.has_value());
+        CHECK(scan.other_blocks == 1); // the line with no closing dashes is not a certificate label
+    }
+    SECTION("an empty body is not a certificate") {
+        const auto scan = cert::scan_pem("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n");
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+    }
+    SECTION("no block at all") {
+        const auto scan = cert::scan_pem("just text\nand more text\n");
+        CHECK(scan.blocks.empty());
+        CHECK(scan.other_blocks == 0);
+        CHECK(cert::scan_pem("").blocks.empty());
+    }
+}
+
+TEST_CASE("cert_object: CRLF line ends, a missing final newline and a 5,000-block input are framed",
+          "[cert_object]") {
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    {
+        std::string text = pem("CERTIFICATE", der, "\r\n");
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK(scan.blocks[0].der == std::optional<std::string>{der});
+    }
+    {
+        std::string text = pem("CERTIFICATE", der);
+        text.pop_back(); // no newline after the END line
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK(scan.blocks[0].der == std::optional<std::string>{der});
+        CHECK(scan.blocks[0].length == text.size());
+    }
+    {
+        std::string text;
+        const std::string one = pem("CERTIFICATE", der);
+        for (int i = 0; i < 5000; ++i)
+            text += one;
+        const auto scan = cert::scan_pem(text);
+        REQUIRE(scan.blocks.size() == 5000);
+        CHECK(scan.blocks[4999].offset == one.size() * 4999);
+        CHECK(scan.blocks[4999].der == std::optional<std::string>{der});
+    }
+    {
+        // 5,000 unterminated BEGIN lines are 5,000 malformed blocks, found without a quadratic scan
+        std::string text;
+        for (int i = 0; i < 5000; ++i)
+            text += "-----BEGIN CERTIFICATE-----\nAAAA\n";
+        const auto scan = cert::scan_pem(text);
+        CHECK(scan.blocks.size() == 5000);
+    }
+}
+
+TEST_CASE("cert_object: object_id is the SHA-256 of the exact bytes", "[cert_object]") {
+    const std::string abc = "abc";
+    CHECK(cert::object_id(bytes_of(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(cert::object_id({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    CHECK(cert::object_id(bytes_of(der)) == "e360f747b21dedac7edda67c66106dfd4d4a049a4e1bc2361f8ca32080ce3214");
+}
+
+TEST_CASE("cert_object: der_object_length frames one definite-length SEQUENCE", "[cert_object]") {
+    const std::string der = raw_of(corpus::kRsaCaHex);
+    CHECK(cert::der_object_length(bytes_of(der)) == std::optional<std::size_t>{der.size()});
+    CHECK(cert::der_object_length(bytes_of(der + "trailing")) == std::optional<std::size_t>{der.size()});
+    CHECK_FALSE(cert::der_object_length({}).has_value());
+    CHECK_FALSE(cert::der_object_length(bytes_of(std::string("\x04\x01x", 3))).has_value()); // not a SEQUENCE
+    CHECK_FALSE(cert::der_object_length(bytes_of(std::string("\x30\x80\x00\x00", 4))).has_value()); // indefinite
+    CHECK_FALSE(cert::der_object_length(bytes_of(der.substr(0, der.size() - 1))).has_value());      // truncated
+}
+
+TEST_CASE("cert_object: occ_id is stable under what is mutable and differs for what names the place",
+          "[cert_object]") {
+    const std::string id(64, 'a');
+    cert::Occurrence base;
+    base.source_kind = "machine";
+    base.source_id = "win:LocalMachine\\Root";
+    base.store_id = "LocalMachine\\Root";
+    base.store_or_path = "LocalMachine\\Root";
+    base.user = "";
+    base.container = "";
+    base.discriminator = "0";
+    const std::string reference = cert::occ_id(id, base);
+    CHECK(reference.size() == 32);
+    CHECK(reference.find_first_not_of("0123456789abcdef") == std::string::npos);
+
+    // the same place whatever the alias, the ordinal, the offset, the source kind or the properties
+    cert::Occurrence same = base;
+    same.alias = "friendly";
+    same.ordinal = 41;
+    same.offset = 99;
+    same.source_kind = "enterprise";
+    same.props.push_back({"win.archived", cert::FieldType::boolean, "true", 4, false});
+    CHECK(cert::occ_id(id, same) == reference);
+
+    const auto differs = [&](auto mutate) {
+        cert::Occurrence o = base;
+        mutate(o);
+        return cert::occ_id(id, o) != reference;
+    };
+    CHECK(differs([](cert::Occurrence& o) { o.source_id = "win:CurrentUser\\Root"; }));
+    CHECK(differs([](cert::Occurrence& o) { o.store_id = "CurrentUser\\Root"; }));
+    CHECK(differs([](cert::Occurrence& o) { o.store_or_path = "/etc/ssl/certs"; }));
+    CHECK(differs([](cert::Occurrence& o) { o.user = "S-1-5-21-1"; }));
+    CHECK(differs([](cert::Occurrence& o) { o.container = "svc"; }));
+    CHECK(differs([](cert::Occurrence& o) { o.discriminator = "1"; })); // a duplicate in the same store
+    CHECK(cert::occ_id(std::string(64, 'b'), base) != reference);       // another certificate
+    // another file offset is another discriminator
+    cert::Occurrence file = base;
+    file.discriminator = "0";
+    cert::Occurrence file2 = base;
+    file2.discriminator = "4096";
+    CHECK(cert::occ_id(id, file) != cert::occ_id(id, file2));
+}
+
+TEST_CASE("cert_object: occ_id length-prefixes every field, so a byte moved between fields changes it",
+          "[cert_object]") {
+    const std::string id(64, 'c');
+    cert::Occurrence a, b;
+    a.source_id = "ab";
+    a.store_id = "c";
+    b.source_id = "a";
+    b.store_id = "bc";
+    CHECK(cert::occ_id(id, a) != cert::occ_id(id, b));
+
+    cert::Occurrence u1, u2;
+    u1.user = "x";
+    u1.container = "";
+    u2.user = "";
+    u2.container = "x";
+    CHECK(cert::occ_id(id, u1) != cert::occ_id(id, u2));
+
+    cert::Occurrence p1, p2;
+    p1.store_or_path = "a/b";
+    p1.discriminator = "";
+    p2.store_or_path = "a/";
+    p2.discriminator = "b";
+    CHECK(cert::occ_id(id, p1) != cert::occ_id(id, p2));
+
+    // a pinned vector: the digest of 8-byte-length-prefixed fields, first 16 bytes
+    cert::Occurrence pinned;
+    pinned.source_id = "s";
+    pinned.store_id = "t";
+    pinned.store_or_path = "p";
+    pinned.user = "u";
+    pinned.container = "c";
+    pinned.discriminator = "0";
+    std::string expected_input;
+    const auto put = [&](const std::string& f) {
+        expected_input.append(7, '\0');
+        expected_input += static_cast<char>(f.size());
+        expected_input += f;
+    };
+    put(id);
+    put("s");
+    put("t");
+    put("p");
+    put("u");
+    put("c");
+    put("0");
+    CHECK(cert::occ_id(id, pinned) == yuzu::shared::sha256_hex(expected_input).substr(0, 32));
+}

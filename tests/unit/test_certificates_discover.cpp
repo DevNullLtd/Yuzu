@@ -1,0 +1,1186 @@
+/**
+ * test_certificates_discover.cpp -- the pure driver of the certificates `discover` action
+ * (agents/plugins/certificates/src/certificates_discover.hpp): the request, the keyed adapter, one slice
+ * and the sealed cursor, over fake sources and a fake decoder. No OS call, no file, no process.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - slices: an identity skipped or delivered twice across the cursor loop, a slice over its budget, or a
+ *    cursor row missing from a non-final slice fails the thousands case.
+ *  - paging inside a group: a pending row that does not rise, a cursor that repeats, a row delivered twice or
+ *    skipped, or an object finished in no slice fails the 200,000-SAN case; resuming at the pending row when
+ *    another object is at the position (skipping its rows) fails the replaced-object case.
+ *  - coverage: the reservation of a coverage row per source, and a coverage row per source touched, fail the
+ *    500-empty-sources case; a failed source that changes another's rows or the final coverage fails the
+ *    failure case.
+ *  - cursor: a token with a bad mac, another query, another plan or another key must answer bad_cursor with no
+ *    source read; a replay must repeat its slice exactly.
+ *  - keyed adapter: `changed` read once more and then reported, a resume inside a run of identical
+ *    certificates that re-reads a delivered copy, and a run longer than the page that loops fail the adapter
+ *    cases.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <certificates_discover.hpp>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace cd = yuzu::certificates_discover;
+namespace sc = yuzu::shared::cert;
+namespace st = yuzu::shared::sealed_token;
+
+namespace {
+
+st::Key test_key(unsigned char fill = 0x42) {
+    st::Key k{};
+    for (std::size_t i = 0; i < k.size(); ++i)
+        k[i] = static_cast<unsigned char>(fill + i);
+    return k;
+}
+
+cd::Request request_of(std::map<std::string, std::string> params = {}) {
+    return cd::parse_request([&](std::string_view name) {
+        const auto it = params.find(std::string(name));
+        return it == params.end() ? std::string{} : it->second;
+    });
+}
+
+/// A decoder over fake bytes: the id is the hash of the bytes, the subject the bytes as text.
+sc::ObjectRecord fake_decode(std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    sc::ObjectRecord rec;
+    rec.id = sc::object_id(bytes);
+    rec.decode = sc::DecodeStatus::ok;
+    rec.walked_as_certificate = true;
+    rec.subject = "CN=" + std::string(bytes.begin(), bytes.end());
+    rec.issuer = "CN=fake";
+    rec.fields.push_back({"x509.subject_name", sc::FieldType::text, rec.subject, sc::Span{0, bytes.size()}});
+    return rec;
+}
+
+std::vector<unsigned char> bytes_of(const std::string& s) {
+    return {s.begin(), s.end()};
+}
+
+/// A keyed source over a fixed set of certificates (by their text), paged like the OS reads page.
+struct FakeStore {
+    std::vector<std::string> certs;
+    int page_calls = 0;
+    std::vector<std::string> floors;
+    bool fail = false;
+    cd::SourceStatus failure{"inaccessible", "permission_denied"};
+    int changed_answers = 0; // the next N pages answer `changed`
+
+    cd::KeyedPage page(const std::string& floor, std::size_t max_items, std::size_t) {
+        ++page_calls;
+        floors.push_back(floor);
+        cd::KeyedPage p;
+        if (fail) {
+            p.ok = false;
+            p.failure = failure;
+            return p;
+        }
+        std::vector<std::pair<std::string, std::string>> all; // id, text
+        for (const auto& c : certs) {
+            const auto b = bytes_of(c);
+            all.emplace_back(sc::object_id(b), c);
+        }
+        std::ranges::stable_sort(all, {}, &std::pair<std::string, std::string>::first);
+        std::size_t at = 0;
+        while (at < all.size() && all[at].first <= floor)
+            ++at;
+        std::vector<cd::KeyedItem> items;
+        while (at < all.size()) {
+            std::size_t end = at;
+            while (end < all.size() && all[end].first == all[at].first)
+                ++end;
+            if (items.size() + (end - at) > max_items) {
+                p.more = true;
+                break;
+            }
+            for (std::size_t k = at; k < end; ++k) {
+                cd::KeyedItem it;
+                it.id = all[k].first;
+                it.der = bytes_of(all[k].second);
+                it.der_len = it.der.size();
+                it.dup_index = static_cast<std::uint32_t>(k - at);
+                items.push_back(std::move(it));
+            }
+            at = end;
+        }
+        p.items = std::move(items);
+        if (changed_answers > 0) {
+            --changed_answers;
+            p.changed = true;
+        }
+        return p;
+    }
+};
+
+cd::Source keyed(const std::string& id, const std::string& kind, FakeStore& store) {
+    cd::Source s;
+    s.id = id;
+    s.kind = kind;
+    s.read = cd::keyed_reader([&store](const std::string& floor, std::size_t items, std::size_t bytes) {
+        auto p = store.page(floor, items, bytes);
+        for (auto& it : p.items) {
+            it.occ.source_kind = "machine";
+            it.occ.source_id = "fake";
+            it.occ.store_id = "Fake\\Store";
+            it.occ.store_or_path = "Fake\\Store";
+            it.occ.discriminator = std::to_string(it.dup_index);
+        }
+        return p;
+    });
+    return s;
+}
+
+struct Answer {
+    std::vector<std::string> rows;
+    cd::SliceResult result;
+    std::string cursor() const {
+        for (const auto& r : rows)
+            if (r.starts_with("cursor|"))
+                return r.substr(7);
+        return {};
+    }
+    std::string trailer() const { return rows.empty() ? std::string{} : rows.back(); }
+    std::size_t count(std::string_view kind) const {
+        return static_cast<std::size_t>(std::ranges::count_if(rows, [&](const auto& r) { return r.starts_with(std::string(kind) + "|"); }));
+    }
+};
+
+cd::SliceEnv env_for(const cd::Request& req, std::vector<cd::Source>* plan, std::size_t slice_bytes = 1u << 20,
+                     std::size_t tail = 256u << 10) {
+    cd::SliceEnv e;
+    e.request = &req;
+    e.make_plan = [plan] { return *plan; };
+    e.key = test_key();
+    e.decode = fake_decode;
+    e.slice_bytes = slice_bytes;
+    e.tail_reserve = tail;
+    return e;
+}
+
+Answer run(cd::SliceEnv env, const cd::Request& req_with_cursor) {
+    Answer a;
+    env.request = &req_with_cursor;
+    a.result = cd::run_slice(env, [&](std::string_view row) { a.rows.emplace_back(row); });
+    return a;
+}
+
+/// Runs the cursor loop to its end; every slice's answer is returned.
+std::vector<Answer> run_all(const cd::SliceEnv& env, std::map<std::string, std::string> params = {},
+                            std::size_t max_slices = 2000) {
+    std::vector<Answer> out;
+    std::string cursor;
+    for (std::size_t i = 0; i < max_slices; ++i) {
+        auto p = params;
+        if (!cursor.empty())
+            p["cursor"] = cursor;
+        const cd::Request req = request_of(p);
+        out.push_back(run(env, req));
+        cursor = out.back().cursor();
+        if (cursor.empty())
+            break;
+    }
+    return out;
+}
+
+std::vector<std::string> col(const std::string& row) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|') {
+            out.back() += "\\|";
+            ++i;
+        } else if (row[i] == '|') {
+            out.emplace_back();
+        } else {
+            out.back() += row[i];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover request: parameters, convenience filters and the closed refusals", "[certificates_discover]") {
+    CHECK(request_of().error.empty());
+    CHECK(request_of().predicates.empty());
+    const auto r = request_of({{"source_kinds", "trust, machine,machine"}, {"issuer", "Example"}, {"where", "x509.key.bits lt 3000"},
+                               {"as_of", "2026-01-01T00:00:00Z"}});
+    REQUIRE(r.error.empty());
+    CHECK(r.source_kinds == std::vector<std::string>{"machine", "trust"});
+    CHECK(r.as_of == std::optional<std::int64_t>{1767225600});
+    REQUIRE(r.predicates.size() == 2); // the convenience filter first, then the where items
+    CHECK(r.predicates[0].key == "x509.issuer_name");
+    CHECK(r.predicates[1].key == "x509.key.bits");
+    CHECK(request_of({{"as_of", "1767225600"}}).as_of == std::optional<std::int64_t>{1767225600});
+
+    CHECK(request_of({{"source_kinds", "machine,bogus"}}).error == "bad_source_kinds");
+    CHECK(request_of({{"as_of", "yesterday"}}).error == "bad_as_of");
+    CHECK(request_of({{"as_of", "2026-13-01T00:00:00Z"}}).error == "bad_as_of");
+    CHECK(request_of({{"where", "k near x"}}).error == "unknown_operator");
+    CHECK(request_of({{"key_bits_below", "many"}}).error == "bad_value");
+    CHECK(request_of({{"expires_within_days", "30"}}).error == "as_of_required");
+    CHECK(request_of({{"where", "x509.age_days gt 5"}}).error == "as_of_required");
+    CHECK(request_of({{"expires_within_days", "30"}, {"as_of", "1767225600"}}).error.empty());
+    std::string many;
+    for (int i = 0; i < 15; ++i)
+        many += (i ? ";" : "") + std::string("occ.alias exists");
+    // 15 where items and two convenience filters are 17 predicates
+    CHECK(request_of({{"where", many}, {"issuer", "a"}, {"subject", "b"}}).error == "too_many_predicates");
+
+    // the query hash covers the request, not the cursor, and is stable
+    const auto a = request_of({{"issuer", "x"}});
+    const auto b = request_of({{"issuer", "x"}, {"cursor", "anything"}});
+    const auto c = request_of({{"issuer", "y"}});
+    CHECK(a.query_hash == b.query_hash);
+    CHECK(a.query_hash != c.query_hash);
+    CHECK(a.query_hash != request_of({{"issuer", "x"}, {"source_kinds", "trust"}}).query_hash);
+    CHECK(a.query_hash != request_of({{"issuer", "x"}, {"as_of", "1"}}).query_hash);
+    // two different requests never share a hash, so a cursor issued for one is bad_cursor under the other:
+    // a decoded comma in an `in` element is not a second element, a decoded newline is not a second predicate
+    CHECK(request_of({{"where", "occ.alias in a%2Cb"}}).query_hash != request_of({{"where", "occ.alias in a,b"}}).query_hash);
+    CHECK(request_of({{"where", "occ.alias eq a%0Aocc.user eq b"}}).query_hash !=
+          request_of({{"where", "occ.alias eq a;occ.user eq b"}}).query_hash);
+}
+
+TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, another key or a long token is refused",
+          "[certificates_discover]") {
+    cd::CursorState c;
+    c.query = request_of({{"issuer", "x"}}).query_hash;
+    c.plan = {1, 2, 3, 4, 5, 6, 7, 8};
+    c.sequence = 77;
+    c.generation = 3;
+    c.prior_gaps = 5;
+    c.source_index = 9;
+    c.position = std::string(300, 'p');
+    c.pending_occ = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    c.pending_row = 123456;
+    const std::string token = cd::encode_cursor(c, test_key());
+    REQUIRE_FALSE(token.empty());
+    CHECK(token.starts_with("cd1."));
+    CHECK(token.find(std::string(10, 'p')) == std::string::npos); // the position is sealed
+    const auto back = cd::decode_cursor(token, test_key());
+    REQUIRE(back.has_value());
+    CHECK(back->query == c.query);
+    CHECK(back->plan == c.plan);
+    CHECK(back->sequence == 77);
+    CHECK(back->generation == 3);
+    CHECK(back->prior_gaps == 5);
+    CHECK(back->source_index == 9);
+    CHECK(back->position == c.position);
+    CHECK(back->pending_occ == c.pending_occ);
+    CHECK(back->pending_row == 123456);
+    CHECK_FALSE(cd::decode_cursor(token, test_key(0x77)).has_value());
+    for (std::size_t i = 0; i < token.size(); i += 7) {
+        std::string bad = token;
+        bad[i] = bad[i] == 'A' ? 'B' : 'A';
+        CHECK_FALSE(cd::decode_cursor(bad, test_key()).has_value());
+    }
+    cd::CursorState too_long = c;
+    too_long.position = std::string(cd::kMaxPositionBytes + 1, 'x');
+    CHECK(cd::encode_cursor(too_long, test_key()).empty());
+    CHECK(cd::encode_cursor(c, st::Key{}).empty()); // an unset key seals nothing
+}
+
+TEST_CASE("discover slices: thousands of certificates across slices, every identity once, in order",
+          "[certificates_discover]") {
+    FakeStore a, b;
+    for (int i = 0; i < 3000; ++i)
+        a.certs.push_back("machine-cert-" + std::to_string(i));
+    for (int i = 0; i < 1000; ++i)
+        b.certs.push_back("user-cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), keyed("win:B", "user", b)};
+    const auto req = request_of();
+    const auto env = env_for(req, &plan, 512u << 10, 128u << 10);
+    const auto answers = run_all(env);
+    REQUIRE(answers.size() > 3);
+
+    std::set<std::string> ids;
+    std::set<std::string> cursors;
+    std::size_t cert_rows = 0, occ_rows = 0;
+    for (std::size_t i = 0; i < answers.size(); ++i) {
+        const auto& ans = answers[i];
+        CHECK(ans.result.status == "ok");
+        std::size_t bytes = 0;
+        for (const auto& r : ans.rows)
+            bytes += r.size() + 1;
+        CHECK(bytes <= 512u << 10); // the slice's own budget
+        for (const auto& r : ans.rows) {
+            const auto c = col(r);
+            if (c[0] == "cert") {
+                ++cert_rows;
+                CHECK(ids.insert(c[1]).second); // every identity exactly once
+            }
+            if (c[0] == "occ")
+                ++occ_rows;
+        }
+        if (i + 1 < answers.size()) {
+            CHECK_FALSE(ans.cursor().empty());
+            CHECK(cursors.insert(ans.cursor()).second);
+            CHECK(ans.count("coverage") >= 1);
+        } else {
+            CHECK(ans.cursor().empty());
+        }
+    }
+    CHECK(cert_rows == 4000);
+    CHECK(occ_rows == 4000);
+    CHECK(ids.size() == 4000);
+    // the final slice states the end of both sources, and a clean search is complete
+    const auto& last = answers.back();
+    CHECK(last.trailer().ends_with("|coverage=complete"));
+    CHECK(last.trailer().starts_with("discover|ok|-|seq="));
+    std::map<std::string, std::string> final_state;
+    for (const auto& ans : answers)
+        for (const auto& r : ans.rows)
+            if (r.starts_with("coverage|")) {
+                const auto c = col(r);
+                final_state[c[1]] = c[3] + "/" + c[4];
+            }
+    CHECK(final_state["win:A"] == "complete/-");
+    CHECK(final_state["win:B"] == "complete/-");
+    // within one source the identities come in order: the answers deliver exactly the ascending identities of
+    // source A, then exactly those of source B. The expected sequence is built from the stores, so a delivery
+    // in any other order (or a repeat or a gap) is a different sequence and fails.
+    const auto sorted_ids = [](const FakeStore& store) {
+        std::vector<std::string> out;
+        for (const auto& name : store.certs)
+            out.push_back(sc::object_id(bytes_of(name)));
+        std::ranges::sort(out);
+        return out;
+    };
+    std::vector<std::string> expected = sorted_ids(a);
+    const std::vector<std::string> expected_b = sorted_ids(b);
+    expected.insert(expected.end(), expected_b.begin(), expected_b.end());
+    std::vector<std::string> delivered;
+    for (const auto& ans : answers)
+        for (const auto& r : ans.rows)
+            if (r.starts_with("cert|"))
+                delivered.push_back(col(r)[1]);
+    CHECK(delivered == expected);
+}
+
+TEST_CASE("discover slices: an object whose row group is several slices pages inside the group, every row once",
+          "[certificates_discover]") {
+    constexpr std::size_t kSans = 200000, kExts = 20000;
+    cd::Source src;
+    src.id = "fake:huge";
+    src.kind = "file";
+    std::string alias = "huge.pem";
+    src.read = [&](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        cd::Item item;
+        item.id = "unused";
+        item.bytes = bytes_of("synthetic");
+        item.der_len = item.bytes.size();
+        item.occ.source_kind = "file";
+        item.occ.source_id = "fake:huge";
+        item.occ.store_or_path = "/tmp/huge.pem";
+        item.occ.discriminator = "0";
+        item.occ.alias = alias;
+        item.position_before = "";
+        c.items.push_back(std::move(item));
+        c.finished = true;
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 2u << 20, 512u << 10);
+    env.decode = [](std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+        sc::ObjectRecord rec;
+        rec.id = sc::object_id(bytes);
+        rec.decode = sc::DecodeStatus::ok;
+        rec.walked_as_certificate = true;
+        rec.subject = "CN=huge";
+        rec.sans.reserve(kSans);
+        for (std::size_t i = 0; i < kSans; ++i)
+            rec.sans.push_back({"subject", i, "dns", "host" + std::to_string(i) + ".example.com", sc::Span{0, 1}});
+        for (std::size_t i = 0; i < kExts; ++i)
+            rec.exts.push_back({i, "1.2.3." + std::to_string(i), false, sc::DecodeStatus::raw, sc::Span{0, 0}});
+        return rec;
+    };
+    const auto answers = run_all(env);
+    REQUIRE(answers.size() >= 5);
+
+    std::vector<char> san_seen(kSans, 0), ext_seen(kExts, 0);
+    std::set<std::string> cursors;
+    std::size_t certs = 0, occs = 0;
+    for (std::size_t i = 0; i < answers.size(); ++i) {
+        const auto& ans = answers[i];
+        CHECK(ans.result.status == "ok");
+        for (const auto& r : ans.rows) {
+            if (r.starts_with("san|")) {
+                const std::size_t index = std::stoul(col(r)[3]);
+                REQUIRE(index < kSans);
+                CHECK(san_seen[index] == 0); // never twice
+                san_seen[index] = 1;
+            } else if (r.starts_with("ext|")) {
+                const std::size_t order = std::stoul(col(r)[2]);
+                REQUIRE(order < kExts);
+                CHECK(ext_seen[order] == 0);
+                ext_seen[order] = 1;
+            } else if (r.starts_with("cert|")) {
+                ++certs;
+            } else if (r.starts_with("occ|")) {
+                ++occs;
+            }
+        }
+        if (i + 1 < answers.size()) {
+            CHECK(cursors.insert(ans.cursor()).second); // the cursor differs on every slice
+            CHECK(ans.rows.size() > 100);               // a slice always writes rows
+            const auto dec = cd::decode_cursor(ans.cursor(), test_key());
+            REQUIRE(dec.has_value());
+            CHECK(dec->pending_row > 0); // inside the group
+            CHECK(dec->sequence == i + 1);
+        } else {
+            CHECK(ans.cursor().empty()); // the last slice finishes the object
+        }
+    }
+    CHECK(std::ranges::count(san_seen, 1) == static_cast<std::ptrdiff_t>(kSans)); // every SAN, none skipped
+    CHECK(std::ranges::count(ext_seen, 1) == static_cast<std::ptrdiff_t>(kExts));
+    CHECK(certs == 1); // the leading rows are not rebuilt when the group resumes
+    CHECK(occs == 1);
+    // the pending row strictly rises
+    std::uint32_t last_row = 0;
+    for (std::size_t i = 0; i + 1 < answers.size(); ++i) {
+        const auto dec = cd::decode_cursor(answers[i].cursor(), test_key());
+        CHECK(dec->pending_row > last_row);
+        last_row = dec->pending_row;
+    }
+}
+
+TEST_CASE("discover slices: the object replaced between two slices starts at row 0 and skips nothing",
+          "[certificates_discover]") {
+    // one object whose group (many SANs) needs several slices; between slice 1 and 2 another is there
+    std::string which = "first";
+    cd::Source src;
+    src.id = "fake:swap";
+    src.kind = "file";
+    src.read = [&](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        cd::Item item;
+        item.bytes = bytes_of(which);
+        item.id = sc::object_id({item.bytes.data(), item.bytes.size()});
+        item.der_len = item.bytes.size();
+        item.occ.source_kind = "file";
+        item.occ.source_id = "fake:swap";
+        item.occ.store_or_path = "/tmp/x.pem";
+        item.occ.discriminator = "0";
+        c.items.push_back(std::move(item));
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 600u << 10, 300u << 10);
+    env.decode = [](std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+        sc::ObjectRecord rec;
+        rec.id = sc::object_id(bytes);
+        rec.decode = sc::DecodeStatus::ok;
+        rec.walked_as_certificate = true;
+        rec.subject = "CN=" + std::string(bytes.begin(), bytes.end());
+        for (std::size_t i = 0; i < 6000; ++i)
+            rec.sans.push_back({"subject", i, "dns", std::string(60, 'h') + std::to_string(i), sc::Span{0, 1}});
+        return rec;
+    };
+    const Answer one = run(env, request_of());
+    const std::string cursor = one.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    REQUIRE(cd::decode_cursor(cursor, test_key())->pending_row > 0);
+
+    which = "second"; // another object is at the position now
+    const Answer two = run(env, request_of({{"cursor", cursor}}));
+    REQUIRE_FALSE(two.rows.empty());
+    CHECK(col(two.rows.front())[0] == "occ"); // it starts at row 0, not at the pending row
+    CHECK(col(two.rows.front())[1] == sc::object_id(bytes_of("second")));
+    CHECK(two.count("cert") == 1);
+    // and the group of the new object begins with its own first SANs
+    const auto first_san = std::ranges::find_if(two.rows, [](const auto& r) { return r.starts_with("san|"); });
+    REQUIRE(first_san != two.rows.end());
+    CHECK(col(*first_san)[3] == "0");
+}
+
+TEST_CASE("discover slices: 500 empty sources each deliver a coverage row and no slice exceeds its budget",
+          "[certificates_discover]") {
+    std::vector<cd::Source> plan;
+    for (int i = 0; i < 500; ++i) {
+        cd::Source s;
+        s.id = "empty:" + std::to_string(i);
+        s.kind = "machine";
+        s.read = [](const std::string&, std::size_t, std::size_t) { return cd::Chunk{}; };
+        plan.push_back(std::move(s));
+    }
+    const auto req = request_of();
+    // a small slice: 128 KiB of coverage reservation is 128 sources, so several slices
+    const auto env = env_for(req, &plan, 400u << 10, 272u << 10);
+    const auto answers = run_all(env);
+    REQUIRE(answers.size() > 3);
+    std::set<std::string> covered;
+    for (const auto& ans : answers) {
+        std::size_t bytes = 0, coverage = 0;
+        for (const auto& r : ans.rows) {
+            bytes += r.size() + 1;
+            if (r.starts_with("coverage|")) {
+                ++coverage;
+                CHECK(covered.insert(col(r)[1]).second); // each exactly once
+                CHECK(col(r)[3] == "complete");
+            }
+        }
+        CHECK(bytes <= 400u << 10);
+        CHECK(coverage <= 128); // the reservation bounds what a slice can enter
+    }
+    CHECK(covered.size() == 500);
+    // the default budgets take all 500 in one slice
+    const auto whole = run_all(env_for(req, &plan));
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].count("coverage") == 500);
+    CHECK(whole[0].cursor().empty());
+}
+
+TEST_CASE("discover slices: a cursor from another query, plan or key is refused before any source is read",
+          "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 200; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of({{"subject", "cert"}});
+    auto env = env_for(req, &plan, 64u << 10, 8u << 10);
+    env.decode = fake_decode;
+    // a good cursor first
+    const Answer first = run(env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const std::string good = first.cursor();
+    a.page_calls = 0;
+
+    const auto refused = [&](const cd::Request& r, cd::SliceEnv e) {
+        const int before = a.page_calls;
+        const Answer ans = run(e, r);
+        CHECK(ans.result.exit_code == 1);
+        CHECK(ans.result.status == "invalid");
+        CHECK(ans.trailer().starts_with("discover|invalid|bad_cursor|"));
+        CHECK(ans.count("coverage") == 0);
+        CHECK(ans.count("cert") == 0);
+        CHECK(a.page_calls == before); // no source was read
+    };
+    // another process: another key
+    auto other_key = env;
+    other_key.key = test_key(0x11);
+    refused(request_of({{"subject", "cert"}, {"cursor", good}}), other_key);
+    // another query
+    refused(request_of({{"subject", "other"}, {"cursor", good}}), env);
+    // another plan
+    FakeStore b;
+    std::vector<cd::Source> other_plan = {keyed("win:A", "machine", a), keyed("win:B", "user", b)};
+    auto env_other_plan = env_for(req, &other_plan, 64u << 10, 8u << 10);
+    refused(request_of({{"subject", "cert"}, {"cursor", good}}), env_other_plan);
+    // a flipped byte, a truncation, garbage
+    std::string flipped = good;
+    flipped[flipped.size() / 2] = flipped[flipped.size() / 2] == 'A' ? 'B' : 'A';
+    refused(request_of({{"subject", "cert"}, {"cursor", flipped}}), env);
+    refused(request_of({{"subject", "cert"}, {"cursor", good.substr(0, good.size() - 3)}}), env);
+    refused(request_of({{"subject", "cert"}, {"cursor", "cd1.garbage.00000000000000000000000000000000"}}), env);
+    refused(request_of({{"subject", "cert"}, {"cursor", std::string(20000, 'a')}}), env);
+    // the good one still works
+    const Answer ok = run(env, request_of({{"subject", "cert"}, {"cursor", good}}));
+    CHECK(ok.result.exit_code == 0);
+    CHECK(ok.trailer().starts_with("discover|ok|"));
+
+    // an invalid request answers invalid with its own token, exit code 1, no read
+    a.page_calls = 0;
+    const Answer bad = run(env, request_of({{"where", "k near x"}}));
+    CHECK(bad.trailer().starts_with("discover|invalid|unknown_operator|"));
+    CHECK(bad.result.exit_code == 1);
+    CHECK(a.page_calls == 0);
+    // an unset key is an internal error, not a token anyone could forge
+    auto no_key = env;
+    no_key.key = st::Key{};
+    CHECK(run(no_key, req).trailer().starts_with("discover|internal_error|key_unavailable|"));
+}
+
+TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skips nothing", "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 600; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    const auto env = env_for(req, &plan, 128u << 10, 32u << 10);
+    const Answer first = run(env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto cursor_req = request_of({{"cursor", first.cursor()}});
+    const Answer a1 = run(env, cursor_req);
+    const Answer a2 = run(env, cursor_req);
+    CHECK(a1.rows == a2.rows);
+    // the loop from the first cursor, replayed in the middle, still delivers every identity
+    std::set<std::string> ids;
+    const auto absorb = [&](const Answer& ans) {
+        for (const auto& r : ans.rows)
+            if (r.starts_with("cert|"))
+                ids.insert(col(r)[1]);
+    };
+    absorb(first);
+    std::string cursor = first.cursor();
+    int step = 0;
+    while (!cursor.empty()) {
+        const Answer ans = run(env, request_of({{"cursor", cursor}}));
+        absorb(ans);
+        if (step++ == 1)
+            absorb(run(env, request_of({{"cursor", cursor}}))); // a replay: duplicates, never a skip
+        cursor = ans.cursor();
+    }
+    CHECK(ids.size() == 600);
+}
+
+TEST_CASE("discover slices: one source failing leaves the others' rows and positions intact and makes coverage partial",
+          "[certificates_discover]") {
+    FakeStore a, b, c;
+    for (int i = 0; i < 5; ++i) {
+        a.certs.push_back("a-" + std::to_string(i));
+        c.certs.push_back("c-" + std::to_string(i));
+    }
+    b.certs = {"b-0"};
+    b.fail = true;
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), keyed("win:B", "user", b), keyed("win:C", "machine", c)};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan));
+    REQUIRE(answers.size() == 1);
+    const auto& ans = answers[0];
+    CHECK(ans.count("cert") == 10); // A and C delivered whole
+    std::map<std::string, std::vector<std::string>> cov;
+    for (const auto& r : ans.rows)
+        if (r.starts_with("coverage|"))
+            cov[col(r)[1]] = col(r);
+    REQUIRE(cov.size() == 3);
+    CHECK(cov["win:A"][3] == "complete");
+    CHECK(cov["win:B"][3] == "inaccessible");
+    CHECK(cov["win:B"][4] == "permission_denied");
+    CHECK(cov["win:C"][3] == "complete");
+    CHECK(cov["win:C"][5] == "objects=5");
+    CHECK(ans.trailer().ends_with("|coverage=partial")); // a search that reported a gap never ends complete
+    CHECK(ans.result.exit_code == 0);                    // an answered slice is not an error
+
+    // the gap is cumulative across slices
+    FakeStore big;
+    for (int i = 0; i < 400; ++i)
+        big.certs.push_back("big-" + std::to_string(i));
+    FakeStore bad;
+    bad.fail = true;
+    std::vector<cd::Source> plan2 = {keyed("win:BAD", "user", bad), keyed("win:BIG", "machine", big)};
+    const auto many = run_all(env_for(req, &plan2, 96u << 10, 24u << 10));
+    REQUIRE(many.size() > 2);
+    for (const auto& ans2 : many)
+        CHECK(ans2.trailer().ends_with("|coverage=partial")); // the first slice's gap is carried by the cursor
+}
+
+TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",
+          "[certificates_discover]") {
+    FakeStore empty;
+    std::vector<cd::Source> plan = {keyed("win:E", "machine", empty)};
+    const auto req = request_of();
+    const auto a = run_all(env_for(req, &plan));
+    REQUIRE(a.size() == 1);
+    CHECK(a[0].rows.size() == 2);
+    CHECK(a[0].rows[0] == "coverage|win:E|machine|complete|-|objects=0");
+    CHECK(a[0].trailer().starts_with("discover|ok|-|seq=1|q="));
+    CHECK(a[0].trailer().ends_with("|coverage=complete"));
+
+    FakeStore some;
+    for (int i = 0; i < 20; ++i)
+        some.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan2 = {keyed("win:S", "machine", some)};
+    const auto filtered = request_of({{"where", "x509.subject_name eq CN=nothing-matches-this"}});
+    auto env = env_for(filtered, &plan2);
+    const auto b = run_all(env, {{"where", "x509.subject_name eq CN=nothing-matches-this"}});
+    REQUIRE(b.size() == 1);
+    CHECK(b[0].count("cert") == 0);
+    CHECK(b[0].count("occ") == 0);
+    CHECK(b[0].count("coverage") == 1);
+    CHECK(b[0].rows[0].ends_with("|objects=0"));
+    // and a filter that matches exactly one object delivers exactly that one
+    const auto c = run_all(env, {{"where", "x509.subject_name eq CN=cert-7"}});
+    REQUIRE(c.size() == 1);
+    CHECK(c[0].count("cert") == 1);
+    CHECK(c[0].rows[0].starts_with("occ|"));
+}
+
+TEST_CASE("discover slices: an object over the bound is reported, not delivered, and coverage is partial",
+          "[certificates_discover]") {
+    cd::Source src;
+    src.id = "fake:big";
+    src.kind = "file";
+    src.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        cd::Item item;
+        item.id = std::string(64, 'e');
+        item.der_len = 5u << 20;
+        item.over_object_bound = true;
+        item.occ.source_kind = "file";
+        item.occ.source_id = "fake:big";
+        item.occ.store_or_path = "/tmp/big.der";
+        item.occ.discriminator = "0";
+        c.items.push_back(std::move(item));
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of({{"where", "x509.subject_name eq CN=never"}}); // a filter must not hide it
+    const auto a = run_all(env_for(req, &plan), {{"where", "x509.subject_name eq CN=never"}});
+    REQUIRE(a.size() == 1);
+    CHECK(a[0].count("cert") == 1);
+    CHECK(a[0].count("bytes") == 0);
+    bool saw_skipped = false;
+    for (const auto& r : a[0].rows)
+        if (r.starts_with("cert|")) {
+            const auto c = col(r);
+            saw_skipped = c[3] == "skipped" && c[11] == "over_object_bound";
+        }
+    CHECK(saw_skipped);
+    std::string cov;
+    for (const auto& r : a[0].rows)
+        if (r.starts_with("coverage|"))
+            cov = r;
+    CHECK(cov == "coverage|fake:big|file|partial|over_object_bound|objects=1");
+    CHECK(a[0].trailer().ends_with("|coverage=partial"));
+}
+
+TEST_CASE("discover slices: a file whose stamp moved restarts, with generation + 1 and the pending row cleared",
+          "[certificates_discover]") {
+    int calls = 0;
+    cd::Source src;
+    src.id = "fake:file";
+    src.kind = "file";
+    src.read = [&](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        ++calls;
+        cd::Item item;
+        item.bytes = bytes_of("a-file-certificate");
+        item.id = sc::object_id({item.bytes.data(), item.bytes.size()});
+        item.der_len = item.bytes.size();
+        item.occ.source_kind = "file";
+        item.occ.source_id = "fake:file";
+        item.occ.store_or_path = "/tmp/a.pem";
+        item.occ.discriminator = "0";
+        item.position_before = position;
+        c.restarted = !position.empty(); // the second read finds a moved stamp
+        c.items.push_back(std::move(item));
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 400u << 10, 300u << 10);
+    env.decode = [](std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+        sc::ObjectRecord rec;
+        rec.id = sc::object_id(bytes);
+        rec.decode = sc::DecodeStatus::ok;
+        rec.walked_as_certificate = true;
+        for (std::size_t i = 0; i < 3000; ++i)
+            rec.sans.push_back({"subject", i, "dns", std::string(60, 'h') + std::to_string(i), sc::Span{0, 1}});
+        return rec;
+    };
+    // slice 1 stops inside the object's group at position "p0" (set as the item's position_before below)
+    cd::Source first = src;
+    first.read = [&](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c = src.read("", 1, 1);
+        c.items[0].position_before = "p0";
+        return c;
+    };
+    std::vector<cd::Source> plan1 = {first};
+    auto env1 = env_for(req, &plan1, 400u << 10, 300u << 10);
+    env1.decode = env.decode;
+    const Answer one = run(env1, req);
+    const auto s1 = cd::decode_cursor(one.cursor(), test_key());
+    REQUIRE(s1.has_value());
+    CHECK(s1->generation == 0);
+    CHECK(s1->position == "p0");
+    CHECK(s1->pending_row > 0);
+    // slice 2 reads from p0 and the source says the stamp moved: generation + 1, and the pending row is dropped
+    // (the object starts at row 0 again)
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    REQUIRE_FALSE(two.rows.empty());
+    CHECK(col(two.rows.front())[0] == "occ");
+    const auto s2 = cd::decode_cursor(two.cursor(), test_key());
+    REQUIRE(s2.has_value());
+    CHECK(s2->generation == 1);
+    CHECK(s2->sequence == 2);
+}
+
+TEST_CASE("discover keyed adapter: a changed page is read once more, and a second change makes the source partial",
+          "[certificates_discover]") {
+    FakeStore store;
+    for (int i = 0; i < 10; ++i)
+        store.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", store)};
+    const auto req = request_of();
+    const auto env = env_for(req, &plan);
+
+    store.changed_answers = 1; // changed once: the second read is clean
+    auto clean = run_all(env);
+    REQUIRE(clean.size() == 1);
+    CHECK(store.page_calls == 2);
+    CHECK(clean[0].count("cert") == 10);
+    CHECK(clean[0].trailer().ends_with("|coverage=complete"));
+    CHECK(store.floors == std::vector<std::string>{"", ""}); // the same floor
+
+    store.page_calls = 0;
+    store.floors.clear();
+    store.changed_answers = 2; // changed twice: deliver what was copied, partial
+    auto twice = run_all(env);
+    REQUIRE(twice.size() == 1);
+    CHECK(store.page_calls == 2);
+    CHECK(twice[0].count("cert") == 10);
+    std::string cov;
+    for (const auto& r : twice[0].rows)
+        if (r.starts_with("coverage|"))
+            cov = r;
+    CHECK(cov == "coverage|win:A|machine|partial|store_changed_during_read|objects=10");
+    CHECK(twice[0].trailer().ends_with("|coverage=partial"));
+}
+
+TEST_CASE("discover keyed adapter: a resume inside a run never drops a different certificate",
+          "[certificates_discover]") {
+    // three certificates in identity order: lo < mid < hi (the keyed reads are ordered by hash, not by text)
+    std::vector<std::string> names = {"cert-p", "cert-q", "cert-r"};
+    std::ranges::sort(names, {}, [](const std::string& n) { return sc::object_id(bytes_of(n)); });
+    const std::string &lo = names[0], &mid = names[1], &hi = names[2];
+    const std::string mid_id = sc::object_id(bytes_of(mid));
+    const auto reader_of = [](FakeStore& st) {
+        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b) { return st.page(f, n, b); });
+    };
+    const auto texts = [&](const cd::Chunk& c) { // the certificates of a chunk, by their text
+        std::vector<std::string> out;
+        for (const auto& it : c.items)
+            for (const auto& t : names)
+                if (sc::object_id(bytes_of(t)) == it.id) {
+                    out.push_back(t);
+                    break;
+                }
+        return out;
+    };
+    FakeStore before;
+    before.certs = {lo, mid, mid, mid, hi};
+    auto read_before = reader_of(before);
+    const auto first = read_before("", 100, 1u << 20);
+    // slice 1 delivered the first copy of mid and ended inside the run: the position of its second copy
+    std::string resume_at;
+    for (const auto& it : first.items)
+        if (resume_at.empty() && it.id == mid_id && it.position_before.find('#') != std::string::npos)
+            resume_at = it.position_before;
+    REQUIRE(resume_at.find("#1@") != std::string::npos);
+    // (1) nothing changed: the second and third copy only, then hi
+    CHECK(texts(read_before(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, hi});
+    // (2) the whole run was deleted between the slices: nothing of the next certificate is dropped
+    {
+        FakeStore after;
+        after.certs = {lo, hi, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{hi, hi}); // a duplicate, never a skip
+    }
+    // (3) an earlier copy was removed (two copies left): not the run the position named, so it is delivered
+    // whole again rather than losing a copy it never gave
+    {
+        FakeStore after;
+        after.certs = {lo, mid, mid, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, hi});
+    }
+    // (4) the run grew: again delivered whole
+    {
+        FakeStore after;
+        after.certs = {lo, mid, mid, mid, mid, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{mid, mid, mid, mid, hi});
+    }
+    // (5) the run is gone and another run of equal length took its place above the floor
+    {
+        FakeStore after;
+        after.certs = {lo, hi, hi, hi};
+        auto r = reader_of(after);
+        CHECK(texts(r(resume_at, 100, 1u << 20)) == std::vector<std::string>{hi, hi, hi});
+    }
+    // a position that does not parse drops nothing
+    {
+        auto r = reader_of(before);
+        CHECK(r("#2", 100, 1u << 20).items.size() == 5);
+        CHECK(r("#x@y/z", 100, 1u << 20).items.size() == 5);
+    }
+}
+
+TEST_CASE("discover list positions: a resume finds its object by identity, and never skips one", "[certificates_discover]") {
+    const std::vector<std::string> list = {"id-a", "id-b", "id-c", "id-d"};
+    CHECK(cd::indexed_position(2, "id-c") == "2@id-c");
+    CHECK(cd::indexed_resume("", list) == 0);                  // the first read
+    CHECK(cd::indexed_resume("2@id-c", list) == 2);            // unchanged
+    // an earlier certificate was removed: id-c is now at 1, and a count alone would have skipped id-c
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-a", "id-c", "id-d"}) == 1);
+    // a certificate was added before it
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-x", "id-a", "id-b", "id-c", "id-d"}) == 3);
+    // the recorded certificate is gone: everything is delivered again, nothing is skipped
+    CHECK(cd::indexed_resume("2@id-c", std::vector<std::string>{"id-a", "id-b", "id-d"}) == 0);
+    // a position that does not parse, a negative index or a missing id start over
+    CHECK(cd::indexed_resume("garbage", list) == 0);
+    CHECK(cd::indexed_resume("-3@id-c", list) == 0);
+    CHECK(cd::indexed_resume("x@id-c", list) == 0);
+    CHECK(cd::indexed_resume("9@id-b", list) == 1);            // an index past the end: found by identity
+    CHECK(cd::indexed_resume("1@id-b", {}) == 0);
+}
+
+TEST_CASE("discover keyed adapter: positions resume strictly above the floor, and inside a run of identical certificates",
+          "[certificates_discover]") {
+    FakeStore store;
+    for (int i = 0; i < 5; ++i)
+        store.certs.push_back("cert-" + std::to_string(i));
+    store.certs.push_back("cert-2"); // a second copy of one certificate
+    store.certs.push_back("cert-2"); // and a third
+    auto reader = cd::keyed_reader([&store](const std::string& f, std::size_t n, std::size_t b) { return store.page(f, n, b); });
+    const auto all = reader("", 100, 1u << 20);
+    REQUIRE(all.ok);
+    REQUIRE(all.items.size() == 7);
+    CHECK(all.finished);
+    // each item's position re-reads it first; the copies of the run name how many of it were already delivered
+    std::string run_id;
+    for (const auto& it : all.items)
+        if (it.id == sc::object_id(bytes_of("cert-2")))
+            run_id = it.id;
+    std::vector<std::string> positions;
+    for (const auto& it : all.items)
+        if (it.id == run_id)
+            positions.push_back(it.position_before);
+    REQUIRE(positions.size() == 3);
+    CHECK(positions[1].ends_with("#1@" + run_id + "/3")); // the count, the run's identity and its length
+    CHECK(positions[2].ends_with("#2@" + run_id + "/3"));
+    // resuming at the second copy yields the second and third, never the first again
+    const auto resumed = reader(positions[1], 100, 1u << 20);
+    std::size_t copies = 0;
+    for (const auto& it : resumed.items)
+        if (it.id == run_id)
+            ++copies;
+    CHECK(copies == 2);
+    CHECK(resumed.items.front().id == run_id);
+    // the items that remain keep the run's original length in their own positions, so a second resume still
+    // recognises the run
+    CHECK(resumed.items.front().position_before.ends_with("#1@" + run_id + "/3"));
+    // a floor is exclusive
+    const auto above = reader(all.items[1].id, 100, 1u << 20);
+    CHECK(above.items.size() ==
+          static_cast<std::size_t>(std::ranges::count_if(all.items, [&](const auto& it) { return it.id > all.items[1].id; })));
+    for (const auto& it : above.items)
+        CHECK(it.id > all.items[1].id);
+
+    // a run longer than the page: one coverage reason, not a loop
+    FakeStore dups;
+    for (int i = 0; i < 4; ++i)
+        dups.certs.push_back("same");
+    auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b) { return dups.page(f, n, b); });
+    const auto stuck = r2("", 3, 1u << 20);
+    CHECK_FALSE(stuck.ok);
+    CHECK(stuck.failure.state == "partial");
+    CHECK(stuck.failure.reason == "duplicate_run_over_page");
+    // the failure of the store itself passes through
+    FakeStore failing;
+    failing.fail = true;
+    auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b) { return failing.page(f, n, b); });
+    const auto f = r3("", 10, 1u << 20);
+    CHECK_FALSE(f.ok);
+    CHECK(f.failure.reason == "permission_denied");
+}
+
+TEST_CASE("discover slices: a busy device answers busy with the cursor it was given", "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 300; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 64u << 10, 8u << 10);
+    const Answer first = run(env, req);
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    a.page_calls = 0;
+    env.device_busy = [] { return true; };
+    const Answer busy = run(env, request_of({{"cursor", cursor}}));
+    CHECK(busy.result.status == "busy");
+    CHECK(busy.result.exit_code == 0);
+    CHECK(busy.cursor() == cursor); // the same cursor: the caller retries it
+    CHECK(busy.trailer().starts_with("discover|busy|device_busy|"));
+    CHECK(busy.count("cert") == 0);
+    CHECK(a.page_calls == 0); // nothing was read
+    // a first slice that is busy has no cursor to return
+    const Answer busy_first = run(env, req);
+    CHECK(busy_first.cursor().empty());
+    CHECK(busy_first.trailer().starts_with("discover|busy|device_busy|"));
+    // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
+    CHECK(busy.trailer().ends_with("|coverage=partial"));
+    CHECK(busy_first.trailer().ends_with("|coverage=partial"));
+}
+
+TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the slices after it go on",
+          "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 40; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    a.certs.push_back("poison");
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), keyed("win:B", "machine", a)};
+    const std::string poison_id = sc::object_id(bytes_of("poison"));
+    const auto req = request_of();
+    // small slices, so the cursor passes the poisoned object: a replay must not meet it again
+    auto env = env_for(req, &plan, 24u << 10, 8u << 10);
+    env.decode = [&](std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+        if (std::string(bytes.begin(), bytes.end()) == "poison")
+            throw std::runtime_error("a decoder fault on one object");
+        return fake_decode(bytes, as_of);
+    };
+    const auto answers = run_all(env, {}, 200);
+    REQUIRE(answers.size() < 200); // finished: no slice repeated for ever
+    std::set<std::string> ids;
+    std::map<std::string, std::set<std::string>> states; // every coverage row a source had, over the slices
+    for (const auto& ans : answers) {
+        CHECK(ans.result.exit_code == 0);
+        for (const auto& r : ans.rows) {
+            const auto c = col(r);
+            if (r.starts_with("cert|") && c[1].size() == 64)
+                ids.insert(c[1]);
+            if (r.starts_with("coverage|"))
+                states[c[1]].insert(c[3] + "/" + c[4]);
+        }
+    }
+    CHECK(ids.size() == 40);               // every other object of both sources, once each
+    CHECK(ids.count(poison_id) == 0);       // the poisoned one is in no row
+    // each source reports it, and the trailer never claims the sweep complete
+    CHECK(states["win:A"].count("partial/read_failed") == 1);
+    CHECK(states["win:B"].count("partial/read_failed") == 1);
+    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
+    CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
+}
+
+TEST_CASE("discover slices: a property over its bound makes the source partial, whichever shell produced it",
+          "[certificates_discover]") {
+    cd::Source src;
+    src.id = "fake:props";
+    src.kind = "machine";
+    src.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (const char* name : {"plain", "over"}) {
+            cd::Item item;
+            item.bytes = bytes_of(name);
+            item.der_len = item.bytes.size();
+            item.id = sc::object_id(item.bytes);
+            item.occ.source_kind = "machine";
+            item.occ.source_id = "fake:props";
+            item.occ.store_id = "Fake\\Props";
+            item.occ.store_or_path = "Fake\\Props";
+            item.occ.discriminator = name;
+            item.occ.props.push_back({"win.friendly_name", sc::FieldType::text, "x", 1, false});
+            if (std::string(name) == "over")
+                item.occ.props.push_back({"win.prop.77", sc::FieldType::bytes, {}, 70000, true});
+            c.items.push_back(std::move(item));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    const Answer a = run(env, req);
+    CHECK(a.count("cert") == 2);
+    CHECK(a.trailer().ends_with("|coverage=partial"));
+    bool reported = false;
+    for (const auto& r : a.rows)
+        if (r.starts_with("coverage|")) {
+            const auto c = col(r);
+            reported = c[3] == "partial" && c[4] == "prop_over_bound" && c[5] == "objects=2";
+        }
+    CHECK(reported);
+    // the same source without the over-bound property stays complete
+    cd::Source clean = src;
+    clean.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        cd::Item item;
+        item.bytes = bytes_of("plain");
+        item.der_len = item.bytes.size();
+        item.id = sc::object_id(item.bytes);
+        item.occ.source_kind = "machine";
+        item.occ.source_id = "fake:props";
+        item.occ.store_id = "Fake\\Props";
+        item.occ.store_or_path = "Fake\\Props";
+        c.items.push_back(std::move(item));
+        return c;
+    };
+    std::vector<cd::Source> clean_plan = {clean};
+    const Answer b = run(env_for(req, &clean_plan), req);
+    CHECK(b.trailer().ends_with("|coverage=complete"));
+}
+
+TEST_CASE("discover slices: an object whose decode failed is delivered under a filter on its decoded fields",
+          "[certificates_discover]") {
+    FakeStore a;
+    a.certs = {"readable", "unreadable"};
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of({{"subject", "readable"}});
+    auto env = env_for(req, &plan);
+    env.decode = [](std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+        auto rec = fake_decode(bytes, as_of);
+        if (std::string(bytes.begin(), bytes.end()) == "unreadable") { // walks as a certificate, libcrypto rejects it
+            rec.decode = sc::DecodeStatus::failed;
+            rec.fields.clear();
+        }
+        return rec;
+    };
+    const Answer ans = run(env, req);
+    // `subject=readable` matches the readable one by its field; the unreadable one has no fields to judge, so it is
+    // delivered with its decode status rather than silently filtered out
+    CHECK(ans.count("cert") == 2);
+    bool failed_row = false;
+    for (const auto& r : ans.rows)
+        if (r.starts_with("cert|") && col(r).size() > 3 && col(r)[3] == "failed")
+            failed_row = true;
+    CHECK(failed_row);
+}
+
+TEST_CASE("discover slices: a deadline ends the slice between two objects with a cursor, and a slice with no time reads nothing new",
+          "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 50; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    int budget = 10;
+    env.stop = [&] { return budget-- <= 0; };
+    const Answer one = run(env, req);
+    CHECK(one.count("cert") < 50);
+    REQUIRE_FALSE(one.cursor().empty());
+    env.stop = {};
+    // the rest, from the cursor, with every identity once overall
+    std::set<std::string> ids;
+    for (const auto& r : one.rows)
+        if (r.starts_with("cert|"))
+            ids.insert(col(r)[1]);
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    for (const auto& r : two.rows)
+        if (r.starts_with("cert|"))
+            ids.insert(col(r)[1]);
+    CHECK(ids.size() == 50);
+    CHECK(two.cursor().empty());
+}
+
+TEST_CASE("discover slices: coverage reasons are the closed table, and a reader that throws ends the slice as an internal error",
+          "[certificates_discover]") {
+    for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "hku_list_incomplete", "needs_user_session",
+                         "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
+                         "abandoned_call_pending", "call_in_progress", "slice_continues", ""})
+        CHECK(cd::known_reason(r));
+    CHECK_FALSE(cd::known_reason("because"));
+    for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
+        CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
+
+    cd::Source thrower;
+    thrower.id = "fake:throw";
+    thrower.kind = "machine";
+    thrower.read = [](const std::string&, std::size_t, std::size_t) -> cd::Chunk { throw std::runtime_error("boom"); };
+    std::vector<cd::Source> plan = {thrower};
+    const auto req = request_of();
+    const auto a = run(env_for(req, &plan), req);
+    CHECK(a.trailer().starts_with("discover|internal_error|slice_failed|"));
+    CHECK(a.result.exit_code == 0);
+}

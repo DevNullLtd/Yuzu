@@ -35,13 +35,75 @@
 ## Port (file descriptor) limit
 +Q 2097152
 
-## Async thread pool for dirty schedulers
+## Dirty CPU schedulers: 0:0 keeps the default number, one per scheduler. (It
+## does not size an async thread pool; +A above does that.)
 +SDcpu 0:0
 
 ## Memory allocator tuning for many small processes
 +MBas aobf
 +MBlmbcs 512
 +MEas aobf
+
+## Idle-memory allocator settings. Most of a gateway's agents are idle, each
+## holding a small process heap; these settings let the VM give back pages it
+## no longer uses instead of keeping them in its carriers.
+## What was measured: the shipped set together (the three settings below and
+## the busy-wait settings after them), 2026-11-04, two runs, Linux host, 16 schedulers,
+## OTP 28.4.2, glibc, idle TLS agents: about 42 KiB per agent at 5,000 agents
+## and about 35.5 KiB at 20,000. That is all-in: the process's own memory plus
+## the gateway's share of kernel memory. +MHsbct 8 alone did most of it, 76.0
+## to 43.0 KiB at 5,000 (two runs, 2026-11-03); adding +Muacful de and
+## +Mumadtn true on top showed no further measurable saving. These runs used a
+## development build with the kTLS transport and hibernating idle connections,
+## not this release's configuration. The direction carries over; the absolute
+## per-agent figures do not. They are single-host figures, not sizing figures,
+## and they are idle steady state: size memory limits for the storm peak.
+##   +MHsbct 8   a process heap larger than 8 KiB gets its own carrier, mapped
+##               from the OS, up to 256 per scheduler allocator instance; past
+##               that the carrier comes from the C library's malloc. A freed
+##               carrier is cached briefly before it is unmapped.
+##   +Muacful de  free blocks in poorly used pooled carriers are handed back
+##               to the OS (off by default; `de` is the VM's chosen limit).
+##   +Mumadtn true  hand them back with madvise(MADV_DONTNEED). On Linux that
+##               takes the pages out of resident memory when it is called; the
+##               default MADV_FREE leaves them counted until the host is short
+##               of memory.
+## The flags are accepted and applied the same way on the Alpine (musl) image
+## and on glibc. What differs is the C library: carriers past the cap above
+## come from its malloc, and how that memory returns depends on it. On glibc it
+## returns through the gateway's malloc_trim pass (yuzu_gw_mem_reclaim), which
+## is built only for glibc. The figures above are from glibc; the Alpine image
+## has not been measured.
+## Two costs not seen in the idle figures:
+##   - After a drop of all 20,000 agents and their reconnect, memory (all-in)
+##     was still 15 to 26 percent above its level before the drop two minutes
+##     later, with these flags, and had not recovered at five minutes. The
+##     busy-wait flags were compared: two runs with busy-wait on and two with
+##     it off stayed above the pre-drop level by the same amount, within
+##     run-to-run spread. No run without the allocator flags exists, so
+##     whether they change this is not known.
+##   - With +MHsbct 8, garbage collection of process heaps larger than 8 KiB
+##     costs more CPU during bursts: a synthetic burst over 20,000 processes
+##     whose heaps grew past 8 KiB at once was about 8 times slower on glibc
+##     and up to 13 times on musl (2026-11-05); a burst of small heaps was not
+##     slower. This has not been measured on the gateway itself.
++MHsbct 8
++Muacful de
++Mumadtn true
+
+## Scheduler busy-wait off. An idle scheduler normally spins for a while
+## before it sleeps; with tens of thousands of quiet connections that spinning
+## is most of a gateway's idle CPU. Measured 2026-11-04 on the same host and
+## build as above, two runs each, with the allocator settings on: at 20,000
+## idle agents gateway CPU fell from 1.45 to 0.65 cores. Memory did not change,
+## nor did the time for all 20,000 to reconnect after a mass drop (about 24 s).
+## Command round-trip time did not change either (p50 about 1.4 ms), measured
+## one command at a time, about 4 per second, at 20,000 agents; a gateway with
+## few agents and bursty fan-out was not measured. One setting each for the
+## normal, dirty CPU and dirty I/O schedulers.
++sbwt none
++sbwtdcpu none
++sbwtdio none
 
 ## Kernel poll (epoll on Linux)
 +K true

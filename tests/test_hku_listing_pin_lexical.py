@@ -41,12 +41,14 @@ EXPECTED = {  # file -> number of calls
     "agents/plugins/autoruns/src/autoruns_win.cpp": 1,
     "agents/plugins/privacy_permissions/src/privacy_permissions_win.cpp": 1,
     "agents/plugins/echo/src/echo_mapdrive_collector.cpp": 1,
+    "agents/plugins/certificates/src/certificates_discover_win.cpp": 1,
 }
 RETURNS = {  # callers whose refusal arm ends the function before the names are read
     "agents/plugins/registry/src/registry_win.cpp",
     "agents/plugins/installed_apps/src/installed_apps_plugin.cpp",
     "agents/plugins/license_scan/src/licensing_win.cpp",
     "agents/plugins/echo/src/echo_mapdrive_collector.cpp",
+    "agents/plugins/certificates/src/certificates_discover_win.cpp",
 }
 ELSEWHERE = {  # the definition, and the sweep (test_echo_mapdrive_pin_lexical.py)
     "agents/shared/win_profiles.hpp",

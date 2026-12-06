@@ -20,6 +20,7 @@
 #include <sqlite3.h>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1367,6 +1368,31 @@ TEST_CASE("NvdClient::fetch_paginated: a cancel during the 429 backoff aborts pr
     REQUIRE(r.reason == NvdFailureReason::kCancelled);
     // Woke mid-backoff (~400ms), nowhere near the full 5s Retry-After.
     REQUIRE(elapsed < std::chrono::seconds(3));
+}
+
+TEST_CASE("NvdClient::fetch_paginated: a Content-Encoding: br response is refused as a parse failure (#8209)",
+          "[nvd][http]") {
+    std::atomic<int> hits{0};
+    std::string accept_encoding;
+    std::mutex mu;
+    LocalNvdServer server([&](const httplib::Request& req, httplib::Response& res) {
+        ++hits;
+        {
+            std::lock_guard lk(mu);
+            accept_encoding = req.get_header_value("Accept-Encoding");
+        }
+        res.status = 200;
+        res.set_header("Content-Encoding", "br");
+        res.set_content(R"({"totalResults":0,"vulnerabilities":[]})", "application/json");
+    });
+    NvdClient c("test-key", /*proxy=*/{}, server.url());
+    auto r = c.fetch_by_published_window("2024-01-01T00:00:00.000", "2024-01-02T00:00:00.000");
+    REQUIRE_FALSE(r.ok);
+    // kParse (not kConnection): the response arrived undecoded and was refused, not retried.
+    REQUIRE(r.reason == NvdFailureReason::kParse);
+    REQUIRE(hits.load() == 1);
+    std::lock_guard lk(mu);
+    REQUIRE(accept_encoding == "identity");
 }
 
 // ── PR1: assess() typed-identity API + vendor index (ADR-0018) ───────────────

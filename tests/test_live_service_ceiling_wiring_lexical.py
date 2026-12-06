@@ -19,7 +19,15 @@ TRIPWIRE, not proof. Pinned, on comment-stripped text with string contents blank
      audit row, and both before the first dispatch the handler makes (searched from the handler's
      own start anchor, so a dispatch placed ahead of a decision is seen); device_routes.cpp holds
      ONE call, inside the shared `live_ceiling` lambda, which the dashboard run route calls before
-     `dispatch_fn_(` and the result route calls before `responses_fn_(`.
+     `dispatch_fn_(` and the result route calls before `responses_fn_(`;
+  4. (#9219) the dashboard result route reads a stored row only for a command id whose SERVER
+     dispatch record binds the kind's plugin and action: `command_record_fn_(` (inside the
+     `record_binds` lambda) sits after the ceiling decision and before the first
+     `responses_fn_(command_id`; the primary read is gated on `primary_bound`, computed from
+     `record_binds(command_id, lk->plugin, lk->action)`; the secondary read is gated on
+     `record_binds(command_id2, lk->plugin2, lk->action2)`; and server.cpp wires
+     `device_routes_->set_command_record_fn(` to `execution_tracker_->lookup_command_record(`
+     before `device_routes_->register_routes(`.
 
 The self-test mutates the real sources: a removed or commented wiring or decision, a setter moved
 after its `register_routes(`, and a dispatch inserted ahead of the first or the second decision.
@@ -76,7 +84,34 @@ def server_problems(src: str) -> list[str]:
             reg = t.find(before, calls[0].end())
             if reg < 0:
                 out.append(f"{recv}->set_service_ceiling_fn must precede {before}")
+    out += record_wiring_problems(t)
+    out += metrics_wiring_problems(t)
     return out
+
+
+def metrics_wiring_problems(t: str) -> list[str]:
+    """#9221: the dashboard card's two counters count only if the registry is handed to the routes,
+    once, before they are registered (the unit tests set it themselves, so only this pin sees it)."""
+    calls = list(re.finditer(r"device_routes_->set_metrics\(&metrics_\)", t))
+    if len(calls) != 1:
+        return [f"expected exactly one device_routes_->set_metrics(&metrics_) in server.cpp, found {len(calls)}"]
+    if t.find("device_routes_->register_routes(", calls[0].end()) < 0:
+        return ["device_routes_->set_metrics(&metrics_) must precede device_routes_->register_routes("]
+    return []
+
+
+def record_wiring_problems(t: str) -> list[str]:
+    """#9219: the dashboard result poll's dispatch-record seam is wired to the tracker's lookup,
+    once, before the routes are registered."""
+    calls = list(re.finditer(r"device_routes_->set_command_record_fn\(", t))
+    if len(calls) != 1:
+        return [f"expected exactly one device_routes_->set_command_record_fn( in server.cpp, found {len(calls)}"]
+    reg = t.find("device_routes_->register_routes(", calls[0].end())
+    if reg < 0:
+        return ["device_routes_->set_command_record_fn must precede device_routes_->register_routes("]
+    if "execution_tracker_->lookup_command_record(" not in t[calls[0].end():reg]:
+        return ["device_routes_->set_command_record_fn must be bound to execution_tracker_->lookup_command_record("]
+    return []
 
 
 def _calls(t: str) -> list[int]:
@@ -151,6 +186,36 @@ def device_problems(src: str) -> list[str]:
     if read < 0 or not second or not (second.start() < read):
         out.append("dashboard: the result route must decide the ceiling (live_ceiling) before it reads "
                    "a stored row")
+    out += record_problems(t, second.start() if second else -1, read)
+    return out
+
+
+def record_problems(t: str, ceiling_at: int, read: int) -> list[str]:
+    """#9219: the server's dispatch record must bind the kind's plugin AND action before any stored
+    row of the id is read, and the verdict must actually gate the read."""
+    out: list[str] = []
+    lookup = t.find("command_record_fn_(", max(ceiling_at, 0))
+    if ceiling_at < 0 or read < 0 or lookup < 0 or not (ceiling_at < lookup < read):
+        out.append("dashboard: the result route must look the command's server record up "
+                   "(command_record_fn_) after the ceiling decision and before its first stored read")
+    primary = re.search(r"\bprimary_bound\s*=\s*record_binds\(\s*command_id\s*,\s*lk->plugin\s*,"
+                        r"\s*lk->action\s*\)", t)
+    # The FIRST stored read of the route (`read`) must be the one this ternary guards.
+    gated = re.search(r"\bprimary_bound\s*\?\s*(responses_fn_\(\s*command_id\s*,)", t)
+    if not primary or not gated or not (ceiling_at < primary.start() < gated.start(1) == read):
+        out.append("dashboard: the primary stored read must be gated on primary_bound = "
+                   "record_binds(command_id, lk->plugin, lk->action)")
+    # The verdict: a record counts only when it exists, the read did not degrade, and BOTH the plugin
+    # and the action equal the kind's.
+    if not re.search(r"return\s+rec\s*&&\s*degrade\.empty\(\)\s*&&\s*rec->plugin\s*==\s*plugin\s*&&\s*"
+                     r"rec->action\s*==\s*action\s*;", t):
+        out.append("dashboard: record_binds must require a record, a non-degraded read and BOTH the "
+                   "plugin and the action to match")
+    secondary = re.search(r"secondary_allowed\s*&&\s*record_binds\(\s*command_id2\s*,\s*lk->plugin2\s*,"
+                          r"\s*lk->action2\s*\)\s*\)\s*\{\s*rows2\s*=\s*responses_fn_\(\s*command_id2", t)
+    if not secondary:
+        out.append("dashboard: the secondary stored read must be gated on "
+                   "record_binds(command_id2, lk->plugin2, lk->action2)")
     return out
 
 
@@ -225,6 +290,72 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
                 replace_nth(device, call, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
     expect_fail("a dashboard stored read ahead of the result decision", device_problems,
                 replace_nth(device, call, "responses_fn_(command_id, id); " + call, 1))
+    # #9219: the dispatch-record check on the result route.
+    primary = "record_binds(command_id, lk->plugin, lk->action)"
+    secondary = "record_binds(command_id2, lk->plugin2, lk->action2)"
+    for needle in (primary, secondary, "command_record_fn_(cid, &degrade)", "rec->action == action",
+                   "rec->plugin == plugin", "rec && degrade.empty()"):
+        if needle not in device:
+            errs.append(f"self-test: {needle} is not in the dashboard source")
+            return errs
+    expect_fail("a dashboard record check removed from the primary read", device_problems,
+                device.replace(primary, "true", 1))
+    expect_fail("a dashboard record check removed from the secondary read", device_problems,
+                device.replace(secondary, "true", 1))
+    expect_fail("a dashboard record lookup removed", device_problems,
+                device.replace("command_record_fn_(cid, &degrade)", "std::optional<CommandRecord>{}", 1))
+    expect_fail("a dashboard record verdict that ignores the action", device_problems,
+                device.replace("rec->action == action", "true", 1))
+    expect_fail("a dashboard record verdict that ignores the plugin", device_problems,
+                device.replace("rec->plugin == plugin", "true", 1))
+    expect_fail("a dashboard record verdict that ignores a degraded read", device_problems,
+                device.replace("rec && degrade.empty()", "rec && true", 1))
+    ignored = re.sub(r"primary_bound\s*\?\s*(responses_fn_\(command_id, id\))\s*:\s*"
+                     r"std::vector<DexAgentResponse>\{\}", r"\1", device, count=1)
+    if ignored == device:
+        errs.append("self-test: the gated primary read was not found in the dashboard source")
+    else:
+        expect_fail("a dashboard record verdict that does not gate the stored read", device_problems, ignored)
+    # The verdict computed AFTER the stored read it must gate: the statement is cut out and put back
+    # right after the read's own statement.
+    stmt = re.search(r"const bool primary_bound = record_binds\(command_id, lk->plugin, lk->action\);", device)
+    read_stmt = re.search(r"const auto rows = primary_bound \? [^;]*;", device)
+    if not stmt or not read_stmt:
+        errs.append("self-test: cannot place the record verdict after the stored read")
+    else:
+        moved = (device[:stmt.start()] + device[stmt.end():read_stmt.end()] + " " + stmt.group(0) +
+                 device[read_stmt.end():])
+        expect_fail("a dashboard record verdict moved after the stored read", device_problems, moved)
+    # server.cpp: the seam unwired, bound to something else, or wired after the routes.
+    setter = "device_routes_->set_command_record_fn("
+    if setter not in server or "execution_tracker_->lookup_command_record(" not in server:
+        errs.append("self-test: the record wiring is not in server.cpp")
+    else:
+        expect_fail("a removed record wiring", server_problems,
+                    server.replace(setter, "(void)(", 1))
+        expect_fail("a record wiring bound to another lookup", server_problems,
+                    server.replace("execution_tracker_->lookup_command_record(",
+                                   "execution_tracker_->other_lookup(", 1))
+        at = server.find(setter)
+        reg_at = server.find("device_routes_->register_routes(", at)
+        reg_end = server.find(";", reg_at)
+        # Move the whole setter statement (it ends at the first `});` after it) after register_routes.
+        stmt_end = server.find("});", at) + 3
+        moved = server[:at] + server[stmt_end:reg_end + 1] + " " + server[at:stmt_end] + server[reg_end + 1:]
+        expect_fail("a record wiring moved after register_routes", server_problems, moved)
+    metrics_setter = "device_routes_->set_metrics(&metrics_)"
+    if metrics_setter not in server:
+        errs.append("self-test: the dashboard metrics wiring is not in server.cpp")
+    else:
+        expect_fail("a removed dashboard metrics wiring", server_problems,
+                    server.replace(metrics_setter, "(void)0", 1))
+        m_at = server.find(metrics_setter)
+        m_reg = server.find("device_routes_->register_routes(", m_at)
+        m_reg_end = server.find(";", m_reg)
+        m_end = server.find(";", m_at) + 1
+        expect_fail("a dashboard metrics wiring moved after register_routes", server_problems,
+                    server[:m_at] + server[m_end:m_reg_end + 1] + " " + server[m_at:m_end] +
+                    server[m_reg_end + 1:])
     return errs
 
 

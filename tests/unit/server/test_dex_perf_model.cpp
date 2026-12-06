@@ -840,7 +840,7 @@ struct RestPerfHarness {
             dex_perf_api_local = std::make_shared<yuzu::server::test::FnDexPerfApi>(
                 perf, yuzu::server::test::FnDexPerfApi::Providers{});
         api.register_routes(sink, auth_fn, perm_fn, audit_fn, nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}, {},
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                             nullptr, nullptr, {}, {}, {}, std::move(perf),
                             /*network_api=*/nullptr, /*lockout_clear_fn=*/{},

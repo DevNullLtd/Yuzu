@@ -1,0 +1,23 @@
+# PR 5 Part A (shared walker interruptible paging, volume plan move) Resource Ledger (governance Gate 1)
+
+Production-code ledger for `refactor/shared-walk-foundations`, range `3bebd18758..a61ef21b6f`. Files: `agents/shared/fs_walk.hpp`, `fs_walk_posix.hpp`, `fs_walk_win.hpp`, `file_search_volume_plan.hpp` (new, moved), `agents/plugins/file_search/src/file_search_rows.hpp`, `file_search_volumes.hpp` (the moved code leaves; using-declarations remain), `agents/plugins/certificates/src/certificates_discover_linux.cpp` (one lambda). Tests: `tests/unit/fs_walk_fixture_tree.hpp`, `test_fs_walk_ordered.cpp`, `test_fs_walk_posix.cpp`, `test_fs_walk_win.cpp`, `test_certificates_discover_legs.cpp`.
+
+## Resource Ledger (C++)
+
+Part A adds no fd, HANDLE, SOCKET, `FILE*`, sqlite object, OpenSSL object, BCrypt handle, allocated C string, mapped library, temp path, subprocess, shell string, thread or callback that outlives its call. Each new object, by file:
+
+- **Stop hook (`std::function<bool()>`).** Built in `walk_dir_paged` as a temporary lambda capturing `this` (the walker); bound to a `const std::function<bool()>&` parameter of `FsOps::list_page` for the duration of that one synchronous call, and destroyed at the end of the call's full expression. No leg stores it: POSIX `PosixFs::list_page` hands its address to `enumerate`, which uses it inside `guarded(...)` on the calling thread; the Windows leg passes the reference through `list_directory_page` to `list_page_from_batches` and no further. It runs on the thread that called `list_page`, so the walker is never touched from another thread. It reads `fs_.now()`, `deadline_`, `out_.rows`, `limits_` and calls the caller's `rows_full_` hook; it writes nothing.
+- **POSIX `enumerate`.** The directory descriptor and any cached stream stay owned by `Acquired` (existing RAII, closed or released by its destructor on every exit, including the new interrupted exit, which returns false from the `walk_dir_capped` callback: a clean early stop that is not counted as truncation). New stack locals only: `std::size_t names`, `bool interrupted`. A cached stream (`a.held`) left part-read by an interrupted page is rewound by the existing `rewinddir` at the start of the next listing.
+- **Interrupted result.** `ListResult cut` is a local value (no entries, no error), returned by value; nothing is moved out of `page` first, and the partly filled `PageSelector` (its heap of at most cap + 1 entries) is destroyed with the call. No memory is held between pages (unchanged).
+- **Windows `decode_dir_batch`.** The `std::u16string units` and the WTF-8 `std::string name` are locals; `name` is moved into the `DirEntry` only when `wanted` accepts it, else destroyed at the end of the record. The batch buffer (`std::vector<std::uint64_t>`, 64 KiB) and the directory handle (`opened.file`, existing RAII owner) are unchanged; an interrupted page returns before `dev` and `file_id` are read and before the batch source is read again, and the handle closes in `list_directory_page`'s existing owner.
+- **`file_search_volume_plan.hpp`.** Pure value types and functions (`Unit`, `Refused`, `VolumePlan`, hashes over `sha256.hpp`); no resource, no I/O. Moved byte for byte (verified: after dropping the header comment, the `fsr::` spelling and the include and namespace lines, the removed and added code are identical).
+- **Tests (harness only).** `StopAsking` and the fake-clock lambdas live on the test's stack; the real-directory cases use the existing `Tree` fixture (temporary directory owner) and create at most 2,049 empty files.
+- **Errors and exceptions.** No new `try`/`catch`. A throwing stop hook or `rows_full_` hook propagates through `walk_dir_capped` and `guarded` like the existing `wanted` and `take` callbacks; the descriptor owner unwinds.
+
+## Fix round (Gate 8 re-check, range a61ef21b6f..b81d97974f)
+
+The fix adds no fd, handle, buffer, thread, callback or hand-written cleanup (policy-floor-scan over 3bebd18758..6f9d9eda5f: 0 hits).
+
+- **Interrupted result.** Both legs now return `ListResult{.interrupted = true}` straight from the check instead of filling a local `cut` first; a value returned by value, nothing held. `ListResult` is an aggregate and the omitted members take their defaults (same result as before).
+- **Entry-budget check before the first page.** A pure integer compare ahead of `FsOps::list_page`; it only removes a page read. No object is created or released on that path.
+- **Tests.** The new cases keep their lambdas, counters and `Rig` on the test's stack and use the existing `Tree` fixture (temporary directory owner, `yuzu_test_` prefix); the POSIX cadence case creates 1,025 empty files.

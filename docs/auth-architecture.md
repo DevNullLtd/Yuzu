@@ -813,8 +813,11 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 262 mutating REST rows: 40 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  144 `kExempt` and 73 `kPendingRuling`.
+  table has 263 mutating REST rows: 40 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  145 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
+  that store a fragment's authorised-pair record, are exempt under their own class
+  (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
+  `kPolicyLifecycle`.
 - **Where it runs.** In `run_post_read_stage` (`step_up_wiring.hpp`), the
   body of the post-read stage `server.cpp` installs through
   `PostReadStageRegistry` and the route sink runs in front of every handler

@@ -63,15 +63,16 @@
 /// secret-carrying parameter or tool argument must be added to the list under the exact name it
 /// is sent as (`tests/unit/server/test_sensitive_instruction_params.cpp` pins this rule), and
 /// widening the matcher itself (case folding, separators, substrings) is a security decision.
-
 ///
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
 /// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
 /// catalogue declares) is meaningful only to the dispatch it continues, so a stored copy of a
 /// request carries no use and only widens what a reader of the history can see. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
-/// refused in a schedule exactly like the secrets above; for an `execute_instruction` call the
-/// approval's bound subject leaves them out too (`approval_continuation.hpp`, `ticket_subject`).
+/// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
+/// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a bundle
+/// step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the covered
+/// rows' own form of the same rule).
 /// They are deliberately NOT in `kRedactedInstructionParamKeys`: that list is the SECRET
 /// classification, and four other consumers read it (the Console mask `YUZU_OX_SECRET_PARAMS`, the
 /// `secret_params` hint in `instruction_definition_model.cpp`, the sensitive flag in
@@ -82,10 +83,12 @@
 /// parameter with that name is erased from the execution record and refused in a schedule,
 /// whichever plugin declares it.
 ///
-/// What still holds a token: a cursor placed in a bundle step or a definition run stays in that
-/// approval's recorded arguments, and the cursor each slice issues is stored as its `cursor` result
-/// row in the Forensics tier. The agent seals the token, so no stored copy of it shows a name the
-/// search found.
+/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
+/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
+/// in it bind one subject. Add a name here only knowing that.
+///
+/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row in the
+/// Forensics tier. The agent seals the token, so no stored copy of it shows a name the search found.
 
 #include "sha256_hex.hpp"
 
@@ -158,6 +161,12 @@ namespace detail {
     if (depth > kTicketRedactMaxDepth)
         return false;
     if (node.is_object()) {
+        // An unretained key (the agent's resume token) is ERASED, not marked: a marker would bind
+        // the token, and the point is that no stored copy holds it and every slice of one read
+        // carries the same subject. At any depth, so a bundle step and a definition run are covered
+        // like a direct `execute_instruction`.
+        for (const auto unretained : kUnretainedInstructionParamKeys)
+            node.erase(std::string(unretained));
         for (auto it = node.begin(); it != node.end(); ++it) {
             if (it.key() == "url" && it.value().is_string()) {
                 // A destination URL may embed credentials (`https://user:pass@host/..`). The
@@ -207,6 +216,9 @@ namespace detail {
 /// subject. nullopt = could not be computed (over-depth or digest failure): refuse the
 /// mint, never fall back to the raw arguments. `*over_depth` (optional) is set when the cause is
 /// the caller's nesting (a request fault, not retryable) rather than a digest fault.
+///
+/// An unretained key (`kUnretainedInstructionParamKeys`) is erased at any depth, so two calls that
+/// differ only in the resume token bind one subject and the token is never stored.
 ///
 /// SCOPE OF THE REDACTION: keys are matched in the JSON structure. A secret embedded as text
 /// INSIDE a string value (a JSON or YAML document passed as one string argument) is NOT parsed:

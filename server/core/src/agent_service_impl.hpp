@@ -419,10 +419,11 @@ public:
     /// @return true if an entry was actually removed.
     bool discard_send_time(const std::string& command_id);
 
-    /// #4990 (UP-7): records the SERVER's dispatch record for one command id: the plugin it was
-    /// dispatched as, and the tracked execution (if any) its responses belong to. Called at the one
-    /// dispatch chokepoint (`ServerImpl::build_classified_command`), after the command is
-    /// classified and authorized and BEFORE any frame is sent. Both ingest paths resolve it
+    /// #4990 (UP-7): records the SERVER's dispatch record for one command id: the plugin and the
+    /// action (#9219; may be empty, meaning unknown) it was dispatched as, and the tracked
+    /// execution (if any) its responses belong to. Called at the one dispatch chokepoint
+    /// (`ServerImpl::build_classified_command`), after the command is classified and authorized
+    /// and BEFORE any frame is sent. Both ingest paths resolve it
     /// (`resolve_response_provenance`): the stored `plugin`, the read tier and every derived sink
     /// take the RECORDED plugin, never one parsed from the id the agent echoes, and every
     /// StoredResponse is stamped with the recorded execution id so the executions detail drawer can
@@ -430,14 +431,15 @@ public:
     /// (`yuzu_exec_correlation_write_degrade_total`), never propagated, and means this command's
     /// responses are labelled unverified. A null tracker records nothing (the same unverified
     /// outcome). An empty `execution_id` records "no execution" and never clears one already
-    /// recorded for the same command id.
+    /// recorded for the same command id. The dashboard live result poll is a third reader of the
+    /// record (`DeviceRoutes`): it reads the plugin AND the action.
     ///
     /// `latch` is for a loop that writes ONE record PER TARGET (see dispatch_record_policy.hpp):
     /// with it the write uses the short fan-out lease budget and, after the loop's first failed
     /// write, the remaining writes are skipped and counted as degrades (the commands are still
     /// dispatched). Null for every other caller: the ordinary budget, never skipped.
     void record_command_dispatch(const std::string& command_id, const std::string& plugin,
-                                 const std::string& execution_id,
+                                 const std::string& action, const std::string& execution_id,
                                  DispatchRecordLatch* latch = nullptr);
 
     /// Replaces the production command-record lookup (the execution tracker's) with `fn`. FOR UNIT

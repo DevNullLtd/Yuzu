@@ -9,10 +9,8 @@
 /// (`require_permission`/`require_auth`/`require_scoped_permission` ->
 /// `deps.perm_fn`/`deps.auth_fn`/`deps.scoped_perm_fn`), the member access
 /// (`tag_store_.` -> `deps.store->`), the audit call (`audit_log(...)` ->
-/// `deps.audit_fn(...)`), and the two `ServerImpl`-member side-effect calls
-/// (`ensure_service_management_group(...)` ->
-/// `deps.ensure_service_management_group_fn(...)`,
-/// `push_asset_tags_to_agent(...)` -> `deps.push_asset_tags_to_agent_fn(...)`).
+/// `deps.audit_fn(...)`), and the one `ServerImpl`-member side-effect call
+/// (`push_asset_tags_to_agent(...)` -> `deps.push_asset_tags_to_agent_fn(...)`).
 ///
 /// NEW DEPS FIELD — `deny_service_scoped_tag_mutation_fn`. Wraps
 /// `AuthRoutes::deny_service_scoped_service_tag_mutation` (#3289) — a
@@ -105,8 +103,6 @@ struct Deps {
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
-    /// Wraps `ServerImpl::ensure_service_management_group`.
-    using EnsureServiceManagementGroupFn = std::function<void(const std::string& service_value)>;
     /// Wraps `ServerImpl::push_asset_tags_to_agent`.
     using PushAssetTagsToAgentFn = std::function<void(const std::string& agent_id)>;
 
@@ -115,7 +111,6 @@ struct Deps {
     ScopedPermFn scoped_perm_fn;
     DenyServiceScopedTagMutationFn deny_service_scoped_tag_mutation_fn;
     AuditFn audit_fn;
-    EnsureServiceManagementGroupFn ensure_service_management_group_fn;
     PushAssetTagsToAgentFn push_asset_tags_to_agent_fn;
     /// `ServerImpl::tag_store_`. Null -> every route answers 503 without
     /// touching it; GET additionally checks `is_open()` (see this file's

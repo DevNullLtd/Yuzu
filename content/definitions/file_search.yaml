@@ -1,10 +1,11 @@
 ## File Search Definitions
 ## An on-demand search of the local disks of one device by file or directory name, with the
-## extents of every matched file. Names, types, sizes, times and extents: a matched file is
+## extents of every matched file (search), and where the files of one installed package are
+## (package_files, Linux only). Names, types, sizes, times and extents: a matched file is
 ## opened and read only when a version or product filter is present, and then only its
 ## executable header is read, to learn the version and product the file declares; no file
 ## content is returned or hashed. Nothing is changed.
-## Plugin: file_search | Actions: search
+## Plugin: file_search | Actions: search, package_files
 ##
 ## Dispatched under the FileRetrieval securable with AdminOrApproval, NOT the single-target
 ## Forensics securable, so a search can be sent to a group or the fleet. What it stores is
@@ -13,16 +14,20 @@
 ## (agents/plugins/file_search/README.md) and
 ## server/core/src/capability_decls/plugin_action_catalogue_file_search.hpp.
 ##
-## ON BY DEFAULT: the server seeds no kill switch for this plugin, so the action dispatches
+## ON BY DEFAULT: the server seeds no kill switch for this plugin, so an action dispatches
 ## unless an operator turns it off with the server-side plugin-config kill switch
 ## (`PUT /api/v1/plugin-config/file_search/kill-switch?action=search {"enabled":false}`; an
 ## action-level ON row overrides a plugin-level OFF, so use the action-level row). The server
 ## never writes that row; it exists only when an operator sets it.
 ##
-## ONE action, one slice of the search per call: the caller loops on the cursor row until a
-## slice answers with none. Every slice ends with exactly one `search` row. Ten row kinds
-## (match, extents, version, volume, gap, gaps_dropped, volumes_dropped, coverage, cursor,
+## search: one slice of the search per call; the caller loops on the cursor row until a
+## slice answers with none. Ten row kinds (match, extents, version, volume, gap, gaps_dropped,
+## volumes_dropped, coverage, cursor,
 ## search); a version row follows the extents row of a match only when a filter is present.
+## package_files: one package name per call, no cursor and no approval cover; a cut answer is
+## continued by offset and list. Nine row kinds (package, match, extents, volume, gap,
+## gaps_dropped, files, coverage, search). The kill switch is per action (?action=package_files).
+## Every answer of either action ends with exactly one `search` row.
 ---
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
@@ -59,10 +64,19 @@ metadata:
     non-administrator without Forensics:Read can start a search under an approval and cannot
     continue it. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
     searched, one volume per search, through no-reparse opens, and a cloud placeholder or
-    offline folder is never opened for use or listed, and such a file is named in its match
-    row but never read or recalled, with a filter too (it is then a version_unreadable gap);
-    the one exception is the operator-named root's own path,
-    whose components are opened (never listed) before any listing decision (tracked in #8755).
+    offline folder is never opened for use or listed, and such a file is never read or
+    recalled, with a filter too (it is then a version_unreadable gap); the walk names such a file in its match row. A whole-volume search by an
+    elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other
+    than USB, FireWire, SD or MMC reads the volume's NTFS file records instead of walking it:
+    it lists names whatever the folders' access lists say only while SeBackupPrivilege is enabled on the
+    agent's token (a name whose by-id open is refused is counted in gaps_dropped and not listed), reports a link as itself, and
+    counts a matched placeholder or offline file without naming it. Two exceptions to the cloud rule, both tracked in #8755: the operator-named
+    root's own path, whose components are opened (never listed) before any listing decision,
+    and, on the file records, the parent folder of a matched local file, opened by id for its
+    attributes only, together with every folder hop of a resolved path that opens a recall-marked
+    folder before its attributes are rechecked. The recall behaviour of both opens must be measured on a real OneDrive client (#8755)
+    before the release that ships this. Recovery: the plugin kill switch (action search,
+    os windows) turns the search off.
   tags: [filesystem, search, inventory, extents, version]
 
 spec:
@@ -102,7 +116,12 @@ spec:
           few literal characters, too many * or a forbidden byte is refused with its own token,
           so it cannot be made to match everything. Names compare by the rule of the agent's
           OS: byte for byte on Linux; on macOS normalised to NFC and case-folded whatever the
-          volume's own rule; on Windows upper-cased by the system's Unicode case mapping.
+          volume's own rule; on Windows upper-cased by the system's Unicode case mapping. On the
+          NTFS file records the pattern is matched against the one name a file record carries: when it
+          matches, every resolvable name of the file is listed, but a file is not found through another of
+          its hard-link names when the record's own name does not match (about 0.8 % of files on one
+          measured system volume), so a complete answer, empty or not, does not list a file whose only
+          matching name is a hard link other than its record's own name.
         validation:
           maxLength: 128
       kinds:
@@ -175,7 +194,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by this version). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
+        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by a search; package_files writes network_mount). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as ntfs_read_failed (a read of a volume''s NTFS file records failed: the search ended) or device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
         example: file
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -185,7 +204,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable and mount_table_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy, ntfs_read_failed; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable, mount_table_changed and source_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
         example: '48213'
         platforms: [windows, linux, darwin]
       - name: field_5
@@ -195,7 +214,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
+        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume (file records, where the volume was searched through them); the volume row of such a search ends entries=<n>,source=ntfs_enum, and a volume row without source= was walked. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
         example: system
         platforms: [windows, linux, darwin]
     aggregation:
@@ -208,6 +227,155 @@ spec:
 
   gather:
     # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out (issue #8352); the plugin bounds each slice itself.
+    ttlSeconds: 300
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [file_search]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.file_search.package_files
+  displayName: Package Files
+  version: 1.0.0
+  description: >
+    Reports where the files of one installed package are on a device, from its dpkg and rpm
+    package databases: each instance of the package name, then every listed regular file that is
+    on disk with its size, modification time and extents. Names, types, sizes, times and extents
+    are all that is returned: files are opened and never read, and no file content is read or
+    hashed. Linux only: on macOS and Windows the answer is a partial coverage row and a search
+    row reading failed with the reason unsupported. One package name per call. A listed path on
+    a filesystem a file search would not walk is a gap and is never opened; links are counted
+    and never followed, except that a top-level bin or lib link reading exactly usr/<same> or
+    /usr/<same> is read as text and the path is looked up under /usr. Directories, links and
+    missing files are counted on the files row. An answer cut by a budget names next_offset on
+    the files row: repeat the call with that offset and the same row's list digest; a package
+    that changed in between answers list_changed, and the caller starts again at offset 0. Every
+    answer ends with a search row. An answer whose search row reads invalid or busy is the
+    search row alone (an internal_error is too); every other answer carries a coverage row, so
+    an empty result is never confusable with a failed or partial one. The coverage verdict is of
+    that one answer, not of earlier offsets: it is not a snapshot of the whole package, so keep
+    every answer's coverage and gap rows. On by default (an operator can switch it off with the
+    plugin kill switch); a non-administrator needs an approval for each call. What is stored is
+    readable only with Forensics:Read.
+  tags: [filesystem, inventory, packages, extents]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: file_search
+    action: package_files
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [package]
+    properties:
+      package:
+        type: string
+        displayName: Package Name
+        description: >
+          One package name, exactly as the database spells it (no case folding, no pattern).
+          A dpkg name may carry :<arch> to select one architecture. The name is only compared
+          with names in the databases; it forms no path, query or command. A NUL byte or a name
+          too long is refused with bad_package.
+        validation:
+          maxLength: 256
+      offset:
+        type: string
+        displayName: Resume Offset
+        description: >
+          The next_offset of the previous answer, in decimal digits; leave empty for the first
+          call. A value above 0 needs the list parameter. Anything else is refused with
+          bad_offset, and so is an offset at or past the end of the list.
+        validation:
+          maxLength: 20
+          pattern: '^[0-9]*$'
+      list:
+        type: string
+        displayName: List Digest
+        description: >
+          The list digest of the files row that named next_offset; leave empty for the first
+          call. The agent reads the package's list again on every call and answers
+          list_changed, checking no file, when its digest differs: start again at offset 0.
+          Refused as bad_list unless it is 16 hex digits, and as missing_list when an offset
+          above 0 comes without it.
+        # No pattern on purpose (the agent answers bad_list): tests/test_file_search_definition.py.
+        validation:
+          maxLength: 16
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        values: [package, match, extents, volume, gap, gaps_dropped, files, coverage, search]
+        description: 'Row shape discriminator (field 0). Values: package (one per instance of the name), match, extents, volume, gap, gaps_dropped, files, coverage and search (the last row of every answer).'
+        example: match
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'package: the package name asked for. match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; a path reached through the merged-usr alias is the path under /usr. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the listed path that was not checked, escaped like a path. gaps_dropped: how many gaps were left out of the answer. files: checked=<n>, the listed paths this answer checked. coverage: complete or partial. search: ok, invalid, busy or failed.'
+        example: /usr/bin/ssh
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'package: the database, dpkg or rpm. match: file. extents: ok, compressed, unsupported or failed, each followed by :<note> when the leg says why. volume: the filesystem type. gap: the cause (name_too_long: the listed path is not an absolute path of plain components within the length and depth bounds, so it was never opened; network_mount or other_device: it is on a mount a file search would not walk, so it was never opened; permission_denied; dir_unreadable: any other failure, or an entry that is no regular file, directory or link). files: found=<n>, the match rows. coverage: slices=<n>. search: the reason, a closed token: none, budget_rows, budget_time, device_busy, cancelled, no_package_database, unsupported, list_changed, a request error (missing_package, bad_package, bad_offset, bad_list, missing_list), a fault (busy, timed_out, rejected, internal_error), mount_table_unreadable, or the database read''s own <source>:<cause> token such as dpkg_updates:locked or pkgdb:timeout.'
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'package: the version (dpkg: the Version field; rpm: [epoch:]version-release), escaped, or "-". match: the file identity, device:file id in 16 hex digits each; the key of the extents row. extents: the extent count, or >=<n> when the system cannot count without listing. volume: complete, partial or not_searched. files: dirs=<n>, listed directories. coverage: prior_gaps=<n>, always 0. search: the name rule, always "-".'
+        example: 00000000000000fd:0000000000a1b2c3
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'package: the architecture, or "-". match: the size in bytes. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none. volume: why the mount was not fully checked (none, budget_rows, budget_time, device_busy, cancelled, or the mount rule that refused /). files: links=<n>, links counted and never followed. coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, always 0.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'package: the state (dpkg: the status word, such as installed or half-installed; rpm: installed). match: the modification time in seconds since the epoch. volume: extents=collected on a checked mount, not_collected on a refused one. files: missing=<n>, listed paths that are not on disk. coverage: load_busy=<set>, the device load signals that read busy. search: q=<8 hex>, always "-".'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'package: listed=<n>, the paths the database lists for that instance. match: system, or user for a path under a user profile directory. volume: entries=<n>, the listed paths checked on the mount. files: listed=<n>, the distinct paths of all instances. coverage: load_unchecked=<set>, the load signals that could not be read. search: links_skipped=<n>, the links counted in this answer.'
+        example: system
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'files: list=<16 hex>, the digest of the instances and the path list this answer read; pass it back as the list parameter. No other row has this field.'
+        example: list=9f2c4a7b1e0d3c58
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'files: next_offset=<n> when the answer was cut by a budget or a busy device, else next_offset=-. No other row has this field.'
+        example: next_offset=-
+        platforms: [windows, linux, darwin]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "Locate the files of package {{package}}"
+
+  gather:
+    # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a call out (issue #8352); the plugin bounds each call itself.
     ttlSeconds: 300
 
   approval:

@@ -4420,8 +4420,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // POST /api/product-packs -- install product pack from YAML bundle
-    sink.Post("/api/product-packs", [perm_fn, audit_fn, emit_fn, product_pack_store,
-                                     instruction_store, policy_store, workflow_engine](
+    sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
+                                     instruction_store, policy_store, workflow_engine,
+                                     authorize_instruction_fn = deps.authorize_instruction_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4463,8 +4464,20 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         // Install callback: delegate each document to the appropriate store
+        // comp-2: a fragment's snapshot is stored in the name of the installing principal. With
+        // no session lookup wired the installer stays empty: a pack with no snapshot installs as
+        // before, and the store refuses any fragment snapshot that has no approver (fail closed),
+        // never a call through an empty function.
+        std::string installer;
+        if (auth_fn) {
+            if (const auto sess = auth_fn(req, res))
+                installer = sess->username;
+            else
+                return; // auth_fn answered 401
+        }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
+             &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4502,7 +4515,71 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                return policy_store->create_fragment(yaml_source);
+                // WP06 F4: a pack's PolicyFragment is authorized exactly like
+                // POST /api/policy-fragments: the installing principal must be authorized for the
+                // pair of every instruction it names (resolved NOW, so an instruction that exists
+                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+                // is refused. The error's prefix carries the HTTP class through the pack's
+                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+                nlohmann::json pairs = nlohmann::json::object();
+                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+                // Every refused fragment leaves its own audit row, named by the fragment, with the
+                // same result and reason token the fragment route records (an outage is `error`,
+                // never `denied`). The pack's own row only counts the failures.
+                const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                    if (audit_fn)
+                        audit_fn(req, "policy_fragment.create", std::string(result),
+                                 "policy_fragment", PolicyStore::peek_fragment_name(yaml_source),
+                                 detail + " source=product_pack");
+                };
+                if (!named.empty() && !authorize_instruction_fn) {
+                    audit_refused("error", "reason=authorize_unwired");
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                           "instruction authorization is not available");
+                }
+                for (const auto& n : named) {
+                    if (pairs.contains(n.id))
+                        continue; // one id named by two sections is authorized once
+                    const auto a = authorize_instruction_fn(req, n.id);
+                    if (!a.ok) {
+                        const std::string what =
+                            "policy fragment " + n.role + " instruction " + n.id;
+                        const std::string reason = a.message.empty() ? "refused" : a.message;
+                        const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
+                        std::string detail =
+                            "reason=" + std::string(cls.reason) + " role=" + n.role;
+                        if (!a.denial_reason.empty())
+                            detail += " dispatch_reason=" + audit_token(a.denial_reason);
+                        audit_refused(cls.result, detail);
+                        if (a.status == 503)
+                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                   what + " could not be authorized: " + reason);
+                        if (a.status == 400) // unknown instruction: validation, not authorization
+                            return std::unexpected(what + ": " + reason);
+                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                        // (or no reason) is about the installer's grants; a gate refusal is not.
+                        const char* why = " is not authorized for the installing principal: ";
+                        if (a.denial_reason == "approval_required")
+                            why = " needs an approval this install does not carry: ";
+                        else if (a.denial_reason == "kill_switched")
+                            why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                            why = " is not an action policy evaluation can dispatch: ";
+                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
+                                               why + reason);
+                    }
+                    if (a.plugin.empty() || a.action.empty()) {
+                        audit_refused("error", "reason=authorize_no_pair role=" + n.role);
+                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                               "instruction authorization returned no plugin and "
+                                               "action for " + n.id);
+                    }
+                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+                }
+                return policy_store->create_fragment(yaml_source,
+                                                     pairs.empty() ? std::string{} : pairs.dump(),
+                                                     installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
@@ -4552,13 +4629,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // "denied" even on an infrastructure failure, misclassifying an outage as an
             // access decision (the exact vocabulary bug commit 849cf6a34 fixed at 7 other
             // sites, missed here).
-            audit_fn(req, "product_pack.install",
-                     yuzu::server::is_generic_db_error(result.error()) ? "error" : "denied",
+            // WP06 F4: an authoriser outage is an `error` too, never an access decision.
+            const bool outage =
+                yuzu::server::is_generic_db_error(result.error()) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
                      "ProductPack", "",
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));
             res.status = product_pack_error_status(result.error());
-            res.set_content(detail::a4_error(res, product_pack_client_message(
-                                                       "POST /api/product-packs", result.error())),
+            detail::A4ErrorOpts opts;
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+                opts.retry_after_ms = kAuthorizationRetryAfterMs;
+            res.set_content(detail::a4_error(res,
+                                             product_pack_client_message("POST /api/product-packs",
+                                                                         result.error()),
+                                             opts),
                             "application/json");
             return;
         }

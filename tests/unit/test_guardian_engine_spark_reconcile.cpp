@@ -20,6 +20,7 @@
 #include "guardian_convergence_scheduler.hpp" // ConvergenceScheduler (started_for_test, #2238)
 #include "guardian_journal_format.hpp" // kJournalNamespace, parse_journal_batch (item 7 PR-Ag)
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
+#include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
@@ -38,6 +39,7 @@
 #include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp> // #4045: the persisted baseline record
 
 #include <algorithm>
@@ -2697,7 +2699,8 @@ TEST_CASE("#5513 dormant (prefer_spark=true): a post-boot held push never report
 TEST_CASE("prefer_spark=false never populates unsupported_rules_, even for a type "
           "with no mechanism",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine; // no mechanism registered - file-change would be
@@ -2779,7 +2782,8 @@ TEST_CASE("macOS: every mechanism is unsupported under spark preference - the re
 
 TEST_CASE("SparkDisabled never populates unsupported_rules_ either",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2965,7 +2969,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(f.engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2974,7 +2979,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkDisabled);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2999,7 +3005,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spark_engine "
           "never called) stays ABSENT, not a false-present {0,0}",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3019,7 +3026,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spa
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot failed) "
           "stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3038,7 +3046,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkDisabled "
           "(--spark-disable) stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3094,7 +3103,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
     // through it. Uses the file's own documented PRODUCTION wire order instead (wire_spark_engine()
     // before start_local() - see "a production-order restart..." above) and stops BEFORE calling
     // start_local(), so ack_ledger_ has never had begin_*_application() called on it at all.
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3116,7 +3126,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
 TEST_CASE("prefer_spark=false (the rung 7 production default) never attempts spark, "
           "even when Available",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3185,7 +3196,8 @@ TEST_CASE("journal_age_stats: present on a live prefer_spark worker, nullopt whe
     // posture that keeps a pre-flip fleet from paging on a "stale" inert journal: a
     // fabricated 0 would be wrong the other way (it claims a live fresh worker).
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -3220,7 +3232,8 @@ TEST_CASE("wire_spark_engine constructs the spark workers unconditionally but st
     // started-but-dormant worker). This drives both classes' started_for_test() directly.
     {
         // prefer_spark=false + wired: both constructed, neither started.
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -3302,7 +3315,8 @@ TEST_CASE("prefer_spark=true: journaled event_ids embed the real agent_id (#2237
 
 TEST_CASE("prefer_spark=false: no lifecycle record is journaled (inert)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3437,7 +3451,8 @@ TEST_CASE("prefer_spark=true: page_journal kicks the drain worker into a paging 
 
 TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal untouched)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     // Seed the journal namespace with a batch that must be left untouched.
@@ -3470,7 +3485,8 @@ TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal u
 
 TEST_CASE("prefer_spark=false: journal telemetry is all-zero (aggregate inertness)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3509,7 +3525,8 @@ TEST_CASE("journal_stats() surfaces evicted_unclassified from the engine's real 
     // ships field 0 -> the fleet gauge is permanently ABSENT, reading as "nothing to report".
     // This drives the engine's OWN journal to one unclassified eviction and asserts it arrives
     // through journal_stats(). Deleting the assignment turns this red (item 3, consult gap 1).
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3567,7 +3584,9 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
     };
     auto gate = std::make_shared<Gate>(); // shared: the parked detached send keeps it alive
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3629,6 +3648,318 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
 }
 
 // ---------------------------------------------------------------------------
+// #5766: the two send-lane forwards in journal_stats() (send_orphan_exceptions, send_stalls).
+// Same plumbing seam as the cross-lane release forward above: deleting a forward leaves every
+// worker-level test green while the heartbeat tag reads as "never happened". Built by hand at
+// prefer_spark=false (the worker is constructed, not started), so the entries are hand-fed on this
+// thread; hand-fed entries are unstamped (seq 0), so wrapped_send() skips the blocker read (fail
+// open), which is all these cases need. Tagged [drain] like the [tsan] case below so they run in
+// agent shard A with the rest of the drain-worker suite.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The production send-stall threshold, restated locally so the CHECKs below compare against a
+/// plain constant instead of odr-using `GuardianOutboxSendExecutor::kGuardianSendStallThreshold`
+/// (a static constexpr member of an exported class: under dllimport an odr-use is a possible
+/// LNK2001 on MSVC). The static_assert only compares the two values at compile time, so no
+/// runtime reference to the exported member is emitted or linked, and it fails the build if the
+/// production default ever moves.
+constexpr std::chrono::milliseconds kProductionStallThreshold{5000};
+static_assert(yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold == kProductionStallThreshold,
+              "the F-case bounds assume the production send-stall threshold is 5 s; update both together");
+
+/// A never-started engine whose drain worker is driven by hand. Owns a gate that the detached send
+/// for event "c-5" parks on; the destructor opens it and waits the detached workers out BEFORE the
+/// engine goes away, so a REQUIRE unwind can never leave a parked send running against a dead
+/// engine. Declared state is ordered so the engine and spark engine die after the gate is open,
+/// and `db` is declared first so it is destroyed last: the KvStore closes before the file (and its
+/// -wal/-shm siblings) is removed, so the rig leaves no temp file behind.
+struct SendForwardRig {
+    yuzu::test::TempDbFile db{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    struct Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{false};
+        bool throw_after_open{false}; ///< c-5 throws once released (F1's orphan exception)
+    };
+    std::shared_ptr<Gate> gate{std::make_shared<Gate>()}; ///< shared: a parked detached send keeps it alive
+    std::optional<KvStore> kv;
+    SparkEngine spark_engine;
+    std::unique_ptr<GuardianEngine> engine;
+    yuzu::agent::GuardianOutboxDrainWorker* worker{nullptr};
+
+    /// `stall_threshold`, when set, is handed to the engine seam only if positive, matching what a
+    /// caller that has a value to apply would do. `pre_wire` runs after start_local() and before
+    /// wire_spark_engine() (the only window in which the engine seams are read), so a case can call
+    /// the setters directly, with any value and in any order. `post_wire` runs right after
+    /// wire_spark_engine() returns, so a case can call a setter AFTER the worker was built.
+    explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false,
+                            const std::function<void(GuardianEngine&)>& pre_wire = {},
+                            const std::function<void(GuardianEngine&)>& post_wire = {}) {
+        gate->throw_after_open = throw_after_open;
+        auto opened = KvStore::open(db.path);
+        REQUIRE(opened.has_value());
+        kv.emplace(std::move(*opened));
+        REQUIRE(spark_engine.register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                    .has_value());
+        spark_engine.start();
+        engine = std::make_unique<GuardianEngine>(&*kv, "agent-test", /*prefer_spark=*/false);
+        REQUIRE(engine->start_local().has_value());
+        if (stall_threshold.count() > 0)
+            engine->set_drain_worker_send_stall_threshold_for_test(stall_threshold);
+        if (pre_wire)
+            pre_wire(*engine);
+        engine->wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                                  [g = gate](const OutboxEntry& e) {
+                                      if (e.event_id == "c-5") {
+                                          std::unique_lock<std::mutex> lk{g->mu};
+                                          g->cv.wait(lk, [&] { return g->open; });
+                                          if (g->throw_after_open)
+                                              throw std::runtime_error("#5766 F1: injected orphan send throw");
+                                      }
+                                      return SendResult::Sent;
+                                  });
+        worker = engine->drain_worker_for_test();
+        REQUIRE(worker != nullptr);
+        if (post_wire)
+            post_wire(*engine);
+    }
+    /// The send executor that owns `d`'s lane. Both lanes carry their own executor, and the engine
+    /// forwards (and the threshold seam) must reach both, so the F cases run over both domains.
+    [[nodiscard]] const yuzu::agent::GuardianOutboxSendExecutor& exec(yuzu::agent::OutboxDomain d) const {
+        return d == yuzu::agent::OutboxDomain::Lifecycle ? worker->lifecycle_send_exec_for_test()
+                                                         : worker->compliance_send_exec_for_test();
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk{gate->mu};
+            gate->open = true;
+        }
+        gate->cv.notify_all();
+    }
+    ~SendForwardRig() {
+        release();
+        CHECK(yuzu::test::spin_until([&] { return worker->active_send_workers() == 0; }));
+        engine->stop();
+        spark_engine.stop();
+    }
+    SendForwardRig(const SendForwardRig&) = delete;
+    SendForwardRig& operator=(const SendForwardRig&) = delete;
+};
+
+OutboxEntry send_forward_entry(const std::string& id,
+                               yuzu::agent::OutboxDomain domain = yuzu::agent::OutboxDomain::Compliance) {
+    OutboxEntry e;
+    e.domain = domain;
+    e.event_id = e.rule_id = id; // seq stays 0: unstamped, so the cross-lane blocker read is skipped
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("#5766 F1: journal_stats() forwards the send orphan-exception count",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f1]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{{}, /*throw_after_open=*/true};
+    CHECK(rig.worker->send_orphan_exception_count() == 0);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 0);
+
+    // c-5 parks in the domain's own executor (past the 200 ms offer wait), then throws once released.
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    REQUIRE(rig.exec(domain).in_flight_snapshot().running);
+    rig.release();
+    // Wait for "done, not running": a different entry offered while the send still runs takes the
+    // mismatch_still_running path, which reclaims nothing and so discards no exception.
+    REQUIRE(yuzu::test::spin_until([&] {
+        const auto s = rig.exec(domain).in_flight_snapshot();
+        return s.in_flight && !s.running;
+    }));
+
+    // A different entry reclaims the finished orphan (discarding its exception) and launches.
+    // Re-offer the SAME id until consumed: the 200 ms offer wait is a fixed constant, so a
+    // launching offer can come back Retain on a slow box.
+    bool sent = false;
+    for (int i = 0; i < 100 && !sent; ++i)
+        sent = rig.worker->wrapped_send_for_test(send_forward_entry("c-6", domain)) == SendResult::Sent;
+    REQUIRE(sent);
+
+    // The site first, so a forward that reads 1 cannot come from anywhere else, then the forward.
+    REQUIRE(rig.worker->send_orphan_exception_count() == 1);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 1); // the assignment under test
+    CHECK_FALSE(rig.exec(domain).in_flight_snapshot().in_flight);
+}
+
+TEST_CASE("#5766 F2: journal_stats() forwards send stalls (a short threshold through the engine seam)",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    using namespace std::chrono_literals;
+    // Hook B: without it the threshold is the production 5 s and this case would wait that out.
+    SendForwardRig rig{300ms};
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+
+    // Hook-site assertion: remaining_to_stall reads 0 when nothing is in flight, so require the
+    // send to be running first. With the production threshold it reads about 4.8 s, so this one-
+    // sided bound proves the threshold reached the executor (and a slow box cannot fail it).
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall <= 300ms);
+
+    // Re-offer the parked entry: every offer checks the stall clock. No "not yet counted"
+    // assertion: that would be an upper bound on scheduling.
+    REQUIRE(yuzu::test::spin_until([&] {
+        (void)rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain));
+        return rig.worker->send_stall_count() == 1;
+    }));
+    CHECK(rig.engine->journal_stats().send_stalls == 1); // the assignment under test
+}
+
+TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor reads",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2ctl]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    using namespace std::chrono_literals;
+    // A deliberately LONG threshold: it exceeds the 5 s production default, so
+    // remaining_to_stall > the production constant cannot hold on a path that ignores the seam,
+    // whatever the scheduler does. This is the scheduling-proof kill for a missing wiring `if`.
+    SendForwardRig rig{60s};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: zero and negative keep the production threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // SendForwardRig filters its own `stall_threshold` argument to positive values, so the engine's
+    // own `> 0` guard is never reached through it. Call the setter DIRECTLY with the two values the
+    // contract names. A guard weakened to `!= 0` hands -1 ms to the executor, which then counts
+    // every in-flight send as stalled at once: remaining_to_stall reads 0, not about 5 s.
+    const auto bad = GENERATE(0ms, -1ms);
+    // Both lanes: the engine hands the threshold to each lane's own executor.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) { e.set_drain_worker_send_stall_threshold_for_test(bad); }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    // One-sided on each side: strictly positive distinguishes the correctly installed threshold
+    // (about 5 s remaining) from the 0 a stalled-at-once (negative threshold) reading gives; at most
+    // the production constant proves nothing longer was installed.
+    CHECK(snap.remaining_to_stall > 0ms);
+    CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+}
+
+TEST_CASE("#5766 F2 setter contract: the timing setter cannot reset the stall threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // set_drain_worker_timing_for_test assigns each of its own members unconditionally, which is
+    // why the threshold is a separate setter. Prove it in both call orders with a threshold longer
+    // than the production constant, so a reset to the default cannot satisfy the bound.
+    const bool timing_first = GENERATE(false, true);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) {
+                           if (timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                           e.set_drain_worker_send_stall_threshold_for_test(60s);
+                           if (!timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                       }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: a call after wire_spark_engine() is silently inert",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // The setter's comment says the threshold is read ONCE, when wire_spark_engine() builds the
+    // worker, and that a later call is silently inert. Two observable consequences, both with a
+    // bound that a re-read or a late install cannot satisfy:
+    //   late_only:  no value before the wire, 60 s after it. The executors keep the production
+    //               5 s, so the remaining time stays AT MOST the production constant (a late
+    //               install would read about 60 s).
+    //   reread:     60 s before the wire, 1 ms after it. The executors keep the 60 s read at
+    //               wiring, so the remaining time stays ABOVE the production constant (a re-read
+    //               would read at most 1 ms, i.e. the send would be counted as stalled at once).
+    const bool reread = GENERATE(false, true);
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    CAPTURE(reread);
+    SendForwardRig rig{{},
+                       false,
+                       [&](GuardianEngine& e) {
+                           if (reread)
+                               e.set_drain_worker_send_stall_threshold_for_test(60s);
+                       },
+                       [&](GuardianEngine& e) {
+                           e.set_drain_worker_send_stall_threshold_for_test(reread ? 1ms : 60s);
+                       }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    REQUIRE(snap.running);
+    if (reread) {
+        CHECK(snap.remaining_to_stall > kProductionStallThreshold);
+        CHECK(rig.engine->journal_stats().send_stalls == 0);
+    } else {
+        CHECK(snap.remaining_to_stall > 0ms);
+        CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
+    }
+}
+
+TEST_CASE("#5766 F2 exact threshold: the installed value is the configured one to the millisecond",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2exact]") {
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+    // 1999 ms is chosen for its sub-second part: a whole-second truncation of the setter's value
+    // (the seconds-cast mutant, 1999 ms -> 1 s) installs 1000 ms, which no whole-second or
+    // sub-second-only threshold (300 ms, 60 s) can tell from the real value.
+    //
+    // Both checks below are one-sided against the test's OWN clock, so they hold on a correct tree
+    // however slow the box is, and only a mutant needs a quiet box to be caught:
+    //   (1) the executor launched the send at some instant >= t0, so its age at the snapshot is at
+    //       most t_snap - t0, and remaining_to_stall = ceil(T - age) >= T - age gives
+    //       remaining + (t_snap - t0) >= T. An installed threshold shorter than T fails this by
+    //       (T - installed) minus the gap between t0 and the real launch/snapshot instants.
+    //   (2) a stall is counted only once the send's age reaches T, and that age is at most
+    //       t_counted - t0, so the count cannot be observed before T has elapsed on this clock.
+    // No assertion bounds the time the count takes to appear from above (that would be an upper
+    // bound on scheduling); the wait is bounded for liveness only.
+    constexpr auto kT = 1999ms;
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{kT};
+    const auto t0 = clock::now();
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    const auto t_snap = clock::now();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall + (t_snap - t0) >= kT);
+
+    clock::time_point t_counted{};
+    bool counted = false;
+    yuzu::test::must_return_within(std::chrono::seconds{60 * yuzu::test::kSpinScale},
+                                   "#5766 F2 exact threshold: wait for the stall count", [&] {
+                                       counted = yuzu::test::spin_until(
+                                           [&] {
+                                               (void)rig.worker->wrapped_send_for_test(
+                                                   send_forward_entry("c-5", domain));
+                                               t_counted = clock::now();
+                                               return rig.worker->send_stall_count() == 1;
+                                           },
+                                           30s);
+                                   });
+    REQUIRE(counted);
+    CHECK(t_counted - t0 >= kT); // not stalled before the configured threshold had elapsed
+    CHECK(rig.engine->journal_stats().send_stalls == 1);
+}
+
+// ---------------------------------------------------------------------------
 // Death test: the drain worker taking GuardianEngine::mtx_ must ABORT, not hang.
 // ---------------------------------------------------------------------------
 #ifndef _WIN32
@@ -3661,6 +3992,7 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
     // OS-thread exit), and under TSan that makes the child die at its first thread start
     // (die_after_fork; seen 2 of 6 runs on rung 9c PR-1). Wait for quiescence first, loudly.
     // The child is short-lived and aborts; it never returns to the harness.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3674,7 +4006,9 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
         // the whole assertion.
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90); // distinct codes so the parent can tell setup failure from no-abort
         KvStore kv{std::move(*opened)};
@@ -3754,6 +4088,7 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
     // an isolated child executable would remove it and is noted as the follow-up. Until
     // then, wait for thread quiescence (governance pass-3 qe-2/cp-1/cs-4) so the fork is
     // never taken with a stray worker alive - TSan kills such a child at its first thread.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3762,7 +4097,9 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
         // ---- child ----
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90);
         KvStore kv{std::move(*opened)};
@@ -5777,6 +6114,7 @@ TEST_CASE("rung 9c PR-2 governance hardening: an IDENTICAL repeat push recovers 
     // persist_generation_locked() - policy_generation() stayed wedged at 0
     // forever, exactly the production-live defect governance found.
     const auto kv_path = unique_kv_path();
+    yuzu::test::TempDbFile kv_file{kv_path}; // declared first: destroyed last, after `kv` closes
     auto opened = KvStore::open(kv_path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
@@ -7993,7 +8331,9 @@ TEST_CASE("#4685 AC2 (File, real mechanism): an already-armed rule undergoing a 
         REQUIRE(set_file_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -8119,7 +8459,9 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -12545,7 +12887,8 @@ TEST_CASE("#5605 T9: a re-push that inherits a staged capture does not double-co
 
 TEST_CASE("#5605 T10: prefer_spark=false reports nullopt even with a wired, published persister",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
@@ -12567,7 +12910,8 @@ TEST_CASE("#5605 T10: prefer_spark=false reports nullopt even with a wired, publ
 
 TEST_CASE("#5605 T11: prefer_spark=true reports nullopt before wiring and a present 0 after",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
@@ -12591,7 +12935,8 @@ TEST_CASE("#5605 T11: prefer_spark=true reports nullopt before wiring and a pres
 TEST_CASE("#5605 T12: a wiring that fails AFTER the persister was published reads nullopt, "
           "not a live 0 (Dave's ruling Q1: rollback unpublishes)",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     // A stopped SparkEngine refuses register_consumer ("engine is stopped"), which is the
@@ -12618,7 +12963,8 @@ TEST_CASE("#5605 T12b: a poller reading the heartbeat getters while a wiring fai
           "[spark][guardian][baseline][5605]") {
     // Written for ThreadSanitizer as much as for the assertions: the getters are lock-free and
     // read the published persister pointer while wire_spark_engine's rollback clears it.
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
@@ -13181,4 +13527,189 @@ TEST_CASE("#5605 CH-2 characterisation pin: a retarget followed by a crash moves
     CHECK(adopted->value("hash", std::string{}) == h_b_now);
     CHECK(adopted->value("hash", std::string{}) != h_b_retargeted);
     CHECK(boot.engine->baseline_rebaselined_at_boot() == 0); // still no signal
+}
+
+// ---------------------------------------------------------------------------
+// #5766 E1: the PRODUCTION `journaled_send` wrapper, its role marker and the sent label.
+//
+// Every other case in this file hands `wire_spark_engine` a send callback and observes the
+// entries it receives, which proves the wiring but not what the production wrapper does
+// around the callback. `GuardianEngine::journaled_send` (the lambda handed to the drain
+// worker) calls the consumer's send inside a detached send-executor worker, and only AFTER the
+// send returns Sent does it call `mark_batch_sent`, the sole place a durable batch gets its
+// `sent` label (`sent_labels_written`). Two properties of that wrapper had no test:
+//   1. the send runs on a thread carrying the `GuardianDetachedWorkerRole` marker (the marker
+//      is what makes a send callback that takes `GuardianEngine::mtx_` abort in debug and
+//      sanitizer builds instead of wedging stop(); the existing death tests cover the
+//      `GuardianIoExecutor` marker, NOT the send executor's, so deleting the send executor's
+//      `GuardianDetachedWorkerRole` left every existing test green);
+//   2. a Sent verdict for a journal-stamped lifecycle entry writes the sent label.
+//
+// Stated limit, deliberately not closed here (#2041): the production send is
+// `AgentImpl::send_guardian_outbox_entry` with its real `stream_write_mu_`; neither is
+// reachable from a unit test. This case pins the wrapper UP TO the callback, not the callback.
+//
+// The case needs no production hook. The marker is read inside the callback, so it is
+// unconditional (no `YUZU_FORCE_WORKER_MUTEX_GUARD` dependency): a spike prototype showed
+// that deleting the role in a release build fails it too (not re-run on this committed case).
+// ---------------------------------------------------------------------------
+namespace {
+
+/// What the E1 send callback saw. Heap-owned and captured BY VALUE (as a shared_ptr) by the
+/// callback: the executor copies the callback into a detached worker that can outlive a
+/// failed assertion's unwind, so it must not borrow a stack frame.
+struct E1SendState5766 {
+    /// One entry the callback was called with (a copy of the fields the assertions read).
+    struct Seen {
+        yuzu::agent::OutboxDomain domain;
+        std::string kind;
+        std::string key;
+        bool last_in_batch;
+        bool link_was_up; ///< the link flag as it read when this call began
+    };
+    std::mutex mu; ///< guards `seen`
+    std::vector<Seen> seen;
+    std::atomic<bool> link_up{false};
+    /// Calls that returned Retain for a STAMPED lifecycle entry (`journal_last_in_batch` and a
+    /// non-empty key): the barrier the test waits on before flipping the link.
+    std::atomic<int> stamped_retains{0};
+    /// -1 unset, else the marker as read inside the call that returned Sent for a stamped
+    /// lifecycle entry (not for whichever entry happens to be sent first).
+    std::atomic<int> marker_on_stamped_sent{-1};
+    /// -1 unset, else 1 if the FIRST Sent lifecycle entry was stamped, 0 if not.
+    std::atomic<int> first_sent_stamped{-1};
+    /// Lifecycle entries the callback has returned Sent for. Incremented INSIDE the callback,
+    /// i.e. before the production wrapper has had a chance to write the label.
+    std::atomic<int> sent_lifecycle{0};
+};
+
+} // namespace
+
+TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worker and writes "
+          "the sent label",
+          "[spark][guardian][reconcile][drain][5766][5766e1]") {
+    using namespace std::chrono_literals;
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+
+    SparkEngine spark_engine;
+    REQUIRE(spark_engine
+                .register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                .has_value());
+    spark_engine.start();
+
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    // A short periodic bound, so a drain pass runs without waiting for the 5 s backstop
+    // (set before wiring, which is when the worker is built).
+    engine.set_drain_worker_timing_for_test(50);
+    REQUIRE(engine.start_local().has_value());
+
+    auto state = std::make_shared<E1SendState5766>();
+    engine.wire_spark_engine(
+        &spark_engine, /*spark_disabled_by_config=*/false, [state](const OutboxEntry& e) {
+            const bool up = state->link_up.load();
+            const bool lifecycle = e.domain == yuzu::agent::OutboxDomain::Lifecycle;
+            const bool stamped = lifecycle && e.journal_last_in_batch && !e.journal_batch_key.empty();
+            if (up && stamped) {
+                // The marker is true only on a detached send-executor worker. Read it here,
+                // inside the production wrapper's call, on the thread that runs the callback.
+                state->marker_on_stamped_sent.store(
+                    yuzu::agent::on_guardian_detached_worker_thread() ? 1 : 0);
+            }
+            {
+                std::lock_guard<std::mutex> lk{state->mu};
+                state->seen.push_back(
+                    {e.domain, e.lifecycle_kind, e.journal_batch_key, e.journal_last_in_batch, up});
+            }
+            if (!up) {
+                if (stamped)
+                    state->stamped_retains.fetch_add(1);
+                return SendResult::Retain;
+            }
+            if (lifecycle) {
+                int unset = -1;
+                state->first_sent_stamped.compare_exchange_strong(unset, stamped ? 1 : 0);
+                state->sent_lifecycle.fetch_add(1);
+            }
+            return SendResult::Sent;
+        });
+    auto* worker = engine.drain_worker_for_test();
+    REQUIRE(worker != nullptr);
+
+    // One rule through the real push path. No emit_verdicts: the only outbox traffic is the
+    // lifecycle `armed` entry, which is all this case needs.
+    gpb::GuaranteedStatePush push;
+    push.set_full_sync(true);
+    *push.add_rules() = make_service_rule("r1");
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push.SerializeAsString())
+                .exit_code == 0);
+
+    // The maintenance tick is part of the predicate, not decoration: an io-class arm commits on
+    // a worker and can stage its `armed` record after apply_rules' exit flush has already run,
+    // and from then on only journal_maintenance_tick() persists it (the reconcile fixture's
+    // settle loop ticks for the same reason). The drain worker itself never persists.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return engine.journal_stats().batches_written >= 1 &&
+                   engine.ack_pending_count_for_test() == 0;
+        },
+        10s));
+
+    // Wait until the send has been called with a lifecycle entry that ALREADY carries its batch
+    // stamp (a stamped Retain). The executor copies the entry at launch; a launch taken before
+    // stamp_provenance ran carries an unstamped copy, and if the link came up during that call
+    // it would return Sent with no label ever written. Flipping before this barrier makes the
+    // case red (or green only by luck) for a timing reason.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return state->stamped_retains.load() >= 1;
+        },
+        10s));
+
+    const std::uint64_t labels_before = engine.journal_stats().sent_labels_written;
+    state->link_up.store(true);
+    worker->notify();
+
+    REQUIRE(yuzu::test::spin_until([&] { return state->sent_lifecycle.load() >= 1; }, 10s));
+    // The sink records Sent from INSIDE the callback, before the wrapper's mark_batch_sent has
+    // run, so reading the label counter at this point races it (observed: the stale value in
+    // 100 of 100 plain runs). The send executor reports `running` until the wrapper returns,
+    // i.e. through the label write, so waiting for it to go idle is the barrier. Keep
+    // ticking: the stamped Sent entry is persisted on the same cadence as the armed record.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return !worker->lifecycle_send_exec_for_test().in_flight_snapshot().running &&
+                   state->sent_lifecycle.load() >= 1;
+        },
+        10s));
+
+    // The calls the callback saw, as one INFO so a failure below prints them (a per-line INFO
+    // inside a loop would go out of scope before the assertions run).
+    std::string diagnostics;
+    {
+        std::lock_guard<std::mutex> lk{state->mu};
+        for (const auto& s : state->seen) {
+            diagnostics += "  lifecycle=" +
+                           std::to_string(s.domain == yuzu::agent::OutboxDomain::Lifecycle) +
+                           " kind=" + s.kind + " key=" + s.key +
+                           " last=" + std::to_string(s.last_in_batch) +
+                           " up=" + std::to_string(s.link_was_up) + "\n";
+        }
+    }
+    INFO("send callback calls, in order:\n" << diagnostics);
+    // ENTRY: the entry the wrapper sent is the journal-stamped one.
+    CHECK(state->first_sent_stamped.load() == 1);
+    // EFFECT: the wrapper wrote the sent label. `>=`, not `==`: mark_batch_sent counts every
+    // successful kv write, including a re-sent entry with the same key.
+    CHECK(engine.journal_stats().sent_labels_written >= labels_before + 1);
+    // MARKER: the send ran on a thread carrying GuardianDetachedWorkerRole.
+    CHECK(state->marker_on_stamped_sent.load() == 1);
+
+    engine.stop();
+    spark_engine.stop();
 }

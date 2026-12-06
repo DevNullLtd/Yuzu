@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3436,32 +3437,40 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 //    for any N) actually holds — thread count alone would hide a per-unit-
 //    connection regression (stage0-resource-baseline.md).
 //
-//    NOTE on bus-collapse/reconnect: killing the system bus in a test would
-//    kill the host session, so there is deliberately no live test for that
-//    path here. The fault-channel plumbing itself is proven by the
-//    cross-platform FakeMechanism-driven cases above (B1); the PER-UNIT
-//    resolve/arm/read logic mirrors guard_systemd.cpp's soak-tested pattern
-//    closely, but the reopen-then-re-arm-ALL-units fan-out is structurally
-//    NEW here (guard_systemd only ever had one unit per connection) and has
-//    NO test coverage, live or fake — a governance Gate-3 finding this
-//    session (a real bus-unref leak was found and fixed in this exact path;
-//    a mock/fake-bus-driven test of the reopen fan-out is a tracked
-//    follow-up). The churn case below (arm N, disarm all) proves no fd/slot
-//    leak across repeated arm/disarm, which is the only property a unit
-//    test here can directly observe without mocking sd-bus.
+//    NOTE on bus-collapse/reconnect: killing the HOST system bus in a test would kill the
+//    host session, so the cases that lose the bus run a PRIVATE dbus-daemon in a hidden child
+//    (the private-bus harness below: the #5719 deaf-watch case proves the fault reaches an armed
+//    key, the #8985 bus-loss case proves `backend_down`/`inert` set and clear across a daemon
+//    restart on the same socket). Both need `dbus-daemon`, which nothing in CI provisions, so
+//    on CI they are skips unless YUZU_REQUIRE_SPARK_DBUS_TESTS turns that into a failure. Still
+//    uncovered, live or fake: the reopen-then-re-arm-ALL-units fan-out with MANY units (the
+//    bus-unref leak found in that path was fixed on review; a mock/fake-bus-driven test of the
+//    fan-out is a tracked follow-up). The churn case below (arm N, disarm all) proves no
+//    fd/slot leak across repeated arm/disarm, which is the only property a unit test here can
+//    directly observe without mocking sd-bus.
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
 
 #include <fcntl.h>  // open flags, pipe2
 #include <poll.h>   // poll
 #include <signal.h> // kill
+#include <sys/prctl.h> // PR_SET_PDEATHSIG (the fake systemd1 owner child, #8985)
+#include <sys/resource.h> // setrlimit (the #8985 poll-failure child)
 #include <spawn.h>  // posix_spawn (the private-bus child, #5719 item 5)
 #include <sys/wait.h> // waitpid
 #include <unistd.h> // getpid
 
 #include <yuzu/agent/scoped_fd.hpp> // ScopedFd
+#include <yuzu/agent/guard_systemd.hpp> // SystemdServiceGuard: the legacy guard's ServiceUnknown cases (#8985)
+
+#include <systemd/sd-bus.h> // the private-bus harness: a fake systemd1 owner and its parent-side probe (#8985)
+
+#include <spdlog/sinks/base_sink.h>     // SvcLogCapture (#8985)
+#include <spdlog/sinks/callback_sink.h> // the guard child's transient-error tap (#8985)
+#include <spdlog/spdlog.h>
 
 #include <cstdlib>     // getenv
 #include <cstring>     // strlen
+#include <ctime>       // clock_gettime (the #8985 pacing child)
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -3489,10 +3498,37 @@ std::size_t linux_thread_count() {
     }
     return 0;
 }
+
+/// The thread count once it has stopped moving: unchanged over five consecutive reads spaced
+/// 10 ms apart (at least 50 ms), bounded by a kSpinScale-scaled timeout (the last value read is
+/// returned then). A thread that an earlier section joined can still be counted for a moment
+/// after join() returns, so a baseline taken straight away can be one too high and a later
+/// equality check then fails once in a while (#8985).
+std::size_t settled_linux_thread_count() {
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2000) * yuzu::test::kSpinScale;
+    std::size_t last = linux_thread_count();
+    int stable = 0;
+    while (stable < 5 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::size_t now = linux_thread_count();
+        stable = (now == last) ? stable + 1 : 0;
+        last = now;
+    }
+    return last;
+}
+} // namespace
+
+namespace {
+/// Defined below with the other [8985] helpers: true (after skip_or_fail_dbus) when the host system
+/// bus has no org.freedesktop.systemd1 owner, so the mechanism arms but stays runtime-inert.
+bool host_bus_lacks_systemd1_8985(const std::string& what);
 } // namespace
 
 TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stopped emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("absent-unit"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3536,6 +3572,8 @@ TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stoppe
 TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one unit each "
           "get their own emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("coalescing"))
+        return;
     // "yuzu-coalesce-<pid>" and "yuzu-coalesce-<pid>.service" are DISTINCT
     // engine-level spark keys (different ServiceSparkParams::service_name,
     // no engine-level dedup) but normalize_unit_name folds them onto the
@@ -3589,6 +3627,8 @@ TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one un
 
 TEST_CASE("Service spark (real mechanism): a real active unit resolves to Running",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("active-unit"))
+        return;
     // systemd-journald.service is present and active on virtually any systemd
     // host, needs no privilege to READ (only start/stop needs polkit auth), so
     // this exercises the Resolved+Active real-bus path without any live-env
@@ -3629,6 +3669,8 @@ TEST_CASE("Service spark (real mechanism): a real active unit resolves to Runnin
 TEST_CASE("Service spark (real mechanism): a disarm racing a re-arm (adoption) still lets "
           "the mechanism report establishment against the fresh incarnation (M1)",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("adoption"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3700,6 +3742,8 @@ TEST_CASE("Service mechanism (Linux, direct): set_established_sink seals at star
 
 TEST_CASE("Service spark (real mechanism): fd/thread collapse holds across N absent watches",
           "[spark][mechanism][linux][resource]") {
+    if (host_bus_lacks_systemd1_8985("fd-collapse"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3803,7 +3847,7 @@ TEST_CASE("Service spark (real mechanism): live unit transition fires Running th
 // POSIX posix_spawn of /proc/self/exe (no fork-without-exec, no shell).
 //
 // Protocol (one token per line on a pipe the child inherits as
-// YUZU_5719_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
+// YUZU_PRIVATE_BUS_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
 // precondition, so the oracle cannot pass vacuously); then "F" = armed_faulted
 // reached 1 inside the bound after the parent killed the daemon, or "N" = it
 // did not. "I" = the mechanism reported inert (no bus reachable).
@@ -3820,18 +3864,24 @@ void deaf_child_report(int fd, const char* token) {
     const ssize_t w = ::write(fd, token, n);
     (void)w;
 }
-} // namespace
 
-TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
-    const char* fd_env = std::getenv("YUZU_5719_REPORT_FD");
+/// Child-side preamble of every private-bus hidden case: the report pipe the parent advertised
+/// in YUZU_PRIVATE_BUS_REPORT_FD, and a refusal to run against anything but a private daemon (the
+/// parent points DBUS_SYSTEM_BUS_ADDRESS at it; killing a real system bus is not an option).
+int private_bus_child_report_fd() {
+    const char* fd_env = std::getenv("YUZU_PRIVATE_BUS_REPORT_FD");
     REQUIRE(fd_env != nullptr);
     const int report_fd = std::atoi(fd_env);
     REQUIRE(report_fd > 0);
-    // The parent points this at its private daemon. Refuse to run against
-    // anything else: killing a real system bus is not an option.
     const char* addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
     REQUIRE(addr != nullptr);
     REQUIRE(std::string_view{addr}.starts_with("unix:path="));
+    return report_fd;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
+    const int report_fd = private_bus_child_report_fd();
 
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
@@ -3840,9 +3890,9 @@ TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
     REQUIRE(c.has_value());
     engine.start();
 
-    // The private bus has no org.freedesktop.systemd1, so LoadUnit answers
-    // ServiceUnknown, which the mechanism reads as an absent unit: Stopped
-    // plus Poll coverage, not a fault.
+    // The private bus carries a fake org.freedesktop.systemd1 owner that answers every Manager
+    // call with NoSuchUnit, which the mechanism reads as an absent unit: Stopped plus Poll
+    // coverage, not a fault.
     const std::string name = "yuzu-5719-nosuch-" + std::to_string(::getpid()) + ".service";
     auto sub = engine.arm(*c, service_spec(name));
     if (!sub.has_value()) {
@@ -3922,6 +3972,11 @@ public:
     SpawnedChild(const SpawnedChild&) = delete;
     SpawnedChild& operator=(const SpawnedChild&) = delete;
     ~SpawnedChild() { kill_and_reap(); }
+    /// Takes ownership of `pid` (killing and reaping any child held before).
+    void adopt(pid_t pid) {
+        kill_and_reap();
+        pid_ = pid;
+    }
     [[nodiscard]] pid_t pid() const { return pid_; }
     void kill_and_reap() {
         if (pid_ <= 0)
@@ -3979,7 +4034,372 @@ std::string slurp(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
+
+/// Absolute path of this test binary (a hidden child case is this binary re-executed).
+std::string self_exe() {
+    char exe[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    REQUIRE(n > 0);
+    return std::string(exe, static_cast<std::size_t>(n));
+}
+
+#define YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME \
+    "Service 8985 child: a fake org.freedesktop.systemd1 owner on the private bus"
+
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path);
+
+/// Parent-side check on the private bus at `address`: does `name` have an owner? One bounded
+/// `org.freedesktop.DBus.NameHasOwner` call on a connection opened to that address explicitly
+/// (DBUS_SYSTEM_BUS_ADDRESS is process-global and is never touched in the parent). False on any
+/// failure, which for a readiness wait is the same as "not yet".
+/// Owns an `sd_bus_error`: the destructor frees it on every path. Not copyable or movable.
+struct ScopedBusError8985 {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError8985() = default;
+    ScopedBusError8985(const ScopedBusError8985&) = delete;
+    ScopedBusError8985& operator=(const ScopedBusError8985&) = delete;
+    ~ScopedBusError8985() { sd_bus_error_free(&err); }
+};
+
+/// NameHasOwner on an already-started connection; false on any failure.
+bool started_bus_name_has_owner(sd_bus* bus, const char* name) {
+    ScopedBusError8985 err;
+    sd_bus_message* raw_reply = nullptr;
+    const int r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                     "org.freedesktop.DBus", "NameHasOwner", &err.err, &raw_reply,
+                                     "s", name);
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
+                                                                           sd_bus_message_unref};
+    int has_owner = 0;
+    return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+}
+
+bool private_bus_name_has_owner(const std::string& address, const char* name) {
+    sd_bus* raw = nullptr;
+    if (sd_bus_new(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_address(bus.get(), address.c_str()) < 0 ||
+        sd_bus_set_bus_client(bus.get(), 1) < 0 ||
+        sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
+        sd_bus_start(bus.get()) < 0)
+        return false;
+    return started_bus_name_has_owner(bus.get(), name);
+}
+
+/// NameHasOwner on the HOST system bus (sd_bus_open_system, which honours
+/// DBUS_SYSTEM_BUS_ADDRESS); false when the bus is unreachable or the call fails. The direct
+/// host-bus [8985] cases use it: a host whose bus has no org.freedesktop.systemd1 owner (a
+/// container with D-Bus and no systemd) starts the mechanism, which is then runtime-inert, not
+/// boot-inert, so the boot_inert check alone would not skip there.
+bool host_system_bus_name_has_owner(const char* name) {
+    sd_bus* raw = nullptr;
+    if (sd_bus_open_system(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0)
+        return false;
+    return started_bus_name_has_owner(bus.get(), name);
+}
+
+/// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
+/// <servicedir>, so nothing can auto-activate org.freedesktop.systemd1 (the stock session config
+/// does, and a failed activation reads as a bus fault before the test has done anything). The
+/// daemon is killed and reaped on every exit path. `restart()` brings it back on the SAME socket
+/// path (the stale socket a SIGKILLed daemon leaves is unlinked first), which is what a client
+/// reopening through DBUS_SYSTEM_BUS_ADDRESS needs.
+///
+/// With `with_systemd1` (the default) a second child, the fake org.freedesktop.systemd1 owner,
+/// holds that bus name for as long as the daemon is up: the Service mechanism reads a bus with
+/// no systemd1 owner as a bus fault and is not capable there (#8985), so a bus meant to look like
+/// a systemd host needs an owner. The fake answers every Manager method call with the error
+/// NoSuchUnit, which the mechanism classifies as unit ABSENCE on a bus that has an owner.
+/// `start_systemd1()`/`stop_systemd1()` start and stop just that child.
+class PrivateBus {
+public:
+    PrivateBus(const std::filesystem::path& dir, std::string daemon, bool with_systemd1 = true)
+        : daemon_(std::move(daemon)), sock_((dir / "bus").string()),
+          conf_((dir / "bus.conf").string()), with_systemd1_(with_systemd1) {}
+    [[nodiscard]] bool path_fits() const { return sock_.size() < 100; }
+    [[nodiscard]] const std::string& sock() const { return sock_; }
+    [[nodiscard]] std::string address() const { return "unix:path=" + sock_; }
+
+    /// Configures the NEXT fake owner (#8985, `[ownerloss][readstate]`): it serves every unit whose
+    /// name starts with `active_prefix` as loaded and `active` (a unit-object ActiveState read
+    /// answers it), and, when `drop_unit` is non-empty, releases the org.freedesktop.systemd1 name
+    /// before it answers LoadUnit(`drop_unit`). Empty `active_prefix` is the default: every
+    /// Manager call answers NoSuchUnit and no unit has an object path.
+    void set_fake_units(std::string active_prefix, std::string drop_unit = {}) {
+        fake_active_prefix_ = std::move(active_prefix);
+        fake_drop_unit_ = std::move(drop_unit);
+    }
+
+    /// Spawns the daemon, and the fake systemd1 owner when `with_systemd1`; true once the daemon
+    /// printed its listening address (the readiness signal) and the owner holds its name.
+    bool start() { return start_daemon() && (!with_systemd1_ || start_systemd1()); }
+
+    /// Spawns only the daemon; true once it printed its listening address.
+    bool start_daemon() {
+        {
+            std::ofstream conf(conf_, std::ios::binary | std::ios::trunc);
+            conf << "<busconfig>\n"
+                 << "  <type>session</type>\n"
+                 << "  <listen>" << address() << "</listen>\n"
+                 << "  <auth>EXTERNAL</auth>\n"
+                 << "  <policy context=\"default\">\n"
+                 << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
+                 << "    <allow eavesdrop=\"true\"/>\n"
+                 << "    <allow own=\"*\"/>\n"
+                 << "  </policy>\n"
+                 << "</busconfig>\n";
+            REQUIRE(conf.good());
+        }
+        int dpipe[2];
+        REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
+        yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
+        yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
+        // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
+        const std::string conf_arg = "--config-file=" + conf_;
+        std::vector<char*> dargv{const_cast<char*>(daemon_.c_str()),  // argv is non-const by the C
+                                 const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
+                                 const_cast<char*>("--nofork"),       // not write through it
+                                 const_cast<char*>("--print-address"), nullptr};
+        pid_t dpid = -1;
+        {
+            SpawnFileActions dfa;
+            REQUIRE(dfa.inited);
+            REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
+            REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
+            REQUIRE(::posix_spawn(&dpid, daemon_.c_str(), &dfa.fa, nullptr, dargv.data(),
+                                  environ) == 0);
+        }
+        proc_.adopt(dpid);
+        daemon_out_w.reset(); // the daemon holds the only write end now
+        const std::string printed =
+            read_until(daemon_out_r.get(), 10000ms,
+                       [](const std::string& b) { return b.find('\n') != std::string::npos; });
+        return printed.find("unix:path=") != std::string::npos;
+    }
+
+    /// Spawns the fake org.freedesktop.systemd1 owner (replacing a running one); true once the
+    /// daemon reports the name owned, checked from this process over the bus address, never
+    /// through DBUS_SYSTEM_BUS_ADDRESS.
+    bool start_systemd1() {
+        stop_systemd1();
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        owner_report_r_.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        const std::string log = (std::filesystem::path{sock_}.parent_path() / "systemd1.log").string();
+        std::vector<std::string> env = {"DBUS_SYSTEM_BUS_ADDRESS=" + address(),
+                                        "YUZU_FAKE_SYSTEMD1_PARENT_PID=" +
+                                            std::to_string(::getpid()),
+                                        "YUZU_FAKE_SYSTEMD1_UNIT_PREFIX=" + fake_active_prefix_,
+                                        "YUZU_FAKE_SYSTEMD1_DROP_UNIT=" + fake_drop_unit_};
+        owner_.adopt(spawn_hidden_case(self_exe(), YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME,
+                                       env, report_w.get(), log));
+        report_w.reset();
+        return yuzu::test::spin_until(
+            [&] { return private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+            10000ms);
+    }
+
+    /// Kills and reaps the fake owner. When the daemon is up, also waits until it has noticed the
+    /// loss (the name has no owner), so a caller never sees the old owner linger.
+    void stop_systemd1() {
+        const bool had = owner_.pid() > 0;
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        if (had && proc_.pid() > 0) {
+            const bool gone = yuzu::test::spin_until(
+                [&] { return !private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+                5000ms);
+            CHECK(gone);
+        }
+    }
+
+    /// Kills and reaps the daemon and the fake owner.
+    void kill() {
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        proc_.kill_and_reap();
+    }
+    /// Kills everything and brings it back on the same socket (the fake owner too, when asked for).
+    bool restart() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec); // the stale socket of a killed daemon
+        return start();
+    }
+    /// Kills everything and brings back ONLY the daemon, on the same socket: a bus with no
+    /// systemd1 owner, until `start_systemd1()`.
+    bool restart_daemon_only() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec);
+        return start_daemon();
+    }
+
+private:
+    std::string daemon_;
+    std::string sock_;
+    std::string conf_;
+    bool with_systemd1_{true};
+    std::string fake_active_prefix_;
+    std::string fake_drop_unit_;
+    SpawnedChild proc_;
+    SpawnedChild owner_;
+    yuzu::agent::ScopedFd owner_report_r_; // held so the fake's one report write never raises SIGPIPE
+};
+
+/// Re-executes this binary on the hidden case `case_name` (selected by exact name, no shell).
+/// `env_overrides` ("K=V") replace inherited variables of the same name; `report_w` is dup'd to
+/// kDeafChildReportFd in the child and advertised in YUZU_PRIVATE_BUS_REPORT_FD; the child's stdout
+/// and stderr go to `log_path`. Returns the pid; the caller owns it (SpawnedChild).
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path) {
+    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
+    // the init and the spawn can throw (the guard would handle it, but the window is shut).
+    std::vector<std::string> overrides = env_overrides;
+    overrides.push_back("YUZU_PRIVATE_BUS_REPORT_FD=" + std::to_string(kDeafChildReportFd));
+    std::vector<std::string> env_store;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        const std::string_view kv{*e};
+        const bool replaced = std::ranges::any_of(overrides, [&](const std::string& o) {
+            return kv.starts_with(std::string_view{o}.substr(0, o.find('=') + 1));
+        });
+        if (!replaced)
+            env_store.emplace_back(kv);
+    }
+    env_store.insert(env_store.end(), overrides.begin(), overrides.end());
+    std::vector<char*> envp;
+    for (auto& e : env_store)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    // argv is non-const by the C signature; posix_spawn only reads it.
+    char* cargv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(case_name), nullptr};
+    pid_t cpid = -1;
+    SpawnFileActions cfa;
+    REQUIRE(cfa.inited);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w, kDeafChildReportFd) == 0);
+    REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, log_path.c_str(),
+                                               O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
+    REQUIRE(::posix_spawn(&cpid, exe.c_str(), &cfa.fa, nullptr, cargv, envp.data()) == 0);
+    return cpid;
+}
 } // namespace
+
+namespace {
+/// The object path every unit the fake serves resolves to.
+constexpr const char* kFakeUnitPath8985 = "/org/freedesktop/systemd1/unit/yuzu_2dfake_2d8985";
+
+/// The fake owner's state. `active_prefix` and `drop_unit` come from the parent through the
+/// environment (see PrivateBus::set_fake_units); `pending_drop` holds the LoadUnit call the main
+/// loop answers only after the name has been released.
+struct FakeSystemd1State8985 {
+    std::string active_prefix;
+    std::string drop_unit;
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> pending_drop{
+        nullptr, sd_bus_message_unref};
+};
+
+/// The fake owner's filter. By default every method call on org.freedesktop.systemd1.Manager is
+/// answered with the error NoSuchUnit: LoadUnit therefore reads as unit absence (the unit-level
+/// answer on a bus that has an owner), and Subscribe fails the same way it fails on a bus with
+/// no systemd1. With an `active_prefix`, LoadUnit of a unit with that prefix answers an object
+/// path and the unit object answers an ActiveState Get with `active`. LoadUnit of `drop_unit` is
+/// held back: the main loop releases the bus name first and only then sends the reply, so the
+/// caller's next call (the state read) finds a destination with no owner, deterministically.
+int fake_systemd1_filter(sd_bus_message* m, void* userdata, sd_bus_error* /*ret_error*/) {
+    auto* st = static_cast<FakeSystemd1State8985*>(userdata);
+    if (!st->active_prefix.empty()) {
+        if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", "LoadUnit") > 0) {
+            const char* unit = nullptr;
+            if (sd_bus_message_read(m, "s", &unit) >= 0 && unit != nullptr &&
+                std::string_view{unit}.starts_with(st->active_prefix)) {
+                if (!st->drop_unit.empty() && std::string_view{unit} == st->drop_unit) {
+                    st->pending_drop.reset(sd_bus_message_ref(m));
+                    return 1; // answered by the main loop, after the name is released
+                }
+                (void)sd_bus_reply_method_return(m, "o", kFakeUnitPath8985);
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        } else if (sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get") >
+                       0 &&
+                   sd_bus_message_get_path(m) != nullptr &&
+                   std::string_view{sd_bus_message_get_path(m)} == kFakeUnitPath8985) {
+            const char* iface = nullptr;
+            const char* prop = nullptr;
+            if (sd_bus_message_read(m, "ss", &iface, &prop) >= 0 && iface != nullptr &&
+                prop != nullptr && std::string_view{iface} == "org.freedesktop.systemd1.Unit" &&
+                std::string_view{prop} == "ActiveState") {
+                (void)sd_bus_reply_method_return(m, "v", "s", "active");
+                return 1;
+            }
+            (void)sd_bus_message_rewind(m, true);
+        }
+    }
+    if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
+        return 0;
+    (void)sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
+                                     "no such unit (test double)");
+    return 1; // handled: no second, generic reply
+}
+} // namespace
+
+// The fake org.freedesktop.systemd1 owner (hidden; started by PrivateBus). It does nothing unless
+// the parent set YUZU_FAKE_SYSTEMD1_PARENT_PID and a private DBUS_SYSTEM_BUS_ADDRESS, so a stray
+// run of this binary on its own is a no-op and never touches the real system bus. It runs until
+// its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a parent-pid check on
+// every bounded wait), and the parent kills it on every exit path.
+TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1-child]") {
+    const char* parent_env = std::getenv("YUZU_FAKE_SYSTEMD1_PARENT_PID");
+    const char* bus_addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    // Never request the name on a real system bus: both the parent-pid and a private address
+    // must be set, or a stray manual run of this hidden case does nothing.
+    if (parent_env == nullptr || parent_env[0] == '\0' || bus_addr == nullptr ||
+        !std::string_view{bus_addr}.starts_with("unix:path="))
+        return;
+    const pid_t parent = static_cast<pid_t>(std::atol(parent_env));
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (parent <= 0 || ::getppid() != parent)
+        return; // the parent is already gone
+    const int report_fd = private_bus_child_report_fd();
+
+    FakeSystemd1State8985 state;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_UNIT_PREFIX"))
+        state.active_prefix = v;
+    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_DROP_UNIT"))
+        state.drop_unit = v;
+    sd_bus* raw = nullptr;
+    REQUIRE(sd_bus_open_system(&raw) >= 0);
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    REQUIRE(sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, &state) >= 0);
+    REQUIRE(sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
+    deaf_child_report(report_fd, "O\n");
+    while (::getppid() == parent) {
+        const int pr = sd_bus_process(bus.get(), nullptr);
+        if (pr < 0)
+            break; // the connection to the daemon is gone
+        if (state.pending_drop) {
+            // The held LoadUnit: give the name up (the daemon has acknowledged it when this
+            // returns), then answer, so the caller's next call has no owner to reach.
+            (void)sd_bus_release_name(bus.get(), "org.freedesktop.systemd1");
+            (void)sd_bus_reply_method_return(state.pending_drop.get(), "o", kFakeUnitPath8985);
+            state.pending_drop.reset();
+            continue;
+        }
+        if (pr > 0)
+            continue;
+        if (sd_bus_wait(bus.get(), 200'000) < 0)
+            break;
+    }
+}
 
 TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an armed unit "
           "inside the bound (#5719 item 5, precondition (e))",
@@ -3996,97 +4416,24 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     std::error_code ec;
     std::filesystem::create_directories(scratch.path, ec);
     REQUIRE(!ec);
-    const std::string sock = (scratch.path / "bus").string();
+    PrivateBus bus(scratch.path, daemon);
     // sockaddr_un.sun_path is 108 bytes including the NUL: a long TMPDIR cannot host the
     // socket, which is an environment limit, not a mechanism fault.
-    if (sock.size() >= 100)
-        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + sock);
-    const std::string bus_addr = "unix:path=" + sock;
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
     const std::string child_log = (scratch.path / "child.log").string();
 
-    // 1) The private daemon, on a minimal config of its own: no <servicedir>,
-    //    so nothing can auto-activate org.freedesktop.systemd1 (the stock
-    //    session config does, and a failed activation reads as a bus fault
-    //    before the test has done anything). --print-address writes the
-    //    address once the socket is listening, which is the readiness signal.
-    const std::string conf_path = (scratch.path / "bus.conf").string();
-    {
-        std::ofstream conf(conf_path, std::ios::binary | std::ios::trunc);
-        conf << "<busconfig>\n"
-             << "  <type>session</type>\n"
-             << "  <listen>" << bus_addr << "</listen>\n"
-             << "  <auth>EXTERNAL</auth>\n"
-             << "  <policy context=\"default\">\n"
-             << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
-             << "    <allow eavesdrop=\"true\"/>\n"
-             << "    <allow own=\"*\"/>\n"
-             << "  </policy>\n"
-             << "</busconfig>\n";
-        REQUIRE(conf.good());
-    }
-    int dpipe[2];
-    REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
-    yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
-    yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
-    // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
-    const std::string conf_arg = "--config-file=" + conf_path;
-    std::vector<char*> dargv{const_cast<char*>(daemon.c_str()),  // argv is non-const by the C
-                             const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
-                             const_cast<char*>("--nofork"),       // not write through it
-                             const_cast<char*>("--print-address"), nullptr};
-    pid_t dpid = -1;
-    {
-        SpawnFileActions dfa;
-        REQUIRE(dfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
-        REQUIRE(::posix_spawn(&dpid, daemon.c_str(), &dfa.fa, nullptr, dargv.data(), environ) == 0);
-    }
-    SpawnedChild daemon_proc{dpid};
-    daemon_out_w.reset(); // the daemon holds the only write end now
-    const std::string printed = read_until(daemon_out_r.get(), 10000ms, [](const std::string& b) {
-        return b.find('\n') != std::string::npos;
-    });
-    REQUIRE(printed.find("unix:path=") != std::string::npos); // listening
+    // 1) The private daemon (readiness: it printed its listening address).
+    REQUIRE(bus.start());
 
     // 2) The child: this binary, the hidden case selected by exact name.
-    char exe[4096];
-    const ssize_t exe_len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    REQUIRE(exe_len > 0);
-    exe[exe_len] = '\0';
-
     int rpipe[2];
     REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
     yuzu::agent::ScopedFd report_r{rpipe[0]};
     yuzu::agent::ScopedFd report_w{rpipe[1]};
-    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
-    // the init and the spawn can throw (the guard would handle it, but the window is shut).
-    std::vector<std::string> env_store;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        const std::string_view kv{*e};
-        if (kv.starts_with("DBUS_SYSTEM_BUS_ADDRESS=") || kv.starts_with("YUZU_5719_REPORT_FD="))
-            continue;
-        env_store.emplace_back(kv);
-    }
-    env_store.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus_addr);
-    env_store.push_back("YUZU_5719_REPORT_FD=" + std::to_string(kDeafChildReportFd));
-    std::vector<char*> envp;
-    for (auto& e : env_store)
-        envp.push_back(e.data());
-    envp.push_back(nullptr);
-    // argv is non-const by the C signature; the macro is a string literal posix_spawn only reads.
-    char* cargv[] = {exe, const_cast<char*>(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME), nullptr};
-    pid_t cpid = -1;
-    {
-        SpawnFileActions cfa;
-        REQUIRE(cfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w.get(), kDeafChildReportFd) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, child_log.c_str(),
-                                                   O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
-        REQUIRE(::posix_spawn(&cpid, exe, &cfa.fa, nullptr, cargv, envp.data()) == 0);
-    }
-    SpawnedChild child{cpid};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
     report_w.reset();
 
     // 3) Wait for the child to be armed on the private bus, then kill the daemon.
@@ -4095,7 +4442,7 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     });
     INFO("child output:\n" << slurp(child_log));
     REQUIRE(reports.find('R') != std::string::npos); // armed, not yet faulted
-    daemon_proc.kill_and_reap();
+    bus.kill();
 
     // 4) The child reports whether the mechanism faulted inside its bound.
     reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
@@ -4108,6 +4455,1921 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     INFO("child output after the bus was killed:\n" << slurp(child_log));
     CHECK(reports.find('F') != std::string::npos); // fault() was called: armed_faulted == 1
     CHECK(reports.find('N') == std::string::npos);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a dead or wedged Linux Service poll thread must not read healthy ─────────────────
+//
+// Direct-mechanism cases on the host system bus (no private bus, no child process): an absent
+// unit is watched, so the worker stages an establishment report, which reaches the sink the
+// case installs. A sink that throws kills the worker through run()'s catch blocks.
+
+namespace {
+
+/// The one absent unit every [8985] case watches.
+SparkParams absent_unit_params_8985(const std::string& tag = "a") {
+    return SparkParams{ServiceSparkParams{"yuzu-nosuch-8985" + tag + "-" +
+                                          std::to_string(::getpid()) + ".service"}};
+}
+
+/// True when the mechanism started on a host with no usable system bus (boot-inert): the
+/// caller then skips, or fails when YUZU_REQUIRE_SPARK_DBUS_TESTS demands the bus.
+bool boot_inert_host_8985(ISparkMechanism& mech) {
+    return mech.stats().boot_inert;
+}
+
+/// True (after skip_or_fail_dbus) when the host system bus is missing or has no
+/// org.freedesktop.systemd1 owner: a host-bus case that waits for an emit cannot run there (the
+/// mechanism arms on a bus with no owner but stays runtime-inert). Under
+/// YUZU_REQUIRE_SPARK_DBUS_TESTS that is a failure. `what` names the case in the message.
+bool host_bus_lacks_systemd1_8985(const std::string& what) {
+    if (!host_system_bus_name_has_owner("org.freedesktop.systemd1")) {
+        skip_or_fail_dbus("the host system bus is missing or has no org.freedesktop.systemd1 "
+                          "owner: the Service " +
+                          what + " case cannot run");
+        return true;
+    }
+    return false;
+}
+
+/// True (after skip_or_fail_dbus) when a direct host-bus case that holds a mechanism cannot run:
+/// the mechanism is boot-inert (no system bus), or the host bus has no systemd1 owner (above).
+bool host_bus_case_cannot_run_8985(ISparkMechanism& mech, const std::string& what) {
+    if (boot_inert_host_8985(mech)) {
+        skip_or_fail_dbus("no system bus on this host: the Service " + what + " case cannot run");
+        return true;
+    }
+    return host_bus_lacks_systemd1_8985(what);
+}
+
+void expect_all_stats_false_8985(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+/// Kills the poll thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    mech->start([](const std::string&, SparkData) {},
+                [](const std::string&, bool, std::string_view) {});
+    if (host_bus_case_cannot_run_8985(*mech, "worker-death")) {
+        mech->stop();
+        return;
+    }
+    const auto params = absent_unit_params_8985();
+    REQUIRE(mech->watch("k-8985-a", params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared started_ (a moment after worker_dead is
+    // published: Option B stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch("k-8985-b", params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("not started") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone
+    expect_all_stats_false_8985(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a non-std exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw 8985; });
+}
+
+// ── #8985 stall detection: a Linux Service poll thread stuck inside a pass reads inert ─────
+
+namespace {
+
+/// A one-shot gate for the establishment sink: arm() makes the NEXT sink call block until
+/// release(); once released it never blocks again. The worker is parked inside the sink, which
+/// is a callback running on the stamped poll thread, so the pass is genuinely stuck.
+struct SinkGate8985 {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    std::atomic<int> calls{0};
+
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+    }
+    void on_report() {
+        calls.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        if (!armed || released)
+            return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Releases the gate on every exit path. Declared AFTER the mechanism, so it is destroyed
+/// FIRST: a failed REQUIRE can then never leave stop() joining a worker parked in the sink.
+struct GateReleaser8985 {
+    SinkGate8985& gate;
+    explicit GateReleaser8985(SinkGate8985& g) : gate(g) {}
+    ~GateReleaser8985() { gate.release(); }
+    GateReleaser8985(const GateReleaser8985&) = delete;
+    GateReleaser8985& operator=(const GateReleaser8985&) = delete;
+};
+
+/// Captures the warn lines the mechanism writes through the process default logger (those
+/// that carry "spark_service:"). The RegLogCapture technique: nothing else may log through
+/// spdlog's free functions while an instance is alive, and an instance is declared BEFORE the
+/// mechanism so the worker is joined before the previous logger is restored. Zero captured
+/// lines MUST be read as "the swap did not reach the library" (#3355), never as "no warn".
+class SvcLogCapture {
+public:
+    SvcLogCapture() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~SvcLogCapture() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    SvcLogCapture(const SvcLogCapture&) = delete;
+    SvcLogCapture& operator=(const SvcLogCapture&) = delete;
+
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "svc_warn_capture";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_service:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+SparkEstablishedFn gate_sink_8985(SinkGate8985& gate) {
+    return [&gate](const std::string&, SparkIncarnation, std::chrono::steady_clock::time_point,
+                   SparkCoverage) { gate.on_report(); };
+}
+
+void start_mechanism_8985(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+void set_stall_deadline_8985(ISparkMechanism& mech, std::chrono::milliseconds d) {
+    ServiceMechanismTestControls c;
+    c.stall_deadline = d;
+    REQUIRE(set_service_test_controls_for_test(mech, std::move(c)));
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+/// `eventually` for the hidden 8985 child processes: the bound is stretched under a sanitizer
+/// (kSpinScale), like every other deadline in the 8985 cases.
+template <typename Pred>
+bool eventually_8985(Pred pred, std::chrono::milliseconds deadline = 5000ms) {
+    return eventually(std::move(pred), deadline * yuzu::test::kSpinScale);
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first pass reads stalled "
+          "and inert, and logs when it resumes (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    SinkGate8985 gate;
+    SvcLogCapture log;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    // Queued right after start(), usually while the worker is still in its initial subscribe():
+    // the first report is then made in the first pass, before the first poll, and only the
+    // entry stamp covers it. When the worker has already reached poll, the post-poll stamp
+    // covers the pass instead, so this case cannot tell the two apart reliably (the 8985 stall
+    // mutant that drops the entry stamp is therefore only usually killed here).
+    REQUIRE(mech->watch("k-8985-first", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it resumes (the
+    // peek sits before its next wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in a pass after a wait reads "
+          "stalled and inert (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-one", absent_unit_params_8985("one")).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The first pass has reported to its sink (the count above). reads_healthy is only
+    // `!stalled && !inert`, so it is also true during the first deadline of an active pass: it
+    // does not prove the worker has parked in poll().
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    gate.arm();
+    REQUIRE(mech->watch("k-8985-two", absent_unit_params_8985("two")).has_value());
+    REQUIRE(gate.wait_entered());
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a parked idle poll thread never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-idle", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The worker has finished its pass and is parked in poll() for its (long) backstop.
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985(*mech));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control does not reset a "
+          "long deadline to zero (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 10s);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-zero", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
+    // the deadline to zero would read stalled here at once.
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+}
+
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-zero-low", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Linux): a control carrying a Windows-only field is refused, and a "
+          "mechanism that is not the Linux Service mechanism is refused (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    {
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_hook = [](std::wstring_view) {};
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_lane_cap = 1;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.health_grace = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.admission_backoff_seed = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        FakeMechanism fake;
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK_FALSE(set_service_test_controls_for_test(fake, std::move(c)));
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage) { throw std::runtime_error("8985"); }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (host_bus_case_cannot_run_8985(*mech, "stall"))
+        return;
+    REQUIRE(mech->watch("k-8985-dead", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    // The pulse Scope closed during unwinding, before the catch block published the death, so a
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
+    // deadlines (a pulse that was never closed would read stalled after one).
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int bad_samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = mech->stats();
+        if (!(s.worker_dead && s.inert && !s.stalled && !s.boot_inert))
+            ++bad_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(bad_samples == 0);
+}
+
+// ── #8985: a Linux Service poll() failure stops accepting watches and reads inert ───────────
+//
+// The route to a real poll() failure: ::poll returns EINVAL when nfds exceeds the soft
+// RLIMIT_NOFILE. The worker polls two descriptors while the bus is up, so a soft limit of 1,
+// lowered only AFTER start(), the first watch and the first settled report (lowering it before
+// start() takes the boot-inert path instead; 0 makes sd-bus's own poll fail first, which takes
+// the bus-lost path), fails the NEXT poll. The worker is woken by unwatch() of an unknown key.
+// setrlimit is process-wide, so this runs in a hidden CHILD process (the private-bus harness),
+// the window is short, nothing inside it opens a file or a socket, and the limit is restored by
+// an RAII guard on every exit path. The parent checks the child's captured log for the unique
+// "spark_service: poll failed" line: proof this branch, not a bus-lost path, ended the thread.
+//
+// Child report tokens: "R" = armed on the private bus (Poll coverage) before the limit is
+// lowered; "D" = worker_dead, inert and not boot_inert; "W" = a fresh watch() was refused as
+// not started; "Q" = never read stalled past three lowered stall deadlines; "T" = stop()
+// returned. "I" = the mechanism reported inert (no bus reachable).
+#define YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME \
+    "Service 8985 child: poll failure on a private bus then read inert"
+
+namespace {
+/// Lowers ONLY the soft RLIMIT_NOFILE and restores it on every exit path.
+class NofileSoftLimit8985 {
+public:
+    explicit NofileSoftLimit8985(rlim_t soft) {
+        if (::getrlimit(RLIMIT_NOFILE, &saved_) != 0)
+            return;
+        rlimit lowered = saved_;
+        lowered.rlim_cur = soft;
+        lowered_ = ::setrlimit(RLIMIT_NOFILE, &lowered) == 0;
+    }
+    ~NofileSoftLimit8985() {
+        if (lowered_)
+            ::setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+    NofileSoftLimit8985(const NofileSoftLimit8985&) = delete;
+    NofileSoftLimit8985& operator=(const NofileSoftLimit8985&) = delete;
+    [[nodiscard]] bool lowered() const { return lowered_; }
+
+private:
+    rlimit saved_{};
+    bool lowered_{false};
+};
+
+/// Run once in the child BEFORE the limit is lowered. The "nothing opens a descriptor inside the
+/// window" assumption does not hold under -fsanitize=vptr: the first vtable check of a dynamic
+/// type (here the spdlog logger and its sinks, first reached by the worker's poll-failure
+/// spdlog::error) takes the UBSan type-cache miss path, whose IsAccessibleMemoryRange calls
+/// pipe(), and with a soft limit of 1 that CHECK-fails and aborts the child (#8985). One real
+/// call through the same default logger, at the level the worker uses, takes that miss here,
+/// where descriptors are still available; the cache is process-global and keyed by type, so the
+/// worker's later call hits it. A no-op without the sanitizer. The text must not contain the
+/// needle the parent greps for.
+void warm_logger_vptr_cache_8985() {
+    spdlog::error("8985 test: warming the logger type cache before the descriptor limit drops");
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    // The private bus's fake systemd1 owner answers NoSuchUnit, so the unit reads as absent:
+    // Stopped plus Poll coverage.
+    REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    // The first pass has reported its coverage. reads_healthy is only `!stalled && !inert`, so
+    // it is also true during the first deadline of an active pass; it does not prove the
+    // worker is parked in poll().
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The window: nothing here opens a file or a socket, and plain locals carry the results out
+    // so that no assertion machinery runs while the limit is low.
+    bool limit_lowered = false;
+    bool dead = false;
+    SparkMechanismStats seen{};
+    bool refused = false;
+    std::string refusal;
+    bool never_stalled = true;
+    warm_logger_vptr_cache_8985();
+    {
+        NofileSoftLimit8985 limit{1};
+        limit_lowered = limit.lowered();
+        if (limit_lowered) {
+            mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails with EINVAL
+            dead = eventually_8985([&] { return mech->stats().worker_dead; });
+            seen = mech->stats();
+            // worker_dead is stored a moment before started_ clears, so poll for the refusal.
+            refused = eventually_8985([&] {
+                auto r = mech->watch("k-8985-fresh", absent_unit_params_8985("fresh"));
+                if (r.has_value())
+                    return false;
+                refusal = r.error();
+                return true;
+            });
+            // A dead worker's pulse is closed: hold "not stalled" past three lowered deadlines
+            // (a pulse never closed on this exit would read stalled after one).
+            const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+            while (std::chrono::steady_clock::now() < until) {
+                if (mech->stats().stalled)
+                    never_stalled = false;
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+    } // the limit is restored here
+
+    REQUIRE(limit_lowered);
+    CHECK(dead);
+    CHECK(seen.worker_dead);
+    CHECK(seen.inert);
+    CHECK_FALSE(seen.boot_inert);
+    CHECK(refused);
+    CHECK(refusal.find("not started") != std::string::npos);
+    CHECK(never_stalled);
+    const auto after = mech->stats();
+    CHECK(after.worker_dead);
+    CHECK(after.inert);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (dead && seen.worker_dead && seen.inert && !seen.boot_inert)
+        deaf_child_report(report_fd, "D\n");
+    if (refused && refusal.find("not started") != std::string::npos)
+        deaf_child_report(report_fd, "W\n");
+    if (never_stalled)
+        deaf_child_report(report_fd, "Q\n");
+
+    mech->stop(); // must return: the worker is already gone
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accepting watches and "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985][pollfail]") {
+    // This scenario needs RLIMIT_NOFILE at 1 (poll() fails with EINVAL only when nfds exceeds the
+    // soft limit), and the ASan+UBSan runtime needs file descriptors of its own: UBSan's vptr
+    // check opens a pipe on its first sight of each polymorphic type, so the instrumented child
+    // aborts inside the one-descriptor window (measured, #8985: "CHECK failed:
+    // sanitizer_posix_libcdep.cpp ... pipe(fds)"). Pre-warming one type is not enough because
+    // the worker reaches several more (callbacks, sinks) inside the window. The two requirements
+    // are incompatible, so the case does not run in an address-sanitizer build; ThreadSanitizer
+    // and plain builds run it.
+#if defined(__SANITIZE_ADDRESS__)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#endif
+#endif
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus poll-failure case needs "
+                          "it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // The child keeps its bus up throughout (nfds must stay 2), so the daemon stays alive until
+    // the child has reported everything it will report.
+    const std::string reports = read_until(report_r.get(), 30000ms, [](const std::string& b) {
+        return b.find('T') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
+    CHECK(reports.find('R') != std::string::npos); // armed with Poll coverage before the limit
+    CHECK(reports.find('D') != std::string::npos); // worker_dead, inert, not boot_inert
+    CHECK(reports.find('W') != std::string::npos); // a fresh watch() refused
+    CHECK(reports.find('Q') != std::string::npos); // dead worker never stalled
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    // The proof that the poll-failure branch, not a bus-lost path, ended the worker.
+    CHECK(log.find("spark_service: poll failed") != std::string::npos);
+}
+
+// ── #8985: a lost system bus reads inert until a reconnect passes the check ────────────────────
+//
+// A hidden child arms an absent unit on a private bus, with the test-only retry constant
+// (`absent_retry`) lowered so the reopen is attempted within a fraction of a second rather
+// than after the 30 s backstop. The parent kills the daemon (the child must read
+// `backend_down`, hence `inert`, never `worker_dead` or `boot_inert`), then restarts it on the
+// same socket path (the child must read healthy again).
+//
+// Child report tokens: "R" = armed on the private bus and reading healthy; "B" = bus lost:
+// backend_down and inert, not worker_dead, not boot_inert; "C" = recovered: neither
+// backend_down nor inert; "T" = stop() returned. "I" = the mechanism reported inert at start.
+#define YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: bus lost then recovered on a private bus"
+
+TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    {
+        // BEFORE the watch: the retry delay is read when the unit is armed.
+        ServiceMechanismTestControls c;
+        c.absent_retry = 300ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    REQUIRE(mech->watch("k-8985-busloss", absent_unit_params_8985("bus")).has_value());
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The parent now kills the daemon: the socket hangup wakes the worker (liveness only).
+    const bool lost = eventually_8985(
+        [&] {
+            const auto s = mech->stats();
+            return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+        },
+        10000ms);
+    CHECK(lost);
+    if (lost)
+        deaf_child_report(report_fd, "B\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert until a "
+          "reconnect passes the probe and the re-arm pass (#8985)",
+          "[spark][mechanism][linux][8985][busloss]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus bus-loss case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // 1) Wait for the child to be armed and healthy, then kill the daemon.
+    std::string reports = read_until(report_r.get(), 15000ms, [](const std::string& b) {
+        return b.find('R') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    INFO("child tokens so far: " << reports << "\nchild output:\n" << slurp(child_log));
+    REQUIRE(reports.find('R') != std::string::npos);
+    bus.kill();
+
+    // 2) Wait for the child to read the loss, then bring the daemon back on the same socket.
+    reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
+        return (reports + b).find('B') != std::string::npos;
+    });
+    REQUIRE(reports.find('B') != std::string::npos);
+    REQUIRE(bus.restart());
+
+    // 3) The child reports the recovery and then that stop() returned.
+    reports += read_until(report_r.get(), 70000ms, [&](const std::string& b) {
+        return (reports + b).find('T') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
+    CHECK(reports.find('R') != std::string::npos); // armed and healthy
+    CHECK(reports.find('B') != std::string::npos); // backend_down and inert after the daemon died
+    CHECK(reports.find('C') != std::string::npos); // healthy again after the daemon came back
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    // One outage, one recovery: the reconnect line is logged exactly once (HP-1).
+    std::size_t reconnected_lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++reconnected_lines;
+    CHECK(reconnected_lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: reopening the system bus is paced, and the clear is not vacuous ───────────────────
+//
+// Two hidden children on a private bus, each with `absent_retry` lowered to 200 ms BEFORE the
+// watch (the retry delay is read when the unit is armed).
+//
+// Pacing (UP-1/CA-1): while the daemon stays dead, a failed reopen must advance every unit's
+// backstop so the next attempt is one absent_retry away. Before the fix the backstop of an armed
+// unit stayed in the past and the worker retried the reopen in a tight loop, about one full core.
+// The child measures CLOCK_PROCESS_CPUTIME_ID against wall time over a window of 7.5 retry
+// periods; the child process holds only the test thread (asleep) and the mechanism worker.
+// Tokens: "R" armed and healthy; "B" bus lost (backend_down, inert); "K" CPU/wall < 0.5 (paced);
+// "S" CPU/wall >= 0.5 (spinning); "T" stop() returned; "I" inert at start.
+//
+// Zero-unit recovery (UP-2): a pin that a reopen with nothing to re-arm still recovers. The unit
+// is unwatched while the bus is down (zero units, so the re-arm pass has nothing to find), then
+// the daemon returns: `backend_down` clears and the "system bus reconnected" line is logged
+// exactly then. Tokens: "R", "B", "U" unit unwatched while down, "C" recovered, "T", "I".
+// This case does NOT prove the probe. The probe's NoOwner branch is driven by the no-owner cases
+// further down; its NoAnswer branch (a connection that accepts and then fails every call) cannot
+// be produced with a stock dbus-daemon, so it is argued by reading, not driven.
+#define YUZU_SPARK_8985_PACING_CHILD_CASE_NAME \
+    "Service 8985 child: reopen retries are paced while the bus stays down"
+#define YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME \
+    "Service 8985 child: a reopen with zero units recovers and logs the reconnect"
+
+namespace {
+/// What a child case saw from one mechanism: emits, fault edges, and the coverage values.
+struct Observed8985 {
+    std::mutex mu;
+    std::vector<std::pair<std::string, SparkData>> emits;
+    std::vector<std::tuple<std::string, bool, std::string>> faults;
+    std::atomic<bool> poll{false};
+    std::atomic<bool> none{false};
+
+    std::size_t emit_count() {
+        std::lock_guard lk(mu);
+        return emits.size();
+    }
+    bool fault_edge(bool faulted, std::string_view reason_part = {}) {
+        std::lock_guard lk(mu);
+        for (const auto& [k, f, r] : faults)
+            if (f == faulted && r.find(reason_part) != std::string::npos)
+                return true;
+        return false;
+    }
+};
+} // namespace
+
+namespace {
+double process_cpu_seconds_8985() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+/// The mechanism, armed on one absent unit with absent_retry lowered, reading healthy.
+struct ReopenChild8985 {
+    std::atomic<bool> poll_coverage{false};
+    Observed8985 obs; // declared before `mech`: the worker's callbacks use it until stop()
+    std::unique_ptr<ISparkMechanism> mech;
+    int report_fd{-1};
+
+    /// Returns after "R" was reported. Reports "I" and fails when the bus is unreachable. The
+    /// watched unit is the absent one unless `params` names another.
+    void arm_and_report(const char* key, std::optional<SparkParams> params = std::nullopt) {
+        report_fd = private_bus_child_report_fd();
+        mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([this](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+            else if (c == SparkCoverage::None)
+                obs.none.store(true, std::memory_order_release);
+        }));
+        ServiceMechanismTestControls c;
+        c.absent_retry = 200ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        mech->start(
+            [this](const std::string& k, SparkData d) {
+                std::lock_guard lk(obs.mu);
+                obs.emits.emplace_back(k, std::move(d));
+            },
+            [this](const std::string& k, bool f, std::string_view r) {
+                std::lock_guard lk(obs.mu);
+                obs.faults.emplace_back(k, f, std::string{r});
+            });
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        REQUIRE(mech->watch(key, params ? *params : absent_unit_params_8985("reopen")).has_value());
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+    }
+
+    /// True once the daemon's death reads as a lost bus; reports "B".
+    bool await_lost() {
+        const bool lost = eventually_8985(
+            [&] {
+                const auto s = mech->stats();
+                return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+            },
+            10000ms);
+        if (lost)
+            deaf_child_report(report_fd, "B\n");
+        return lost;
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME, "[.][8985-pacing-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-pacing");
+
+    REQUIRE(ch.await_lost());
+    // Settle past one full retry period, so any backstop left over from before the loss has
+    // expired: a tight loop, if there is one, is running by now.
+    std::this_thread::sleep_for(400ms);
+    const auto wall0 = std::chrono::steady_clock::now();
+    const double cpu0 = process_cpu_seconds_8985();
+    std::this_thread::sleep_for(1500ms);
+    const double cpu1 = process_cpu_seconds_8985();
+    const auto wall1 = std::chrono::steady_clock::now();
+    const double wall_s = std::chrono::duration<double>(wall1 - wall0).count();
+    const double ratio = (cpu1 - cpu0) / wall_s;
+    std::fprintf(stderr, "8985 pacing: cpu=%.4f s wall=%.4f s ratio=%.4f\n", cpu1 - cpu0, wall_s,
+                 ratio);
+    std::fflush(stderr);
+    // The bus must have stayed down for the whole window, or the ratio proves nothing.
+    CHECK(ch.mech->stats().backend_down);
+    CHECK(ratio < 0.5); // paced: a handful of failed connects; a tight loop reads about 1.0
+    deaf_child_report(ch.report_fd, ratio < 0.5 ? "K\n" : "S\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME, "[.][8985-zerounit-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-zerounit");
+
+    REQUIRE(ch.await_lost());
+    // Zero units while the bus is down: the re-arm pass after the reopen has nothing to check.
+    ch.mech->unwatch("k-8985-zerounit");
+    // The worker handles the removal on its next wake (the eventfd), long before this ends.
+    std::this_thread::sleep_for(500ms * yuzu::test::kSpinScale);
+    deaf_child_report(ch.report_fd, "U\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = ch.mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+namespace {
+/// Parent-side rig shared by the reopen cases: a private daemon, the report pipe and the child.
+struct ReopenRig8985 {
+    yuzu::test::TempDir scratch{"yuzu_test_8985_"};
+    std::unique_ptr<PrivateBus> bus;
+    std::string child_log;
+    yuzu::agent::ScopedFd report_r;
+    SpawnedChild child;
+    std::string reports;
+    /// Set before start(): the fake owner's served-unit prefix and held-LoadUnit unit
+    /// (PrivateBus::set_fake_units).
+    std::string fake_active_prefix;
+    std::string fake_drop_unit;
+
+    void start(const char* child_case, bool with_systemd1 = true,
+               std::vector<std::string> extra_env = {}) {
+        const std::string daemon = find_on_path("dbus-daemon");
+        if (daemon.empty())
+            skip_or_fail_dbus("dbus-daemon is not installed: the private-bus reopen case needs it");
+        std::error_code ec;
+        std::filesystem::create_directories(scratch.path, ec);
+        REQUIRE(!ec);
+        bus = std::make_unique<PrivateBus>(scratch.path, daemon, with_systemd1);
+        bus->set_fake_units(fake_active_prefix, fake_drop_unit);
+        if (!bus->path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus->sock());
+        child_log = (scratch.path / "child.log").string();
+        REQUIRE(bus->start());
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        report_r.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        extra_env.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus->address());
+        child.adopt(spawn_hidden_case(self_exe(), child_case, extra_env, report_w.get(),
+                                      child_log));
+        report_w.reset();
+    }
+
+    /// Reads until `token` shows up or `bound` passes; `reports` accumulates everything read.
+    bool await(char token, std::chrono::milliseconds bound) {
+        reports += read_until(report_r.get(), bound, [&](const std::string& b) {
+            return (reports + b).find(token) != std::string::npos;
+        });
+        return reports.find(token) != std::string::npos;
+    }
+};
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, private bus): a dead bus is retried every absent_retry, not "
+          "in a tight loop (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon stays dead for the whole case
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('B') != std::string::npos);
+    CHECK(rig.reports.find('K') != std::string::npos); // CPU/wall under 0.5
+    CHECK(rig.reports.find('S') == std::string::npos); // not spinning
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The daemon stayed down for the child's whole 1.9 s window, at least 5 retry periods of
+    // 200 ms, so several reopens failed; the operator still reads exactly ONE info line for the
+    // outage (the failed reopens themselves log at debug).
+    std::size_t failed_lines = 0;
+    for (auto at = log.find("system bus reopen failed"); at != std::string::npos;
+         at = log.find("system bus reopen failed", at + 1))
+        ++failed_lines;
+    CHECK(failed_lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units recovers, clearing "
+          "backend_down, and logs the reconnect exactly once (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill();
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('U', 20000ms)); // the unit is unwatched while the bus is down
+    // Nothing has reconnected yet: the line must not exist before the daemon is back.
+    const std::string before = slurp(rig.child_log);
+    CHECK(before.find("system bus reconnected") == std::string::npos);
+    REQUIRE(rig.bus->restart());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('C') != std::string::npos); // recovered with zero units
+    CHECK(rig.reports.find('T') != std::string::npos);
+    std::size_t lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++lines;
+    CHECK(lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a system bus with no org.freedesktop.systemd1 owner is not capable ─────────────────
+//
+// A bus that answers but has no systemd on it cannot serve a Service spark: every unit would read
+// Stopped (absent) for ever, and `service` would be advertised as a capability. The worker asks
+// the bus daemon whether org.freedesktop.systemd1 has an owner as its first act and on every
+// reopen; no owner (or no answer) is a bus fault, retried every absent_retry, never boot-inert,
+// so a boot race or a systemd that starts late heals. Three hidden children on a private bus
+// whose fake systemd1 owner the parent controls.
+//
+// No owner at start: start() returns promptly (it makes no bus call), the mechanism reads inert
+// and backend_down but not boot_inert, a watch() is accepted and its key is faulted, never
+// reported Stopped, and when the owner appears the bus is accepted, the key arms and coverage
+// returns. Tokens: "N" backend_down and inert, not boot_inert, start() prompt; "W" a watch was
+// accepted; "F" the key was faulted with the bus-lost reason; "H" down, inert and no Stopped
+// across the whole no-owner window; "C" recovered; "P" Poll coverage and the key's Stopped
+// returned and the fault cleared; "T" stop() returned and every stat cleared.
+//
+// On reopen (no owner): the daemon returns WITHOUT an owner, so the reopened connection answers
+// but is not accepted: the mechanism stays down and inert, retrying every absent_retry, until the
+// owner returns. The parent drives the phases through marker files in the scratch directory
+// (YUZU_8985_GATE_DIR); the child has no other channel from the parent. Tokens: "R" armed and
+// healthy, "B" bus lost, "H" backend_down and inert held across the whole no-owner window,
+// "C" recovered once the owner returned, "P" Poll coverage returned, "T" stop() returned.
+//
+// Owner lost on a live connection (the daemon stays up): the unit's next resolve reads
+// ServiceUnknown, which is a bus fault, never the unit's absence, so no Stopped is fabricated.
+// Tokens as for the reopen case.
+//
+// The same loss met by the STATE read (read_state, not resolve_path): the fake owner serves two
+// units as loaded and active, and holds back its LoadUnit answer for the second until it has
+// released the org.freedesktop.systemd1 name, so the state read that follows finds no owner. The
+// bus answers ServiceUnknown, which must be a bus fault: reading it as the unit's absence would
+// fabricate a Stopped for the key. Tokens: "R" the first unit armed and Running with Poll
+// coverage, "B" backend_down and inert after the second watch, "H" held with no Stopped (and no
+// emit for the second key) across one second, "C" recovered once the parent restarted the owner,
+// "P" Poll coverage and the fault cleared and both keys Running, "T" stop() returned.
+#define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: no systemd1 owner at start reads as a bus fault and self-heals"
+#define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
+#define YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME \
+    "Service 8985 child: an owner that vanishes before a state read is a bus fault"
+#define YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: a systemd1 owner lost on a live connection is a bus fault"
+
+TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    Observed8985 obs; // outlives the mechanism: its callbacks run on the worker until stop()
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&obs](const std::string&, SparkIncarnation,
+                                              std::chrono::steady_clock::time_point,
+                                              SparkCoverage c) {
+        (c == SparkCoverage::Poll ? obs.poll : obs.none).store(true, std::memory_order_release);
+    }));
+    ServiceMechanismTestControls c;
+    c.absent_retry = 200ms;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    // start() makes no bus call, so it returns promptly whether or not systemd is on the bus.
+    const auto t0 = std::chrono::steady_clock::now();
+    mech->start(
+        [&obs](const std::string& k, SparkData d) {
+            std::lock_guard lk(obs.mu);
+            obs.emits.emplace_back(k, std::move(d));
+        },
+        [&obs](const std::string& k, bool f, std::string_view r) {
+            std::lock_guard lk(obs.mu);
+            obs.faults.emplace_back(k, f, std::string{r});
+        });
+    const auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(took < std::chrono::milliseconds{1000} * yuzu::test::kSpinScale);
+
+    // The worker's first probe finds no owner: a bus fault, not a boot-inert mechanism.
+    const bool down = eventually_8985([&] {
+        const auto s = mech->stats();
+        return s.backend_down && s.inert;
+    });
+    const auto s = mech->stats();
+    CHECK(down);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.stalled);
+    if (down && !s.boot_inert && !s.worker_dead && !s.stalled)
+        deaf_child_report(report_fd, "N\n");
+
+    // A watch is accepted (a late systemd is expected to appear) and its key is faulted at once.
+    const auto r = mech->watch("k-8985-noowner", absent_unit_params_8985("noowner"));
+    CHECK(r.has_value());
+    if (r.has_value())
+        deaf_child_report(report_fd, "W\n");
+    REQUIRE(r.has_value());
+    const bool faulted =
+        eventually_8985([&] { return obs.fault_edge(true, "system bus lost"); });
+    CHECK(faulted);
+    if (faulted)
+        deaf_child_report(report_fd, "F\n");
+
+    // Held for at least three retry periods: still down and inert, and no Stopped is invented.
+    const auto until = std::chrono::steady_clock::now() + 700ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto h = mech->stats();
+        if (!(h.backend_down && h.inert && !h.boot_inert && !h.worker_dead))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    CHECK(obs.emit_count() == 0);
+    CHECK_FALSE(obs.poll.load(std::memory_order_acquire));
+    if (held && obs.emit_count() == 0)
+        deaf_child_report(report_fd, "H\n");
+
+    // The owner appears (the parent starts it after "H"): the next retry accepts the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto h = mech->stats();
+            return !h.backend_down && !h.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+    const bool back = eventually_8985(
+        [&] {
+            return obs.poll.load(std::memory_order_acquire) && obs.emit_count() == 1 &&
+                   obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(back);
+    if (back)
+        deaf_child_report(report_fd, "P\n");
+
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+namespace {
+/// Waits (bounded) for the parent's marker file `name` in the gate directory.
+bool await_gate_8985(const char* name, std::chrono::milliseconds bound) {
+    const char* dir = std::getenv("YUZU_8985_GATE_DIR");
+    if (dir == nullptr)
+        return false;
+    const auto path = std::filesystem::path{dir} / name;
+    return eventually_8985(
+        [&] {
+            std::error_code ec;
+            return std::filesystem::exists(path, ec);
+        },
+        bound);
+}
+
+/// Creates the marker file the child waits for.
+void open_gate_8985(const std::filesystem::path& dir, const char* name) {
+    std::ofstream f(dir / name, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+}
+
+std::size_t count_lines_8985(const std::string& log, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = log.find(needle); at != std::string::npos; at = log.find(needle, at + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, "[.][8985-reopen-noowner-child]") {
+    spdlog::set_level(spdlog::level::debug); // each failed reopen attempt names its cause at debug
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-reopen-noowner");
+    REQUIRE(ch.await_lost());
+
+    // The daemon is back with no owner once the parent opens the first gate.
+    REQUIRE(await_gate_8985("daemon_back", 30000ms));
+    ch.poll_coverage.store(false, std::memory_order_release);
+    // At least three retry periods of 200 ms: the mechanism must read down and inert throughout.
+    const auto until = std::chrono::steady_clock::now() + 1200ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    // The owner returns when the parent opens the second gate: the next retry accepts the bus.
+    REQUIRE(await_gate_8985("owner_back", 30000ms));
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered =
+        eventually_8985([&] { return ch.poll_coverage.load(std::memory_order_acquire); }, 20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): no systemd1 owner at start reads as a bus "
+          "fault, faults a watch, and self-heals when the owner appears (#8985)",
+          "[spark][mechanism][linux][8985][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/false);
+    REQUIRE(rig.await('H', 30000ms));
+    // The first failure was the no-owner one: the once-per-outage info line names that reason.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // systemd registers late
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'N', 'W', 'F', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no systemd1 owner stays "
+          "down and inert until an owner appears (#8985)",
+          "[spark][mechanism][linux][8985][reopen][noowner]") {
+    ReopenRig8985 rig;
+    // The gate directory is the rig's own scratch directory, which exists before the child runs.
+    rig.start(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_8985_GATE_DIR=" + rig.scratch.path.string()});
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon and the owner both go
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.bus->restart_daemon_only()); // the daemon is back, with no systemd1 owner
+    open_gate_8985(rig.scratch.path, "daemon_back");
+    REQUIRE(rig.await('H', 30000ms));
+    // The no-owner window is over: nothing has reconnected yet.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    open_gate_8985(rig.scratch.path, "owner_back");
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The no-owner window held at least three retry periods, so at least three attempts were
+    // refused for that reason. Each attempt is one DEBUG line naming the cause; the needle
+    // names that line only, because the once-per-outage info line can carry the same reason
+    // (when the first failed attempt of the outage was this one) and would then count twice.
+    CHECK(count_lines_8985(before, "system bus reopen attempt failed (no org.freedesktop.systemd1 "
+                                   "owner on the system bus)") >= 3);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME, "[.][8985-ownerloss-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-ownerloss");
+    // The unit's own Stopped (the fake answers NoSuchUnit) has been reported once.
+    REQUIRE(eventually_8985([&] { return ch.obs.emit_count() == 1; }));
+
+    // The parent stops the fake owner; the daemon stays up. The next resolve reads
+    // ServiceUnknown, which must be a bus fault and not the unit's absence.
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped was reported again, and no Poll coverage came back while the owner was gone.
+    CHECK(ch.obs.emit_count() == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner lost on a live connection is a "
+          "bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->stop_systemd1(); // the daemon stays up: only the owner of the name goes
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line (naming the missing owner), one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+namespace {
+/// The units the [readstate] fake owner serves as active (prefix) and the one it drops the name on.
+constexpr const char* kReadstateUnitA8985 = "yuzu-active-8985-a.service";
+constexpr const char* kReadstateUnitB8985 = "yuzu-active-8985-b.service";
+constexpr const char* kReadstatePrefix8985 = "yuzu-active-8985-";
+
+/// How many emits `obs` holds for `key`, optionally only those carrying `state`.
+std::size_t count_emits_8985(Observed8985& obs, std::string_view key,
+                             std::optional<ServiceRunState> state = std::nullopt) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& [k, d] : obs.emits)
+        if (k == key && (!state || std::get<ServiceSparkData>(d).state == *state))
+            ++n;
+    return n;
+}
+
+std::size_t count_state_emits_8985(Observed8985& obs, ServiceRunState state) {
+    std::lock_guard lk(obs.mu);
+    std::size_t n = 0;
+    for (const auto& e : obs.emits)
+        if (std::get<ServiceSparkData>(e.second).state == state)
+            ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME, "[.][8985-readstate-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-rs-a", SparkParams{ServiceSparkParams{kReadstateUnitA8985}});
+    // The first unit reads Running through the unit object's ActiveState (an active unit is a
+    // positive control: the fake's state-read answer is what the classification is judged on).
+    REQUIRE(eventually_8985([&] {
+        return count_emits_8985(ch.obs, "k-8985-rs-a", ServiceRunState::Running) == 1;
+    }));
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+
+    // The second unit: the fake releases the name before it answers LoadUnit, so the state read
+    // that follows meets a destination with no owner (ServiceUnknown).
+    REQUIRE(ch.mech->watch("k-8985-rs-b", SparkParams{ServiceSparkParams{kReadstateUnitB8985}})
+                .has_value());
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped for either key, nothing at all for the second, and no Poll coverage.
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-b") == 0);
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false) &&
+                   count_emits_8985(ch.obs, "k-8985-rs-b", ServiceRunState::Running) == 1;
+        },
+        20000ms);
+    CHECK(covered);
+    // The first key's Running is the same edge: reported once, never again, never Stopped.
+    CHECK(count_emits_8985(ch.obs, "k-8985-rs-a") == 1);
+    CHECK(count_state_emits_8985(ch.obs, ServiceRunState::Stopped) == 0);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner that vanishes before a state "
+          "read is a bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    rig.fake_active_prefix = kReadstatePrefix8985;
+    rig.fake_drop_unit = kReadstateUnitB8985;
+    rig.start(YUZU_SPARK_8985_READSTATE_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    // The fake gave the name up itself; the parent reaps it and brings a fresh owner that no
+    // longer drops the name.
+    rig.bus->stop_systemd1();
+    rig.bus->set_fake_units(kReadstatePrefix8985);
+    REQUIRE(rig.bus->start_systemd1());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The classification reached the state read: the second unit's LoadUnit succeeded (the
+    // fake answered it), so the fault came from the ActiveState read, not from resolving.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") >= 1);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a second start() never disturbs a running, boot-inert or dead mechanism ───────────
+//
+// The Linux worker has three death exits (the two run() catch blocks and the poll() failure) and
+// each clears started_. A second start() after one of them used to fall through: it opened a
+// second bus and eventfd over the held ones and move-assigned thread_ over a joinable thread,
+// which is std::terminate(). A hidden child runs the three situations in turn (a terminate would
+// take the whole test process down, hence the child). Tokens: "H" start() twice on a healthy
+// mechanism left descriptors and threads alone and kept the first callbacks; "R" the death
+// mechanism is armed with Poll coverage; "D" its poll() failed (worker_dead, inert, not
+// boot_inert); "S" a second start() with fresh callbacks changed no descriptor count and left
+// the death standing; "A" after stop() a start() works again and delivers to the fresh
+// callbacks; "N" start() twice on a boot-inert mechanism left everything alone; "T" done;
+// "I" the private bus was unreachable.
+#define YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME \
+    "Service 8985 child: a second start() leaves running inert and dead mechanisms alone"
+
+namespace {
+/// Counts emits; the Stopped emit of an absent unit is how a case sees a callback is live.
+struct EmitCount8985 {
+    std::atomic<int> n{0};
+    SparkEmitFn fn() {
+        return [this](const std::string&, SparkData) { n.fetch_add(1, std::memory_order_relaxed); };
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const auto no_fault = [](const std::string&, bool, std::string_view) {};
+
+    // 1) Healthy: a repeat start() is a no-op and the first callbacks stay installed.
+    {
+        // Declared before the mechanism: its destructor (stop()) must run first.
+        EmitCount8985 first;
+        EmitCount8985 second;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start(first.fn(), no_fault);
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        const auto fds = linux_fd_count();
+        const auto threads = settled_linux_thread_count();
+        mech->start(second.fn(), no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        expect_all_stats_false_8985(mech->stats());
+        REQUIRE(mech->watch("k-8985-restart-h", absent_unit_params_8985("rh")).has_value());
+        REQUIRE(eventually_8985([&] { return first.n.load(std::memory_order_relaxed) >= 1; }));
+        CHECK(second.n.load(std::memory_order_relaxed) == 0);
+        mech->stop();
+        deaf_child_report(report_fd, "H\n");
+    }
+
+    // 2) Dead by a poll() failure (the RLIMIT route of the poll-failure case), then start().
+    {
+        std::atomic<bool> poll_coverage{false};
+        EmitCount8985 first;
+        EmitCount8985 fresh;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+        }));
+        mech->start(first.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-d", absent_unit_params_8985("rd")).has_value());
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+
+        warm_logger_vptr_cache_8985();
+        bool limit_lowered = false;
+        bool dead = false;
+        {
+            NofileSoftLimit8985 limit{1};
+            limit_lowered = limit.lowered();
+            if (limit_lowered) {
+                mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails
+                dead = eventually_8985([&] { return mech->stats().worker_dead; });
+            }
+        } // the limit is restored here: the second start() must not fail for want of descriptors
+        REQUIRE(limit_lowered);
+        REQUIRE(dead);
+        // started_ clears a moment after worker_dead is published.
+        std::string refusal;
+        REQUIRE(eventually_8985([&] {
+            auto r = mech->watch("k-8985-restart-d2", absent_unit_params_8985("rd2"));
+            if (r.has_value())
+                return false;
+            refusal = r.error();
+            return true;
+        }));
+        deaf_child_report(report_fd, "D\n");
+
+        const auto fds = linux_fd_count();
+        mech->start(fresh.fn(), no_fault); // before the guard: std::terminate
+        CHECK(linux_fd_count() == fds);
+        const auto s = mech->stats();
+        CHECK(s.worker_dead);
+        CHECK(s.inert);
+        CHECK_FALSE(s.boot_inert);
+        deaf_child_report(report_fd, "S\n");
+
+        // stop() joins the dead thread and releases everything; start() then works again.
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        mech->start(fresh.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-a", absent_unit_params_8985("ra")).has_value());
+        CHECK(eventually_8985([&] { return fresh.n.load(std::memory_order_relaxed) >= 1; }));
+        expect_all_stats_false_8985(mech->stats());
+        mech->stop();
+        deaf_child_report(report_fd, "A\n");
+    }
+
+    // 3) Boot-inert (no bus reachable): a repeat start() changes nothing.
+    {
+        REQUIRE(::setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent-yuzu-8985/bus", 1) == 0);
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        REQUIRE(mech->stats().boot_inert);
+        const auto fds = linux_fd_count();
+        const auto threads = settled_linux_thread_count();
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        CHECK(mech->stats().boot_inert);
+        CHECK(mech->stats().inert);
+        CHECK_FALSE(mech->stats().worker_dead);
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        deaf_child_report(report_fd, "N\n");
+    }
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a second start() after a poll() failure death "
+          "returns early, and start() twice is a no-op when running or boot-inert (#8985)",
+          "[spark][mechanism][linux][8985][restart]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME);
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << slurp(rig.child_log));
+    for (const char t : {'H', 'R', 'D', 'S', 'A', 'N', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    REQUIRE(exited);
+    // A std::terminate() in the child would be SIGABRT here, not a normal exit.
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// The harness itself (#8985): the fake org.freedesktop.systemd1 owner is there when asked for,
+// absent when not, and can be stopped and started on its own, with the daemon staying up.
+TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 owner is present, "
+          "absent or restartable on request (#8985)",
+          "[spark][mechanism][linux][8985][harness]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus harness case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    constexpr const char* kName = "org.freedesktop.systemd1";
+    {
+        PrivateBus bus(scratch.path, daemon, /*with_systemd1=*/false);
+        if (!bus.path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+        REQUIRE(bus.start());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.stop_systemd1();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart_daemon_only());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+    }
+    {
+        PrivateBus bus(scratch.path, daemon); // with_systemd1 defaults to true
+        REQUIRE(bus.start());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart()); // the daemon and the owner both come back
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.kill();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName)); // no daemon, no owner
+    }
+}
+
+// ── #8985: the LEGACY Linux guard reads ServiceUnknown as an unavailable destination ────────
+//
+// SystemdServiceGuard (the legacy `service` guard, still the production path while prefer_spark_
+// is false) classified org.freedesktop.DBus.Error.ServiceUnknown as unit ABSENCE through the
+// shared systemd_error_name_is_absence(). On a reachable bus where org.freedesktop.systemd1 has no
+// owner that name means the DESTINATION is unavailable, so the guard fabricated Absent (a false
+// drift for a `service-running` rule). The guard now uses systemd_unit_error_is_absence
+// (the pure case is in test_guard_systemd.cpp) at both sites: the LoadUnit resolve and the
+// ActiveState read. These cases run the REAL guard in a hidden child against a private daemon.
+//
+// The guard watches a Desired::Running rule: Absent is not compliant for Running, so a fabricated
+// Absent is visible on the sink as a drift with detected_value "absent" (for Desired::Stopped
+// Absent is compliant and the sink stays silent, which would hide the defect). Tokens: "R" the
+// guard started; "D:<value>" a drift reached the sink; "T" done.
+#define YUZU_GUARD_8985_CHILD_CASE_NAME \
+    "Guard 8985 child: run the legacy systemd service guard on the private bus"
+
+TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const char* unit = std::getenv("YUZU_GUARD_8985_UNIT");
+    REQUIRE(unit != nullptr);
+    const char* await_env = std::getenv("YUZU_GUARD_8985_AWAIT_DRIFT");
+    const bool await_drift = await_env != nullptr && std::string_view{await_env} == "1";
+
+    std::atomic<int> drifts{0};
+    // Counts the guard's transient-error lines, so the quiet window below starts only once the
+    // first reconcile has actually logged (not after a fixed delay from start()).
+    auto transient_seen = std::make_shared<std::atomic<int>>(0);
+    spdlog::default_logger()->sinks().push_back(std::make_shared<spdlog::sinks::callback_sink_mt>(
+        [transient_seen](const spdlog::details::log_msg& m) {
+            const std::string_view payload(m.payload.data(), m.payload.size());
+            if (payload.find("transient error") != std::string_view::npos)
+                transient_seen->fetch_add(1, std::memory_order_relaxed);
+        }));
+    yuzu::agent::ServiceGuard::Config cfg;
+    cfg.rule_id = "guard-8985";
+    cfg.rule_name = "guard 8985";
+    cfg.service_name = unit;
+    cfg.desired = yuzu::agent::ServiceGuard::Desired::Running;
+    cfg.event_debounce_ms = 0;
+    yuzu::agent::SystemdServiceGuard guard(cfg, [&](const yuzu::agent::GuardDrift& d) {
+        drifts.fetch_add(1, std::memory_order_relaxed);
+        const std::string tok = "D:" + d.detected_value + "\n";
+        deaf_child_report(report_fd, tok.c_str());
+    });
+    REQUIRE(guard.start()); // a bus with no systemd1 owner is still a bus: start() succeeds
+    deaf_child_report(report_fd, "R\n");
+    if (await_drift) {
+        (void)eventually_8985([&] { return drifts.load(std::memory_order_relaxed) >= 1; }, 20000ms);
+    } else {
+        // The first reconcile runs on the watch thread at start and the next is a 30 s retry
+        // away: wait for its transient-error line, then hold a quiet window so a second
+        // attempt (a tight loop) would show up as a second line.
+        (void)eventually_8985([&] { return transient_seen->load(std::memory_order_relaxed) >= 1; },
+                              20000ms);
+        std::this_thread::sleep_for(2500ms * yuzu::test::kSpinScale);
+    }
+    guard.stop();
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a bus with no systemd1 owner is a transient "
+          "fault at the LoadUnit resolve, never an absent unit, and is retried at the paced "
+          "cadence (#8985)",
+          "[spark][linux][8985][guard][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/false,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // Never a fabricated Absent: the sink saw no drift of any kind.
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The resolve took the transient branch, and named the cause. One attempt in the window:
+    // the retry is kAbsentRetryMs (30 s) away, not a tight loop.
+    CHECK(count_lines_8985(log, "LoadUnit 'yuzu-nosuch-8985-guard.service' transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that answers NoSuchUnit is a "
+          "genuine absent unit and still reads Absent (#8985)",
+          "[spark][linux][8985][guard][absent]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-nosuch-8985-guard.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=1"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find("D:absent\n") != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The owner answered, so the resolve was NOT the transient branch.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that vanishes before the "
+          "ActiveState read is a transient fault, never an absent unit (#8985)",
+          "[spark][linux][8985][guard][ownerloss][readstate]") {
+    ReopenRig8985 rig;
+    // The fake serves the unit and releases the systemd1 name before it answers LoadUnit, so the
+    // state read that follows meets a destination with no owner (ServiceUnknown).
+    rig.fake_active_prefix = "yuzu-guard-8985-";
+    rig.fake_drop_unit = "yuzu-guard-8985-a.service";
+    rig.start(YUZU_GUARD_8985_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_GUARD_8985_UNIT=yuzu-guard-8985-a.service",
+               "YUZU_GUARD_8985_AWAIT_DRIFT=0"});
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('R') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    CHECK(rig.reports.find("D:") == std::string::npos);
+    // The fault came from the state read: the unit resolved (no LoadUnit warning), and the read
+    // named the cause.
+    CHECK(count_lines_8985(log, "LoadUnit") == 0);
+    CHECK(count_lines_8985(log, "ActiveState read transient error") == 1);
+    CHECK(count_lines_8985(log, "org.freedesktop.DBus.Error.ServiceUnknown") >= 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -12637,6 +14899,463 @@ struct ServiceEmitCollector {
 };
 
 } // namespace
+
+// ── #8985: a dead or wedged Windows Service SCM thread must not read healthy ───────────────
+//
+// Direct-mechanism cases against the real SCM (no engine). Winmgmt is always present and is
+// only ever watched here, never stopped or started. Watching it makes the worker stage an
+// establishment report on the Add, and that report reaches the sink the case installs on the
+// worker itself, so a sink that throws kills the SCM thread through run()'s catch blocks.
+
+namespace {
+
+void expect_all_stats_false_8985w(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+void start_service_mechanism_8985w(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+/// Kills the SCM thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985w(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert); // the SCM must be reachable on a Windows host
+
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared scm_ok_ (a moment after worker_dead is
+    // published: the death stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(spark_key(spec) + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone, and started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a non-std exception "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw 8985; });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a dead SCM thread is joined by the destructor "
+          "when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    // started_ must stay set after a death: clearing it would make stop() return before the
+    // join, and destroying a joinable std::thread calls std::terminate.
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage) {
+            throw std::runtime_error("sink threw (8985)");
+        }));
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        const auto spec = service_spec("Winmgmt");
+        REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism with a dead worker without terminating");
+}
+
+// ── #8985 stall detection: a Windows Service SCM thread stuck inside a pass reads inert ────
+//
+// The worker brackets everything except its one alertable wait with its pulse. The report that
+// Add stages is dispatched on the worker AFTER the wait returns, so an establishment sink that
+// blocks there holds the worker inside a pass, with no lock held. There is deliberately NO
+// entry-stamp case on Windows: run() does nothing a test can block before its first wait (the
+// commands are drained after the wait), so the entry stamp is argued, not tested.
+
+namespace {
+
+/// A one-shot gate for the establishment sink: arm() makes the NEXT sink call block until
+/// release(); once released it never blocks again. The worker is parked inside the sink, a
+/// callback running on the stamped SCM thread, so the pass is genuinely stuck.
+struct SinkGate8985w {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    std::atomic<int> calls{0};
+
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+    }
+    void on_report() {
+        calls.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        if (!armed || released)
+            return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Releases the gate on every exit path. Declared AFTER the mechanism, so it is destroyed
+/// FIRST: a failed REQUIRE can then never leave stop() joining a worker parked in the sink.
+struct GateReleaser8985w {
+    SinkGate8985w& gate;
+    explicit GateReleaser8985w(SinkGate8985w& g) : gate(g) {}
+    ~GateReleaser8985w() { gate.release(); }
+    GateReleaser8985w(const GateReleaser8985w&) = delete;
+    GateReleaser8985w& operator=(const GateReleaser8985w&) = delete;
+};
+
+/// Captures the warn lines the mechanism writes through the process default logger (those
+/// that carry "spark_service:"): the RegLogCapture technique, and the same precondition.
+/// Nothing else may log through spdlog's free functions while an instance is alive, and an
+/// instance is declared BEFORE the mechanism so the worker is joined before the previous
+/// logger is restored. Zero captured lines MUST be read as "the swap did not reach the
+/// library" (#3355), never as "no warn".
+class SvcLogCapture8985w {
+public:
+    SvcLogCapture8985w() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~SvcLogCapture8985w() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    SvcLogCapture8985w(const SvcLogCapture8985w&) = delete;
+    SvcLogCapture8985w& operator=(const SvcLogCapture8985w&) = delete;
+
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "svc_warn_capture_win";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_service:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+SparkEstablishedFn gate_sink_8985w(SinkGate8985w& gate) {
+    return [&gate](const std::string&, SparkIncarnation, std::chrono::steady_clock::time_point,
+                   SparkCoverage) { gate.on_report(); };
+}
+
+void set_stall_deadline_8985w(ISparkMechanism& mech, std::chrono::milliseconds d) {
+    ServiceMechanismTestControls c;
+    c.stall_deadline = d;
+    REQUIRE(set_service_test_controls_for_test(mech, std::move(c)));
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985w(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985w(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread stuck inside a pass reads stalled "
+          "and inert, and logs when it resumes (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    SinkGate8985w gate;
+    SvcLogCapture8985w log;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 50ms);
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+
+    CHECK(eventually([&] { return reads_stalled_8985w(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985w(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it resumes (the peek
+    // sits before its next wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("service mechanism") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
+    }
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a parked idle SCM thread never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The worker has finished its pass and is parked in its alertable wait.
+    REQUIRE(eventually([&] { return reads_healthy_8985w(*mech); }));
+
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985w(*mech, deadline);
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985w(*mech));
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control does not reset "
+          "a long deadline to zero (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 10s);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
+    // the deadline to zero would read stalled here at once.
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+}
+
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985w(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985w(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread that died never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage) { throw std::runtime_error("8985"); }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985w(*mech, deadline);
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    // The pulse Scope closed during unwinding, before the catch block published the death, so a
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
+    // deadlines (a pulse that was never closed would read stalled after one).
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int bad_samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = mech->stats();
+        if (!(s.worker_dead && s.inert && !s.stalled && !s.boot_inert))
+            ++bad_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(bad_samples == 0);
+}
+
+// ── #8985: a failed Windows Service wait stops accepting watches and reads inert ───────────
+//
+// The route to the WAIT_FAILED branch is the one-shot ServiceMechanismTestControls::fail_next_wait
+// seam: the worker treats the result of its next wait as failed, with the real wake handle
+// untouched. The control path ends with a wake, so the wait returns promptly.
+
+TEST_CASE("Service mechanism (Windows, direct): a failed SCM wait reads inert, never boot_inert, "
+          "faults the armed key, and refuses a fresh watch (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    ServiceEmitCollector got;
+    REQUIRE(mech->set_established_sink(got.established_fn()));
+    mech->start(got.emit_fn(), got.fault_fn());
+    REQUIRE_FALSE(mech->stats().boot_inert);
+
+    const auto spec = service_spec("Winmgmt");
+    const std::string key = spark_key(spec);
+    REQUIRE(mech->watch_incarnation(key, spec.params, 1).has_value());
+    // Armed and established: the worker is parked in its wait.
+    REQUIRE(eventually([&] { return got.notification_count_for(key) >= 1; }));
+    CHECK_FALSE(mech->stats().worker_dead);
+
+    ServiceMechanismTestControls c;
+    c.fail_next_wait = true;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // The armed key is told its watcher is gone (the fault is dispatched a moment after the
+    // death is published).
+    CHECK(eventually([&] {
+        std::lock_guard lk(got.mu);
+        return std::any_of(got.faults.begin(), got.faults.end(), [&](const auto& f) {
+            return std::get<0>(f) == key && std::get<1>(f) &&
+                   std::get<2>(f) == "mechanism thread terminating";
+        });
+    }));
+
+    // watch() is refused: scm_ok_ was cleared with the death (a fresh watch must not queue into
+    // a thread that will never drain it).
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(key + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must join: started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a mechanism whose wait failed is joined by the "
+          "destructor when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism whose wait failed without terminating");
+}
 
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
 // mirrors the engine-level live test above but installs a test-local sink

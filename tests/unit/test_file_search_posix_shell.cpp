@@ -10,6 +10,12 @@
  * is on. They live under the canonical build root (MESON_BUILD_ROOT, so not under /tmp, which is often tmpfs
  * on Linux and a link on macOS) in a yuzu_test_ directory that is removed afterwards. Where the volume does
  * not report extents the case says so and checks only that the answer is `unsupported`, never `failed`.
+ * The package_files probe cases are real-disk for the same reason, and for one more: the probe's whole job
+ * is what the kernel says to a no-follow open of a hop and a fstatat of a leaf, so a fake could only
+ * restate the code. Each builds a small tree (a file, directories, a file link, a directory link, a FIFO)
+ * in its own salted yuzu_test_ directory and drives os_make_package_probe() directly; no process is
+ * started and nothing waits. Only Linux has a probe: elsewhere the factory is empty and only that is
+ * asserted. The alias accept and reject rule is pure and is pinned in test_file_search_package.cpp.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - planner: dropping the permitted bit along with the effective one, raising a bit that is not permitted,
@@ -22,6 +28,14 @@
  *  - extents: mapping a hole to an allocated extent, losing the compressed flag's role, or reading a
  *    failure as `unsupported` fails the shell cases; reporting `shared` for a file that is not a clone, or
  *    not reporting it for one, fails the clone case.
+ *  - package probe (Linux): following a link, at a hop or at the leaf, answers `file` for the link cases;
+ *    mapping ENOENT, ENOTDIR, EACCES or a FIFO to another kind fails the kind cases (that a FIFO is not
+ *    even opened is not visible from outside: the shared open refuses a non-regular file as well); keeping
+ *    a stale hop for a sibling directory, or not dropping the hops a shorter path does not share, fails the
+ *    stack case through the size of the file reached; dropping the descriptor fstat loses the identity and
+ *    the extents; reading a link for a name outside the six, or a link text that does not equal an
+ *    independent readlink, fails the link-text case. The denied case needs an account the kernel refuses
+ *    (not root, no capability the hook could raise) and says so when it is skipped.
  *  - capability scope (Linux, bit permitted): not dropping the bit, or a raise that outlives its scope,
  *    fails the thread case; dropping it on every thread instead of the caller's fails the other-thread
  *    check. The worker case runs the plugin's own runner and hook (run_on_worker, around_lookup_hook): it
@@ -40,8 +54,10 @@
 #include <linux_thread_caps.hpp>
 #include <macos_network_mounts.hpp>
 #include <network_fstype.hpp>
+#include <yuzu/agent/scoped_fd.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -441,6 +457,210 @@ TEST_CASE("file_search extents shell: a clone shares all its blocks and a plain 
         CHECK((e.flags & kShared) == 0);
 }
 #endif
+
+// ---- the package_files probe over a real tree ----
+
+namespace {
+
+#if defined(__linux__)
+constexpr bool kLinuxHost = true;
+#else
+constexpr bool kLinuxHost = false;
+#endif
+
+/// The components of an absolute path below "/", as the probe takes them.
+std::vector<std::string> components_of(const fs::path& p) {
+    std::vector<std::string> out;
+    for (const auto& part : p)
+        if (part != "/")
+            out.push_back(part.string());
+    return out;
+}
+
+ProbeResult look_at_path(const PackageProbe& probe, const fs::path& p) {
+    return probe.look(components_of(p));
+}
+
+/// Restores the owner's rights on a directory the case locked, so the fixture can remove it.
+struct Unlock {
+    fs::path path;
+    ~Unlock() {
+        std::error_code ec;
+        fs::permissions(path, fs::perms::owner_all, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("file_search package probe: only Linux has a leg",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    CHECK(static_cast<bool>(os_make_package_probe()) == kLinuxHost);
+}
+
+TEST_CASE("file_search package probe: a file, a directory, a link, a missing name and a FIFO each answer what they are",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return; // off Linux, asserted by the case above
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    write_file(fx.root / "reg.bin", 5000);
+    fs::create_directory(fx.root / "dir");
+    fs::create_symlink(fx.root / "reg.bin", fx.root / "leaf_link");
+    REQUIRE(::mkfifo((fx.root / "fifo").c_str(), 0600) == 0);
+    const PackageProbe probe = make();
+
+    // A regular file: the facts are those of the opened descriptor, the identity is the filesystem's own.
+    struct stat st {};
+    REQUIRE(::stat((fx.root / "reg.bin").c_str(), &st) == 0);
+    const ProbeResult reg = look_at_path(probe, fx.root / "reg.bin");
+    CHECK(reg.kind == ProbeKind::file);
+    CHECK(reg.file.facts.opened);
+    CHECK(reg.file.facts.size == 5000);
+    REQUIRE(reg.file.facts.mtime.has_value());
+    CHECK(*reg.file.facts.mtime == static_cast<std::int64_t>(st.st_mtime));
+    CHECK(reg.id.dev == static_cast<std::uint64_t>(st.st_dev));
+    CHECK(reg.id.file_id == static_cast<std::uint64_t>(st.st_ino));
+    // `failed` is what the extents stay when no descriptor fact was read, so ok or unsupported shows they ran.
+    CHECK((reg.file.extents.state == ExtentsState::ok || reg.file.extents.state == ExtentsState::unsupported));
+
+    const ProbeResult dir = look_at_path(probe, fx.root / "dir");
+    CHECK(dir.kind == ProbeKind::directory);
+    CHECK_FALSE(dir.file.facts.opened);
+
+    // A link at the leaf is counted as a link: its target is never looked at.
+    const ProbeResult leaf_link = look_at_path(probe, fx.root / "leaf_link");
+    CHECK(leaf_link.kind == ProbeKind::link);
+    CHECK_FALSE(leaf_link.first_hop_link);
+    CHECK_FALSE(leaf_link.file.facts.opened);
+
+    // Absent names are definitive answers: a missing leaf, a missing hop and a hop that is a file (ENOTDIR).
+    CHECK(look_at_path(probe, fx.root / "nothing.bin").kind == ProbeKind::missing);
+    CHECK(look_at_path(probe, fx.root / "nodir" / "x.bin").kind == ProbeKind::missing);
+    CHECK(look_at_path(probe, fx.root / "reg.bin" / "x").kind == ProbeKind::missing);
+
+    // Neither a regular file nor a directory nor a link: refused.
+    const ProbeResult fifo = look_at_path(probe, fx.root / "fifo");
+    CHECK(fifo.kind == ProbeKind::unreadable);
+    CHECK_FALSE(fifo.file.facts.opened);
+
+    CHECK(probe.look({}).kind == ProbeKind::unreadable); // the probe is told a path has a component
+}
+
+TEST_CASE("file_search package probe: a link on the way is counted and nothing beneath it is opened",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    fs::create_directory(fx.root / "dir");
+    write_file(fx.root / "dir" / "inner.bin", 11);
+    fs::create_directory_symlink(fx.root / "dir", fx.root / "hop_link");
+    const PackageProbe probe = make();
+
+    // The target of the link holds the file, so a followed link would answer `file`.
+    const ProbeResult through = look_at_path(probe, fx.root / "hop_link" / "inner.bin");
+    CHECK(through.kind == ProbeKind::link);
+    CHECK_FALSE(through.first_hop_link); // the link is not the first component of this path
+    CHECK_FALSE(through.file.facts.opened);
+    CHECK(through.file.facts.size == 0);
+
+    // A refused look leaves the probe usable.
+    const ProbeResult direct = look_at_path(probe, fx.root / "dir" / "inner.bin");
+    CHECK(direct.kind == ProbeKind::file);
+    CHECK(direct.file.facts.size == 11);
+
+    // The first component as a link (the merged-usr shape): flagged, on a host whose /bin is a link.
+    std::error_code ec;
+    if (fs::is_symlink("/bin", ec)) {
+        const ProbeResult bin = probe.look({"bin", "sh"});
+        CHECK(bin.kind == ProbeKind::link);
+        CHECK(bin.first_hop_link);
+        CHECK_FALSE(bin.file.facts.opened);
+    }
+}
+
+TEST_CASE("file_search package probe: paths under one directory share its descriptor and a sibling directory does not inherit it",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    fs::create_directory(fx.root / "dir");
+    fs::create_directory(fx.root / "dir2");
+    write_file(fx.root / "reg.bin", 5000);
+    write_file(fx.root / "dir" / "inner.bin", 11);
+    write_file(fx.root / "dir" / "second.bin", 22);
+    write_file(fx.root / "dir2" / "other.bin", 33);
+    const PackageProbe probe = make();
+
+    // Every answer is checked by the size of the file reached, which names the directory it came from.
+    const auto size_of = [&](const fs::path& p) {
+        const ProbeResult r = look_at_path(probe, p);
+        return r.kind == ProbeKind::file ? static_cast<std::int64_t>(r.file.facts.size) : std::int64_t{-1};
+    };
+    CHECK(size_of(fx.root / "dir" / "inner.bin") == 11);
+    CHECK(size_of(fx.root / "dir" / "second.bin") == 22);   // the held directory is reused
+    CHECK(size_of(fx.root / "dir2" / "other.bin") == 33);   // a sibling: the stale hop is dropped
+    CHECK(size_of(fx.root / "dir" / "other.bin") == -1);    // and `dir` is not inherited by the sibling's file
+    CHECK(size_of(fx.root / "dir" / "inner.bin") == 11);    // back again
+    CHECK(size_of(fx.root / "reg.bin") == 5000);            // a shorter path drops every hop it does not share
+    CHECK(look_at_path(probe, fx.root / "dir" / "nothing").kind == ProbeKind::missing);
+    CHECK(size_of(fx.root / "dir2" / "other.bin") == 33);   // a miss does not poison the next look
+}
+
+TEST_CASE("file_search package probe: a directory the account cannot enter is denied, not missing",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    const fs::path locked = fx.root / "locked";
+    fs::create_directory(locked);
+    Unlock restore{locked};
+    fs::permissions(locked, fs::perms::none);
+    // The case holds only where the refusal is real for this account: not root, and no capability the
+    // probe's lookup hook could raise.
+    bool refused = false;
+    {
+        const yuzu::agent::ScopedFd entered{::open(locked.c_str(), O_RDONLY | O_DIRECTORY)};
+        refused = !entered && errno == EACCES; // errno is read while the owner is alive: its destructor may close
+    }
+#if defined(__linux__)
+    const auto own = caps::detail::read_caps();
+    refused = refused && own.has_value() && !own->permitted.has(caps::kCapDacReadSearch);
+#endif
+    if (!refused) {
+        WARN("file_search package probe: this account can enter a directory with no rights, the denied check is skipped");
+        return;
+    }
+    const PackageProbe probe = make();
+    CHECK(look_at_path(probe, locked / "child").kind == ProbeKind::denied);
+}
+
+TEST_CASE("file_search package probe: the alias link text is read as written, never followed, only for the six names",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    const PackageProbe probe = make();
+    for (const char* name : {"bin", "sbin", "lib", "lib32", "lib64", "libx32"}) {
+        // An independent read of the same link: its text, or nothing when it is no link on this host.
+        std::error_code ec;
+        const fs::path text = fs::read_symlink(fs::path{"/"} / name, ec);
+        const std::string expected = text.string();
+        const auto got = probe.link_text(name);
+        INFO("name: " << name);
+        if (!ec && !expected.empty() && expected.size() < 64)
+            CHECK(got == std::optional<std::string>{expected});
+        else
+            CHECK_FALSE(got.has_value());
+    }
+    // Only the six names are read: /proc/self is a link on every Linux host, and a name outside the six that
+    // names it is refused before any read.
+    std::error_code ec;
+    if (fs::is_symlink("/proc/self", ec))
+        CHECK_FALSE(probe.link_text("proc/self").has_value());
+}
 
 // ---- the name rule of each OS ----
 

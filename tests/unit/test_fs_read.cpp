@@ -391,6 +391,39 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
     }
 }
 
+TEST_CASE("fs_read: the creation time is carried by a stamp but is no part of its change contract", "[fs_read]") {
+    const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
+    fr::FileStamp with_birth = a;
+    with_birth.birth_s = 1600000000;
+    // equal whether or not either reports one: it is information about the file, not a sign it was rewritten
+    CHECK(a == with_birth);
+    CHECK_FALSE(a != with_birth);
+    fr::FileStamp other_birth = a;
+    other_birth.birth_s = 1;
+    CHECK(with_birth == other_birth);
+    // every other field still decides, birth or no birth
+    for (const auto field : {&fr::FileStamp::dev, &fr::FileStamp::id, &fr::FileStamp::size}) {
+        fr::FileStamp moved = with_birth;
+        moved.*field += 1;
+        CHECK(moved != with_birth);
+    }
+    for (const auto field : {&fr::FileStamp::mtime_s, &fr::FileStamp::mtime_ns, &fr::FileStamp::ctime_s,
+                             &fr::FileStamp::ctime_ns}) {
+        fr::FileStamp moved = with_birth;
+        moved.*field += 1;
+        CHECK(moved != with_birth);
+    }
+    // the torn-read check does not see it, and the chunk hands it on
+    int n = 0;
+    const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_birth; };
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    CHECK(c.status == fr::ReadStatus::ok);
+    REQUIRE(c.stamp.birth_s.has_value());
+    CHECK(*c.stamp.birth_s == 1600000000);
+    // a positional initialiser of the seven original fields leaves it absent
+    CHECK_FALSE(a.birth_s.has_value());
+}
+
 TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect, ends failed/changed with no bytes",
           "[fs_read]") {
     FakeClock clock;

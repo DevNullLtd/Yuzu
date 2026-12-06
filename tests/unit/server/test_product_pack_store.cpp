@@ -1281,9 +1281,9 @@ TEST_CASE("ProductPackStore::uninstall: a retried DELETE after a late metadata-d
 namespace {
 
 /// Minimal WorkflowRoutes harness scoped to the product-pack routes only. Every other Deps
-/// field stays default (nullptr/empty std::function) — safe, because auth_fn/scope_fn/
-/// command_dispatch_fn/caller_fn are never invoked by the GET/POST/DELETE product-pack handlers
-/// (only by this file's other registered routes, none of which this harness dispatches to).
+/// field stays default (nullptr/empty std::function) — safe, because scope_fn/command_dispatch_fn/
+/// caller_fn are never invoked by the GET/POST/DELETE product-pack handlers, and the install route
+/// reads auth_fn only when it is wired (an empty one records no installer).
 struct ProductPackRestHarness {
     // Declaration order matters (gov Gate 8 round-3, cpp-safety): `sink` stores the
     // registered handlers, one of which captures `this` to append into `audit_rows` — so
@@ -1701,4 +1701,143 @@ TEST_CASE("pack_advisory_note folds a hostile pack id and never throws", "[produ
         throw std::runtime_error("boom");
     };
     CHECK(yuzu::server::pack_advisory_note(throwing, "d").empty());
+}
+
+// ── WP06 F4 on G01 (D5): documents install definitions first ─────────────────
+//
+// A fragment is now authorised against the instructions it names when it is stored, so a pack
+// whose bundle lists the fragment before the definition it names would be refused for ordering
+// alone. Install therefore orders documents by kind (definitions, fragments, policies, workflows),
+// stably within a kind.
+
+TEST_CASE("ProductPackStore::install (D5): documents install by kind, definitions first, "
+          "stable within a kind",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    // Deliberately the worst order: policy, fragment, then the definitions.
+    constexpr const char* kOutOfOrderBundle = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-install-order
+version: 1.0.0
+description: Bundle listed policy, fragment, definitions
+---
+apiVersion: yuzu.io/v1alpha1
+kind: Policy
+name: pol-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: def-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: def-2
+)";
+
+    std::vector<std::string> order;
+    auto install_fn =
+        [&order](const std::string& kind,
+                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml_source, "name");
+        order.push_back(kind + ":" + name);
+        return name; // a distinct item id per document
+    };
+
+    auto result = store.install(kOutOfOrderBundle, install_fn);
+    REQUIRE(result.has_value());
+    const std::vector<std::string> expected{"InstructionDefinition:def-1",
+                                            "InstructionDefinition:def-2",
+                                            "PolicyFragment:frag-1", "Policy:pol-1"};
+    CHECK(order == expected);
+}
+
+// ── WP06 F4 on G01 (D5): an authorisation refusal keeps its class; a partial install records no key ──
+
+TEST_CASE("ProductPackStore::install (D5): an authorization refusal keeps its class through the "
+          "aggregation, and unavailable outranks denied",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    constexpr const char* kTwoFragments = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-authz-class
+version: 1.0.0
+description: two fragments, each refused
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-a
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-b
+)";
+    const std::string denied{yuzu::server::kProductPackAuthzDeniedPrefix};
+    const std::string unavailable{yuzu::server::kProductPackAuthzUnavailablePrefix};
+
+    // Both denied: the final error starts with the denied marker, at byte 0.
+    auto both_denied = [&](const std::string&, const std::string&)
+        -> std::expected<std::string, std::string> {
+        return std::unexpected(denied + "fragment not authorized");
+    };
+    auto r1 = store.install(kTwoFragments, both_denied);
+    REQUIRE_FALSE(r1.has_value());
+    CHECK(r1.error().starts_with(denied));
+
+    // One denied, one unavailable: unavailable wins (a retry may succeed).
+    auto mixed = [&](const std::string&, const std::string& yaml)
+        -> std::expected<std::string, std::string> {
+        if (ProductPackStore::extract_yaml_value(yaml, "name") == "frag-a")
+            return std::unexpected(denied + "fragment not authorized");
+        return std::unexpected(unavailable + "authorizer unavailable");
+    };
+    auto r2 = store.install(kTwoFragments, mixed);
+    REQUIRE_FALSE(r2.has_value());
+    CHECK(r2.error().starts_with(unavailable));
+}
+
+TEST_CASE("ProductPackStore::install (D5): a partial install records no idempotency key, so a "
+          "retry is not answered as a clean success",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    int calls = 0;
+    auto install_fn = [&calls](const std::string&, const std::string& yaml)
+        -> std::expected<std::string, std::string> {
+        ++calls;
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        if (name == "item-bad-a" || name == "item-bad-b")
+            return std::unexpected("reason: refused");
+        return name + "-" + std::to_string(calls); // a distinct item id per call
+    };
+
+    yuzu::server::InstallPartialResult partial1;
+    auto first = store.install(kThreeItemPartialFailureYaml, install_fn, {}, "key-partial", &partial1);
+    REQUIRE(first.has_value());
+    CHECK(partial1.errors.size() == 2); // genuinely partial: one installed, two refused
+    const int calls_after_first = calls;
+
+    yuzu::server::InstallPartialResult partial2;
+    auto second = store.install(kThreeItemPartialFailureYaml, install_fn, {}, "key-partial", &partial2);
+    REQUIRE(second.has_value());
+    // Not answered from the key: the install ran again and made a new pack.
+    CHECK(calls > calls_after_first);
+    CHECK(*second != *first);
 }

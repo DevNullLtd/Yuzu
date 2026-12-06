@@ -2533,7 +2533,8 @@ TEST_CASE("tags lens: controls are data-act, carry no inline handler, and name t
     CHECK(contains(html, "data-act=\"tag-add\""));
     // The hint lists the real categories including the closed environment set.
     CHECK(contains(html, "environment (Dev, UAT or Production, exact case)"));
-    CHECK(contains(html, "management group if it does not exist"));
+    CHECK(contains(html, "Setting it creates no management group."));
+    CHECK_FALSE(contains(html, "management group if it does not exist"));
     // The Remove sentence rides only on the service row.
     const auto svc = html.find("data-key=\"service\"");
     const auto own = html.find("data-key=\"owner\"");

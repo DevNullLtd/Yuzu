@@ -25,6 +25,7 @@
 #include "tag_store.hpp"
 #include "workflow_api.hpp" // ADR-0031 WS-A4 (eighth family): WorkflowApi — replaces a direct WorkflowEngine reach for the v1 workflow reads
 #include "workflow_engine.hpp"
+#include "instruction_authority.hpp"
 #include "workflow_execute.hpp"  // WorkflowAuthorizeFn (Deps::authorize_dispatch)
 #include "workflow_run_port.hpp" // WorkflowRunFn (Deps::workflow_run)
 
@@ -272,6 +273,11 @@ public:
         ProductPackStore* product_pack_store{nullptr};
         InstructionStore* instruction_store{nullptr};
         PolicyStore* policy_store{nullptr};
+        /// WP06 F4: the SAME authorize-an-instruction closure `PolicyAdminRoutes` takes
+        /// (`instruction_authority.hpp`), used by `POST /api/product-packs` to authorize the
+        /// installing principal for every instruction a PolicyFragment item names. Unwired (the
+        /// default) REFUSES a pack carrying a fragment that names an instruction.
+        AuthorizeInstructionFn authorize_instruction_fn;
         /// The shared "what still points at this definition?" lookup (instruction_referrers.hpp),
         /// the SAME closure the instruction DELETE routes take. `DELETE /api/product-packs/{id}`
         /// asks it about every InstructionDefinition item the pack carries BEFORE deleting any

@@ -128,6 +128,76 @@ history:
     `max_bytes`, drift made and undone before evaluation. Also not covered, because unmeasured:
     end-to-end latency, SMB, ReFS, FAT32, RDP or logoff, a standard user, a UAC-filtered token, the service identities, the
     kernel cost of the parent watches, repeat runs. **#4676 is NOT closed by this change.**
+  - 2026-12-02 - #8985 (Linux and Windows Service mechanisms; no design change): the Service
+    mechanisms now report a dead worker thread (the Linux poll thread; the Windows SCM thread, after an
+    exception or a failed wait), a worker pass that has run past a 180 s stall deadline and, on
+    Linux only, a lost system bus through `inert` (three new fields on `SparkMechanismStats`,
+    `worker_dead`, `backend_down` and `stalled`; Windows has no bus concept, so its `backend_down`
+    stays false), so `service` leaves `yuzu.spark_mechs` while any holds. None of them
+    sets `boot_inert`, so Guardian's capability filter is unchanged. A dead thread also refuses new
+    watches and stays inert until the agent restarts. Accepted limits (owner rulings, 2026-12-02): a worker that
+    dies or wedges while parked in its idle wait is not detected; the wire carries no cause
+    (#8987); a dead Service worker is log-only for Guardian, and the rule stays supported; on Windows and macOS
+    a pass in flight across a long suspend can read stalled on wake; forced native thread termination is
+    not proven covered. No Service alert (#8988). This change does not resolve the liveness remainder
+    for any other mechanism (R5.7 (g)(5)).
+  - 2026-12-03 - #8985 (governance round; no design change): the Linux bus-lost cause clears only when
+    the reopen connected, the bus answered a bus-level probe (a `GetId` call in that round; replaced the
+    same day, see the next entries), and the re-arm pass saw no transport failure. A failed open, a
+    failed probe or a re-arm pass that finds the bus dead again now waits for the next retry (30 s in
+    production) instead of retrying at once. Limits added: a flaky bus can flap `service` in and out of
+    the fleet series with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline
+    that is not a suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a
+    stalled pass on Linux too; after a worker dies the refusal of new watches starts a moment after the
+    inert reading; that window is exact only for the exception exits, where a watch queued in it is never
+    served and gets no fault either, whereas on the Linux poll() failure exit the queued additions are
+    faulted ("mechanism thread terminating") under the same lock that clears started_; stop() waits for
+    the worker, and a bus daemon that accepts a connection but never authenticates can hold the worker
+    (the reopen probe, and the subscribe() after the swap) and so stop()'s join for about 90 s (the sd-bus
+    connect and authentication timeout, measured, ENOTCONN; below the 180 s stall deadline); an agent
+    not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the
+    `prefer_spark` flip Guardian withdraws the legacy guard before attaching the Spark rule, so a dead
+    worker's refused arm would leave a rule with neither (a flip-gate item; `prefer_spark` is never true
+    in production today).
+  - 2026-12-03 - #8985 (owner ruling, behaviour change): a system bus with no `org.freedesktop.systemd1`
+    owner is not capable of serving Service sparks. That round had left it as a stated residual (such a
+    bus counted as healthy, every unit read Stopped, and `service` stayed advertised); the residual is
+    gone. One bus-level probe, `org.freedesktop.DBus.NameHasOwner("org.freedesktop.systemd1")` sent to
+    the bus daemon (HasOwner, NoOwner or NoAnswer), replaces `GetId`. As first built, `start()` ran the
+    probe and made NoOwner or NoAnswer boot-inert. That design was REPLACED the same day after review, in
+    the next entry; it is recorded here only so the history stays honest. The reopen runs the same probe:
+    a reopened bus with no owner is handled like a failed open and stays down, retried every
+    `absent_retry`, with a reason that says which in the once-per-outage info line. Runtime absence of
+    one unit on a bus that has an owner (`NoSuchUnit`, `UnknownObject`, `FileNotFound`) is unchanged: it
+    reads Stopped by design. Windows has no bus concept and is untouched.
+  - 2026-12-04 - #8985 (review round on the owner ruling; the start-time boot-inert design is replaced):
+    one negative answer at `start()` (systemd not yet registered at agent boot, a daemon-reexec, a
+    transient error) made the mechanism boot-inert until an agent restart, while the same answer at a
+    reopen was retried; and `start()` made a synchronous bus call (up to about 90 s against a daemon that
+    never authenticates) while holding `teardown_mu_`, `mu_` and the engine's lifecycle lock on the agent's
+    boot path. Now `start()` makes no bus call, as before the ruling, and `boot_inert` has one reason
+    again (the mechanism could not start: the bus did not open or the eventfd failed). The worker makes
+    the owner check as the first act of `run()`, with no lock held, and after every bus loss: no owner or
+    no answer is a bus fault (`backend_down`, so `inert`, never `boot_inert`), logged once per outage and
+    retried every `absent_retry` (30 s in production), so a boot race or a systemd that starts late heals
+    within one retry. A watch queued before the first check resolves is faulted from the moment it arms.
+    A systemd1 owner that disappears on a live connection answers `ServiceUnknown` to the next unit
+    lookup; that is now a bus fault too, not the unit's absence (the legacy `guard_systemd.cpp` reads it the
+    same way: a transient fault that reopens the bus, never Absent). The 90 s bound on a daemon that
+    never authenticates applies to the worker's first check, below the 180 s stall deadline, and not
+    to `start()`. Consequence for R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
+    `service`, and Guardian does NOT reclassify its rules Unsupported (the mechanism is not boot-inert, so
+    the rule stays supported); the watch is ACCEPTED, not refused, and reads faulted (`system bus lost`)
+    until a systemd1 owner appears (a refusal happens only after the worker has died). At the flip
+    such a rule arms and stays faulted instead of being classified Unsupported (the UP-3 class); that is
+    dormant while `prefer_spark` is false.
+    Three readers treat `ServiceUnknown` (the bus daemon's answer for a destination with no owner)
+    in the same spirit, never as the unit's absence: `guardian_state_reader.cpp` reads it as Unknown, the
+    Spark Service mechanism reads it as a bus fault, and the legacy `guard_systemd.cpp` reads it as a
+    transient fault and reopens the bus (`systemd_unit_error_is_absence`, #8985; it used to read Absent,
+    a false drift for a `service-running` rule on a reachable bus with no systemd). The shared
+    `systemd_error_name_is_absence` still lists `ServiceUnknown`; only a call addressed to
+    `org.freedesktop.systemd1` is carved out.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -271,7 +341,12 @@ Verified safe to change now:
   restart (R5.7 (g)(1)). **FIXED (#4685):** Guardian's capability filter now keys off the
   additive `boot_inert` field rather than the union `inert`, so a rule reconciled during a
   transient runtime-degraded episode stays Arm/Committed instead - the delta this bullet used to
-  document no longer exists for that case.
+  document no longer exists for that case. The same holds for the runtime states the Service
+  mechanisms gained in #8985 (worker thread dead, system bus lost on Linux, pass stalled): they fold into `inert`
+  and never into `boot_inert`, so its rules stay supported rather than `Unsupported`; a dead
+  thread then refuses new watches (a failed arm, not an unsupported rule). Where Guardian records
+  such a refused arm, and whether a later reconcile retries it, has not been verified: a check for
+  the flip.
 - **Nothing server-side breaks.** The Guardian status surface is still mock/placeholder
   (§Health/status surface), so no server code validates status tokens yet. This is the
   cheapest moment to introduce one; rung 4 owns its wiring.
@@ -1726,7 +1801,9 @@ unflagged until it flips `inert` after `kSweeperInertAfterFailures` / `kFileWork
 sweeper-failure and File worker-failure cases, and only once the flag has flipped for either; it
 does not cover a dropped report. `subscription_establishment()` itself reports
 `coverage = None` while the type's mechanism `stats().inert` is true; `established_at` is left
-untouched. That overlay is a conservative snapshot, not a coherent one: `inert` is read beside the
+untouched. Since #8985 the same overlay applies to the Service mechanisms while they read inert for a
+dead worker thread, a lost system bus (Linux) or a stalled pass, so `None` there can also sit over a watch that
+is still established (a stall is a measured interval, not proof of a deadlock). That overlay is a conservative snapshot, not a coherent one: `inert` is read beside the
 cached value, so `None` can coexist with a newer staged `Notification`, and a stale `Notification`
 can be read once `inert` has cleared. It leaves two windows open. Before the flip, at the default
 50 ms sweep cadence, Registry retries back off 50 ms then 100 ms and `inert` flips on the third
@@ -1829,6 +1906,9 @@ consumer of `inert` needs and two further recorded limits.
    `emit_spark_heartbeat_tags` (the CSV) and `subscription_establishment()`'s coverage overlay read,
    since either kind of gap means "not currently serviceable" for their purposes; only Guardian's
    own capability filter narrows to `!boot_inert`.
+   Since #8985 the Service mechanisms add runtime causes to that union, each with its
+   own field (`worker_dead`, `backend_down` on Linux only, `stalled`); none sets `boot_inert`. `stalled` is an
+   active-interval measurement (one pass of the poll or SCM thread past 180 s), not proof of a deadlock.
 3. File and Registry differ:
    - Retry wake. File's wake IS its retry: an open episode always has a retry scheduled, at the
      backoff deadline or at once if that deadline has already passed, so an otherwise idle worker
@@ -1928,6 +2008,23 @@ consumer of `inert` needs and two further recorded limits.
    **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
    worker that is not reported (#8985), still blocks the `prefer_spark` flip:
    it must be resolved or explicitly accepted before the flip.
+   **Status (2026-12-02, #8985, Service mechanisms on Linux and Windows).** The Service mechanism now leaves
+   `yuzu.spark_mechs` while its worker thread is dead (the Linux poll thread, the Windows SCM thread;
+   until the agent restarts), its system bus is lost and no reconnect has yet passed (Linux only: the
+   reopen connected, the bus answered the bus-level owner probe with an owner for systemd1 and the re-arm
+   pass saw no transport failure), or one pass has run past 180 s. A bus with no systemd1 owner, at the
+   worker's first check or later, is the same bus-lost cause (the ruling of 2026-12-03 as revised on
+   2026-12-04, see the entries at the top): the mechanism is not boot-inert, so Guardian does not
+   reclassify its rules Unsupported. No alert reads the Service series (#8988): the shipped
+   `Yuzu*MechanismInert` rules are File and Registry only. A brief single-agent episode can be missed
+   by one-minute sampling, and the alert hold applies to the fleet deficit, not to one endpoint.
+   Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;
+   the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
+   (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
+   refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a
+   pass in flight across a long suspend can read stalled on wake, because the steady clock counts
+   sleep there, and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
+   remainder for any other mechanism.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2695,7 +2792,7 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > every `watch()` would be refused: "looks healthy, can detect nothing".
 >
 > Rung 1 therefore ships an `inert` bit on `SparkMechanismStats`, set at `start()` by
-> each mechanism (File and Registry can also raise it at runtime, R5.7 (b)), and
+> each mechanism (File and Registry can also raise it at runtime, R5.7 (b), and the Service mechanisms for their runtime causes, #8985), and
 > **excludes inert mechanisms from the `yuzu.spark_mechs` capability
 > CSV** — so `yuzu_fleet_spark_mechanisms{os,mechanism}` now counts only mechanisms that
 > are registered **and functional**. Inert mechanisms still report their counters;
@@ -2711,9 +2808,10 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met; that
 > remainder moved to a follow-up issue (#8986). The
 > `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
-> partial: Service worker death is not reported through `inert`; that remainder moved to a
-> follow-up issue (#8985). A File worker wedged inside a callback also
-> still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> partial: Service worker death was not reported through `inert`; that remainder moved to a
+> follow-up issue (#8985), and for the Service mechanisms a dead worker thread, a lost system bus
+> (Linux) and a pass past 180 s are now reported through `inert` (R5.7 (g)(5)). A File worker wedged inside a
+> callback also still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
 > dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
 > must be resolved or explicitly accepted before it. The fleet series also cannot tell an
 > unsupported mechanism from one that failed to register, failed at start or is degraded at

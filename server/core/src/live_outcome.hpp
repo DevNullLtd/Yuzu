@@ -45,6 +45,40 @@ enum class LiveSurface {
 inline constexpr char kLiveRequestsMetric[] = "yuzu_server_live_requests_total";
 inline constexpr char kLiveInFlightMetric[] = "yuzu_server_live_in_flight";
 
+/// Two bounded observability counters of the dashboard live card and its sibling surfaces. Neither
+/// carries a command id, device id or session label, and neither moves on a genuine miss.
+///   `kLiveCeilingNoVerdictMetric{surface}`: the service-token ceiling reached NO verdict
+///     (`LiveCeilingDecision::Result::kNoVerdict`: the ceiling function is unwired, or the kind has
+///     no pair), so a service-scoped session was refused. On the dashboard nothing else records it; REST and MCP
+///     also book it as `not_configured` in `kLiveRequestsMetric`, which has other causes.
+///   `kLiveRecordLookupDegradedMetric{reason}`: the dashboard result poll's dispatch-record read
+///     degraded (it fails closed and reads no stored row). A miss or a mismatch is NOT counted: a
+///     counter of those would signal which command ids exist.
+inline constexpr char kLiveCeilingNoVerdictMetric[] = "yuzu_server_live_ceiling_no_verdict_total";
+inline constexpr char kLiveRecordLookupDegradedMetric[] =
+    "yuzu_server_live_result_record_lookup_degraded_total";
+
+/// The closed `surface` label set of `kLiveCeilingNoVerdictMetric` (the dashboard card is a third
+/// surface beside `LiveSurface`, which labels `kLiveRequestsMetric` and stays two).
+inline constexpr std::array<std::string_view, 3> kCeilingNoVerdictSurfaces = {"dashboard", "rest",
+                                                                               "mcp"};
+
+/// The closed `reason` label set of `kLiveRecordLookupDegradedMetric`; `other` is last.
+inline constexpr std::array<std::string_view, 4> kRecordLookupDegradeReasons = {
+    "pool_exhausted", "query_failed", "tracker_unavailable", "other"};
+static_assert(kRecordLookupDegradeReasons.back() == std::string_view("other"),
+              "`other` must be the last entry: record_lookup_degrade_label() stops one short");
+
+/// The metric label for a degrade reason text: the matching entry (the label is that entry, never
+/// the argument), else `other`, so an unexpected string is never a label value.
+[[nodiscard]] constexpr std::string_view
+record_lookup_degrade_label(std::string_view reason) noexcept {
+    for (std::size_t i = 0; i + 1 < kRecordLookupDegradeReasons.size(); ++i)
+        if (reason == kRecordLookupDegradeReasons[i])
+            return kRecordLookupDegradeReasons[i];
+    return "other";
+}
+
 /// Every value `kind_label` can return: the 22 live kind names (the rows of the kind table in
 /// live_model.cpp, served or not) and `unknown`, so the boot-time pre-seeding walks the closed set.
 /// The vocabulary is the whole table now so that serving another kind never changes the label set

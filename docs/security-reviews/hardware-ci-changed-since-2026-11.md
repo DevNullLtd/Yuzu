@@ -266,7 +266,7 @@ runner and pool, foreign-key child writes, a write load, and sizes beyond 6M row
 
 Each row is stated so a client, a reviewer and the owner can plan around it. A status of "Accepted by owner
 2026-11-26" records the owner's ruling of that date; "Closed by the deployment contract" means the row describes a situation the hard-cutover contract excludes (fresh
-database, one build), so no procedure is documented for it; "Closed by PR 2 (#8842)" means the mitigation the row named has shipped in the second change of this pair and the row no longer describes an open gap; "design consequence" means the behaviour follows from a recorded
+database, one build), so no procedure is documented for it (for builds before the first production release only: the contract's 2026-12-05 amendment in `docs/user-manual/upgrading.md` requires the notes of any later release that allows an upgrade, a mixed window or a return to address each such row the move reaches); "Closed by PR 2 (#8842)" means the mitigation the row named has shipped in the second change of this pair and the row no longer describes an open gap; "design consequence" means the behaviour follows from a recorded
 design decision and is stated, not waived; "Residual" rows are not waived either. The owner of every row is the
 repository owner (FortitudeEtc); the issue column names where the work or the decision is tracked (#8833 is the
 tracking issue for the whole change).

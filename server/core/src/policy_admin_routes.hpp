@@ -21,6 +21,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include "http_route_sink.hpp"
+#include "instruction_authority.hpp"
 #include "policy_dispatch.hpp"
 #include "policy_store.hpp"
 
@@ -56,6 +57,21 @@ public:
                                            const httplib::Request& req,
                                            const nlohmann::json& attrs,
                                            const nlohmann::json& payload_data)>;
+
+    /// WP06 F4: see `instruction_authority.hpp`. Unwired (or unresolvable) = REFUSED, fail closed:
+    /// a fragment that names an instruction is not stored without it. A fragment that names none
+    /// needs no authoriser.
+    using InstructionAuthority = ::yuzu::server::InstructionAuthority;
+    using AuthorizeInstructionFn = ::yuzu::server::AuthorizeInstructionFn;
+    void set_authorize_instruction_fn(AuthorizeInstructionFn fn) {
+        authorize_instruction_fn_ = std::move(fn);
+    }
+
+    /// WP06 F4 (F1): the devices the operator of a manual remediation may execute on. The fix
+    /// reaches only targets inside this set, decided before any claim is taken. UNWIRED = none
+    /// (fail closed), never unfiltered.
+    using CallerVisibleFn = ::yuzu::server::CallerVisibleFn;
+    void set_caller_visible_fn(CallerVisibleFn fn) { caller_visible_fn_ = std::move(fn); }
 
     /// Register all policy/fragment mutator routes on the given server.
     ///
@@ -94,14 +110,37 @@ private:
                                       const char* audit_verb, const char* target_type,
                                       const std::string& target_id);
 
+    /// cpp-g8-2: answers 503 (no retry hint) and audits `error reason=session_unwired` when the
+    /// routes were registered with no session lookup and an approver must be named.
+    void refuse_session_unwired(const httplib::Request& req, httplib::Response& res,
+                                const char* audit_verb, const std::string& audit_target);
+
+    /// WP06 F4: authorise the request principal for every instruction a fragment's YAML names, in
+    /// check, fix, postCheck order, and build the snapshot of what was authorised (D8: one
+    /// `{"plugin","action"}` object per id, as JSON text in `instruction_pairs_out`). A fragment
+    /// that names none is admitted with an empty snapshot. Writes the refusal and a denied audit
+    /// row, and returns false, on the first refusal; an unwired authoriser refuses (503).
+    /// `audit_verb` and `audit_target` name the denied audit row (`policy_fragment.create` for the
+    /// fragment's name, `policy_fragment.reapprove` for its id).
+    bool authorize_fragment_instructions(const httplib::Request& req, httplib::Response& res,
+                                         const std::string& yaml_source,
+                                         std::string& instruction_pairs_out,
+                                         const char* audit_verb = "policy_fragment.create",
+                                         const std::string& audit_target = {});
+
     /// The 409 for a refused dispatch on /evaluate and /remediate, through the shared A4
     /// builder. The reason token is in the remediation text.
-    static void answer_dispatch_refused(httplib::Response& res, PolicyDispatchDenialReason reason);
+    static void answer_dispatch_refused(httplib::Response& res, PolicyDispatchDenialReason reason,
+                                        std::string_view fragment_id = {});
+    /// The policy's fragment id, or "" when it cannot be read (er-2: named in a snapshot 409).
+    [[nodiscard]] std::string fragment_of(const std::string& policy_id) const;
 
     AuthFn auth_fn_;
     PermFn perm_fn_;
     AuditFn audit_fn_;
     EmitEventFn emit_event_fn_;
+    AuthorizeInstructionFn authorize_instruction_fn_;
+    CallerVisibleFn caller_visible_fn_;
     PolicyStore* policy_store_{};
     PolicyEvaluator* policy_evaluator_{};
     yuzu::MetricsRegistry* metrics_{};

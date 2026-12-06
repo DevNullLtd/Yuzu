@@ -198,6 +198,7 @@ constexpr DefaultAllow kDefaultIsCorrectFor[] = {
 
     // compliance_routes.cpp (8)
     {"POST", R"body_cap_path(/api/policy-fragments)body_cap_path", "Accepts a raw/JSON-wrapped yaml_source body, but PolicyStore::create_fragment itself rejects anything over 1 MiB (policy_store.cpp:212) -- strictly below the 4 MiB default, so this pre-routing gate never rejects a body the handler would still admit."},
+    {"POST", R"body_cap_path(/api/policy-fragments/([^/]+)/reapprove)body_cap_path", "WP06 F4 re-approve of a stored fragment's authorised-pair snapshot: the handler reads no request body (the pairs come from the instruction store through the authoriser, never from the request), so the default cap is never reached."},
     {"POST", R"body_cap_path(/api/policies)body_cap_path", "Same shape as /api/policy-fragments: PolicyStore::create_policy enforces its own 1 MiB cap (policy_store.cpp:615), below the 4 MiB default."},
     {"POST", R"body_cap_path(/api/policies/([^/]+)/enable)body_cap_path", "Policy-fragment lifecycle op (enable/disable/invalidate/evaluate/remediate): small JSON body (policy id + flags), no bulk content."},
     {"POST", R"body_cap_path(/api/policies/([^/]+)/disable)body_cap_path", "Policy-fragment lifecycle op (enable/disable/invalidate/evaluate/remediate): small JSON body (policy id + flags), no bulk content."},

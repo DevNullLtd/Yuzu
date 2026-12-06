@@ -1828,8 +1828,27 @@ struct DashRig {
     std::vector<std::string> audited;    // "action|result|target"
     std::string last_detail;             // the detail of the last dashboard audit row
     int responses_read = 0;              // stored-response reads the result route made
+    // #9219: the server's dispatch record the result poll must find bound to the kind. Absent an
+    // override it is the polled kind's own pair for the command id's plugin (what the route's own
+    // dispatch would have recorded), so the cases below keep their meaning.
+    std::unordered_map<std::string, CommandRecord> record_override; // command id -> record
+    std::string last_kind;                                          // `kind` of the last result()
 
-    explicit DashRig(GatesRig& rig, bool wire_ceiling = true) : r(rig) {
+    explicit DashRig(GatesRig& rig, bool wire_ceiling = true, bool wire_record = true) : r(rig) {
+        if (wire_record)
+            routes.set_command_record_fn(
+                [this](const std::string& cmd, std::string*) -> std::optional<CommandRecord> {
+                    if (const auto o = record_override.find(cmd); o != record_override.end())
+                        return o->second;
+                    const std::string prefix = cmd.substr(0, cmd.find('-'));
+                    if (const auto lk = live::resolve_dashboard_kind(last_kind)) {
+                        if (prefix == lk->plugin)
+                            return CommandRecord{.plugin = lk->plugin, .action = lk->action};
+                        if (prefix == lk->plugin2)
+                            return CommandRecord{.plugin = lk->plugin2, .action = lk->action2};
+                    }
+                    return std::nullopt;
+                });
         if (wire_ceiling)
             routes.set_service_ceiling_fn(
                 [this](const httplib::Request& req, httplib::Response& res,
@@ -1868,6 +1887,7 @@ struct DashRig {
     }
     std::unique_ptr<httplib::Response> result(const std::string& kind, const std::string& plugin,
                                               const std::string& extra = {}) {
+        last_kind = kind;
         return sink.Get("/fragments/device/live/result?command_id=" + plugin +
                         "-test&agent_id=a-1&kind=" + kind + "&n=1" + extra);
     }
@@ -1960,6 +1980,38 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         plain.session = plain_minter();
         REQUIRE(plain.result("process_tree", "processes", with2));
         CHECK(plain.responses_read == 2); // not service-scoped: unchanged
+    }
+    SECTION("a command whose server record does not bind the kind is never read (#9219)") {
+        d.session = service_session();
+        // The ceiling holds echo/status (capture_sources). The id is another echo command's
+        // (echo/sql): same plugin, other action, so the plugin prefix and the stored row's plugin
+        // both pass and only the record tells them apart.
+        d.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "sql"};
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 0); // no stored row is read before the record check
+        d.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = ""};
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 0); // a record with no action binds nothing
+        d.record_override.erase("echo-test");
+        d.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 1); // control: the bound record is read
+        DashRig plain{r};
+        plain.session = plain_minter();
+        plain.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "sql"};
+        REQUIRE(plain.result("capture_sources", "echo"));
+        CHECK(plain.responses_read == 0); // the record check applies to every session
+        plain.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
+        REQUIRE(plain.result("capture_sources", "echo"));
+        CHECK(plain.responses_read == 1); // control: the same session reads the bound record
+    }
+    SECTION("an unwired record function reads nothing, whatever the session") {
+        DashRig unwired{r, /*wire_ceiling=*/true, /*wire_record=*/false};
+        unwired.session = service_session();
+        const auto res = unwired.result("uptime", "os_info");
+        REQUIRE(res);
+        CHECK(unwired.responses_read == 0);
+        CHECK(res->body.find("unavailable on this server") != std::string::npos);
     }
     SECTION("an unwired ceiling function refuses a service-scoped session and reads nothing") {
         DashRig unwired{r, /*wire_ceiling=*/false};
