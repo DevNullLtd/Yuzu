@@ -12,7 +12,8 @@
 /// read "identifier" for "RBAC identifier" wherever the predicate is used outside RBAC.
 ///
 /// EXTEND this, never fork it: this is the single clean-text predicate for identifiers that
-/// reach an RBAC or management-group store.
+/// reach a comparison or a SQL bind, for every caller named above (RBAC role and principal ids,
+/// management-group ids, OTA package and schedule ids, settings-upload fields).
 /// Near-duplicates exist in outbound_url_policy.hpp and instruction_execute.hpp for other
 /// fields; do not add another copy for an RBAC identifier.
 
