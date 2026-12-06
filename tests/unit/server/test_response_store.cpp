@@ -314,9 +314,11 @@ TEST_CASE("ResponseStore: query with limit and offset", "[pg][response_store]") 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     ResponseStore store(pool);
 
+    const auto same_second = static_cast<int64_t>(std::time(nullptr));
     for (int i = 0; i < 10; ++i) {
         StoredResponse resp;
         resp.instruction_id = "cmd-page";
+        resp.timestamp = same_second;
         resp.agent_id = "agent-1";
         resp.status = 1;
         resp.output = "row-" + std::to_string(i);
@@ -328,12 +330,16 @@ TEST_CASE("ResponseStore: query with limit and offset", "[pg][response_store]") 
     q.offset = 0;
     auto page1 = store.query("cmd-page", kAllRows, q);
     REQUIRE(page1.has_value());
-    CHECK(page1->size() == 3);
+    REQUIRE(page1->size() == 3);
 
     q.offset = 3;
     auto page2 = store.query("cmd-page", kAllRows, q);
     REQUIRE(page2.has_value());
-    CHECK(page2->size() == 3);
+    REQUIRE(page2->size() == 3);
+    CHECK(page1->front().output == "row-9");
+    CHECK(page1->back().output == "row-7");
+    CHECK(page2->front().output == "row-6");
+    CHECK(page2->back().output == "row-4");
 }
 
 // #2691 (Doomgoose finding #2): a negative limit bound raw into `LIMIT $N`

@@ -5271,6 +5271,9 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         row.agent_id = "witness";
         row.output = "__schema__|name\nalpha\n__total__|2";
         REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        row.agent_id = "terminal-only";
+        row.output.clear();
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
         PendingSet pending;
         pending.source_execution_id = exec;
         pending.source_kind = "instruction_result";
@@ -5278,7 +5281,7 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
         REQUIRE(members);
         CHECK(static_cast<const std::vector<std::string>&>(*members) == std::vector<std::string>{"witness"});
-        CHECK(members->agents_failed == 1);
+        CHECK(members->agents_failed == 2);
     }
     SECTION("an old host's scrub marker supplies no quantified witness") {
         const std::string output = "__schema__|name\n?\n__total__|1";

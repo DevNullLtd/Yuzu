@@ -336,8 +336,7 @@ result_set_members(ResponseStore& responses, const ForensicsPluginSet* plugins,
                     matcher.answer_lacks_matcher_column(r.output) ||
                     matcher.constrained_answer_is_unresolved(r.plugin_result_status) ||
                     (r.plugin_result_status == rs_matcher::kPluginResultConstrained &&
-                     (pending.source_kind == "echo_query" ||
-                      (r.plugin == "echo" && r.output.starts_with("__schema__|")))))
+                     (pending.source_kind == "echo_query" || r.plugin == "echo")))
                     failed.insert(r.agent_id);
                 continue;
             }
