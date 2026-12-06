@@ -162,8 +162,10 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
 /// after `boot_inert` (`stalled`, `worker_dead`, `backend_down`, #8985) follow the same rule
 /// against each other and across two stats() calls: each is read from its own atomic (`stalled`
 /// from the pulse word plus a monotonic clock read), so two causes can skew, and a later call
-/// can differ from an earlier one. The Service mechanisms return `inert` computed from the very
-/// loads they return as its causes, so WITHIN one returned struct `inert` and its causes agree.
+/// can differ from an earlier one. The Service mechanisms and the File mechanism compute `inert`
+/// from the very loads they return (File also folds its runtime failed-pass flag, which no
+/// returned field carries), so WITHIN one returned struct each returned cause (`boot_inert`,
+/// `stalled`, `worker_dead`, `backend_down`) implies `inert`.
 struct SparkMechanismStats {
     /// Watches cancelled (unwatch() or a superseded ancestor) but not yet
     /// drained by the mechanism's own worker — the #1979 retiring_ gauge.
@@ -216,6 +218,16 @@ struct SparkMechanismStats {
     ///    exists, and the re-arm pass saw no transport failure; a bus with no systemd1 owner
     ///    is a bus fault, never boot-inert). Neither of those refuses watch(), and
     ///    each clears itself.
+    ///    File raises it the same way while its IOCP worker has been inside one pass longer than
+    ///    the stall deadline (`stalled`, #8985; the worker's one parked stretch is its
+    ///    GetQueuedCompletionStatus wait). A File worker stalled in a pass is NOT boot-inert:
+    ///    a stall never sets `boot_inert`, so Guardian still treats the mechanism as armable.
+    ///    If the mechanism lock is held across the stalled interval, either by the worker's own
+    ///    pass or by a caller thread the worker is waiting on, watch() waits for it rather than
+    ///    failing: it is neither refused nor completed until the lock is released. The flag
+    ///    clears by itself when the pass ends; a pass that never ends needs an agent restart.
+    ///    A File worker parked in that wait never reads `stalled` (it reads `inert` only
+    ///    through a failed-pass episode, above).
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
@@ -228,15 +240,23 @@ struct SparkMechanismStats {
     /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
     /// (spark_engine.cpp) both read, since any kind of gap means "not currently
     /// serviceable" for their purposes.
+    /// `inert == false` means only that none of the causes listed above that apply to this
+    /// mechanism was seen (a boot-time refusal, a failed-pass episode, a dead worker, a lost
+    /// bus, a pass past the stall deadline; Registry has no pulse, so the stall clause does
+    /// not apply to it). It is not proof the worker is serving: a worker
+    /// deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but
+    /// starve an obligation (the pulse measures an interval, not progress) both read not inert.
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
-    /// episode still accepts watch() and serves it once a pass next succeeds, so it is
-    /// NOT boot-inert, and no RUNTIME cause (`stalled`, `worker_dead`, `backend_down`, #8985)
-    /// ever sets it. Declared AFTER `inert` deliberately: every stats() implementation
-    /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
-    /// initializer, and C++20 requires designated-initializer order to match declaration
-    /// order. The sole consumer today is Guardian's capability filter
+    /// episode is NOT boot-inert (a failed-pass episode still accepts watch() and serves it
+    /// once a pass next succeeds; a File stall across which the mechanism lock is held makes
+    /// watch() wait until the lock is released), and no RUNTIME cause (`stalled`,
+    /// `worker_dead`, `backend_down`, #8985) ever sets it. Declared AFTER `inert`
+    /// deliberately: every stats() implementation (spark_file.cpp, spark_registry.cpp,
+    /// spark_service.cpp) uses a designated initializer, and C++20 requires
+    /// designated-initializer order to match declaration order. The sole consumer today is
+    /// Guardian's capability filter
     /// (guardian_engine.cpp's reconcile_rule_locked): arming against `!boot_inert` rather
     /// than `!inert` keeps a rule ARMED through a transient runtime-degraded episode
     /// instead of misclassifying it Unsupported and stranding it there with no
@@ -245,18 +265,27 @@ struct SparkMechanismStats {
     /// independently-read atomics that back these fields (matches the skew-tolerance
     /// contract above) — each mechanism's stats() instead derives both fields from the
     /// SAME local loads (the Linux Service one reads four values, the Windows Service one
-    /// three), so the implication holds within one returned snapshot without needing a
-    /// lock or a cross-field assert.
+    /// three, the File one three: `boot_inert_`, `degraded_` and the worker pulse), so the
+    /// implication holds within one returned snapshot without needing a lock or a cross-field
+    /// assert.
     bool boot_inert{false};
     /// The mechanism's worker is inside one pass (the stretch of its loop that is not a
     /// deliberate wait) that has run longer than the stall deadline (#8985). A measured
     /// interval, not proof of a deadlock; see spark_worker_pulse.hpp for exactly what it means.
-    /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. Folded
-    /// into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    /// `stalled == false` means a pass was not seen past the deadline, not that the worker is
+    /// serving.
+    /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. A worker
+    /// blocked on the mechanism's own lock while a caller thread holds it counts as inside a pass
+    /// (File). Folded into `inert`, never into `boot_inert`. Today the Service mechanisms and the
+    /// File mechanism report it (the Registry sweeper does not yet).
     bool stalled{false};
     /// The mechanism's worker thread has terminated on an error and will not run again until
     /// the agent restarts (#8985). Never cleared while the mechanism runs; reset by stop().
     /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    /// File has no writer: its run() has no outer try, so an escaping exception ends the
+    /// process rather than leaving a silent dead worker, and the worker leaves run() only
+    /// when stop_ is set. Any future File death path must publish `worker_dead` and must not
+    /// bypass the pulse.
     bool worker_dead{false};
     /// The Linux Service mechanism has lost its system-bus connection, or the bus has no
     /// org.freedesktop.systemd1 owner (at the worker's first check, on a reopen, or when the
@@ -563,7 +592,8 @@ enum class FileSentinelStage : std::uint8_t {
 /// test that lowers a cap (or any other scalar here) in one call must raise it
 /// again explicitly in a later call, or it stays lowered for the rest of the
 /// test (see the #2012 PR-B2 "admission refusal is never counted as a backend
-/// failure" test in test_spark_mechanism.cpp for a flake this caused).
+/// failure" test in test_spark_mechanism.cpp for a flake this caused). This
+/// holds for `stall_deadline` (#8985, last member): positive applies, zero leaves it unchanged.
 struct FileMechanismTestControls {
     /// Runs on the detached discovery-probe worker, BEFORE its OS calls, with
     /// the directory path being probed (the ORIGINAL target path passed to
@@ -864,6 +894,13 @@ struct FileMechanismTestControls {
     /// fsn::kSentinelExtendedTransientStrikes drives a member into the strike bound. Ignored
     /// while sentinel_extended_read_fail is zero. Replaced on every call.
     unsigned sentinel_extended_read_fail_count{1};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the File worker's
+    /// `stalled` stat (#8985). A positive value applies; zero (the default) leaves the deadline
+    /// unchanged, like ServiceMechanismTestControls::stall_deadline. Unlike the hooks above it is
+    /// NOT replaced on every call: a later call whose struct leaves it at zero keeps the value an
+    /// earlier call set. Declared LAST in the struct (C++20 designated initializers must follow
+    /// declaration order).
+    std::chrono::milliseconds stall_deadline{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
