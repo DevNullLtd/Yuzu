@@ -73,6 +73,7 @@ new_ctx(#{certfile := Cert, keyfile := Key, ciphers := Wanted} = Tls) ->
 %% one end of a loopback connection of its own (the same call every handshake
 %% makes), so a kernel without the tls module, or one that will not load it
 %% for this process, is found when the listener starts, not on every agent.
+%% It also refuses a VM-wide `delay_send' default (`ktls_delay_send').
 -spec probe_kernel() -> ok | {error, term()}.
 probe_kernel() ->
     case gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]) of
@@ -84,9 +85,15 @@ probe_kernel() ->
                     {ok, A} = gen_tcp:accept(L, 5000),
                     try
                         {ok, Fd} = inet:getfd(A),
-                        case yuzu_gw_ktls_nif:probe_ulp(Fd) of
-                            ok -> ok;
-                            {error, Errno} -> {error, {ktls_kernel_refused, Errno}}
+                        %% an accepted socket of a listen socket opened with
+                        %% the VM's defaults: delay_send set there (kernel
+                        %% inet_default_listen_options) would make flushed/1
+                        %% refuse every handshake, so refuse the listener
+                        case {inet:getopts(A, [delay_send]),
+                              yuzu_gw_ktls_nif:probe_ulp(Fd)} of
+                            {{ok, [{delay_send, true}]}, _} -> {error, ktls_delay_send};
+                            {_, ok} -> ok;
+                            {_, {error, Errno}} -> {error, {ktls_kernel_refused, Errno}}
                         end
                     after
                         gen_tcp:close(A)

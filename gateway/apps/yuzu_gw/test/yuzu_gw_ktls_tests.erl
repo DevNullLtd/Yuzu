@@ -74,6 +74,25 @@ without_nif_nothing_falls_back_test() ->
             ?assertEqual(undefined, yuzu_gw_ktls_transport:owner())
     end.
 
+%% A VM-wide delay_send default refuses the listener at the kernel probe (with
+%% the NIF loaded; without it the probe refuses with ktls_nif_not_loaded first).
+vm_delay_send_is_refused_test() ->
+    case yuzu_gw_ktls_nif:loaded() of
+        true ->
+            Old = application:get_env(kernel, inet_default_listen_options),
+            application:set_env(kernel, inet_default_listen_options, [{delay_send, true}]),
+            try
+                ?assertEqual({error, ktls_delay_send}, yuzu_gw_ktls:probe_kernel())
+            after
+                case Old of
+                    {ok, V} -> application:set_env(kernel, inet_default_listen_options, V);
+                    undefined -> application:unset_env(kernel, inet_default_listen_options)
+                end
+            end;
+        {false, _} ->
+            ok
+    end.
+
 %% Readiness (yuzu_gw_health:check_ktls/0): a `ktls => true' listener is ready
 %% only while the NIF is loaded and a live listener owns the context.
 ktls_readiness_test() ->

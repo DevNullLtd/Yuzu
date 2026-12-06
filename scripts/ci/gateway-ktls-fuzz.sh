@@ -20,11 +20,13 @@
 #
 # Needs clang with libFuzzer (Ubuntu: clang + libclang-rt-<ver>-dev), OpenSSL 3
 # headers (libssl-dev), <linux/tls.h> (linux-libc-dev), openssl(1). Linux only.
-# CC overrides the compiler. KTLS_FUZZ_REDACT_INPUTS=1 strips libFuzzer's dump of
-# a crashing input (hex, escaped and Base64 lines) from the logs before any is
-# printed, for runs whose logs are public and unwatched (the workflow sets it on
-# push and scheduled runs; SECURITY.md). GITHUB_STEP_SUMMARY, when set, gets each
-# mode's statistics and corpus size.
+# CC overrides the compiler. KTLS_FUZZ_REDACT_INPUTS=1 strips input bytes from
+# every log (libFuzzer's hex, escaped and Base64 dumps of a crashing input and
+# the bytes of dictionary entries) before any is printed, and again on exit
+# however the script ends, failing closed: a log it cannot redact is replaced by
+# a placeholder. The workflow sets it on every run, since its logs are public
+# (SECURITY.md). GITHUB_STEP_SUMMARY, when set, gets each mode's statistics and
+# corpus size.
 set -euo pipefail
 
 if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]*$ ]]; then
@@ -77,14 +79,27 @@ wait "$client_pid" || { echo "::error title=kTLS fuzz::client mode failed (exit 
 
 redact() {
     # libFuzzer prints a crashing unit of up to 256 bytes as a hex array, then as
-    # an escaped string on the next line, and later as "Base64: ..."
-    awk 'skip { skip = 0; print "[input redacted]"; next }
-         /^0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*,?$/ { skip = 1; print "[input redacted]"; next }
-         /^Base64: / { print "Base64: [redacted]"; next }
-         { print }' "$1" >"$1.tmp" && mv "$1.tmp" "$1"
+    # an escaped string on the next line, and later as "Base64: ..."; mutation
+    # lines name dictionary entries with their bytes (DE: "...")
+    if ! awk 'skip { skip = 0; print "[input redacted]"; next }
+              /^0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*,?$/ { skip = 1; print "[input redacted]"; next }
+              /^Base64: / { print "Base64: [redacted]"; next }
+              { gsub(/DE: "[^"]*"/, "DE: \"[redacted]\""); print }' "$1" >"$1.tmp" \
+            || ! mv "$1.tmp" "$1"; then
+        rm -f "$1.tmp"
+        echo "[log withheld: redaction failed]" >"$1" || rm -f "$1"
+    fi
+}
+redact_all() {
+    local f
+    for f in "$work"/logs/*.log; do
+        [ -e "$f" ] && redact "$f"
+    done
+    return 0
 }
 if [ "${KTLS_FUZZ_REDACT_INPUTS:-0}" = 1 ]; then
-    for f in "$work"/logs/*.log; do redact "$f"; done
+    trap redact_all EXIT
+    redact_all
 fi
 
 for mode in raw client; do

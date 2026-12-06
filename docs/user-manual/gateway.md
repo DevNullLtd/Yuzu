@@ -2524,7 +2524,8 @@ rather than fall back to OTP `ssl`):
   nothing more. OTP `ssl` adds intermediates it finds in `cacertfile`; the NIF does
   not, so a leaf issued by an intermediate needs that intermediate in `certfile`
   (the generated default certificates are issued by the root, and need nothing).
-- **No `delay_send` in `listen.socket_opts`** (`ktls_delay_send`): the last
+- **No `delay_send`, in `listen.socket_opts` or as the VM's default (`kernel`
+  `inet_default_listen_options`)** (`ktls_delay_send`): the last
   handshake flight must have left the gateway before the kernel takes over the
   sending side.
 
@@ -2570,7 +2571,7 @@ writes no log line. `/readyz` reports a `ktls` check that fails when a
 | `ktls_requires_one_way_or_witness` | a mutual-TLS map | one-way or witnessing posture |
 | `ktls_only_on_agent_listener` | the listener routes `ManagementService` or has an `auth_fun` | only on the agent listener |
 | `{ktls_no_cipher, _}` | no AES-256-GCM suite in `ciphers` | add one, as a name string |
-| `ktls_delay_send` | `delay_send` in `socket_opts` | remove it |
+| `ktls_delay_send` | `delay_send` in `socket_opts` or in `inet_default_listen_options` | remove it |
 | `{ktls_listener_exists, _}` | a second kTLS listener on the node | one per gateway |
 
 **Turning it off.** Set `ktls => false` (or remove the key) and restart the
