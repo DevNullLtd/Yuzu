@@ -1,10 +1,9 @@
 /**
- * test_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
- * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant, WLAN profile XML and the
- * macOS profile plist, each with a secret seeded in its fixture that must reach no row. Portable.
+ * test_certificates_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
+ * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant and WLAN profile XML,
+ * each with a secret seeded in its fixture that must reach no row. Portable.
  *
- * Fixture provenance: CONSTRUCTED from each tool's documentation; none is a capture. The macOS plist
- * parser is UNVERIFIED until captured on a lab Mac.
+ * Fixture provenance: CONSTRUCTED from each tool's documentation; none is a capture.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -670,7 +669,7 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
     CHECK(wrong.end.reason == reason::malformed_xml);
 }
 
-TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth, or a plist past its own, ends partial and walks on",
+TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth ends partial and walks on",
           "[protocols][ipsec]") {
     const auto nest = [](std::string_view open, std::string_view close, int n) {
         std::string s, e;
@@ -700,59 +699,6 @@ TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth, or a plis
     });
     CHECK(at.end.state == CoverageState::complete);
     CHECK(at.rows.size() == 1);
-
-    const auto [po, pc] = nest("<array>", "</array>", detail::kMaxPlistDepth + 2);
-    const std::string plist = "<plist><dict><key>deep</key>" + po + pc +
-                              "<key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
-    const auto p = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys(plist, ctx("mac.profiles", "profiles", Family::tls, "p"), "profile", out));
-    });
-    CHECK(p.end.state == CoverageState::partial);
-    CHECK(p.end.reason == reason::config_over_parse_bound);
-    REQUIRE(p.rows.size() == 1);
-    CHECK(S(p.rows[0]).value == "1.2");
-}
-
-TEST_CASE("protocols ipsec: a macOS profile plist yields its allow-listed keys under their payload type (unverified)",
-          "[protocols][ipsec]") {
-    const std::string xml =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<plist version=\"1.0\"><dict>\n"
-        "<key>_computerlevel</key><array><dict>\n"
-        "<key>ProfileDisplayName</key><string>CorpProfile</string>\n"
-        "<key>ProfileItems</key><array>\n"
-        "<dict><key>PayloadType</key><string>com.apple.vpn.managed</string><key>VPNType</key><string>IKEv2</string>\n"
-        "<key>IKEv2</key><dict><key>AuthenticationMethod</key><string>Certificate</string>\n"
-        "<key>SharedSecret</key><string>S3CRET-ike</string>\n"
-        "<key>IKESecurityAssociationParameters</key><dict><key>EncryptionAlgorithm</key><string>AES-256</string>\n"
-        "<key>IntegrityAlgorithm</key><string>SHA2-256</string><key>DiffieHellmanGroup</key><integer>14</integer></dict></dict></dict>\n"
-        "<dict><key>PayloadType</key><string>com.apple.wifi.managed</string><key>EAPClientConfiguration</key><dict>\n"
-        "<key>AcceptEAPTypes</key><array><integer>13</integer><integer>25</integer></array><key>TLSMinimumVersion</key><string>1.2</string>\n"
-        "<key>UserPassword</key><string>S3CRET-pw</string></dict></dict>\n"
-        "</array></dict></array></dict></plist>\n";
-    const auto r = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys(xml, ctx("mac.profiles", "profiles", Family::tls, "profiles show"), "profile", out));
-    });
-    REQUIRE(r.rows.size() == 6);
-    CHECK(S(r.rows[0]).key == "authenticationmethod");
-    CHECK(S(r.rows[0]).scope == "com.apple.vpn.managed");
-    CHECK(S(r.rows[0]).family == Family::ipsec);
-    CHECK(S(r.rows[3]).value == "14");
-    CHECK(S(r.rows[4]).key == "accepteaptypes");
-    CHECK(S(r.rows[4]).value == "13,25");
-    CHECK(S(r.rows[4]).family == Family::tls);
-    CHECK(S(r.rows[4]).scope == "com.apple.wifi.managed");
-    CHECK(S(r.rows[5]).value == "1.2");
-    CHECK(everything(r).find(kSecret) == std::string::npos);
-    CHECK(everything(r).find("CorpProfile") == std::string::npos);
-
-    // A managed-preference plist with no payload type uses the caller's scope.
-    const auto mp = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys("<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>",
-                                     ctx("mac.managed_prefs", "managed_prefs", Family::tls, "/Library/Managed Preferences/x.plist"), "x", out));
-    });
-    REQUIRE(mp.rows.size() == 1);
-    CHECK(S(mp.rows[0]).scope == "x");
 }
 
 TEST_CASE("protocols ipsec: an include a parser has no function for is a coverage reason, never silence", "[protocols][ipsec]") {
@@ -870,4 +816,100 @@ TEST_CASE("protocols ipsec: a sink that returns false stops these parsers", "[pr
     Emitter out(sink, end);
     CHECK_FALSE(parse_openvpn_conf("tls-version-min 1.2\ncipher AES\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
     CHECK(seen == 1);
+}
+
+TEST_CASE("protocols ipsec: an ipsec.conf include is lexical, so the conn in force crosses it in both directions",
+          "[protocols][ipsec]") {
+    const auto f = ctx("linux.ipsec_conf", "ipsec.conf", Family::ipsec, "/etc/ipsec.conf");
+    const std::map<std::string, std::string> files = {
+        {"/etc/ipsec.d/more.conf", "    ike=aes256-sha256-modp2048\n    leftcert=host.pem\n"}, // continues `conn a`
+        {"/etc/ipsec.d/open.conf", "conn b\n    esp=aes256gcm16\n"},                             // opens `conn b`
+    };
+    const IncludeFn inc = [&files](std::string_view pattern, const IncludeParse& one) {
+        const auto it = files.find(std::string(pattern));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+    // A conn continued in an included file keeps its lines under that conn; a conn opened in an included file
+    // scopes the lines after it in the including file.
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("conn a\ninclude /etc/ipsec.d/more.conf\ninclude /etc/ipsec.d/open.conf\n    ike=aes128-sha1\n",
+                                 f, out, inc));
+    });
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(r.rows.size() == 4);
+    CHECK(S(r.rows[0]).scope == "conn:a");
+    CHECK(S(r.rows[0]).key == "ike");
+    CHECK(S(r.rows[0]).locator == "/etc/ipsec.d/more.conf:1"); // read from the included file
+    CHECK(B(r.rows[1]).scope == "conn:a");
+    CHECK(B(r.rows[1]).ref == "/etc/ipsec.d/certs/host.pem");
+    CHECK(S(r.rows[2]).scope == "conn:b");
+    CHECK(S(r.rows[2]).key == "esp");
+    CHECK(S(r.rows[3]).scope == "conn:b"); // the including file's own line, after the include that opened conn b
+    CHECK(S(r.rows[3]).value == "aes128-sha1");
+
+    // the control: the same included file under no conn at all gives no row (the lines are not in any conn)
+    const auto none = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("include /etc/ipsec.d/more.conf\n", f, out, inc));
+    });
+    CHECK(none.rows.empty());
+}
+
+TEST_CASE("protocols ipsec: a wpa_supplicant network block left open at the end of the file ends the source partial",
+          "[protocols][ipsec]") {
+    const auto f = ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/wpa_supplicant/wpa_supplicant.conf");
+    const auto open = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n", f, out)); // no closing brace
+    });
+    CHECK(open.rows.size() == 2); // what was read is kept
+    CHECK(open.end.state == CoverageState::partial);
+    CHECK(open.end.reason == reason::malformed_config);
+
+    // the control: the same block closed ends complete
+    const auto closed = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n    key_mgmt=WPA-EAP\n    eap=TLS\n}\n", f, out));
+    });
+    CHECK(closed.rows.size() == 2);
+    CHECK(closed.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity is refused, never expanded",
+          "[protocols][ipsec]") {
+    const std::string entity = "<!DOCTYPE WLANProfile [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>";
+    const std::string internal = "<!DOCTYPE WLANProfile [<!ENTITY y \"EXPANDED-IN-A-ROW\">]>";
+    const std::string unused = "<!DOCTYPE WLANProfile [<!ENTITY z \"UNUSED\">]>";
+    // Each fixture references only the entity it declares, so libxml2 parses the document and the DOCTYPE clause is
+    // what refuses it (a reference to an undeclared entity fails the parse first and never reaches the clause); the
+    // third has a DOCTYPE and no reference at all, the shape of the IIS case.
+    struct Fixture {
+        std::string doctype;
+        std::string ref;
+    };
+    const Fixture fixtures[] = {{entity, "&x;"}, {internal, "&y;"}, {unused, ""}};
+    struct Profile {
+        const char* id;
+        const char* impl;
+        const char* tag;
+    };
+    for (const Profile& p : {Profile{"win.wlan", "wlansvc", "WLANProfile"}, Profile{"win.dot3", "dot3svc", "LANProfile"}}) {
+        for (const auto& [doctype, ref] : fixtures) {
+            const std::string xml = std::string("<?xml version=\"1.0\"?>") + doctype + "<" + p.tag +
+                                    "><EapMethod><Type>13</Type></EapMethod>" + ref + "</" + p.tag + ">";
+            INFO(p.id << " " << doctype);
+            const auto r = run([&](Emitter& out) {
+                REQUIRE(parse_eap_profile_xml(xml, ctx(p.id, p.impl, Family::tls, "C:\\ProgramData\\p.xml"), out));
+            });
+            CHECK(r.rows.empty()); // nothing of a document with a DTD is read
+            CHECK(r.end.state == CoverageState::partial);
+            CHECK(r.end.reason == reason::malformed_xml);
+            CHECK(everything(r).find("EXPANDED-IN-A-ROW") == std::string::npos);
+            CHECK(everything(r).find("root:") == std::string::npos);
+        }
+    }
+    // the control: the same profile without a DOCTYPE is read
+    const auto ok = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>",
+                                      ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
+    });
+    CHECK(ok.rows.size() == 1);
+    CHECK(ok.end.state == CoverageState::complete);
 }

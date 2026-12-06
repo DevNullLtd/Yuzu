@@ -99,6 +99,19 @@ class ContractShapedParameters(unittest.TestCase):
                                       def_id="security.certificates.discover")
         self.assertEqual(params, {"source_kinds": "trust"})
 
+    def test_certificates_protocols_gets_a_family_the_plugin_accepts(self):
+        # parse_protocols_request refuses any family outside empty, all, tls, ssh and ipsec with bad_family; the
+        # synthesised value is the first of the definition's closed set, and the plugin must take it.
+        params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
+                                      def_id="security.certificates.protocols")
+        self.assertEqual(params, {"family": "all"})
+        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
+        # every spelling the parser compares against, read from the source with no seed: removing `all` from
+        # parse_protocols_request (the `family == "all"` line) turns this red
+        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
+        self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
+        self.assertIn(params["family"], accepted)
+
     def test_certificates_scan_gets_its_own_source_kind_and_discover_keeps_its_own(self):
         # scan refuses discover's kinds (bad_source_kinds) and discover refuses scan's: each is synthesised its own
         scan = ir.synthesise_params(self.real("security.certificates.scan").parameters,

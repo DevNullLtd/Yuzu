@@ -7,16 +7,18 @@ deciders: >-
   2026-12-04 and 2026-12-06). Ratified by PR approval from the engineering colleagues under the dev-branch
   protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the `certificates` plugin: the `discover`, `scan` and `walk` actions, the restricted stored-row
-  tier of every certificates action, and the shared extractor under `agents/shared/cert_*.hpp`.
+  Binding on merge for the `certificates` plugin: the `discover`, `scan`, `protocols` and `walk` actions (D10, D11
+  and D12), the restricted stored-row tier of every certificates action, and the shared extractor under
+  `agents/shared/cert_*.hpp`.
 scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
   may read the stored answer, how long it is kept, what personal data it carries, and the bounds
-  every read keeps
+  every read keeps; and (D11) what a device is configured to speak and which certificate each of
+  its services presents
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
 related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
-context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
+context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
 # ADR-3010: On-demand certificate discovery
@@ -47,7 +49,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`, `scan`, `walk`) carries
+Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
@@ -60,9 +62,9 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details` or `discover`) is dispatched, but its answer
+- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched, but its answer
   is withheld from the evaluator, so the target reads `unknown`; a check on `certificates.scan` or `certificates.walk` is gated
-  (D10, D11) and shows `blocked`, because it is refused before anything is sent.
+  (D10, D12) and shows `blocked`, because it is refused before anything is sent.
 - A certificates result cannot seed a result set.
 - The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
@@ -75,7 +77,10 @@ Stored rows follow the normal response retention. No separate retention is intro
 A per-user row carries the user (a name on Linux and macOS, a SID and profile name on Windows) in
 the `user` column of its `occ` row, and the container name for a per-user store. Subject and issuer
 names of a certificate can hold a person's name or e-mail address; they are the certificate's own
-content and are stored as read. Properties are bounded and never include key material (D6).
+content and are stored as read. Properties are bounded and never include key material (D6). The `protocols`
+action (D11) adds connection, site, instance and listener names and certificate paths, stored as the
+configuration writes them: the owner ruled on 2026-12-04 that they stay in the rows, at the Forensics read
+tier, with the wording in the plugin README.
 
 ### D5. Sources, and what is not attempted
 
@@ -153,7 +158,8 @@ operating system.
   the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
   profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
-  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `protocols` also lists
+  directories of configuration files on the action thread, under its own 30 second slice clock; `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
   bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
@@ -171,7 +177,7 @@ used only while the run is still that run at that length, and otherwise the whol
 again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
 restarts from its first certificate when the recorded one is gone. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
-`walk_budget`. Only the disk root of `walk` (D11) sets `paged_dirs`; no other certificates source does. There a directory over
+`walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
 the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
 interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
 Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
@@ -215,7 +221,7 @@ Linux a changed list of local users is a changed plan (`bad_cursor`).
 
 **Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
 `StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
-another; `walk` alone declares one, D11). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
+another; `walk` alone declares one, D12). `discover` opens the fixed stores of the OS; `scan` opens files nobody named, which is the difference
 the gate answers. It is on by default; the plugin-config kill switch turns it off (`?action=scan`).
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
@@ -295,7 +301,77 @@ safe are zero when the parse ends, a throw included (what the shared reader held
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
 build the secret-plane parameter.
 
-### D11. `walk` reads the local disks after the likely places
+### D11. The `protocols` action
+
+`protocols` reports what a device is configured to speak (a `proto` row: one setting of one source) and which
+certificate each service is configured to present (a `binding` row), read from the fixed configuration of TLS,
+SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
+carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
+approval and ships on. It is not gated as `scan` is (D10): `scan` searches places nobody named, while `protocols`
+reads only the fixed configuration paths of the supported software, the configuration files those include (to a
+depth of four), the directories it lists and the certificate files they name, and no content of such a file reaches a
+row, only the identity of the certificate it holds; it decodes no private key (a certificate file that also holds one is read into a buffer
+that is wiped, and no block labelled as a key is decoded), spawns nothing and follows no link.
+
+- **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
+  one row with origin `default`, and only for a source read whole.
+- **Names and paths (owner ruling, 2026-12-04).** Connection, site, instance and listener names stay in scope and
+  certificate paths stay in `ref`, all at the Forensics read tier; a NetworkManager or OpenVPN profile is named by
+  its directory and ordinal, never its file name. The plugin README states this wording.
+- **Private-key paths (a default of this change; the 2026-12-04 ruling does not cover them).** Two routes put the
+  path of a PRIVATE key in a row as written, at the same Forensics read tier: an sshd `HostKey` is a binding `ref`
+  that is never read (resolve `unsupported_ref`), and a key path inside an `ssl_conf_command` or
+  `SSLOpenSSLConfCmd` value stays in the value unless the value names a PIN. No key is opened, decoded or read;
+  whether a key-file path belongs in a row at all is a privacy call, reversed by dropping `hostkey` from the ssh
+  reference keys and withholding those values.
+- **Links (owner ruling, 2026-12-04).** A link is named `link_not_followed` and never followed, which includes the
+  stock Debian and Ubuntu virtual-host directories, the Red Hat crypto-policies back-ends, a packaged JDK's `conf`
+  directory and certbot's `live` paths; the cost is stated in the README. Stock macOS is a further member the ruling
+  did not name: `/etc/ssh/crypto.conf` is a link that both default ssh configurations include, so `mac.sshd` and
+  `mac.ssh` end `inaccessible` with `link_not_followed` and no rows (measured on one macOS 27 host). A safe
+  link-target read in the agent-core reader is an ADR-3008 D6 change and its own pull request (#9495 stays
+  open for it).
+- **Binding identity.** The resolver frames a referenced file with discover's own `parse_cert_file`, counts an
+  object only when discover's own decoder reads it as a certificate (D9: a body a label frames that no reader reads
+  as one is handed to the decoder and rejected, never counted, its digest discarded and nothing of it in a row, and
+  a file with such a block is `not_a_certificate`), and takes the SHA-256 of the DER, so `cert_id` is the `id` of
+  discover's `cert` row by shared code, not by a copied recipe. A thumbprint is one bounded system-store find
+  (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the identity, in a store whose name passed
+  `valid_cert_store_name`. A `presented` binding that names a file with several certificates takes the first, in
+  block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
+  buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
+  labelled as a key is decoded.
+- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
+  source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
+  gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
+  trailer on purpose: with permanent unsupported sources, and certbot-style bindings that are links on every such
+  host, a rule that counted them would make `complete` unreachable. The exemption is for BINDINGS only: a link met
+  while reading a SOURCE (a link entry in a listing, a link as a configuration file or on its path) ends that source
+  with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
+  nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
+  JDK and a stock Mac (`/etc/ssh/crypto.conf`; measured on one macOS 27 host) answer `coverage=partial` on every call
+  until a safe link-target read exists (#9495). One line (`is_gap`) reverses the binding rule. Stock Ubuntu's own
+  `openssl.cnf` is a further host that stays partial, for a reason that is not a link: it names two include
+  directories a stock host lacks (`/var/lib/crypto-config/profiles/current/openssl.conf.d` and
+  `/etc/ssl/openssl.conf.d`), and an include of an absent path ends `linux.openssl` `partial` with `named_file_absent`
+  (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
+  files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
+  directory as a listing and treats an absent target as not installed.
+- **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
+  validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
+  without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
+- **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
+  a closed reason because no capture proves their format; a source is added with the capture that proves it.
+  `win.ldaps` ends unsupported with `implicit_certificate_selection` (the service picks its certificate itself, so
+  no configuration names one) and `win.nginx` and `win.apache` with `no_fixed_location` (Windows gives them no
+  fixed configuration path).
+- **Invariants.** Only the allow-listed keys of a source reach a row: a value that names a PIN is withheld, a
+  private key directive is never followed and no block labelled as a key is decoded. The report is read one source
+  at a time. The cursor's mac and then the query it names are checked before any boundary call, so a forged or
+  foreign cursor reads nothing. A certificate a binding names is read only through the bounded content reader (at
+  most 4 MiB, into a buffer zeroed on every exit) or the bounded store find, never by another open or a process.
+
+### D12. `walk` reads the local disks after the likely places
 
 `walk` is `discover`'s driver over one more list of sources, in the same plugin and under the same tier (every `walk` row is
 `StoredRowTier::ForensicsRead`, D2). One slice reads, in order, **four stages under one cursor**: `discover`'s plan, `scan`'s

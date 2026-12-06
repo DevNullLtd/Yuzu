@@ -26,6 +26,14 @@
 /// one other schema read is the leader epoch fence in `claim_for_dispatch`).
 /// Acquires are bounded and no method hands a lease to its caller, so none is
 /// held across a dispatch.
+///
+/// Clock: the store has none. Every time it writes (`created_at_ms`, `updated_at_ms`,
+/// `dispatched_at_ms`, `completed_at_ms`) and every deadline it keeps is the epoch
+/// milliseconds its caller passes, so one clock stamps every column of a row. The runner passes
+/// its injected wall clock and not the database's: a deadline and an answer wait have to mean the
+/// same thing after a process restart and on the next leader, which a monotonic reading cannot.
+/// A clock that is wrong moves a device toward `unknown` (a wait that ends early or late), never
+/// toward `done`.
 
 #include <atomic>
 #include <cstddef>
@@ -54,6 +62,8 @@ class FileSearchJobStore {
 public:
     /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
     static constexpr int kMaxMatchRows = 50;
+    /// Active jobs `list_active` returns in one page.
+    static constexpr int kActivePageRows = 200;
 
     struct JobRow {
         std::string job_id;
@@ -69,7 +79,9 @@ public:
         std::string reason; ///< ignored at creation; set by `finish_job`
         int total{0};       ///< ignored at creation; the store counts the ids
         std::int64_t created_at_ms{0};
-        std::int64_t canary_deadline_ms{0};
+        /// The trial window's end. Unset at creation (and in a job with no trial): `start_trial`
+        /// sets it once, at the trial's first dispatch.
+        std::optional<std::int64_t> canary_deadline_ms;
         std::int64_t deadline_at_ms{0};
         std::int64_t completed_at_ms{0}; ///< ignored at creation; set by `finish_job`
     };
@@ -89,6 +101,7 @@ public:
         std::string execution_id; ///< of the latest claim
         std::int64_t dispatched_at_ms{0};
         std::int64_t updated_at_ms{0};
+        int busy{0}; ///< consecutive `busy` answers
     };
 
     /// What one slice's answer does to its device.
@@ -99,6 +112,7 @@ public:
         int restarts{0};
         std::string coverage;
         std::string reason;
+        int busy{0}; ///< consecutive `busy` answers after this one
     };
 
     struct RecordResult {
@@ -106,6 +120,9 @@ public:
         std::string state;   ///< the stored state (`capped` is decided here)
         int matches{0};      ///< rows now stored for the device
         int dropped{0};      ///< distinct new rows that did not fit
+        /// The store could not answer. `applied` false with `failed` false is a guarded miss: a
+        /// stale execution id or a device already settled, which another writer won.
+        bool failed{false};
     };
 
     /// The leader epoch a claim is fenced on (`LeaderElector::epoch_fence_sql`).
@@ -118,10 +135,10 @@ public:
 
     enum class CreateJobResult { created, confirmation_required, error };
 
-    /// Why an authoritative read could not answer. It is a distinct type from "no
-    /// rows" so a caller that skips on an empty result cannot skip on a failure
-    /// (ADR-0036, playbook "Decisions before code" item 4). The enumerators are the
-    /// `reason` labels of `yuzu_server_file_search_job_store_read_degrade_total`.
+    /// Why an authoritative read, or a claim, could not answer. It is a distinct type from "no
+    /// rows" so a caller that skips on an empty result cannot skip on a failure (ADR-0036,
+    /// playbook "Decisions before code" item 4). The enumerators are the `reason` labels of
+    /// `yuzu_server_file_search_job_store_{read,write}_degrade_total`.
     enum class StoreReadError { store_not_open, pool_acquire_timeout, query_error };
 
     explicit FileSearchJobStore(pg::PgPool& pool);
@@ -148,9 +165,19 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
 
-    /// Every `canary` and `running` job, oldest first. `std::unexpected` is a store
-    /// failure, NOT "no jobs": an idle store answers an empty vector.
-    [[nodiscard]] std::expected<std::vector<JobRow>, StoreReadError> list_active();
+    /// Where a walk of the active jobs resumes: the last job it finished.
+    struct ActiveCursor {
+        std::int64_t created_at_ms{0};
+        std::string job_id;
+    };
+
+    /// A page of the `canary` and `running` jobs, oldest first (by creation time, then job id), at
+    /// most `limit`, the ones after `after` when it is set. A cursor past the last job answers an
+    /// empty page. `std::unexpected` is a store failure, NOT "no jobs": an idle store answers an
+    /// empty vector.
+    [[nodiscard]] std::expected<std::vector<JobRow>, StoreReadError>
+    list_active(const std::optional<ActiveCursor>& after = std::nullopt,
+                int limit = kActivePageRows);
 
     /// A job's devices in `state` (empty = every state), canary devices first,
     /// then by agent id, at most `limit` (not clamped further). nullopt = the
@@ -158,23 +185,46 @@ public:
     [[nodiscard]] std::optional<std::vector<DeviceRow>>
     list_devices(const std::string& job_id, std::string_view state, int limit);
 
+    /// The job's `pending` devices, least recently touched first, then canary before the rest,
+    /// then by agent id (the order `job_device_pending_idx` holds), at most `limit`. nullopt = the
+    /// store could not be read, which is NOT "nothing is ready".
+    [[nodiscard]] std::optional<std::vector<DeviceRow>> list_ready(const std::string& job_id,
+                                                                   int limit);
+
+    /// The job's trial devices (`canary`), by agent id: at most `file_search_job::kCanaryDevices`
+    /// rows, in whatever state. nullopt = the store could not be read.
+    [[nodiscard]] std::optional<std::vector<DeviceRow>>
+    list_trial_devices(const std::string& job_id);
+
+    /// True when the job has devices and none is `pending` or `in_flight`: every device is
+    /// settled (`done`, `capped`, `failed` or `unknown`), which is not that every device
+    /// answered, so the job's `complete` status says the same and a reader must gate on the device
+    /// states. A job with no devices is not terminal. nullopt = the store could not be read.
+    [[nodiscard]] std::optional<bool> all_devices_terminal(const std::string& job_id);
+
     /// Devices in `in_flight` across all jobs; nullopt = the store could not be read.
     [[nodiscard]] std::optional<int> count_in_flight();
 
     /// pending -> in_flight, once: only at `expected_slices`, while the job is
     /// active and the fence holds. Adds one to `slices` and returns the claimed
-    /// row; nullopt = not claimed, so do not dispatch.
-    [[nodiscard]] std::optional<DeviceRow>
+    /// row. An engaged empty optional is a guarded miss (not claimed, so do not
+    /// dispatch); `std::unexpected` is a store failure that could not say whether
+    /// the claim was made, and its caller must not treat it as a miss.
+    [[nodiscard]] std::expected<std::optional<DeviceRow>, StoreReadError>
     claim_for_dispatch(const std::string& job_id, const std::string& agent_id, int expected_slices,
                        const std::string& execution_id, std::int64_t now_ms, const Fence& fence);
 
-    /// in_flight -> pending for a target that was not sent. `slices` stays, so an
+    /// in_flight -> pending for a target that was not sent, stamped `now_ms`. `slices` stays, so an
     /// execution id is never reused.
     bool revert_claim(const std::string& job_id, const std::string& agent_id,
-                      const std::string& execution_id);
+                      const std::string& execution_id, std::int64_t now_ms);
 
     /// canary -> running.
     bool advance_job(const std::string& job_id, std::int64_t now_ms);
+
+    /// Sets the trial window's end of a `canary` job whose window is not yet set, once: a later
+    /// call is a guarded miss, so no caller can move a window. false = not set (a miss or error).
+    [[nodiscard]] bool start_trial(const std::string& job_id, std::int64_t deadline_ms);
 
     /// `expected_from` (canary|running) -> `to` (complete|failed|cancelled); in
     /// the same transaction every pending or in_flight device of the job becomes
@@ -183,14 +233,15 @@ public:
                     const std::string& to, const std::string& reason, std::int64_t now_ms);
 
     /// One slice's answer, in ONE transaction, only while the device is
-    /// `in_flight` on `expected_execution_id`. Stores, in answer order, each row
-    /// not already held (whole-text comparison) up to `kMaxMatchRows`. The device
+    /// `in_flight` on `expected_execution_id`; the device is stamped `now_ms`. Stores, in answer
+    /// order, each row not already held (whole-text comparison) up to `kMaxMatchRows`. The device
     /// becomes `capped` when a new row did not fit, or the store is full and
     /// `next_state` is `pending`; otherwise `next_state`.
     [[nodiscard]] RecordResult record_answer(const std::string& job_id, const std::string& agent_id,
                                              const std::string& expected_execution_id,
                                              const DeviceUpdate& update,
-                                             const std::vector<std::string>& match_rows);
+                                             const std::vector<std::string>& match_rows,
+                                             std::int64_t now_ms);
 
 private:
     enum class Dir { read, write };
@@ -205,6 +256,10 @@ private:
     /// a body that returned false is a guarded miss or a statement failure it
     /// already counted itself.
     bool run_txn(const std::function<bool(pg_conn*)>& body);
+    /// One device read: the open check, a bounded lease, the statement, the row mapping. nullopt =
+    /// the store could not answer, and the degrade is counted.
+    [[nodiscard]] std::optional<std::vector<DeviceRow>>
+    read_devices(const char* op, const std::string& sql, const std::vector<std::string>& params);
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
