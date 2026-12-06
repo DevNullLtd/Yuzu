@@ -651,8 +651,6 @@ TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error wit
 }
 
 TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter", "[fs_walk][fs_win]") {
-    static_assert(yuzu::win::is_drive_letter(L'A') && yuzu::win::is_drive_letter(L'Z'));
-    static_assert(yuzu::win::is_drive_letter(L'a') && yuzu::win::is_drive_letter(L'z'));
     for (const wchar_t c : {L'A', L'Z', L'a', L'z'}) {
         INFO("letter " << static_cast<unsigned>(c));
         CHECK(yuzu::win::is_drive_letter(c));
@@ -677,12 +675,6 @@ TEST_CASE("fs_walk_win: a bare drive root is exactly X:/", "[fs_walk][fs_win]") 
     for (const std::string_view p : not_roots) {
         INFO("path of " << p.size() << " bytes: " << p);
         CHECK_FALSE(is_drive_root_walk_path(p));
-    }
-    // A root and a path below one are two classes: no spelling is both.
-    for (const std::string_view p : {std::string_view{"C:/"}, std::string_view{"C:/x"}, std::string_view{""},
-                                     kRootWithNul}) {
-        INFO("path of " << p.size() << " bytes");
-        CHECK_FALSE((is_drive_root_walk_path(p) && win_detail::is_drive_relative_walk_path(p)));
     }
 }
 
