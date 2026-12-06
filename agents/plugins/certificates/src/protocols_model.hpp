@@ -31,6 +31,7 @@
 #include <wire_utf8.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <functional>
@@ -56,7 +57,15 @@ enum class Family { tls, ssh, ipsec };
 enum class Role { client, server, both, unknown };
 enum class Origin { explicit_, default_, unknown };
 enum class RefKind { sha1, path, none };
-enum class Resolve { unsupported_ref, not_attempted };
+/// What the action's resolver found when it read the certificate a binding names. `unsupported_ref`: a
+/// reference of a kind the report never reads: one make_binding cut (a URI form, a PIN), an ssh key or
+/// certificate path, a libreswan NSS nickname, a hash that is not a SHA-1, or a reference bound_row cut for its
+/// size. `not_attempted`: nothing resolved it (a parser leaves it, a binding with no reference keeps it). The
+/// rest are the resolver's answers (protocols_action.hpp).
+enum class Resolve {
+    unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates,
+    link_not_followed, refused_path, over_object_bound
+};
 enum class Use { presented, trust_anchor };
 
 [[nodiscard]] constexpr std::string_view token(Family f) {
@@ -111,9 +120,33 @@ enum class Use { presented, trust_anchor };
         return "unsupported_ref";
     case Resolve::not_attempted:
         return "not_attempted";
+    case Resolve::resolved:
+        return "resolved";
+    case Resolve::not_found:
+        return "not_found";
+    case Resolve::unreadable:
+        return "unreadable";
+    case Resolve::not_a_certificate:
+        return "not_a_certificate";
+    case Resolve::multiple_certificates:
+        return "multiple_certificates";
+    case Resolve::link_not_followed:
+        return "link_not_followed";
+    case Resolve::refused_path:
+        return "refused_path";
+    case Resolve::over_object_bound:
+        return "over_object_bound";
     }
     return "not_attempted";
 }
+
+/// EVERY `resolve` token a binding row can carry: the one table the definition, the README and the tests are
+/// pinned to.
+inline constexpr std::array kResolveTokens = {
+    token(Resolve::unsupported_ref), token(Resolve::not_attempted), token(Resolve::resolved),
+    token(Resolve::not_found), token(Resolve::unreadable), token(Resolve::not_a_certificate),
+    token(Resolve::multiple_certificates), token(Resolve::link_not_followed), token(Resolve::refused_path),
+    token(Resolve::over_object_bound)};
 
 [[nodiscard]] constexpr std::string_view token(Use u) {
     switch (u) {
@@ -147,7 +180,7 @@ struct Setting {
 
 /// `binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use`
 /// cert_id and resolve are filled by the action's resolver, which reads the referenced certificate; a
-/// parser leaves `-` and not_attempted.
+/// parser leaves `-` and not_attempted. `store` and `ref` are all the resolver needs of the parser.
 struct Binding {
     Family family = Family::tls;
     std::string implementation;
@@ -161,6 +194,9 @@ struct Binding {
     std::string cert_id = "-";
     Resolve resolve = Resolve::not_attempted;
     Use use = Use::presented; ///< presented, or trust_anchor for a CA a service trusts to verify its peers
+    /// The system store a sha1 reference is looked up in (HTTP.sys SslCertStoreName, `Remote Desktop` for RDP,
+    /// `Root` for an EAP trusted root); empty is the machine MY store. Not a column: only the resolver reads it.
+    std::string store;
 };
 
 using Row = std::variant<Setting, Binding>;
@@ -235,7 +271,47 @@ inline constexpr std::string_view implicit_certificate_selection = "implicit_cer
 inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
 inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
 inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
+inline constexpr std::string_view winrm_listener_format = "winrm_listener_format";
+inline constexpr std::string_view permission_denied = "permission_denied";
+inline constexpr std::string_view changed = "changed";
+inline constexpr std::string_view source_row_cap = "source_row_cap";
+inline constexpr std::string_view binding_unresolved = "binding_unresolved";
+inline constexpr std::string_view source_changed = "source_changed";
+inline constexpr std::string_view source_work_budget = "source_work_budget";
+inline constexpr std::string_view slice_continues = "slice_continues";
+inline constexpr std::string_view source_failed = "source_failed";
+inline constexpr std::string_view no_source_here = "no_source_here";
 } // namespace reason
+
+/// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
+/// call did not answer ends with one of these.
+namespace bounded_reason {
+inline constexpr std::string_view deadline_exceeded = "deadline_exceeded";
+inline constexpr std::string_view call_in_progress = "call_in_progress";
+inline constexpr std::string_view abandoned_call_pending = "abandoned_call_pending";
+} // namespace bounded_reason
+
+/// EVERY reason token a coverage row can carry, the one table the definition, the README and the tests are
+/// pinned to. A reason added to `reason::` or `bounded_reason::` is added here in the same change.
+inline constexpr std::array kProtocolReasons = {
+    reason::absent, reason::unreadable, reason::refused_mount, reason::mount_table_unreadable,
+    reason::link_not_followed, reason::not_regular, reason::config_over_parse_bound, reason::value_over_bound,
+    reason::include_depth, reason::include_files, reason::include_entries, reason::include_unsupported,
+    reason::include_path_refused, reason::unsupported_layout, reason::named_file_absent,
+    reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
+    reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
+    reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
+    reason::profiles_not_readable, reason::winrm_listener_format, reason::permission_denied, reason::changed, reason::source_row_cap,
+    reason::binding_unresolved, reason::source_changed, reason::source_work_budget, reason::slice_continues,
+    reason::source_failed, reason::no_source_here, bounded_reason::deadline_exceeded,
+    bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
+
+[[nodiscard]] constexpr bool known_reason(std::string_view r) {
+    for (const auto k : kProtocolReasons)
+        if (k == r)
+            return true;
+    return false;
+}
 
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.
 struct ParseEnd {
@@ -252,32 +328,32 @@ struct ParseEnd {
     void partial(std::string_view r) { note(CoverageState::partial, r); }
 };
 
-[[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              CoverageState state, std::string_view why, std::size_t rows) {
-    std::string r = "coverage|";
-    r += yuzu::shared::row_field(source_id);
-    r += '|';
-    r += yuzu::shared::row_field(source_kind);
-    r += '|';
-    r += token(state);
-    r += '|';
-    r += why.empty() ? std::string{"-"} : yuzu::shared::row_field(why);
-    r += "|rows=" + std::to_string(rows);
-    return r;
-}
-
 // ---------------------------------------------------------------------------
 // Bounding and emission
 // ---------------------------------------------------------------------------
 
 namespace detail {
 /// Overwrites a text buffer through a volatile pointer, so a compiler cannot drop the stores as dead, then
-/// empties it. Used for every buffer that may hold a secret before it is released.
+/// empties it. Used for every buffer that may hold a secret before it is released. It zeroes the whole
+/// CAPACITY, not just size(): a failed read clears the string before the wipe and a BOM is erased from the
+/// front, and in both the secret bytes sit past size(). (Earlier heap blocks the string grew out of are freed,
+/// not wiped: #9493.)
 inline void wipe(std::string& s) {
+    s.resize(s.capacity());
     volatile char* p = s.data();
     for (std::size_t i = 0; i < s.size(); ++i)
         p[i] = 0;
     s.clear();
+}
+
+/// The same for a byte buffer (a decoded object's DER): the whole capacity, through a volatile pointer, then
+/// emptied.
+inline void wipe(std::vector<unsigned char>& v) {
+    v.resize(v.capacity());
+    volatile unsigned char* p = v.data();
+    for (std::size_t i = 0; i < v.size(); ++i)
+        p[i] = 0;
+    v.clear();
 }
 
 /// True when `text` names a PKCS#11 PIN (`pin-value` or `pin-source`, ASCII case folded) anywhere in it. The one
@@ -298,6 +374,20 @@ struct WipeOnExit {
     WipeOnExit(const WipeOnExit&) = delete;
     WipeOnExit& operator=(const WipeOnExit&) = delete;
     ~WipeOnExit() { wipe(s); }
+};
+
+/// Wipes the DER of every object of a parsed file when the scope ends, by return or by an exception: a
+/// rejected body may be key bytes.
+template <typename Objects>
+struct WipeObjectsOnExit {
+    Objects& objects;
+    explicit WipeObjectsOnExit(Objects& o) : objects(o) {}
+    WipeObjectsOnExit(const WipeObjectsOnExit&) = delete;
+    WipeObjectsOnExit& operator=(const WipeObjectsOnExit&) = delete;
+    ~WipeObjectsOnExit() {
+        for (auto& o : objects)
+            wipe(o.der);
+    }
 };
 
 // Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
@@ -330,7 +420,11 @@ inline bool bound_row(Setting& s) {
 inline bool bound_row(Binding& b) {
     bool cut = false;
     cut |= detail::bound_field(b.scope, kMaxProtoMetaBytes, "scope", b.scope);
-    cut |= detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope);
+    // a reference cut to `-` names nothing the resolver could read: it must not answer refused_path or the like
+    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope)) {
+        b.resolve = Resolve::unsupported_ref;
+        cut = true;
+    }
     cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", b.scope);
     cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", b.scope);
     return cut;
@@ -550,8 +644,8 @@ namespace detail {
 /// inferred from a whole file goes through here; a default that is the answer of one registry read does not.
 [[nodiscard]] inline bool emit_default_if_complete(Emitter& out, const FileCtx& f, Role role, std::string scope,
                                                    std::string key, std::string_view value) {
-    if (out.end().interrupted || out.end().state != CoverageState::complete)
-        return true;
+    if (out.end().state != CoverageState::complete)
+        return true; // (an interrupted emitter refuses the row itself)
     return out.emit(make_default(f, role, std::move(scope), std::move(key), value));
 }
 

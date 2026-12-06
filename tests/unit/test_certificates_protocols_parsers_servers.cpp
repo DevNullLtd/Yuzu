@@ -1,11 +1,11 @@
 /**
- * test_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
+ * test_certificates_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
  * Apache configuration (nested blocks, include), IIS applicationHost.config joined to HTTP.sys
- * records, and the HTTP.sys, RDP, WinRM and SQL Server registry records. Portable, no I/O.
+ * records, and the HTTP.sys, RDP and SQL Server registry records. Portable, no I/O.
  *
  * Fixture provenance: CONSTRUCTED from the vendors' documentation (nginx ngx_http_ssl_module, Apache
  * mod_ssl, IIS configuration reference, HTTP.sys SslBindingInfo, Terminal Server and SQL Server
- * configuration values); none is a capture. The WinRM value names are UNVERIFIED until their spike.
+ * configuration values); none is a capture.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -639,7 +639,7 @@ TEST_CASE("protocols servers: HTTP.sys records become sha1 bindings carrying the
     CHECK(B(r.rows[1]).ref_kind == RefKind::none); // a hash that is not 20 bytes is not a reference
 }
 
-TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][servers]") {
+TEST_CASE("protocols servers: RDP and SQL Server records", "[protocols][servers]") {
     const auto rdp = run([&](Emitter& out) {
         REQUIRE(parse_rdp(ctx("win.rdp", "schannel:rdp", "SYSTEM\\x\\RDP-Tcp"),
                           key("", {dword("SecurityLayer", 2), dword("UserAuthentication", 1), bin("SSLCertificateSHA1Hash", sha1_bytes())}), out));
@@ -650,18 +650,6 @@ TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][s
     CHECK(S(rdp.rows[2]).value == "yes");
     CHECK(B(rdp.rows[3]).ref == kSha1Hex);
     CHECK(B(rdp.rows[3]).scope == "store=Remote Desktop");
-
-    const auto winrm = run([&](Emitter& out) {
-        REQUIRE(parse_winrm_listeners(
-            ctx("win.winrm", "schannel:winrm", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"),
-            std::vector<win::RegKeyValues>{key("*+HTTP", {}), key("*+HTTPS", {sz("CertificateThumbprint", "A0 A1:a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3")})},
-            out));
-    });
-    REQUIRE(winrm.rows.size() == 3);
-    CHECK(S(winrm.rows[0]).value == "http");
-    CHECK(S(winrm.rows[1]).value == "https");
-    CHECK(B(winrm.rows[2]).ref == kSha1Hex);
-    CHECK(B(winrm.rows[2]).implementation == "schannel:winrm");
 
     const auto sql = run([&](Emitter& out) {
         REQUIRE(parse_sql_server(ctx("win.sqlserver", "schannel:sqlserver", "SOFTWARE\\x\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib"),
@@ -740,26 +728,6 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(S(s2.rows[0]).origin == Origin::default_);
     CHECK(s2.end.state == CoverageState::complete);
 
-    // WinRM: a refused listener keeps its name-derived transport row but has no binding; a refused thumbprint
-    // value likewise; a listener deleted since it was listed (2) is not there at all.
-    const auto wf = ctx("win.winrm", "schannel:winrm", "SOFTWARE\\x\\Listener");
-    const auto w = run([&](Emitter& out) {
-        REQUIRE(parse_winrm_listeners(wf, std::vector<win::RegKeyValues>{child_err("*+HTTPS", ACCESS_DENIED),
-                                                                         key("1.2.3.4+HTTPS", {failed("CertificateThumbprint", ACCESS_DENIED)}),
-                                                                         child_err("*+HTTP", NOT_FOUND),
-                                                                         key("5.6.7.8+HTTPS", {failed("CertificateThumbprint", NOT_FOUND)})},
-                                      out));
-    });
-    REQUIRE(w.rows.size() == 4); // transport, transport, transport and the absent-thumbprint binding
-    CHECK(S(w.rows[0]).scope == "listener=*+HTTPS");
-    CHECK(S(w.rows[1]).scope == "listener=1.2.3.4+HTTPS");
-    CHECK(S(w.rows[2]).scope == "listener=5.6.7.8+HTTPS");
-    CHECK(B(w.rows[3]).ref_kind == RefKind::none); // absent thumbprint: a listener with no certificate configured
-    CHECK(B(w.rows[3]).resolve == Resolve::not_attempted);
-    CHECK(bindings(w) == 1);
-    CHECK(w.end.state == CoverageState::inaccessible);
-    CHECK(w.end.reason == reason::unreadable);
-
     // HTTP.sys: a refused record has no row; a record whose hash value failed has none; a wrong hash is unresolvable.
     const auto hs_children = std::vector<win::RegKeyValues>{
         child_err("0.0.0.0:443", ACCESS_DENIED),
@@ -791,6 +759,20 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     });
     CHECK(iis.rows.empty());
     CHECK(iis.end.state == CoverageState::inaccessible);
+    CHECK(iis.end.reason == reason::permission_denied); // the HTTP.sys key answered 5, as win.httpsys reports it
+    CHECK(h.end.reason == reason::permission_denied);   // the same refused key, read by the HTTP.sys source
+
+    // the control: a record whose key opened but whose hash value could not be read is `unreadable`, for both
+    const std::string xml2 =
+        "<configuration><system.applicationHost><sites><site name=\"S\" id=\"1\"><bindings>"
+        "<binding protocol=\"https\" bindingInformation=\"10.0.0.1:443:\" /></bindings></site></sites>"
+        "</system.applicationHost></configuration>";
+    const auto iis2 = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host(xml2, ctx("win.iis", "schannel:iis", "applicationHost.config"),
+                                           std::span<const HttpSysRecord>(recs.data() + 1, 1), {}, out));
+    });
+    CHECK(iis2.rows.empty());
+    CHECK(iis2.end.reason == reason::unreadable);
 }
 
 TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",
@@ -804,6 +786,8 @@ TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL,
     CHECK_FALSE(valid_sql_instance_key(".."));
     CHECK_FALSE(valid_sql_instance_key("a..b"));
     CHECK_FALSE(valid_sql_instance_key(".hidden"));
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16."));
+    CHECK_FALSE(valid_sql_instance_key("."));
     CHECK_FALSE(valid_sql_instance_key("MSSQL 16"));
     CHECK(valid_sql_instance_key(std::string(64, 'a')));
     CHECK_FALSE(valid_sql_instance_key(std::string(65, 'a')));
@@ -881,4 +865,92 @@ TEST_CASE("protocols servers: make_setting withholds a value that names a PIN an
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").value == "TLSv1.2 TLSv1.3");
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").value ==
           "pkcs11:token=x;object=k");
+}
+
+TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash nginx keeps", "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto value_of = [&](const std::string& directive) {
+        NginxState st;
+        const auto r = run([&](Emitter& out) {
+            REQUIRE(parse_nginx_conf("http { server { " + directive + " } }\n", f, st, out, nullptr));
+        });
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.end.state == CoverageState::complete);
+        return S(r.rows[0]).value;
+    };
+    // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
+    const struct {
+        std::string directive;
+        std::string want;
+    } cases[] = {
+        // the regex a quoted server_name needs (the braces force the quotes): every backslash stays
+        {R"(server_name "~^(?<y>\d{4})\.example\.com$";)", R"(~^(?<y>\d{4})\.example\.com$)"},
+        // the escapes nginx does unescape: a quote, the other quote, a backslash; \t \r \n are control characters
+        {R"(server_name "a\"b" 'c\'d' "e\\f";)", R"(a"b c'd e\f)"},
+        {R"(server_name "g\th\ri\nj";)", "g\th\ri\nj"},
+        // the control for the unquoted form: an unquoted word keeps every backslash
+        {R"(server_name ~^a\d+$;)", R"(~^a\d+$)"},
+        // a backslash last before the closing quote escapes it, as nginx does: the string runs on to the next quote
+        {R"(server_name "x\" y";)", R"(x" y)"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.directive);
+        CHECK(value_of(c.directive) == c.want);
+    }
+}
+
+TEST_CASE("protocols servers: a quoted Apache argument keeps every backslash but one before a backslash or its quote",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    const auto value_of = [&](const std::string& directive) {
+        ApacheState st;
+        const auto r = run([&](Emitter& out) { REQUIRE(parse_apache_conf(directive + "\n", f, st, out, nullptr)); });
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.end.state == CoverageState::complete);
+        return S(r.rows[0]).value;
+    };
+    // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
+    const struct {
+        std::string directive;
+        std::string want;
+    } cases[] = {
+        {R"(SSLCipherSuite "C:\Apache24\conf\x" )", R"(C:\Apache24\conf\x)"},
+        {R"(SSLCipherSuite "a\"b" 'c\'d' "e\\f")", R"(a"b c'd e\f)"},
+        // the other quote is no escape inside a quote: \' stays inside a double-quoted argument
+        {R"(SSLCipherSuite "g\'h")", R"(g\'h)"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.directive);
+        CHECK(value_of(c.directive) == c.want);
+    }
+}
+
+TEST_CASE("protocols servers: an unterminated Apache quote drops the line and ends the source partial",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    ApacheState st;
+    const auto r = run([&](Emitter& out) {
+        // the quote on the first line is never closed: no row may be made of the swallowed rest of the line
+        REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\nSSLProtocol all -SSLv3\n", f, st, out, nullptr));
+    });
+    CHECK(r.end.state == CoverageState::partial);
+    CHECK(r.end.reason == reason::malformed_config);
+    REQUIRE(r.rows.size() == 1); // the next line is its own line and is read
+    CHECK(S(r.rows[0]).key == "sslprotocol");
+
+    // an unterminated quote on a section line is dropped too
+    ApacheState st2;
+    const auto s = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("<VirtualHost \"*:443>\nSSLProtocol all\n</VirtualHost>\n", f, st2, out, nullptr));
+    });
+    CHECK(s.end.state == CoverageState::partial);
+    CHECK(s.end.reason == reason::malformed_config);
+
+    // the control: the same directives with the quote closed end complete and make both rows
+    ApacheState st3;
+    const auto c = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\"\nSSLProtocol all -SSLv3\n", f, st3, out, nullptr));
+    });
+    CHECK(c.end.state == CoverageState::complete);
+    CHECK(c.rows.size() == 2);
 }

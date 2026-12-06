@@ -270,6 +270,21 @@ template <class AuditFn>
     return true;
 }
 
+/// The policy-id twin of `refuse_unsafe_device_id_a4`, for `GET /api/compliance/{policy_id}`
+/// (#4041): the id reaches `target_id` on the view row, and the decoded path reaches the detail
+/// of the service-scoped denial row, so it clears the same floor (`auth::agent_id_is_audit_safe`:
+/// no byte below `0x20`, at most 256 bytes) with the static message `Invalid policy id.`. Call it
+/// FIRST, before the service-scoped deny, the read gate and any audit write; it writes no audit
+/// row. Never put request data in the message.
+[[nodiscard]] inline bool refuse_unsafe_policy_id_a4(httplib::Response& res,
+                                                     const std::string& id) {
+    if (auth::agent_id_is_audit_safe(id))
+        return false;
+    res.status = 400;
+    res.set_content(a4_error(res, "Invalid policy id."), "application/json");
+    return true;
+}
+
 /// The tag-key twin of `refuse_unsafe_device_id_a4`: the key reaches `target_id` (`agent_id:key`)
 /// on every tag audit row, so a key over 64 bytes or with a byte below `0x20`
 /// (`auth::tag_key_is_audit_safe`) answers 400 with the static message `Invalid tag key.`. A size
