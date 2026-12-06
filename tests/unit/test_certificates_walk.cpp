@@ -412,18 +412,24 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
 TEST_CASE("walk plan: D6 holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",
           "[certificates_walk][plan]") {
     const std::vector<yuzu::shared::MountEntry> controls = {mount("/", "apfs", 1), mount("/Users/Shared/vol", "apfs", 20),
-                                                            mount("/Volumes/Ext", "apfs", 21)};
+                                                            mount("/Volumes/Ext", "apfs", 21),
+                                                            mount("/Volumes/Ext/Users/Shared/vol", "apfs", 22)};
     auto with_user_volumes = controls;
     with_user_volumes.push_back(mount("/Users/alice", "apfs", 10));
     with_user_volumes.push_back(mount("/Users/alice/Documents", "apfs", 11));
     with_user_volumes.push_back(mount("/System/Volumes/Data/Users/bob/ext", "apfs", 12));
     with_user_volumes.push_back(mount("/private/var/root/vol", "apfs", 13));
     with_user_volumes.push_back(mount("/Users/alice/nas", "nfs", 14)); // a network mount in a user directory
+    // a home on a mounted volume is a user directory too: its own mounts are neither a unit nor a note
+    with_user_volumes.push_back(mount("/Volumes/Ext/Users/alice", "apfs", 15));
+    with_user_volumes.push_back(mount("/Volumes/Ext/Users/alice/Documents", "apfs", 16));
+    with_user_volumes.push_back(mount("/Volumes/Ext/private/var/root/vol", "apfs", 17));
+    with_user_volumes.push_back(mount("/Volumes/Ext/Users/alice/nas", "nfs", 18));
     const auto base = volumes_over(controls, fsr::Os::macos);
     const auto v = volumes_over(with_user_volumes, fsr::Os::macos);
     // none of them is a unit or has a note of its own: the plan the walk builds is the same with and without them
     CHECK(unit_paths(v) == unit_paths(base));
-    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/Users/Shared/vol", "/Volumes/Ext"});
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/Users/Shared/vol", "/Volumes/Ext", "/Volumes/Ext/Users/Shared/vol"});
     std::vector<std::string> ids, base_ids;
     for (const auto& n : v.notes)
         ids.push_back(n.id);
@@ -442,6 +448,31 @@ TEST_CASE("walk plan: D6 holds for a unit root the plan schedules on its own (a 
     // on Linux a volume at /home/alice is an ordinary unit
     const auto linux_home = volumes_over({mount("/", "ext4", 1), mount("/home/alice", "ext4", 2)}, fsr::Os::linux_os);
     CHECK(unit_paths(linux_home) == std::vector<std::string>{"/", "/home/alice"});
+}
+
+TEST_CASE("walk plan: on macOS a home below a mounted volume is a user directory, the volume and its Shared are not",
+          "[certificates_walk][plan]") {
+    const auto v = volumes_over({mount("/", "apfs", 1)}, fsr::Os::macos);
+    for (const char* user : {"/Volumes/Ext/Users/alice", "/Volumes/Ext/Users/alice/Documents", "/Volumes/Ext/private/var/root",
+                             "/Volumes/Ext/System/Volumes/Data/Users/bob", "/Volumes/My Disk/Users/carol/x"}) {
+        INFO(user);
+        CHECK(cw::in_user_dir(user, v));
+    }
+    CHECK(cw::user_dir_pruned("/Volumes/Ext/Users", "alice", v));
+    for (const char* read : {"/Volumes", "/Volumes/Ext", "/Volumes/Ext/Users", "/Volumes/Ext/Users/Shared",
+                             "/Volumes/Ext/Users/Shared/vol", "/Volumes/Ext/Applications", "/Volumes//Users/alice",
+                             "/Volumes/Ext/Volumes/Ext/x"}) {
+        INFO(read);
+        CHECK_FALSE(cw::in_user_dir(read, v));
+    }
+    CHECK_FALSE(cw::user_dir_pruned("/Volumes/Ext/Users", "Shared", v));
+    // the rule is the macOS rule only: on Linux the same spelling is an ordinary path, and a home kept elsewhere is read
+    const auto lin = volumes_over({mount("/", "ext4", 1)}, fsr::Os::linux_os);
+    CHECK_FALSE(cw::in_user_dir("/Volumes/Ext/Users/alice", lin));
+    CHECK_FALSE(cw::in_user_dir("/Volumes/Ext/home/alice", v));
+    CHECK(cw::without_volume("/Volumes/Ext/Users/alice") == "/Users/alice");
+    CHECK(cw::without_volume("/Volumes/Ext") == "/Volumes/Ext");
+    CHECK(cw::without_volume("/Users/alice") == "/Users/alice");
 }
 
 TEST_CASE("walk plan: more than kMaxVolumes mounts, and a mount point of 241 bytes, give one partial|walk_budget note",
@@ -1510,10 +1541,17 @@ TEST_CASE("walk acceptance: no leg call reaches a path in a user directory, a vo
     rig.mem.dirs["/"] = {{"Users", fsw::DirEntry::Type::dir}};
     rig.add("/Users/alice/Documents/user.pem", leaf_pem()); // beneath a volume mounted at /Users/alice/Documents
     rig.add("/Users/Shared/vol/shared.pem", leaf_pem());
+    // a volume mounted at /Volumes/Ext: its root and its Shared are read, its home and the volume mounted in it are not
+    rig.mem.dirs["/"].push_back({"Volumes", fsw::DirEntry::Type::dir});
+    rig.add("/Volumes/Ext/ext-root.pem", leaf_pem());
+    rig.add("/Volumes/Ext/Users/Shared/ext-shared.pem", leaf_pem());
+    rig.add("/Volumes/Ext/Users/alice/ext-home.pem", leaf_pem());
+    rig.add("/Volumes/Ext/Users/alice/vol/ext-home-vol.pem", leaf_pem());
     yuzu::shared::MountTable table;
-    table.entries = {mount("/", "apfs", 1), mount("/Users/alice/Documents", "apfs", 2), mount("/Users/Shared/vol", "apfs", 3)};
+    table.entries = {mount("/", "apfs", 1),      mount("/Users/alice/Documents", "apfs", 2), mount("/Users/Shared/vol", "apfs", 3),
+                     mount("/Volumes/Ext", "apfs", 4), mount("/Volumes/Ext/Users/alice/vol", "apfs", 5)};
     const auto volumes = std::make_shared<const cw::WalkVolumes>(cw::volumes_of(fsr::build_plan(table, "/", fsr::Os::macos), fsr::Os::macos));
-    REQUIRE(unit_paths(*volumes) == std::vector<std::string>{"/", "/Users/Shared/vol"});
+    REQUIRE(unit_paths(*volumes) == std::vector<std::string>{"/", "/Users/Shared/vol", "/Volumes/Ext"});
     cw::WalkCtx ctx;
     const auto req = request_of();
     const Answer a = run(walk_env(req, cw::walk_stages(ctx, no_sources(), no_sources(), [volumes] { return *volumes; },
@@ -1532,7 +1570,10 @@ TEST_CASE("walk acceptance: no leg call reaches a path in a user directory, a vo
     for (const auto& row : a.rows)
         all += row + "\n";
     CHECK(all.find("/Users/alice/Documents") == std::string::npos); // no row names it
+    CHECK(all.find("/Volumes/Ext/Users/alice") == std::string::npos);
     CHECK(all.find("/Users/Shared/vol/shared.pem") != std::string::npos); // the control: a certificate outside is found
+    CHECK(all.find("/Volumes/Ext/ext-root.pem") != std::string::npos);
+    CHECK(all.find("/Volumes/Ext/Users/Shared/ext-shared.pem") != std::string::npos);
 }
 
 TEST_CASE("walk acceptance: a cursor sealed under another key is bad_cursor before any read",
