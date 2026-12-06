@@ -431,7 +431,9 @@ at least four times the worst healthy enumeration measured on the lab hosts.
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
 the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
 16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
-reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. A read
+reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
+plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives` and `GetDriveTypeW` once
+per letter, the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus and disk load are measured on the lab hosts.
 
