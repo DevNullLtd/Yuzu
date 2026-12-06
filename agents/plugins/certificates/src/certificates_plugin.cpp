@@ -2389,7 +2389,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         cw::WalkCtx walk;
         walk.platform = slice_platform(governor.deadline());
         walk.platform.stop = stop;
-        walk.pace = [&governor] { governor.pace(); };
+        walk.platform.pace = [&governor] { governor.pace(); };
         walk.view_ok = view_ok;
 #if defined(_WIN32)
         walk.links_are_gaps = true; // a reparse point can be a cloud file or a volume: it is reported, never read

@@ -29,7 +29,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
     std::vector<std::string> mounts;
     if (table_ok)
         mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
-    const cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);
+    const cd::FileLeg leg = cd::paced(cd::make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
 
     // The local users: a size-capped no-follow read of /etc/passwd, with no deadline of its own (uid 0 and from 1000,
     // at most kMaxScanUsers). A file that cannot be read is one failed source; past the limit, or for a home whose

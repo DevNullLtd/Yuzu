@@ -800,6 +800,73 @@ TEST_CASE("walk disk source: a bare drive root reaches the leg's root check, any
     CHECK_FALSE(cw::is_drive_root("C:/a"));
 }
 
+TEST_CASE("walk pace: the hook runs before every source read of the discover and scan stages and every listing and read of a unit",
+          "[certificates_walk][pace]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    std::vector<std::string> log;
+    const auto source_of = [&](const std::string& id, const std::string& kind) {
+        cd::Source s;
+        s.id = id;
+        s.kind = kind;
+        s.read = [&log, id](const std::string&, std::size_t, std::size_t) {
+            log.push_back(id); // a store or a keychain read: no leg, so only the source's own read can be paced
+            return cd::Chunk{};
+        };
+        return s;
+    };
+    const auto walk_once = [&](const cw::WalkCtx& ctx) {
+        auto stages = cw::walk_stages(
+            ctx, [&] { return std::vector<cd::Source>{source_of("machine:store", "machine")}; },
+            [&] { return std::vector<cd::Source>{source_of("scan:/etc", "file")}; },
+            [] {
+                cw::WalkVolumes v;
+                v.units.push_back({"/r", "/r", {}});
+                v.notes.push_back({"walk:/proc", {"not_attempted", "fstype_not_allowed"}});
+                return v;
+            },
+            [&](const cw::WalkUnit&, const std::function<bool()>&) {
+                cd::FileLeg leg = rig.leg();
+                const auto page = leg.fs.list_page;
+                const auto read = leg.read_chunk;
+                leg.fs.list_page = [&log, page](const std::string& d, const fsw::ListFloor& f, std::size_t cap,
+                                                const std::function<bool()>& stop) {
+                    log.emplace_back("page");
+                    return page(d, f, cap, stop);
+                };
+                leg.read_chunk = [&log, read](const std::string& p, std::uint64_t o, std::size_t n) {
+                    log.emplace_back("read");
+                    return read(p, o, n);
+                };
+                return leg;
+            });
+        const auto req = request_of();
+        return run(walk_env(req, std::move(stages)), req);
+    };
+    cw::WalkCtx ctx;
+    ctx.platform.pace = [&] { log.emplace_back("pace"); };
+    const Answer a = walk_once(ctx);
+    REQUIRE(a.cursor().empty()); // one slice: every stage was reached
+    CHECK(std::ranges::count(log, "machine:store") == 1);
+    CHECK(std::ranges::count(log, "scan:/etc") == 1);
+    CHECK(std::ranges::count(log, "page") >= 1);
+    CHECK(std::ranges::count(log, "read") >= 1);
+    for (std::size_t i = 0; i < log.size(); ++i)
+        if (log[i] != "pace") {
+            INFO(log[i]);
+            REQUIRE(i > 0);
+            CHECK(log[i - 1] == "pace"); // each source read, listing and content read is preceded by the hook
+        }
+    // the hook runs only for work: one per source read, listing and read, and none for the notes
+    CHECK(std::ranges::count(log, "pace") == static_cast<std::ptrdiff_t>(log.size() / 2));
+    // the control: no hook, no pace, and the same answer
+    log.clear();
+    const Answer plain = walk_once(cw::WalkCtx{});
+    CHECK(std::ranges::count(log, "pace") == 0);
+    CHECK(std::ranges::count(log, "machine:store") == 1);
+    CHECK(plain.rows == a.rows);
+}
+
 TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook is never a clean answer",
           "[certificates_walk][pace]") {
     Rig rig;
@@ -844,7 +911,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
-    ctx.pace = [] { throw std::runtime_error("pace"); };
+    ctx.platform.pace = [] { throw std::runtime_error("pace"); };
     const auto req = request_of();
     const Answer listing = run(walk_env(req, stages_over(throwing, "/r", ctx)), req);
     CHECK(listing.trailer().find("slice_failed") == std::string::npos);
@@ -859,7 +926,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     Rig reads;
     reads.add("/r/a.pem", leaf_pem());
     cw::WalkCtx read_ctx;
-    read_ctx.pace = [&] {
+    read_ctx.platform.pace = [&] {
         if (reads.reads_from_zero == 0 && !reads.touched.empty() && !reads.touched.back().ends_with(".pem")) // after the listings
             throw std::runtime_error("pace");
     };
@@ -893,7 +960,7 @@ std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::
         const auto stop = [&] { return now >= slice_end; };
         cw::WalkCtx ctx;
         ctx.platform.stop = stop;
-        ctx.pace = [&] { now += cost; };
+        ctx.platform.pace = [&] { now += cost; };
         auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
                                       [] {
                                           cw::WalkVolumes v;
@@ -1006,7 +1073,7 @@ Governed governed_slice(Rig& rig, FakeDevice& device, std::chrono::seconds slice
     const auto stop = [&] { return cw::walk_stop(governor, device.now); };
     cw::WalkCtx ctx;
     ctx.platform.stop = stop;
-    ctx.pace = [&] {
+    ctx.platform.pace = [&] {
         ++out.paced;
         device.now += std::chrono::milliseconds(250);
         governor.pace();

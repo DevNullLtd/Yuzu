@@ -18,7 +18,8 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
     // A mount table that cannot be read refuses every root rather than read as "no network mounts".
     auto mounts = yuzu::shared::read_macos_network_mounts();
     const bool table_ok = mounts.has_value();
-    const cd::FileLeg leg = cd::make_posix_file_leg(table_ok ? std::move(*mounts) : std::vector<std::string>{}, ctx.stop);
+    const cd::FileLeg leg =
+        cd::paced(cd::make_posix_file_leg(table_ok ? std::move(*mounts) : std::vector<std::string>{}, ctx.stop), ctx.pace);
     for (const RootSpec& spec : kMacosRoots) {
         const ScanRoot root{std::string(spec.path), spec.depth};
         plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));

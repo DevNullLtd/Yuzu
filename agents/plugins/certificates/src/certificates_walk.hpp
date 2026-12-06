@@ -14,7 +14,8 @@
 //   - ADR-3010 D6: Windows and macOS user profile directories are not walked (a note says so); Linux homes are.
 //     The rule is applied to every entry of a listing, to every unit root and to every refused mount (in_user_dir);
 //   - one walk at a time per device (with_walk_slot), a busy device or walk answered before any plan is built
-//     (walk_busy), the slice governor's pace before every listing and read (paced).
+//     (walk_busy), the slice governor's pace before every listing and read of every stage (cd::paced for a file leg,
+//     paced_sources for the discover and scan sources, whose store and keychain reads have no leg).
 //
 // WHAT IS WALKED IS BOUNDED: depth kWalkDiskDepth, pinned to the 64 KiB instruction-parameter limit the cursor must
 // fit; a directory over the walker's entry cap is read in pages, and only this root sets FileRoot::paged_dirs.
@@ -391,11 +392,24 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 struct WalkCtx {
-    cd::PlatformCtx platform;      ///< the slice's stop predicate
-    std::function<void()> pace;    ///< before every listing and read of a unit; empty: none
+    cd::PlatformCtx platform;      ///< the slice's stop predicate and pace hook
     bool view_ok = true;           ///< the thread's view of the disks (placeholders, error mode) is in place
     bool links_are_gaps = false;   ///< Windows: a reparse point the walk skipped is a gap
 };
+
+/// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
+/// also paces its own listings and reads (its shell builds its leg through `cd::paced`).
+[[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace) {
+    if (!pace)
+        return plan;
+    for (cd::Source& s : plan)
+        if (s.read)
+            s.read = [inner = std::move(s.read), pace](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+                pace();
+                return inner(position, max_items, max_bytes);
+            };
+    return plan;
+}
 
 using PlanFn = std::function<std::vector<cd::Source>()>;
 using VolumesFn = std::function<WalkVolumes()>;
@@ -413,8 +427,11 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
         return *cache;
     };
     std::vector<cd::Stage> stages;
-    stages.push_back({std::move(discover_plan), true});
-    stages.push_back({std::move(scan_plan), true});
+    const auto paced_plan = [pace = ctx.platform.pace](PlanFn plan) -> PlanFn {
+        return [pace, plan = std::move(plan)] { return paced_sources(plan(), pace); };
+    };
+    stages.push_back({paced_plan(std::move(discover_plan)), true});
+    stages.push_back({paced_plan(std::move(scan_plan)), true});
     stages.push_back({[ctx, volumes] {
                           std::vector<cd::Source> plan;
                           if (!ctx.view_ok)
@@ -432,7 +449,7 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                           }
                           const auto all = volumes();
                           for (const WalkUnit& unit : all->units)
-                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.pace),
+                              plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace),
                                                          ctx.links_are_gaps));
                           return plan;
                       },

@@ -1644,6 +1644,9 @@ struct LoginKeychain {
 /// What a shell needs of the plugin.
 struct PlatformCtx {
     std::function<bool()> stop; ///< the action's deadline; empty: never
+    /// The walk's governor: run before every listing, page and content read of a file leg (a shell builds its leg through
+    /// `paced`) and before every read of a source (walk_stages), so a store or keychain read is paced too. Empty: none.
+    std::function<void()> pace;
     std::function<LoginKeychain()> login_keychain; ///< macOS only
 };
 
