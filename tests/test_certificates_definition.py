@@ -947,7 +947,7 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
 
 
 class CertificatesShipOn(unittest.TestCase):
-    """ADR-3010 D1/D11: every certificates action is on by default, with no kill-switch seed.
+    """ADR-3010 D1/D11/D12: every certificates action is on by default, with no kill-switch seed.
 
     A default-off seed is one `seed_kill_switch_default_off("<plugin>", ...)` or `seed_default_off_row("<plugin>",
     ...)` call in the server sources; a certificates action that gains one ships unreachable until an operator

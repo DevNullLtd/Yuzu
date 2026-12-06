@@ -14,7 +14,7 @@ scope: >-
   agent, server: how certificates held in operating-system stores are discovered on demand, who
   may read the stored answer, how long it is kept, what personal data it carries, and the bounds
   every read keeps; and (D11) what a device is configured to speak and which certificate each of
-  its services presents
+  its services presents; and (D12) the certificates found on the local disks by a walk that reads after the likely places
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
 related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
