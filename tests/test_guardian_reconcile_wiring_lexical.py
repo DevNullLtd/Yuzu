@@ -163,7 +163,9 @@ Invariants over the WIRING (server.cpp):
      is pinned with it (HA WS-5, #5685): its signature is `(agent_id, session_id, cmd)`, and it
      switches on `route.kind` right after
      `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id, session_id)`
-     (the session id the run started with is the resolver's 4th argument, #8906), and in
+     (the session id the run started with is the resolver's 4th argument, #8906; the resolver,
+     which this gate does not read, refuses an empty or no-longer-held id first on every arm, and
+     that is pinned by the behavioural tests in test_guardian_directory_route.cpp), and in
      each of its two sending arms (`send_system_reserved(agent_id, cmd, kPush)` for `not_needed`,
      `registry_.send_via_directory(agent_id, cmd, route.cluster_id)` for `routed`) the two
      `steady_clock::now()` reads are the statements immediately before and after the send
@@ -984,8 +986,9 @@ def problems(src):
                        "send_guardian_push may, inside a success branch (u)")
         # HA WS-5 (#5685): the route-directory decision is `resolve_guardian_directory_route`
         # (guardian_directory_route.hpp, behavioural tests in test_guardian_directory_route.cpp:
-        # a degraded read, another session's row, an expired lease and a tombstone are each their
-        # own outcome). What stays lexical is how ServerImpl::send_guardian_push CONSUMES it.
+        # a degraded read, another session's row, an expired lease, a tombstone and a session id
+        # the registry no longer holds, or an empty one, are each their own outcome). What stays
+        # lexical is how ServerImpl::send_guardian_push CONSUMES it.
         sg = block_after(t, "GuardianPushSend send_guardian_push(")
         if sg is None:
             out.append("could not isolate ServerImpl::send_guardian_push (u)")

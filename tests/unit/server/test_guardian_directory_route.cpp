@@ -105,6 +105,28 @@ void publish(GatewayRouteStore& store, const std::string& id, const std::string&
     REQUIRE(ann->matched);
 }
 
+// Installs a never-dereferenced stream stand-in on `sess` (only null-checked by the registry) so
+// `needs_directory_consult` reads false, and nulls it again on every exit path, so the registry
+// never sees the stand-in after this object's storage is gone.
+class StreamStandIn {
+public:
+    explicit StreamStandIn(const std::shared_ptr<yuzu::server::detail::AgentSession>& sess)
+        : sess_(sess) {
+        std::lock_guard lock(sess_->stream_mu);
+        sess_->stream = reinterpret_cast<decltype(sess_->stream)>(&stand_in_);
+    }
+    ~StreamStandIn() {
+        std::lock_guard lock(sess_->stream_mu);
+        sess_->stream = nullptr;
+    }
+    StreamStandIn(const StreamStandIn&) = delete;
+    StreamStandIn& operator=(const StreamStandIn&) = delete;
+
+private:
+    std::shared_ptr<yuzu::server::detail::AgentSession> sess_;
+    alignas(std::max_align_t) char stand_in_ = 0;
+};
+
 } // namespace
 
 TEST_CASE("guardian directory route: a routable row for THIS replica's session is routed to its cluster",
@@ -208,7 +230,7 @@ TEST_CASE("guardian directory route: a session that can deliver, or no store, ne
     }
 }
 
-TEST_CASE("guardian directory route: an agent with no local session at all is no_route, never routed",
+TEST_CASE("guardian directory route: empty expected session is refused for an agent with no local session",
           "[server][guardian][ha][pg]") {
     DirRoutePg db;
     Rig rig;
@@ -220,7 +242,7 @@ TEST_CASE("guardian directory route: an agent with no local session at all is no
               .kind == GuardianDirectoryRoute::Kind::no_route);
 }
 
-TEST_CASE("guardian directory route: an empty row session never matches an agent with no local session",
+TEST_CASE("guardian directory route: empty expected session is refused against an empty row session",
           "[server][guardian][ha][pg]") {
     DirRoutePg db;
     Rig rig; // no local session: its session id reads as empty
@@ -232,4 +254,129 @@ TEST_CASE("guardian directory route: an empty row session never matches an agent
     CHECK(resolve_guardian_directory_route(rig.registry, &db.store(), "agent-remote",
                                            "")
               .kind == GuardianDirectoryRoute::Kind::no_route);
+}
+
+// ---------------------------------------------------------------------------------------------
+// #8906: the resolver judges the row against the session id the reconcile STARTED with
+// (`expected_session_id`), not against a fresh read taken inside the resolver.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("guardian directory route: a session re-registered after the flow started is no_route even when the row matches the new session",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-old");
+    const std::string start = rig.registry.session_id_of("agent-1");
+    REQUIRE(start == "sess-old");
+    rig.adopt("agent-1", "sess-new"); // a second registration installs a new session
+    REQUIRE(rig.registry.session_id_of("agent-1") == "sess-new");
+    publish(db.store(), "agent-1", "sess-new", "cluster-b");
+    const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", start);
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+TEST_CASE("guardian directory route: an expected session equal to the current one is routed",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    publish(db.store(), "agent-1", "sess-1", "cluster-a");
+    const std::string start = rig.registry.session_id_of("agent-1");
+    const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", start);
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::routed);
+    CHECK(r.cluster_id == "cluster-a");
+}
+
+TEST_CASE("guardian directory route: a stale expected session is no_route, not unreadable, when the directory is degraded",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-old");
+    const std::string start = rig.registry.session_id_of("agent-1");
+    publish(db.store(), "agent-1", "sess-old", "cluster-a");
+    db.raw_exec("ALTER TABLE gateway_route_store.agent_routes "
+                "RENAME COLUMN gateway_node TO gateway_node_x");
+    rig.adopt("agent-1", "sess-new");
+    const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", start);
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+TEST_CASE("guardian directory route: empty expected session is refused even when the local session and row match",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    publish(db.store(), "agent-1", "sess-1", "cluster-a");
+    const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", "");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+TEST_CASE("guardian directory route: a non-empty expected session never matches an empty row session",
+          "[server][guardian][ha][pg]") {
+    DirRoutePg db;
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    publish(db.store(), "agent-1", "sess-1", "cluster-a");
+    db.raw_exec("UPDATE gateway_route_store.agent_routes SET session_id = '' "
+                "WHERE agent_id = 'agent-1'");
+    const auto r = resolve_guardian_directory_route(rig.registry, &db.store(), "agent-1", "sess-1");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+// The no-store arms: the session-identity decision does not depend on a Postgres store or a DSN,
+// so these use a Rig only and run on every leg. They carry NO [pg] tag.
+
+TEST_CASE("guardian directory route: no store and a matching expected session is not_needed",
+          "[server][guardian][ha]") {
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    auto sess = rig.registry.get_session("agent-1");
+    REQUIRE(sess != nullptr);
+    StreamStandIn stand_in{sess};
+    REQUIRE_FALSE(rig.registry.needs_directory_consult("agent-1"));
+    const auto r = resolve_guardian_directory_route(rig.registry, nullptr, "agent-1", "sess-1");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::not_needed);
+}
+
+TEST_CASE("guardian directory route: no store and a superseded expected session is no_route",
+          "[server][guardian][ha]") {
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    rig.adopt("agent-1", "sess-2");
+    REQUIRE(rig.registry.session_id_of("agent-1") == "sess-2");
+    const auto r = resolve_guardian_directory_route(rig.registry, nullptr, "agent-1", "sess-1");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+    CHECK(r.cluster_id.empty());
+}
+
+TEST_CASE("guardian directory route: no store and an empty expected session is no_route for a session that has an id",
+          "[server][guardian][ha]") {
+    Rig rig;
+    rig.adopt("agent-1", "sess-1");
+    rig.adopt("agent-1", "sess-2");
+    const auto r = resolve_guardian_directory_route(rig.registry, nullptr, "agent-1", "");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+}
+
+TEST_CASE("guardian directory route: no store and an empty expected session is no_route for a registered session with no id",
+          "[server][guardian][ha]") {
+    Rig rig;
+    // Registered but never map_session'd: the registry's session id is empty. Rig::adopt cannot
+    // build this shape because it always maps a session id.
+    auto reg = rig.registry.register_agent(info_for("agent-1"));
+    REQUIRE(reg.has_value());
+    REQUIRE(rig.registry.session_id_of("agent-1").empty());
+    const auto r = resolve_guardian_directory_route(rig.registry, nullptr, "agent-1", "");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
+}
+
+TEST_CASE("guardian directory route: no store and an empty expected session is no_route for an agent with no session at all",
+          "[server][guardian][ha]") {
+    Rig rig;
+    const auto r = resolve_guardian_directory_route(rig.registry, nullptr, "agent-absent", "");
+    CHECK(r.kind == GuardianDirectoryRoute::Kind::no_route);
 }

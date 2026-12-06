@@ -78,7 +78,8 @@ namespace yuzu::server {
 enum class GuardianPushOutcome {
     sent,              ///< accepted by this replica's registry (local session, or its gateway queue)
     sent_remote,       ///< queued through the route directory (local session cannot deliver)
-    undelivered,       ///< not classified, or no delivery path: nothing was queued
+    undelivered,       ///< not classified, no delivery path, or the session changed after the
+                       ///< flow's check: nothing was queued
     route_unreadable,  ///< the route directory read degraded: nothing was sent
 };
 
@@ -115,7 +116,8 @@ struct GuardianReconcileFlowDeps {
     /// The agent's current session id ("" = no session). (`registry_.session_id_of`.) Read at
     /// the start of `run()` and again just before the send: a different value means the agent
     /// re-registered while the push was being prepared, and the push (built for the old
-    /// session's OS and attributes) is withheld.
+    /// session's OS and attributes) is withheld. The id read at the start is also handed to
+    /// `send_push`, whose route resolver compares it with the registry once more (see there).
     std::function<std::string(const std::string& agent_id)> session_id;
     /// Is `agent_id` a member of `expr`? Wraps `registry_.evaluate_scope_for_agent`.
     std::function<std::expected<bool, ScopeEvalError>(const std::string& agent_id,
@@ -127,7 +129,10 @@ struct GuardianReconcileFlowDeps {
     /// session (the local session has no delivery path of its own: HA WS-5, #5685).
     /// `route_unreadable` = the directory read degraded, nothing was sent.
     /// `in_send` is the time inside the send to the agent only. `session_id_at_start` is the
-    /// session id the flow read when the run started, the session the push was built for.
+    /// session id the flow read when the run started, the session the push was built for: the
+    /// resolver (`guardian_directory_route.hpp`) refuses an empty id, or one the registry no
+    /// longer holds, on every arm: the outcome is `undelivered` and the reconcile is retried. A
+    /// re-registration after that compare and before the send is not closed (see that header).
     std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
                                    const std::string& push_bytes,
                                    const std::string& session_id_at_start)>
@@ -583,8 +588,11 @@ public:
         // session to the new one under the fresh generation label. Withhold it; the claim is
         // kept and the agent is reconciled again after the young-claim window. Counted as
         // no_session (the session this push was prepared for is gone); no audit row, as there.
-        // It does not close an invalidation or a re-registration that lands after this line and
-        // before the send.
+        // This check does not cover what follows it: the classified command is built (with a
+        // synchronous dispatch-record write) after this line, so `send_push_` is handed
+        // `session_id_at_start` and its resolver compares again, counting a change as
+        // `undelivered`. An invalidation after this line, or a re-registration after the
+        // resolver's compare and before the send, is not closed.
         if (session_id_(agent_id) != session_id_at_start) {
             metrics_
                 .counter("yuzu_server_guardian_reconciles_total",
