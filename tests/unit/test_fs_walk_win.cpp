@@ -8,12 +8,11 @@
  *     loop, the bare-drive-root rule and the choice of open a listing takes. No Windows header, no filesystem,
  *     no clock.
  *   - Windows only: the real leg over a real salted temporary tree (a junction, a symbolic link,
- *     non-ASCII and unpaired-surrogate names, a capped listing, ranged reads, change detection), and the
- *     root of the temporary directory's own drive, which the cases only list (one listing per hop, nothing
- *     created at a root). The
- *     no-reparse guarantee is a property of the kernel's name resolution, so it can only be shown against
- *     a real junction; every race is staged in explicit steps (list, then replace, then the second call),
- *     never by timing.
+ *     non-ASCII and unpaired-surrogate names, a capped listing, ranged reads, change detection), and the root
+ *     of the temporary directory's own drive, which the cases only list (one listing per hop, nothing created
+ *     at a root). The no-reparse guarantee is a property of the kernel's name resolution, so it can only be
+ *     shown against a real junction; every race is staged in explicit steps (list, then replace, then the
+ *     second call), never by timing.
  *
  * PROVENANCE. SYNTHETIC: the fixtures in this file are built here, and no test loads a capture. Every
  * directory batch below is built in the test to the documented FILE_ID_BOTH_DIR_INFO layout (the offsets

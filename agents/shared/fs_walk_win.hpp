@@ -1,9 +1,10 @@
 /**
  * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
  * Windows leg, beside fs_walk_posix.hpp. The component_inventory and certificates plugins bind it;
- * file_search does not use it. TWO Windows legs remain in the tree: this one reads file content through a handle it opened and
- * refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds agent-core confined_fs,
- * opens nothing for data and carries the cloud rules. One leg for every consumer is #9311.
+ * file_search does not use it. TWO Windows legs remain in the tree: this one reads file content through a
+ * handle it opened and refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds
+ * agent-core confined_fs, opens nothing for data and carries the cloud rules. One leg for every consumer
+ * is #9311.
  *
  * PURE ABOVE THE GUARD, so every OS tests it: no Windows header, no I/O. Everything below `#if
  * defined(_WIN32)` is a thin shell that feeds the pure functions what the OS answers (a drive type, one
@@ -33,10 +34,11 @@
  * the handle that was opened and checked, never by path again.
  *
  * A BARE DRIVE ROOT (`X:/`, is_drive_root_walk_path) is listed through the opener's root handle
- * (yuzu::win::open_drive_root_no_reparse), the one path-resolving open: CreateFileW on `X:\`, whose
- * attributes are then checked to be a directory and not a reparse point. It takes the same per-open
- * fixed-drive check as every other open (dir_open_of). The file opens refuse a root: a root is never a
- * file, and the typing read answers `refused` for it.
+ * (yuzu::win::open_drive_root_no_reparse): the CreateFileW on `X:\` that every open below a root makes first
+ * (no_reparse_detail::open_volume_root), checked to be a directory and not a reparse point. No name below
+ * the drive letter is resolved for it. It takes the same per-open fixed-drive check as every other open
+ * (dir_open_of). The file opens refuse a root: a root is never a file, and the typing read answers
+ * `refused` for it.
  *
  * VOLUMES. Only DRIVE_FIXED volumes are walked. At planning a root on a mapped network drive, a removable,
  * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
@@ -50,10 +52,9 @@
  *
  * RESIDUALS, stated plainly:
  *  - NtCreateFile, CreateFileW (the root open), GetFileInformationByHandleEx and ReadFile carry no deadline of
- *    their own. The 45 s
- *    wall budget in WalkLimits is checked between directories and between files; it is NOT a hard
- *    bound on one call, and a dead fixed volume can park a call, as it can for the runtimes plugin's
- *    read of the same primitive.
+ *    their own. The 45 s wall budget in WalkLimits is checked between directories and between files; it is
+ *    NOT a hard bound on one call, and a dead fixed volume can park a call, as it can for the runtimes
+ *    plugin's read of the same primitive.
  *  - A file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
  *    Windows Overlay Filter) is counted as a link and not read: the leg never opens a reparse point to
  *    find out what it is.
@@ -842,11 +843,12 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
     return std::move(data.file);
 }
 
-/// The filesystem the walk goes through. A bare volume root (`X:/`) is opened through the opener's root handle,
-/// the one path-resolving open, checked to be a directory and not a reparse point. Every directory and file
-/// BELOW a root is opened relative to that root with no reparse point followed at any component, and an entry
-/// that is itself a reparse point is typed link and never opened. `drive_class` is re-asked before EVERY open,
-/// a root's included (live_drive_class in production).
+/// The filesystem the walk goes through. A bare volume root (`X:/`) is listed through the opener's root handle,
+/// the CreateFileW on `X:\` that every open below a root makes first, checked to be a directory and not a
+/// reparse point; no name below the drive letter is resolved for it. Every directory and file BELOW a root is
+/// opened relative to that root with no reparse point followed at any component, and an entry that is itself a
+/// reparse point is typed link and never opened. `drive_class` is re-asked before EVERY open, a root's
+/// included (live_drive_class in production).
 [[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
     FsOps ops;
     ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };
