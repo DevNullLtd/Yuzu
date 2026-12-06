@@ -967,6 +967,103 @@ TEST_CASE("walk limits: the governor's limits for a slice are valid, a slice is 
     CHECK(fsr::valid(limits.load)); // the file search's default device load check
 }
 
+namespace {
+
+/// A device the test owns: a clock that only the walk's own paced calls move, and a load that is calm or busy.
+struct FakeDevice {
+    fsr::Clock::time_point now = fsr::Clock::time_point{} + std::chrono::hours(24);
+    bool busy = false;
+};
+
+struct Governed {
+    Answer answer;
+    std::size_t paced = 0; ///< paced calls of this slice
+    fsr::Clock::time_point began, ended, deadline;
+};
+
+/// One slice of a walk over `rig` under the REAL governor and load tracker the plugin builds (walk_governor_limits), with
+/// the stop the plugin gives the driver (walk_stop) and the governor's pace as the leg's hook; only the clock, the sleep
+/// and the load reading are fakes. Each paced call costs 250 ms of fake time.
+Governed governed_slice(Rig& rig, FakeDevice& device, std::chrono::seconds slice, const std::string& cursor) {
+    fsr::GovernorLimits limits = cw::walk_governor_limits();
+    limits.slice = std::chrono::duration_cast<std::chrono::milliseconds>(slice);
+    limits.duty_percent = 100; // no naps: the clock moves only by the cost of a paced call
+    fsr::LoadTracker load(limits.load,
+                          [&device] {
+                              yuzu::shared::DeviceLoadReading r;
+                              r.cpu_pct = device.busy ? 99.0 : 5.0;
+                              r.disk_ms = 1.0;
+                              r.memory_pct = 10.0;
+                              r.battery.source = yuzu::shared::PowerSource::external;
+                              return r;
+                          },
+                          0);
+    fsr::SliceGovernor governor(limits, {[&device] { return device.now; }, [&device](std::chrono::milliseconds d) { device.now += d; }},
+                                &load);
+    Governed out;
+    out.began = device.now;
+    out.deadline = governor.deadline();
+    const auto stop = [&] { return cw::walk_stop(governor, device.now); };
+    cw::WalkCtx ctx;
+    ctx.platform.stop = stop;
+    ctx.pace = [&] {
+        ++out.paced;
+        device.now += std::chrono::milliseconds(250);
+        governor.pace();
+    };
+    std::map<std::string, std::string> params;
+    if (!cursor.empty())
+        params["cursor"] = cursor;
+    const cd::Request req = request_of(params);
+    auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
+                                  [] {
+                                      cw::WalkVolumes v;
+                                      v.units.push_back({"/r", "/r", {}});
+                                      return v;
+                                  },
+                                  [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
+                                      cd::FileLeg l = rig.leg();
+                                      l.now = [&] { return device.now; };
+                                      l.stop = unit_stop;
+                                      return l;
+                                  });
+    out.answer = run(walk_env(req, std::move(stages), stop), req);
+    out.ended = device.now;
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("walk governor: a device that stays busy ends the slice with a cursor before its deadline, a calm one runs to it",
+          "[certificates_walk][pace][yield]") {
+    Rig rig;
+    for (int i = 0; i < 40; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof name, "/r/c%02d.pem", i);
+        rig.add(name, pem_of(synthetic("governed-" + std::to_string(i))));
+    }
+    // a busy device: three busy readings in a row end the slice long before its 60 s deadline
+    FakeDevice busy;
+    busy.busy = true;
+    const Governed yielded = governed_slice(rig, busy, std::chrono::seconds(60), "");
+    REQUIRE_FALSE(yielded.answer.cursor().empty());
+    CHECK(yielded.ended < yielded.deadline);
+    CHECK(yielded.ended - yielded.began < std::chrono::seconds(20));
+    CHECK(rows_of_kind({yielded.answer}, "cert") < 40); // it stopped inside the unit
+    // the control: a calm device is not stopped by the governor, so the slice runs on to its own deadline
+    FakeDevice calm;
+    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(12), "");
+    REQUIRE_FALSE(to_deadline.answer.cursor().empty());
+    CHECK(to_deadline.ended >= to_deadline.deadline);
+    CHECK(to_deadline.paced > yielded.paced);
+    // the next slice, on a calm device, resumes from the yielded cursor and finishes: every file once, no cursor left
+    FakeDevice later;
+    const Governed rest = governed_slice(rig, later, std::chrono::seconds(60), yielded.answer.cursor());
+    CHECK(rest.answer.cursor().empty());
+    CHECK(rest.answer.trailer().find("coverage=complete") != std::string::npos);
+    CHECK(rows_of_kind({yielded.answer, rest.answer}, "cert") == 40);
+}
+
 // ---- the stages ----
 
 namespace {

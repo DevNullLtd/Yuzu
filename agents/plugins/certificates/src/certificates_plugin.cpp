@@ -2384,7 +2384,7 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
                               },
                               0);
         fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
-        const auto stop = [&governor] { return fsr::Clock::now() >= governor.deadline() || governor.yield_due(); };
+        const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
 
         cw::WalkCtx walk;
         walk.platform = slice_platform(governor.deadline());

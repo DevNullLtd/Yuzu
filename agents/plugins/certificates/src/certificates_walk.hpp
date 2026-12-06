@@ -82,6 +82,12 @@ static_assert(cd::kListDeadline + cd::kFileReadDeadline <= kWalkActionBudget,
     return limits;
 }
 
+/// The walk's stop for one slice, asked between two objects, two reads and two listings: the governor's deadline has
+/// passed at `now`, or the device has stayed busy (the governor's yield). Either ends the slice with a cursor.
+[[nodiscard]] inline bool walk_stop(const fsr::SliceGovernor& governor, fsr::Clock::time_point now) noexcept {
+    return now >= governor.deadline() || governor.yield_due();
+}
+
 /// A mount point, and so a source id `walk:<mount point>`, over this is not walked or named: one note says so.
 inline constexpr std::size_t kMaxWalkPathBytes = 240;
 
