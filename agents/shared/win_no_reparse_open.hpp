@@ -213,8 +213,10 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     if (owned.get() == INVALID_HANDLE_VALUE)
         return {};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!root_attributes_accepted(GetFileInformationByHandle(owned.get(), &info) != 0,
-                                  info.dwFileAttributes))
+    // The query runs in its own statement: the attribute word is read only after the call has filled `info`
+    // (C++ leaves the evaluation order of function arguments unspecified, and MSVC evaluates them right to left).
+    const bool queried = GetFileInformationByHandle(owned.get(), &info) != 0;
+    if (!root_attributes_accepted(queried, info.dwFileAttributes))
         return {};
     return owned;
 }
