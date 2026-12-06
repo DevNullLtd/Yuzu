@@ -32,6 +32,7 @@ certificates_plugin_lib = shared_library(
     'src/certificates_scan_macos.cpp',
     'src/certificates_walk_linux.cpp',
     'src/certificates_walk_macos.cpp',
+    'src/certificates_walk_win.cpp',
   ),
   protocols_sources,
   name_prefix: '',
