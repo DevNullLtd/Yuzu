@@ -129,7 +129,9 @@ struct ResultSetResponseAttempt {
             return;
         }
         if (row.response_attempt_id.empty()) {
-            if (row.output.find(kResponseIngestTruncation) != std::string::npos ||
+            // Older hosts replaced invalid UTF-8 with '?' without marking the frame.
+            if (row.output.find('?') != std::string::npos ||
+                row.output.find(kResponseIngestTruncation) != std::string::npos ||
              row.output.find(kResponseRowsTruncation) != std::string::npos ||
              row.output.find("...[truncated: output line over 2 MiB]") != std::string::npos ||
              row.output == "duplicate command still in flight") {

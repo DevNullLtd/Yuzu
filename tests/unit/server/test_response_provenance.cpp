@@ -852,6 +852,27 @@ TEST_CASE("numbered plugin output matching control text survives both ingest pat
     }
 }
 
+TEST_CASE("unindexed plugin output retains its reserved text when the dispatched action is present",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70005";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    for (const auto* output : {"__keepalive__", "__timing__|exec_ms=10"}) {
+        auto data = running(id, output);
+        data.set_action("sql");
+        h.ingest(data);
+    }
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_attempt_id.empty());
+        CHECK_FALSE(row.response_frame_count.has_value());
+        CHECK((row.output == "__keepalive__" || row.output == "__timing__|exec_ms=10"));
+    }
+}
+
 TEST_CASE("only RUNNING plugin frames can carry repaired output through either ingest path",
           "[pg][server][response_provenance]") {
     const bool direct = GENERATE(false, true);

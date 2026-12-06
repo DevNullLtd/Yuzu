@@ -71,14 +71,19 @@ namespace yuzu::server::detail {
 using yuzu::server::html_escape;
 
 namespace {
-// Side-channel sentinels are emitted without an attempt or an output ordinal.
-bool unnumbered_control_frame(const pb::CommandResponse& resp) {
+bool lacks_frame_provenance(const pb::CommandResponse& resp) {
     return !resp.response_frame_repaired() && resp.response_attempt_id().empty() && resp.response_frame_position() == 0 &&
            resp.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
 }
 
+// The agent's own timing and keepalive messages have no plugin action. Real plugin
+// output retains its dispatched action even when attempt UUID generation fails.
+inline bool unnumbered_control_frame(const pb::CommandResponse& resp) {
+    return resp.action().empty() && lacks_frame_provenance(resp);
+}
+
 std::optional<uint64_t> terminal_frame_count(const pb::CommandResponse& resp) {
-    if (unnumbered_control_frame(resp))
+    if (lacks_frame_provenance(resp))
         return std::nullopt;
     return resp.response_frame_position();
 }

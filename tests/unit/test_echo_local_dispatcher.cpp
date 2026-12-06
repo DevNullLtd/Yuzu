@@ -1755,17 +1755,27 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     (void)raw_sql(dir_guard.path / "echo.db",
                   "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 101) "
                   "INSERT INTO echo_config(key,value) SELECT 'test-row-' || n, 'a' FROM nums");
-    for (const char* sql : {"SELECT CAST(X'610062' AS TEXT) AS name",
-                            "SELECT CAST(X'610d' AS TEXT) AS name", "SELECT 'a|b' AS name", "SELECT CAST(X'610a62' AS TEXT) AS name",
-                            "SELECT 1 AS \"a|b\"", "SELECT '__schema__', 'name'",
-                            "SELECT '__total__', '1'", "SELECT 'error', 'value'"}) {
-        const YuzuParam params[] = {{"sql", sql}};
-        const auto rejected = d.run(desc, "sql", params);
-        REQUIRE(rejected.rc == 1);
-        const auto lines = rows_of(rejected.captured);
-        REQUIRE(lines.size() == 1);
-        CHECK(lines.front() == "error|SQL projection cannot be represented in Echo row output");
+    const YuzuParam bad_alias[] = {{"sql", "SELECT 1 AS \"a|b\""}};
+    const auto rejected = d.run(desc, "sql", bad_alias);
+    REQUIRE(rejected.rc == 1);
+    REQUIRE(rows_of(rejected.captured) == std::vector<std::string>{"error|SQL projection cannot be represented in Echo row output"});
+    for (const char* cell : {"CAST(X'610062' AS TEXT)", "'a|b'",
+                             "CAST(X'610a62' AS TEXT)", "'__schema__x'", "'__total__'", "'error'"}) {
+        const auto sql = std::format("SELECT 'neighbor' AS name, 1 AS n UNION ALL SELECT {}, 2", cell);
+        const YuzuParam params[] = {{"sql", sql.c_str()}};
+        const auto reply = d.run(desc, "sql", params);
+        REQUIRE(reply.rc == 0);
+        REQUIRE(rows_of(reply.captured) == std::vector<std::string>{"__schema__|name|n", "neighbor|1", "__total__|2"});
+        CHECK(reply.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(reply.result_provenance == "echo:sql_row_unrepresentable");
     }
+
+    const YuzuParam trailing_cr[] = {{"sql", "SELECT 'neighbor' AS name UNION ALL SELECT CAST(X'610d' AS TEXT)"}};
+    const auto partial = d.run(desc, "sql", trailing_cr);
+    REQUIRE(partial.rc == 0);
+    CHECK(rows_of(partial.captured) == std::vector<std::string>{"__schema__|name", "neighbor", "__total__|2"});
+    CHECK(partial.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 
     // LocalDispatcher invokes the real plugin and host output callback. The repaired
     // bytes remain readable, but the host must override the plugin's Full declaration.

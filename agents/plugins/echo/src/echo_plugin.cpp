@@ -5231,19 +5231,19 @@ private:
         auto& result = *query_result;
 
         // The plugin ABI carries C strings and Echo SQL has no escaping for pipes or LF.
-        // Check the full projection before publishing any row that could be used as evidence.
+        // Never let a display delimiter or a reserved control prefix fabricate a row or column.
         const auto ambiguous_cell = [](const std::string& cell) {
             return cell.find_first_of("|\n\0", 0, 3) != std::string::npos;
         };
         const auto ambiguous_row = [&](const auto& row) {
             return std::ranges::any_of(row, ambiguous_cell) ||
                    (!row.empty() && row.back().ends_with('\r')) ||
-                   (row.size() > 1 && (row.front() == "__schema__" ||
-                                       row.front() == "__total__" || row.front() == "error"));
+                   (!row.empty() && (row.front().starts_with("__schema__") ||
+                                     row.front().starts_with("__total__"))) ||
+                   (row.size() > 1 && row.front() == "error");
         };
         if ((!result.columns.empty() && result.columns.back().ends_with('\r')) ||
-            std::ranges::any_of(result.columns, ambiguous_cell) ||
-            std::ranges::any_of(result.rows, ambiguous_row)) {
+            std::ranges::any_of(result.columns, ambiguous_cell)) {
             ctx.write_output("error|SQL projection cannot be represented in Echo row output");
             return 1;
         }
@@ -5254,8 +5254,13 @@ private:
             schema_line += "|" + col;
         ctx.write_output(schema_line);
 
-        // Output data rows
+        // The trailer counts all observed rows, including any withheld from display.
+        bool withheld = false;
         for (const auto& row : result.rows) {
+            if (ambiguous_row(row)) {
+                withheld = true;
+                continue;
+            }
             std::string line;
             for (size_t i = 0; i < row.size(); ++i) {
                 if (i > 0)
@@ -5265,7 +5270,10 @@ private:
             ctx.write_output(line);
         }
 
-        if (result.truncated)
+        if (withheld)
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "echo:sql_row_unrepresentable");
+        else if (result.truncated)
             ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                   "echo:sql_row_limit");
         else

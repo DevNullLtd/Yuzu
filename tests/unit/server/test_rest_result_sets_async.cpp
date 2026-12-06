@@ -539,6 +539,9 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     changed.back().set_response_completeness(Frame::RESPONSE_COMPLETENESS_PARTIAL);
     for (const auto& frame : changed)
         deliver("repaired", frame);
+    auto replay = changed[1];
+    replay.set_response_frame_repaired(false);
+    deliver("repaired", replay); // Replaying a repaired ordinal as clean cannot resurrect it.
     // An incomplete retry actually saw alpha. Its witness contradicts the complete
     // answer from the first attempt and must prevent a NONE membership.
     put_echo_frame(responses, exec, "partial-conflict", "__schema__|name\nbeta\n__total__|1", 1, 1);
@@ -5254,6 +5257,19 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         REQUIRE(failed);
         CHECK(failed->read_failed);
         CHECK(failed->empty());
+    }
+    SECTION("an old host's scrub marker supplies no quantified witness") {
+        const std::string output = "__schema__|name\n?\n__total__|1";
+        put_exec_row(responses, exec, "unstamped", 1, output, 100, 0);
+        put_echo_frame(responses, exec, "genuine", output, 1, 1);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"?"}})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) == std::vector<std::string>{"genuine"});
+        CHECK(members->agents_failed == 1);
     }
     SECTION("one undeclared terminal frame prevents an absence claim in either order") {
         for (const std::string id : {"old-first", "old-last"}) {
