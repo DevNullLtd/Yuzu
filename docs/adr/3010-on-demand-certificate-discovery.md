@@ -174,7 +174,7 @@ file search uses): a directory over it is skipped whole, none of its entries is 
 `walk_budget`. Only the disk root of `walk` (D11) sets `paged_dirs`; no other certificates source does. There a directory over
 the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
 interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
-Windows leg still converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
+Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
