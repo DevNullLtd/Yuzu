@@ -49,7 +49,9 @@ inline constexpr int kMaxDeviceStalls = 3;
 /// ticks). A busy answer is not a stall, so this is its own ceiling.
 inline constexpr int kMaxDeviceBusy = 120;
 inline constexpr std::int64_t kSliceAnswerTimeoutMs = 120'000;
-/// The trial's time box: at this age a `canary` job is decided on the answers it has.
+/// The trial's time box. It opens at the trial's first dispatch that the chokepoint did not refuse,
+/// not at creation, so a job that was held or refused has no window running (owner ruling
+/// 2026-12-06, #9235). When it ends, a `canary` job is decided on the answers it has.
 inline constexpr std::int64_t kCanaryWindowMs = 300'000;
 /// The runner ends a job at this age (there is no clock here), and every device still pending or in
 /// flight then becomes `unknown`, never `done`.

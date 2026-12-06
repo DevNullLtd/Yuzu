@@ -19,6 +19,12 @@
 ///     claim is reverted. It never ends the job, because the chokepoint fails
 ///     closed and cannot tell a refusal from a store it could not read.
 ///
+/// The trial window (file_search_job_rules.hpp, kCanaryWindowMs) opens at the first trial
+/// dispatch the chokepoint did not refuse, sent or not, and not at creation, so a job that was
+/// held or refused has no window running (owner ruling 2026-12-06, #9235). It is set once. If the
+/// write that opens it is lost, every later trial dispatch tries again, and `settle` opens it
+/// itself once no trial device is left to dispatch: late, never early, never moved.
+///
 /// `create` may run on any thread; `tick` has one caller at a time. No store
 /// lease is held across a dispatch or a response read.
 ///
@@ -141,7 +147,7 @@ private:
                               const std::vector<FileSearchJobStore::DeviceRow>& devices,
                               std::int64_t now);
     /// Claims and dispatches the next slices within the in-flight budget.
-    void admit(const std::vector<Admissible>& jobs);
+    void admit(std::vector<Admissible>& jobs);
 
     Deps d_;
 };

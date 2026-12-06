@@ -77,7 +77,9 @@ public:
         std::string reason; ///< ignored at creation; set by `finish_job`
         int total{0};       ///< ignored at creation; the store counts the ids
         std::int64_t created_at_ms{0};
-        std::int64_t canary_deadline_ms{0};
+        /// The trial window's end. Unset at creation (and in a job with no trial): `start_trial`
+        /// sets it once, at the trial's first dispatch.
+        std::optional<std::int64_t> canary_deadline_ms;
         std::int64_t deadline_at_ms{0};
         std::int64_t completed_at_ms{0}; ///< ignored at creation; set by `finish_job`
     };
@@ -185,6 +187,10 @@ public:
 
     /// canary -> running.
     bool advance_job(const std::string& job_id, std::int64_t now_ms);
+
+    /// Sets the trial window's end of a `canary` job whose window is not yet set, once: a later
+    /// call is a guarded miss, so no caller can move a window. false = not set (a miss or error).
+    [[nodiscard]] bool start_trial(const std::string& job_id, std::int64_t deadline_ms);
 
     /// `expected_from` (canary|running) -> `to` (complete|failed|cancelled); in
     /// the same transaction every pending or in_flight device of the job becomes

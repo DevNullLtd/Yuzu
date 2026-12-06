@@ -115,7 +115,6 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     job.confirmed = confirm;
     job.status = fsj::to_token(fsj::initial_job_status(ids.size()));
     job.created_at_ms = d_.now_ms();
-    job.canary_deadline_ms = job.created_at_ms + fsj::kCanaryWindowMs;
     job.deadline_at_ms = job.created_at_ms + fsj::kJobWindowMs;
     switch (d_.store->create_job(job, ids, fsj::canary_cohort(ids))) {
     case FileSearchJobStore::CreateJobResult::created:
@@ -236,8 +235,20 @@ bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
             trial.push_back(views.back());
     }
     if (job.status == fsj::to_token(fsj::JobStatus::canary)) {
-        const fsj::CanaryVerdict verdict =
-            fsj::canary_verdict(trial, now >= job.canary_deadline_ms);
+        // The window opens in `admit`, at the first trial dispatch. When every trial slice has been
+        // sent or settled and no window is recorded, nothing later will open it: the write after a
+        // dispatch failed, or the process stopped between the two. It opens now, late and never
+        // early, and is never moved (`start_trial` sets it once).
+        if (!job.canary_deadline_ms && !trial.empty() &&
+            std::ranges::none_of(devices, [](const FileSearchJobStore::DeviceRow& d) {
+                return d.canary && d.state == fsj::to_token(fsj::DeviceState::pending);
+            })) {
+            const std::int64_t deadline = now + fsj::kCanaryWindowMs;
+            if (d_.store->start_trial(job.job_id, deadline))
+                job.canary_deadline_ms = deadline;
+        }
+        const fsj::CanaryVerdict verdict = fsj::canary_verdict(
+            trial, job.canary_deadline_ms && now >= *job.canary_deadline_ms);
         if (verdict.action == fsj::CanaryAction::fail) {
             d_.store->finish_job(job.job_id, job.status, "failed", verdict.reason, now);
             return true;
@@ -251,14 +262,14 @@ bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
     return true;
 }
 
-void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
+void FileSearchJobRunner::admit(std::vector<Admissible>& jobs) {
     if (jobs.empty())
         return;
     const std::optional<int> counted = d_.store->count_in_flight();
     if (!counted)
         return; // the budget is unknown: admit nothing
     auto in_flight = static_cast<std::size_t>(*counted);
-    for (const auto& [job, devices] : jobs) {
+    for (auto& [job, devices] : jobs) {
         const bool trial_only = job.status == fsj::to_token(fsj::JobStatus::canary);
         std::vector<const FileSearchJobStore::DeviceRow*> ready;
         for (const FileSearchJobStore::DeviceRow& d : devices) {
@@ -279,10 +290,11 @@ void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
             if (d_.should_stop())
                 return;
             // Claim first: nothing is sent that is not durably in flight.
+            const std::int64_t claim_time = d_.now_ms();
             const auto claim = d_.store->claim_for_dispatch(
                 job.job_id, device->agent_id, device->slices,
                 fsj::slice_execution_id(job.job_id, device->agent_id, device->slices + 1),
-                d_.now_ms(), d_.fence());
+                claim_time, d_.fence());
             if (!claim)
                 continue; // fenced out, already taken or a store error
             const std::unordered_map<std::string, std::string> parameters{
@@ -305,6 +317,16 @@ void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
                 d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id,
                                        d_.now_ms());
                 throw;
+            }
+            // The trial window opens at the first dispatch the chokepoint did not refuse, sent or
+            // not: a held or refused job has no window running. A write that did not land leaves it
+            // unset, and the next dispatch that is not refused tries again (`settle` covers the
+            // case where none will come). A lost write is not a counted store failure.
+            if (!outcome.denied && job.status == fsj::to_token(fsj::JobStatus::canary) &&
+                !job.canary_deadline_ms) {
+                const std::int64_t deadline = claim_time + fsj::kCanaryWindowMs;
+                if (d_.store->start_trial(job.job_id, deadline))
+                    job.canary_deadline_ms = deadline;
             }
             if (!outcome.denied && outcome.sent > 0 &&
                 std::ranges::find(outcome.not_sent, claim->agent_id) == outcome.not_sent.end()) {

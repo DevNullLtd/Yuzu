@@ -132,7 +132,10 @@ FileSearchJobStore::JobRow read_job(PGresult* res, int i) {
     j.reason = PQgetvalue(res, i, c++);
     j.total = to_int(PQgetvalue(res, i, c++));
     j.created_at_ms = to_i64(PQgetvalue(res, i, c++));
-    j.canary_deadline_ms = to_i64(PQgetvalue(res, i, c++));
+    // Unset (NULL) until the trial's first dispatch: 0 is a legal deadline, not "unset".
+    if (!PQgetisnull(res, i, c))
+        j.canary_deadline_ms = to_i64(PQgetvalue(res, i, c));
+    ++c;
     j.deadline_at_ms = to_i64(PQgetvalue(res, i, c++));
     j.completed_at_ms = to_i64(PQgetvalue(res, i, c++));
     return j;
@@ -276,14 +279,13 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
             conn,
             "INSERT INTO file_search_job_store.jobs "
             "(job_id, created_by, root, pattern, kinds, confirmed, status, total, created_at_ms, "
-            " canary_deadline_ms, deadline_at_ms) "
-            "VALUES ($1,$2,$3,$4,$5,$6::boolean,$7,$8::int,$9::bigint,$10::bigint,$11::bigint) "
+            " deadline_at_ms) "
+            "VALUES ($1,$2,$3,$4,$5,$6::boolean,$7,$8::int,$9::bigint,$10::bigint) "
             "RETURNING job_id",
             std::vector<std::string>{
                 job.job_id, job.created_by, job.root, job.pattern, job.kinds,
                 job.confirmed ? "true" : "false", job.status, std::to_string(agent_ids.size()),
-                std::to_string(job.created_at_ms), std::to_string(job.canary_deadline_ms),
-                std::to_string(job.deadline_at_ms)});
+                std::to_string(job.created_at_ms), std::to_string(job.deadline_at_ms)});
         if (!changed(Dir::write, "create_job", r1))
             return false;
         pg::PgResult r2 =
@@ -468,6 +470,26 @@ bool FileSearchJobStore::advance_job(const std::string& job_id, std::int64_t /*n
                                        "WHERE job_id = $1 AND status = 'canary' RETURNING job_id",
                                        std::vector<std::string>{job_id});
     return changed(Dir::write, "advance_job", res);
+}
+
+bool FileSearchJobStore::start_trial(const std::string& job_id, std::int64_t deadline_ms) {
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return false;
+    }
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease) {
+        note_degrade(Dir::write, kReasonPoolTimeout);
+        return false;
+    }
+    // IS NULL makes it set-once: no later call can move a window.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE file_search_job_store.jobs SET canary_deadline_ms = $2::bigint "
+        "WHERE job_id = $1 AND status = 'canary' AND canary_deadline_ms IS NULL "
+        "RETURNING job_id",
+        std::vector<std::string>{job_id, std::to_string(deadline_ms)});
+    return changed(Dir::write, "start_trial", res);
 }
 
 bool FileSearchJobStore::finish_job(const std::string& job_id, const std::string& expected_from,

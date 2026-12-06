@@ -118,7 +118,6 @@ FileSearchJobStore::JobRow make_job(const std::string& id, const std::string& ow
     j.pattern = "*.log";
     j.kinds = "file";
     j.created_at_ms = 1000;
-    j.canary_deadline_ms = 2000;
     j.deadline_at_ms = 3000;
     return j;
 }
@@ -202,9 +201,10 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
     (void)store.revert_claim("j", "a", "e", 1);
     (void)store.advance_job("j", 1);
+    (void)store.start_trial("j", 1);
     (void)store.finish_job("j", "running", "failed", "x", 1);
     (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", "", 0}, {}, 1);
-    CHECK(writes("store_not_open") == 6.0);
+    CHECK(writes("store_not_open") == 7.0);
 
     // Neither direction counted the other's reason.
     CHECK(reads("query_error") == 0.0);
@@ -377,6 +377,7 @@ TEST_CASE("FileSearchJobStore creation: confirmation backstop, total and refusal
     CHECK((*read)->status == "canary");
     CHECK((*read)->pattern == "*.log");
     CHECK((*read)->deadline_at_ms == 3000);
+    CHECK_FALSE((*read)->canary_deadline_ms.has_value()); // the trial window is not set at creation
     CHECK(devices() == "101");
 
     const auto first = fx.store().list_devices("big", "pending", 3);
@@ -457,6 +458,39 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     fx.scalar("UPDATE file_search_job_store.job_device SET state = 'pending' "
               "WHERE job_id = 'j1' AND agent_id = 'b'");
     CHECK_FALSE(claim(fx, "j1", "b", 0, "x5").has_value());
+}
+
+TEST_CASE("FileSearchJobStore start_trial opens the trial window once",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto writes = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    const auto deadline = [&](const std::string& id) {
+        const auto read = fx.store().get_job_checked(id, "alice");
+        REQUIRE(read.has_value());
+        REQUIRE(read->has_value());
+        return (*read)->canary_deadline_ms;
+    };
+    create(fx, "j1", numbered("a", 8));
+    CHECK_FALSE(deadline("j1").has_value()); // unset at creation
+
+    CHECK(fx.store().start_trial("j1", 5000));
+    CHECK(deadline("j1").value_or(-1) == 5000);
+    CHECK_FALSE(fx.store().start_trial("j1", 9000)); // set once: no later call moves it
+    CHECK(deadline("j1").value_or(-1) == 5000);
+
+    // A job no longer on trial refuses it, and a missing job is a miss: neither is a degrade.
+    create(fx, "j2", numbered("b", 8));
+    REQUIRE(fx.store().advance_job("j2", 1));
+    CHECK_FALSE(fx.store().start_trial("j2", 5000));
+    CHECK_FALSE(deadline("j2").has_value());
+    CHECK_FALSE(fx.store().start_trial("nope", 5000));
+    CHECK(writes("query_error") + writes("pool_acquire_timeout") + writes("store_not_open") == 0.0);
 }
 
 TEST_CASE("FileSearchJobStore stamps a revert and a record with the time it is given",

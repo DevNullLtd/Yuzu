@@ -428,7 +428,7 @@ TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it
     CHECK(row.pattern == "*.log");
     CHECK(row.kinds == "files");
     CHECK(row.created_at_ms == fx.now);
-    CHECK(row.canary_deadline_ms == fx.now + fsj::kCanaryWindowMs);
+    CHECK_FALSE(row.canary_deadline_ms.has_value()); // the trial window opens at its first dispatch
     CHECK(row.deadline_at_ms == fx.now + fsj::kJobWindowMs);
 
     auto hundred = agents(100);
@@ -1150,13 +1150,15 @@ TEST_CASE("FileSearchJobRunner: a silent trial device holds the trial only until
     runner.tick();
     CHECK(fx.device(job, ids[0]).state == "done");
     CHECK(fx.job(job).status == "canary");
-    fx.now = fx.job(job).canary_deadline_ms - 1;
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    const std::int64_t deadline = *fx.job(job).canary_deadline_ms;
+    fx.now = deadline - 1;
     runner.tick();
     CHECK(fx.job(job).status == "canary");
     CHECK(only_trial(fx.sent, ids));
 
     fx.on_dispatch = nullptr;
-    fx.now = fx.job(job).canary_deadline_ms;
+    fx.now = deadline;
     const auto sent_before = fx.sent.size();
     runner.tick();
     CHECK(fx.job(job).status == "running");
@@ -1184,12 +1186,107 @@ TEST_CASE("FileSearchJobRunner: a trial with no usable answer fails and never le
     runner.tick();
     CHECK(fx.job(job).status == "canary");
 
-    fx.now = fx.job(job).canary_deadline_ms;
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    fx.now = *fx.job(job).canary_deadline_ms;
     runner.tick();
     CHECK(fx.job(job).status == "failed");
     CHECK(fx.job(job).reason == "canary_no_answer");
     CHECK(fx.count_state(job, "unknown") == 8);
     CHECK(only_trial(fx.sent, ids));
+}
+
+TEST_CASE("FileSearchJobRunner: the trial window opens at the first dispatch, not at creation",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+    REQUIRE_FALSE(fx.job(job).canary_deadline_ms.has_value());
+
+    SECTION("held by an authority that cannot answer") {
+        fx.visibility.insert_or_assign("alice", unknown());
+    }
+    SECTION("refused by the dispatch chokepoint") {
+        fx.on_dispatch = [](const Sent&) {
+            ConfinedDispatchOutcome outcome;
+            outcome.denied = yuzu::server::detail::DispatchDenial{
+                .reason = yuzu::server::detail::DispatchDenialReason::Forbidden,
+                .securable = "FileRetrieval"};
+            return outcome;
+        };
+    }
+
+    // Longer than the trial window, and well inside the job's own.
+    fx.now += fsj::kCanaryWindowMs + 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "canary"); // not failed canary_no_answer: the trial never ran
+    CHECK_FALSE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(fx.count_state(job, "pending") == 8);
+
+    fx.visibility.erase("alice");
+    fx.on_dispatch = nullptr;
+    fx.now += 1000;
+    const std::int64_t first_dispatch = fx.now;
+    runner.tick();
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(*fx.job(job).canary_deadline_ms == first_dispatch + fsj::kCanaryWindowMs);
+    CHECK(fx.job(job).status == "canary");
+    CHECK(fx.count_state(job, "in_flight") == static_cast<int>(fsj::kCanaryDevices));
+
+    // Silent trial devices fail it only once that window is over.
+    fx.now = first_dispatch + fsj::kCanaryWindowMs - 1;
+    runner.tick();
+    CHECK(fx.job(job).status == "canary");
+    fx.now = first_dispatch + fsj::kCanaryWindowMs;
+    runner.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "canary_no_answer");
+}
+
+TEST_CASE("FileSearchJobRunner: a trial window whose write was lost is opened late and never moved",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+
+    // The write that opens the window fails (the store test's trigger technique); the dispatch
+    // does not depend on it, so every trial slice is still sent.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE OF canary_deadline_ms "
+            "ON file_search_job_store.jobs "
+            "FOR EACH ROW EXECUTE FUNCTION file_search_job_store.fault()");
+    runner.tick();
+    CHECK(fx.sent.size() == fsj::kCanaryDevices);
+    CHECK(fx.in_flight() == static_cast<int>(fsj::kCanaryDevices));
+    CHECK_FALSE(fx.job(job).canary_deadline_ms.has_value());
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.jobs");
+
+    // The same runner, or a new one (the process stopped after the dispatch), opens it on its next
+    // tick, from that tick's clock.
+    std::optional<FileSearchJobRunner> restarted;
+    SECTION("the write failed") {}
+    SECTION("the process stopped") {
+        restarted.emplace(fx.make_runner());
+    }
+    FileSearchJobRunner& next = restarted ? *restarted : runner;
+    fx.now += 1000;
+    const std::int64_t opened_at = fx.now;
+    next.tick();
+    REQUIRE(fx.job(job).canary_deadline_ms.has_value());
+    CHECK(*fx.job(job).canary_deadline_ms == opened_at + fsj::kCanaryWindowMs);
+    CHECK(fx.sent.size() == fsj::kCanaryDevices);
+
+    // A later tick does not move it, and the trial can fail only after it.
+    fx.now += 2000;
+    next.tick();
+    CHECK(*fx.job(job).canary_deadline_ms == opened_at + fsj::kCanaryWindowMs);
+    CHECK(fx.job(job).status == "canary");
+    fx.now = opened_at + fsj::kCanaryWindowMs;
+    next.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "canary_no_answer");
 }
 
 TEST_CASE("FileSearchJobRunner: a missing root fails its trial device, and the job only when "
