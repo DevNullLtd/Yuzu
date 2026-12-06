@@ -5320,8 +5320,11 @@ runs were slower (146.8 s concurrent, 149 s and 150 s serial); both serial ones 
 hive-unload case W20b, which then ran with the sampled check off and asserted a recovery the
 mechanism does not promise (a root-sheltered watch after a hive reload is recovered by the sampled
 check only; the case now runs it on at a 1 s interval, see the chain row of docs/spark-flip-gate.md).
-F is under the 120 s budget by about 3 s in the other runs. Against its 240 s
-timeout 117 s is 49%, the same margin D has. At the 2.1x contention factor this document uses for
+At 99 cases F was under the 120 s budget by about 3 s in the other runs. With the three later cases (102)
+one concurrent whole-suite run on the same rig took F 120.30 s, 0.3 s over the budget (the same run: A 116.0 s,
+B 133.1 s, C 467.7 s, D 117.6 s, E 77.6 s; 46 of 46 passed). That is one measurement, so whether F now sits
+above 120 s is not established; a repeat is owed before PR-B (#9657). Against its 240 s
+timeout 120 s is 50%, the same margin D has. At the 2.1x contention factor this document uses for
 the server suite (an estimate carried over, not a measurement of the agent shards), 104 s becomes
 about 220 s of the 240 s and 117 s becomes about 245 s, past the timeout, so F's budget under
 contention from other jobs is thin.
