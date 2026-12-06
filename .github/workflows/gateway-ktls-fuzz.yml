@@ -28,10 +28,12 @@
 # .claude/skills/ci-cache/SKILL.md). Only non-PR runs save it, after the
 # script has merge-minimised it. A cold cache falls back to seedgen's seeds.
 #
-# Crash inputs and logs are uploaded as a 7-day artifact when the fuzz step
-# fails. This repository is public, so a reproducer for an unfixed bug is
-# visible to signed-in users for that window (the same exposure as the
-# ClusterFuzzLite crash artifacts).
+# This repository is public and the NIF parses unauthenticated bytes, so no
+# run publishes a reproducer (SECURITY.md): crash inputs are never uploaded,
+# and libFuzzer's dump of a crashing input is redacted from the logs before any
+# is printed. A failing fuzz step uploads the redacted logs as a 7-day
+# artifact; the sanitizer stack trace in them stays public. Reproduce locally
+# with scripts/ci/gateway-ktls-fuzz.sh.
 #
 # Not a required status check.
 
@@ -140,8 +142,8 @@ jobs:
           ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
           SECONDS_PER_MODE: ${{ steps.budget.outputs.seconds }}
           WORK: ${{ runner.temp }}/ktls-fuzz
-          # public, unwatched runs keep no reproducer in their logs (SECURITY.md)
-          KTLS_FUZZ_REDACT_INPUTS: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
+          # every run's logs are public: keep no reproducer in them (SECURITY.md)
+          KTLS_FUZZ_REDACT_INPUTS: '1'
         run: scripts/ci/gateway-ktls-fuzz.sh "$SECONDS_PER_MODE" "$WORK"
 
       - name: Save corpus
@@ -158,29 +160,9 @@ jobs:
           path: ${{ runner.temp }}/ktls-fuzz/corpus
           key: ${{ steps.cache-corpus.outputs.cache-primary-key }}
 
-      # Artifacts of this public repository can be downloaded by anyone, so a
-      # crash INPUT (a working reproducer for a pre-authentication parser) is
-      # uploaded only from a run someone started and is watching: a pull
-      # request or a manual dispatch. Push and scheduled runs upload the logs
-      # alone; the maintainer reproduces from the corpus locally (SECURITY.md:
-      # no public reproducer for an unfixed vulnerability).
-      - name: Upload crash inputs and logs
-        if: >-
-          failure() && steps.fuzz.outcome == 'failure'
-          && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gateway-ktls-fuzz-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/ktls-fuzz/crashes/
-            ${{ runner.temp }}/ktls-fuzz/logs/
-          retention-days: 7
-          if-no-files-found: warn
-
+      # Logs only, redacted: a crash input would be a public reproducer.
       - name: Upload logs
-        if: >-
-          failure() && steps.fuzz.outcome == 'failure'
-          && github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch'
+        if: failure() && steps.fuzz.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-ktls-fuzz-logs-${{ github.run_id }}-${{ github.run_attempt }}

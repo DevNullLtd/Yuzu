@@ -2534,7 +2534,8 @@ What differs from the OTP `ssl` path:
   and checks them every 60 seconds; a change builds a new context for the handshakes
   that start after it (a NOTICE line). Files that cannot be read, or a change that
   does not build, keep the current context with one WARNING line (not one a
-  minute), and a NOTICE when the files are usable again. With `ciphers` unset the
+  minute; a build that failed is still retried every minute), and a NOTICE when
+  the files are usable again. With `ciphers` unset the
   suites follow the new certificate's key type, so a rotation from an EC key to an
   RSA key works. Connections already up are not affected.
 - The ECDHE groups are X25519, P-256 and P-384 (OTP `ssl` also offers P-521, X448

@@ -490,7 +490,7 @@ start_ktls1(Ref, Tls0, Trans0, Proto0) ->
         {ok, Sup} ?= ranch:start_listener(Ref, yuzu_gw_ktls_transport,
                                           Trans#{connection_type => supervisor},
                                           cowboy_clear, Proto),
-        {ok, Sup, #{tls0 => Tls0, tls => Tls, token => Token, failed => undefined,
+        {ok, Sup, #{tls0 => Tls0, token => Token, failed => undefined,
                     timer => ktls_reload_timer()}}
     end.
 
@@ -519,9 +519,10 @@ ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
                 logger:warning("gateway kTLS listener: a certificate, key or CA file "
                                "cannot be read; keeping the current context until it can"),
             {Token, unreadable};
-        New when New =:= Failed ->
-            {Token, Failed};
         New ->
+            %% the build is retried every tick (the NIF reads the files again,
+            %% and a failure the content does not decide, such as EMFILE, can
+            %% pass); only the WARNING is once per distinct content
             case yuzu_gw_ktls:new_ctx(Tls) of
                 {ok, Ctx} ->
                     ok = yuzu_gw_ktls_transport:set_ctx(self(), Ctx),
@@ -530,13 +531,14 @@ ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
                     {New, undefined};
                 {error, {Class, _}} ->
                     %% the class only: the detail can name a file
-                    logger:warning("gateway kTLS listener: certificate files changed but "
-                                   "the new context does not build (~0p); keeping the "
-                                   "current one", [Class]),
+                    New =:= Failed orelse
+                        logger:warning("gateway kTLS listener: certificate files changed "
+                                       "but the new context does not build (~0p); keeping "
+                                       "the current one", [Class]),
                     {Token, New}
             end
     end,
-    Ktls#{tls => Tls, token => Next, failed => Failed1, timer => ktls_reload_timer()}.
+    Ktls#{token => Next, failed => Failed1, timer => ktls_reload_timer()}.
 
 cleared(undefined) -> undefined;
 cleared(_) ->

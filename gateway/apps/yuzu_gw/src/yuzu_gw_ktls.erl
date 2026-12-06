@@ -195,10 +195,12 @@ next(_Sock, _Fd, _Conn, _Deadline, Tx, _N, Other) ->
 %% delay_send) would be written AFTER TLS_TX is installed and so be encrypted a
 %% second time as application data. inet:getstat/2 is ordered behind the
 %% driver's queue, so send_pend 0 here means the flight is in the kernel.
+%% A refusal is counted under `closed' (the peer is not reading), not as a
+%% kernel install failure.
 flushed(Sock) ->
     case inet:getstat(Sock, [send_pend]) of
         {ok, [{send_pend, 0}]} -> ok;
-        {ok, _} -> {error, {install, tx, send_pending}};
+        {ok, _} -> {error, send_pending};
         {error, _} = E -> E
     end.
 
