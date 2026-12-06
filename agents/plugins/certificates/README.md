@@ -228,6 +228,23 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `x509.ext.sct.log_id` | bytes | `field` row | an SCT's log id |
 | `x509.ext.sct.timestamp` | time | `field` row | an SCT's timestamp |
 | `x509.ext.sct.signature_algorithm` | text | `field` row | an SCT's hash and signature algorithm |
+| `ssh.key.type` | text | `field` row | the blob's leading name, a certificate's own type name included |
+| `ssh.key.bits` | int | `field` row | key size in bits (the carried key's, for a certificate) |
+| `ssh.fingerprint` | text | `field` row | SHA256:<base64>, as ssh-keygen -l prints it (the carried key's, for a certificate) |
+| `ssh.cert.type` | text | `field` row | certificate type: user or host |
+| `ssh.cert.serial` | text | `field` row | certificate serial, decimal |
+| `ssh.cert.key_id` | text | `field` row | certificate key id |
+| `ssh.principal` | text | `field` row | a certificate principal (a user or host name the certificate is valid for) |
+| `ssh.cert.valid_after` | time | `field` row | start of validity |
+| `ssh.cert.valid_before` | time | `field` row | end of validity (absent when forever) |
+| `ssh.cert.critical_option` | text | `field` row | a critical option NAME (the value is only in the object's bytes) |
+| `ssh.cert.extension` | text | `field` row | an extension NAME (the value is only in the object's bytes) |
+| `ssh.cert.ca_key_type` | text | `field` row | the signing key's type name |
+| `ssh.cert.ca_fingerprint` | text | `field` row | the signing key's fingerprint |
+| `ssh.cert.sig_alg` | text | `field` row | the certificate signature algorithm |
+| `ssh.line.option` | text | `prop` row | an authorized_keys option NAME, or the known_hosts marker cert-authority or revoked (never a value) |
+| `ssh.known_hosts.hashed` | bool | `prop` row | the known_hosts host field is hashed (the salt and hash are never returned) |
+| `ssh.known_hosts.host_count` | int | `prop` row | how many host patterns the known_hosts line names (the names are never returned) |
 | `occ.added` | time | `prop` row | when the store recorded the certificate (store-added time) |
 | `occ.modified` | time | `prop` row | when the store last changed the entry |
 | `file.birth` | time | `prop` row | file birth time |
@@ -271,7 +288,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `occ.user` | text | `occ` column | user of a per-user place |
 | `occ.container` | text | `occ` column | container (service) of a place |
 | `occ.alias` | text | `occ` column | alias in the store |
-| `kind` | text | the object | x509 |
+| `kind` | text | the object | x509, ssh_cert, ssh_key or openpgp |
 
 ```mermaid
 sequenceDiagram

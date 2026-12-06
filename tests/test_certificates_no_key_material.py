@@ -63,6 +63,7 @@ WIN_READ_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_read.hpp"
 KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
+                "cert_ssh_blob.hpp", "cert_ssh.hpp",
                 "sealed_token.hpp")
 WIN_READ = WIN_READ_CPP.name
 KEYCHAIN = KEYCHAIN_CPP.name

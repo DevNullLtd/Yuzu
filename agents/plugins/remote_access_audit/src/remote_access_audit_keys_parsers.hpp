@@ -63,7 +63,7 @@ using yuzu::shared::ssh_blob::detail::read_bignum;
 using yuzu::shared::ssh_blob::detail::put_mpint;
 using yuzu::shared::ssh_blob::detail::bit_length;
 using yuzu::shared::ssh_blob::detail::decode_blob;
-using yuzu::shared::ssh_blob::detail::skip_certificate_body;
+using yuzu::shared::ssh_blob::detail::read_certificate_body;
 using yuzu::shared::ssh_blob::detail::starts_with_ci;
 using yuzu::shared::ssh_blob::detail::skip_dequoted;
 using yuzu::shared::ssh_blob::detail::is_key_type_name;

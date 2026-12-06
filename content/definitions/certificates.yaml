@@ -565,9 +565,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind; x509 is the only kind this version reads and the others are reserved.
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp).
         validation:
-          enum: ["x509"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp"]
       key_present:
         type: string
         displayName: Key Associated
@@ -1061,9 +1061,9 @@ spec:
       kind:
         type: string
         displayName: Object Kind
-        description: Keep objects of this kind; x509 is the only kind this version reads and the others are reserved.
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key or openpgp).
         validation:
-          enum: ["x509"]
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp"]
       key_present:
         type: string
         displayName: Key Associated

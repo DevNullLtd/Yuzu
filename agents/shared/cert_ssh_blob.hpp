@@ -198,17 +198,47 @@ inline std::size_t bit_length(std::string_view magnitude) {
 
 } // namespace detail
 
+/// Where a value sits in the blob: `len` bytes at `off`.
+struct Range {
+    std::size_t off = 0;
+    std::size_t len = 0;
+};
+
+/// The facts of a certificate body (sshkey.c cert_parse). The ranges are offsets into the blob; the
+/// critical option and extension entries are their NAMES only, the values are read to find where they
+/// end and are never kept.
+struct CertFacts {
+    std::uint64_t serial = 0;
+    std::uint32_t type = 0; ///< 1 user, 2 host
+    Range key_id;
+    std::vector<Range> principals; ///< at most 256
+    std::uint64_t valid_after = 0;
+    std::uint64_t valid_before = 0;
+    std::vector<Range> critical_options;
+    std::vector<Range> extensions;
+    std::string ca_type_name;  ///< the signing key's leading name
+    std::string ca_plain_blob; ///< the signing key's plain public blob
+    std::string sig_alg;       ///< the signature algorithm name
+};
+
 struct KeyFacts {
     TypeInfo info; ///< info.family is the decoded family
     std::size_t bits = 0;
+    std::string type_name;  ///< the blob's leading name, as written
     std::string plain_blob; ///< string(plain type) + public fields, certificate framing removed
+    std::optional<CertFacts> cert;
 };
 
 namespace detail {
 
-/// cert_parse (sshkey.c:1854): every certificate field is read and bounds-checked and then
-/// DISCARDED; none is retained. Returns false for any structural defect.
-inline bool skip_certificate_body(Reader& r);
+/// cert_parse (sshkey.c:1854): every certificate field is read and bounds-checked; the facts the
+/// certificates plugin reports are kept in `out`. Returns false for any structural defect.
+inline bool read_certificate_body(Reader& r, CertFacts& out);
+
+/// The offset of `v` in the blob the reader `r` walks (every sub-reader views the same buffer).
+inline Range range_in(const Reader& r, std::string_view v) {
+    return Range{static_cast<std::size_t>(v.data() - r.d.data()), v.size()};
+}
 
 inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cert) {
     Reader r{blob};
@@ -223,6 +253,7 @@ inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cer
 
     KeyFacts out;
     out.info = *ti;
+    out.type_name = std::string(*name);
     std::string fields;
     switch (ti->family) {
     case Family::ed25519:
@@ -274,7 +305,8 @@ inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cer
     }
     }
     if (ti->cert) {
-        if (!skip_certificate_body(r))
+        out.cert.emplace();
+        if (!read_certificate_body(r, *out.cert))
             return std::nullopt;
     }
     if (r.left() != 0) // sshkey.c:2063 -- trailing bytes
@@ -285,15 +317,20 @@ inline std::optional<KeyFacts> decode_blob(std::string_view blob, bool allow_cer
     return out;
 }
 
-inline bool skip_certificate_body(Reader& r) {
+inline bool read_certificate_body(Reader& r, CertFacts& out) {
     constexpr std::uint32_t kMaxPrincipals = 256; // SSHKEY_CERT_MAX_PRINCIPALS
-    if (!r.u64())                                // serial
+    const auto serial = r.u64();
+    if (!serial)
         return false;
+    out.serial = *serial;
     const auto type = r.u32();
     if (!type || (*type != 1 && *type != 2)) // SSH2_CERT_TYPE_USER / HOST
         return false;
-    if (!r.cstr())                // key_id
+    out.type = *type;
+    const auto key_id = r.cstr();
+    if (!key_id)
         return false;
+    out.key_id = range_in(r, *key_id);
     const auto principals = r.str();
     if (!principals)
         return false;
@@ -301,27 +338,43 @@ inline bool skip_certificate_body(Reader& r) {
         Reader p{*principals};
         std::uint32_t n = 0;
         while (p.left() != 0) {
-            if (++n > kMaxPrincipals || !p.cstr())
+            if (++n > kMaxPrincipals)
                 return false;
+            const auto name = p.cstr();
+            if (!name)
+                return false;
+            out.principals.push_back(range_in(r, *name));
         }
     }
-    if (!r.u64() || !r.u64()) // valid_after, valid_before
+    const auto valid_after = r.u64();
+    const auto valid_before = r.u64();
+    if (!valid_after || !valid_before)
         return false;
+    out.valid_after = *valid_after;
+    out.valid_before = *valid_before;
     for (int i = 0; i < 2; ++i) { // critical options, extensions: (name, data) string pairs
         const auto sect = r.str();
         if (!sect)
             return false;
         Reader s{*sect};
+        auto& names = i == 0 ? out.critical_options : out.extensions;
         while (s.left() != 0) {
-            if (!s.str() || !s.str())
+            const auto name = s.str();
+            if (!name || !s.str())
                 return false;
+            names.push_back(range_in(r, *name)); // the NAME; the data string is skipped
         }
     }
     if (!r.str()) // reserved
         return false;
     const auto ca = r.str();
-    if (!ca || !decode_blob(*ca, /*allow_cert=*/false))
+    if (!ca)
         return false;
+    const auto ca_facts = decode_blob(*ca, /*allow_cert=*/false);
+    if (!ca_facts)
+        return false;
+    out.ca_type_name = ca_facts->type_name;
+    out.ca_plain_blob = ca_facts->plain_blob;
     const auto sig = r.str();
     if (!sig)
         return false;
@@ -336,6 +389,7 @@ inline bool skip_certificate_body(Reader& r) {
         return false;
     if (alg->starts_with("sk-") && (!sr.u8() || !sr.u32()))
         return false;
+    out.sig_alg = std::string(*alg);
     return sr.left() == 0;
 }
 
@@ -511,6 +565,7 @@ inline std::optional<KeyOptions> parse_key_options(std::string_view s) {
 struct ReadKey {
     KeyFacts facts;
     std::string type_token; ///< as written, one of the known names
+    std::string blob;       ///< the base64-decoded bytes exactly as the line holds them
 };
 
 /// One attempt to read a key off the front of a line. `key` is empty when the line holds none.
@@ -520,6 +575,9 @@ struct ReadKey {
 struct ReadKeyResult {
     std::optional<ReadKey> key;
     bool unknown_refused = false;
+    /// The blob leads with the line's own type token and the token passes is_key_type_name, certificate
+    /// type names included: a recognisable key of a type this table does not know (never silence).
+    bool unknown_named = false;
 };
 
 inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
@@ -552,7 +610,7 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         if (!same)
             return {};
         ReadKeyResult out;
-        out.key = ReadKey{std::move(*facts), std::string(type_token)};
+        out.key = ReadKey{std::move(*facts), std::string(type_token), std::move(*blob)};
         return out;
     }
     // A type this table does not know (ssh-dss, a newer algorithm) is refused: its blob cannot be
@@ -562,8 +620,73 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
     detail::Reader r{*blob};
     const auto lead = r.str();
     ReadKeyResult out;
-    out.unknown_refused = lead && *lead == type_token && detail::is_key_type_name(type_token) &&
-                          type_token.find("-cert-v01@openssh.com") == std::string_view::npos;
+    out.unknown_named = lead && *lead == type_token && detail::is_key_type_name(type_token);
+    out.unknown_refused = out.unknown_named && type_token.find("-cert-v01@openssh.com") == std::string_view::npos;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// known_hosts lines (hostfile.c hostfile_read_key)
+// ---------------------------------------------------------------------------
+
+enum class KnownHostsMarker : std::uint8_t { none, cert_authority, revoked };
+
+/// What the front of one known_hosts line says before its key. The host field is read for its SHAPE
+/// only: a `|1|` prefix means a hashed host, otherwise the host count is the number of non-empty comma
+/// items. No host name, salt or hash is copied out.
+struct KnownHostsLine {
+    KnownHostsMarker marker = KnownHostsMarker::none;
+    bool hashed = false;
+    std::size_t host_count = 0;
+    std::size_t key_at = 0; ///< where the key type token starts
+};
+
+/// An optional `@cert-authority` or `@revoked` marker then whitespace (any other `@` token refuses),
+/// the host field to the first space or tab, then whitespace and the key. nullopt == not a line this
+/// reader accepts.
+inline std::optional<KnownHostsLine> read_known_hosts_prefix(std::string_view line) {
+    const auto skip_blanks = [&](std::size_t i) {
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+            ++i;
+        return i;
+    };
+    KnownHostsLine out;
+    std::size_t i = skip_blanks(0);
+    if (i < line.size() && line[i] == '@') {
+        const auto end = std::min(line.find_first_of(" \t", i), line.size());
+        const auto marker = line.substr(i, end - i);
+        if (marker == "@cert-authority")
+            out.marker = KnownHostsMarker::cert_authority;
+        else if (marker == "@revoked")
+            out.marker = KnownHostsMarker::revoked;
+        else
+            return std::nullopt;
+        i = skip_blanks(end);
+    }
+    const auto host_end = line.find_first_of(" \t", i);
+    if (host_end == std::string_view::npos || host_end == i)
+        return std::nullopt;
+    const auto host = line.substr(i, host_end - i);
+    if (host.starts_with("|1|")) {
+        out.hashed = true;
+        out.host_count = 1;
+    } else {
+        std::size_t at = 0;
+        while (at <= host.size()) {
+            const auto comma = host.find(',', at);
+            const auto item_end = comma == std::string_view::npos ? host.size() : comma;
+            if (item_end > at)
+                ++out.host_count;
+            if (comma == std::string_view::npos)
+                break;
+            at = comma + 1;
+        }
+    }
+    if (out.host_count == 0)
+        return std::nullopt;
+    out.key_at = skip_blanks(host_end);
+    if (out.key_at >= line.size())
+        return std::nullopt;
     return out;
 }
 

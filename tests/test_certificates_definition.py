@@ -30,6 +30,7 @@ PROTOCOLS_LEGS = PLUGIN_SRC / "protocols_legs.hpp"
 PROTOCOLS_ACTION = PLUGIN_SRC / "protocols_action.hpp"
 CERT_ROWS = SHARED / "cert_rows.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
+CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
@@ -219,8 +220,10 @@ class CertificatesDiscoverParameters(unittest.TestCase):
         filt = _text(CERT_FILTER)
         self.assertEqual(props["ca"]["validation"]["enum"], ["true", "false"])
         self.assertEqual(props["self_signed"]["validation"]["enum"], ["true", "false"])
-        self.assertEqual(props["kind"]["validation"]["enum"], ["x509"])
-        self.assertIn('detail::lower(v) != "x509"', filt)
+        names = re.search(r"kKindNames\s*=\s*\{([^}]*)\}", _text(CERT_OBJECT))
+        self.assertTrue(names, "kKindNames not found in cert_object.hpp")
+        self.assertEqual(props["kind"]["validation"]["enum"], re.findall(r'"([^"]+)"', names.group(1)))
+        self.assertIn("kind_from_name(detail::lower(v))", filt)
         self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
         for spelling in ("true", "present", "false", "none", "unknown"):
             with self.subTest(spelling=spelling):

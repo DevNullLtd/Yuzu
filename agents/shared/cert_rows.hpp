@@ -248,6 +248,24 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"x509.ext.sct.log_id", FieldType::bytes, KeyWhere::field, "an SCT's log id"},
     {"x509.ext.sct.timestamp", FieldType::time, KeyWhere::field, "an SCT's timestamp"},
     {"x509.ext.sct.signature_algorithm", FieldType::text, KeyWhere::field, "an SCT's hash and signature algorithm"},
+    // ---- SSH certificates and public keys ----
+    {"ssh.key.type", FieldType::text, KeyWhere::field, "the blob's leading name, a certificate's own type name included"},
+    {"ssh.key.bits", FieldType::integer, KeyWhere::field, "key size in bits (the carried key's, for a certificate)"},
+    {"ssh.fingerprint", FieldType::text, KeyWhere::field, "SHA256:<base64>, as ssh-keygen -l prints it (the carried key's, for a certificate)"},
+    {"ssh.cert.type", FieldType::text, KeyWhere::field, "certificate type: user or host"},
+    {"ssh.cert.serial", FieldType::text, KeyWhere::field, "certificate serial, decimal"},
+    {"ssh.cert.key_id", FieldType::text, KeyWhere::field, "certificate key id"},
+    {"ssh.principal", FieldType::text, KeyWhere::field, "a certificate principal (a user or host name the certificate is valid for)"},
+    {"ssh.cert.valid_after", FieldType::time, KeyWhere::field, "start of validity"},
+    {"ssh.cert.valid_before", FieldType::time, KeyWhere::field, "end of validity (absent when forever)"},
+    {"ssh.cert.critical_option", FieldType::text, KeyWhere::field, "a critical option NAME (the value is only in the object's bytes)"},
+    {"ssh.cert.extension", FieldType::text, KeyWhere::field, "an extension NAME (the value is only in the object's bytes)"},
+    {"ssh.cert.ca_key_type", FieldType::text, KeyWhere::field, "the signing key's type name"},
+    {"ssh.cert.ca_fingerprint", FieldType::text, KeyWhere::field, "the signing key's fingerprint"},
+    {"ssh.cert.sig_alg", FieldType::text, KeyWhere::field, "the certificate signature algorithm"},
+    {"ssh.line.option", FieldType::text, KeyWhere::prop, "an authorized_keys option NAME, or the known_hosts marker cert-authority or revoked (never a value)"},
+    {"ssh.known_hosts.hashed", FieldType::boolean, KeyWhere::prop, "the known_hosts host field is hashed (the salt and hash are never returned)"},
+    {"ssh.known_hosts.host_count", FieldType::integer, KeyWhere::prop, "how many host patterns the known_hosts line names (the names are never returned)"},
     // ---- occurrence properties ----
     {"occ.added", FieldType::time, KeyWhere::prop, "when the store recorded the certificate (store-added time)"},
     {"occ.modified", FieldType::time, KeyWhere::prop, "when the store last changed the entry"},
@@ -293,7 +311,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"occ.user", FieldType::text, KeyWhere::occ_column, "user of a per-user place"},
     {"occ.container", FieldType::text, KeyWhere::occ_column, "container (service) of a place"},
     {"occ.alias", FieldType::text, KeyWhere::occ_column, "alias in the store"},
-    {"kind", FieldType::text, KeyWhere::object, "x509"},
+    {"kind", FieldType::text, KeyWhere::object, "x509, ssh_cert, ssh_key or openpgp"},
 };
 
 /// Keys with a part the table cannot spell: a dotted OID or a property id after the prefix.
