@@ -3109,13 +3109,43 @@ TEST_CASE("echo owner bind: a service-scoped token is refused at every run arm b
     REQUIRE(cap);
     CHECK(cap->body.find(note) != std::string::npos);
     CHECK(h.dispatch_calls == 0);
-    CHECK(h.audit_log.empty()); // nothing was dispatched, so no dispatch row either
+    // Nothing was dispatched, so no dispatch row; each refusal is one `failure` row of the arm's
+    // own audit action (the device-net arm writes its usual pair), naming the device and no input.
+    REQUIRE(h.audit_log.size() == 4);
+    const char* const refused_actions[] = {"echo.process_tree.read", "echo.dns.read",
+                                           "echo.arp.read", "echo.sources.read"};
+    for (std::size_t i = 0; i < 4; ++i) {
+        INFO(refused_actions[i]);
+        CHECK(h.audit_log[i].action == refused_actions[i]);
+        CHECK(h.audit_log[i].result == "failure");
+        CHECK(h.audit_log[i].target_id == "dev-A");
+        CHECK(h.audit_log[i].detail == "service_scoped_refused");
+    }
+    CHECK(tree->get_header_value("Sec-Audit-Failed").empty());
     // The same three arms dispatch for an operator of the same name (the refusal is the token's).
     EchoHarness ok;
     (void)ok.sink.Get("/fragments/echo/process-tree/run?device=dev-A&preset=24h");
     (void)ok.sink.Get("/fragments/echo/process-tree/device-net?device=dev-A&hour=7200");
     (void)ok.sink.Get("/fragments/echo/capture-sources/load?device=dev-A");
     CHECK(ok.dispatch_calls == 7); // three + two + two
+}
+
+TEST_CASE("echo owner bind: a service-scoped refusal whose audit row is dropped still refuses",
+          "[echo][routes][owner_bind][security]") {
+    const std::string note = "Service-scoped API tokens cannot run this tool";
+    for (const char* url : {"/fragments/echo/process-tree/run?device=dev-A&preset=24h",
+                            "/fragments/echo/process-tree/device-net?device=dev-A&hour=7200",
+                            "/fragments/echo/capture-sources/load?device=dev-A"}) {
+        INFO(url);
+        EchoHarness h;
+        h.service_scoped = true;
+        h.audit_ok = false;
+        const auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body.find(note) != std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.dispatch_calls == 0);
+    }
 }
 
 TEST_CASE("echo owner bind: a service-scoped token's poll never binds, even with its minter's ids",

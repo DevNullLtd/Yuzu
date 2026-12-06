@@ -111,6 +111,20 @@ std::string get_param(const httplib::Request& req, const char* k) {
 [[nodiscard]] bool is_service_scoped_session(const auth::Session& session) noexcept {
     return !session.token_scope_service.empty();
 }
+
+// The one audit row of a refused service-scoped call (#9163): `failure`, detail
+// `service_scoped_refused`, no request text. Set-and-proceed: a row that cannot be stored flags the
+// response (`Sec-Audit-Failed`) and the refusal stands, since nothing was going to be sent. An
+// empty writer is audit-off, as everywhere else. Call it only after the device id was checked, so
+// `device` is the audit-safe id.
+template <class AuditWriter>
+void audit_service_scoped_refusal(const AuditWriter& audit, const httplib::Request& req,
+                                  httplib::Response& res, const std::string& action,
+                                  const std::string& device) {
+    (void)detail::emit_behavioral_audit(audit, req, res, action, "failure", "Agent", device,
+                                        "service_scoped_refused");
+}
+
 constexpr const char* kServiceScopedRunRefusal =
     "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
     "operator who ran it and a service-scoped token has no such identity.";
@@ -787,6 +801,7 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             return;
         }
         if (is_service_scoped_session(*run_session)) {
+            audit_service_scoped_refusal(audit_fn_, req, res, "echo.process_tree.read", device);
             tree_note(res, kServiceScopedRunRefusal);
             return;
         }
@@ -1103,6 +1118,8 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             // hour that has rows). Both bounds are std::int64_t (see the /run SECURITY note).
             // Refused before anything is dispatched: see `is_service_scoped_session`.
             if (is_service_scoped_session(*session)) {
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.dns.read", device);
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.arp.read", device);
                 note(res, kServiceScopedRunRefusal);
                 return;
             }
@@ -1313,6 +1330,7 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         if (scmd.empty() || ccmd.empty()) {
             // Refused before anything is dispatched: see `is_service_scoped_session`.
             if (is_service_scoped_session(*session)) {
+                audit_service_scoped_refusal(audit_fn_, req, res, "echo.sources.read", device);
                 note(res, kServiceScopedRunRefusal);
                 return;
             }
@@ -1437,9 +1455,8 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
                             rq, *session, auth::role_to_string(auth::effective_role(*session)),
                             action, result, target_type, target_id, text);
                     };
-                (void)detail::emit_behavioral_audit(refusal_audit, req, res,
-                                                    "echo.sources.configure", "failure", "Agent",
-                                                    device, "service_scoped_refused");
+                audit_service_scoped_refusal(refusal_audit, req, res, "echo.sources.configure",
+                                             device);
             }
             push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
             return;

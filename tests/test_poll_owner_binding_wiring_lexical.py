@@ -470,13 +470,13 @@ def self_test(files: dict[str, str]) -> list[str]:
                 'dispatch_fn_("echo", "sql"')
     # the run arms and the cached detail
     expect_fail("the /run refusal removed", ECHO_CPP,
-                "        if (is_service_scoped_session(*run_session)) {\n            tree_note(res, kServiceScopedRunRefusal);\n            return;\n        }\n",
+                "        if (is_service_scoped_session(*run_session)) {\n            audit_service_scoped_refusal(audit_fn_, req, res, \"echo.process_tree.read\", device);\n            tree_note(res, kServiceScopedRunRefusal);\n            return;\n        }\n",
                 "")
     expect_fail("the device-net refusal removed", ECHO_CPP,
-                "            if (is_service_scoped_session(*session)) {\n                note(res, kServiceScopedRunRefusal);\n                return;\n            }\n            const EchoWindow win",
+                "            if (is_service_scoped_session(*session)) {\n                audit_service_scoped_refusal(audit_fn_, req, res, \"echo.dns.read\", device);\n                audit_service_scoped_refusal(audit_fn_, req, res, \"echo.arp.read\", device);\n                note(res, kServiceScopedRunRefusal);\n                return;\n            }\n            const EchoWindow win",
                 "            const EchoWindow win")
     expect_fail("the capture-sources refusal removed", ECHO_CPP,
-                "            if (is_service_scoped_session(*session)) {\n                note(res, kServiceScopedRunRefusal);\n                return;\n            }\n            const auto caller = caller_fn_(req);\n            const auto sout",
+                "            if (is_service_scoped_session(*session)) {\n                audit_service_scoped_refusal(audit_fn_, req, res, \"echo.sources.read\", device);\n                note(res, kServiceScopedRunRefusal);\n                return;\n            }\n            const auto caller = caller_fn_(req);\n            const auto sout",
                 "            const auto caller = caller_fn_(req);\n            const auto sout")
     expect_fail("the /detail service-scoped refusal removed", ECHO_CPP,
                 "if (is_service_scoped_session(*session) || principal.empty() ||",
