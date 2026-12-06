@@ -1023,7 +1023,7 @@ metadata:
     derivation bound is partial with kdf_over_bound. A file whose content changed while it was read is
     partial with store_changed_during_read and nothing from it is reported. One walk runs at a time on a
     device: a second call, or a device that is busy, answers busy with the cursor it was given and reads
-    nothing (a first call that answers busy has used the approval it came with). A slice ends after 60
+    nothing (an answer that read nothing, busy or a refused cursor, has spent the approval it came with). A slice ends after 60
     seconds: a file the clock cut is read again by the next slice, and its third cut is partial with
     deadline_exceeded; a directory whose listing cannot finish in time is skipped after three tries and
     is partial with no_progress, and is not named. Filters run on the device (source_kinds, where and
@@ -1035,8 +1035,11 @@ metadata:
     an unread one; a cursor is valid only in the agent process that issued it and while the list of local
     disks is the one it was issued for, and a slice is not a snapshot. The same certificate found in
     several places is one cert row with several occ rows (join on id and occ_id). On by default on every
-    OS; dispatched under Security:Read and gated to an administrator or an approval, and one approval
-    covers the slices of one walk on one device over raw MCP for twenty-four hours. What it stores is
+    OS; dispatched under Security:Read and gated to an administrator or an approval. Over raw MCP one approval
+    covers the slices of one walk on one device for twenty-four hours from its first use: a cursor is one
+    device's, so a call that continues a walk names the same targets, and a call narrowed to one device is
+    another approval subject. The REST API, the UI and definition runs take one approval per slice, which a
+    non-administrator pays for every slice and which grows with the disk. What it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result. File
     paths, aliases and certificate subjects can name people and machines; the answer is personal data to
     the extent they do.
