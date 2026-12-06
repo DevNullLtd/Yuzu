@@ -775,12 +775,12 @@ TEST_CASE("pkcs12 operator password: it is tried first, so the default as the op
     REQUIRE(same.file.objects.size() == 1);
     CHECK(opened_with(same.file.objects[0]) == "operator_password");
     CHECK(same.derivations == 2); // the first candidate opened the MAC: one derivation, then the safe
-    // a wrong one costs a derivation and the file still opens with the default, as it did without the operator password
+    // a wrong one costs one more derivation and the file still opens with the default
     const Read wrong = read_p12(bytes, {}, op::kWrongPassword);
     REQUIRE(wrong.file.objects.size() == 1);
     CHECK(opened_with(wrong.file.objects[0]) == "default_password");
     CHECK(wrong.derivations == 5); // the operator, none, empty, default; then the safe
-    CHECK(read_p12(bytes).derivations == 4); // the control: three candidates before
+    CHECK(read_p12(bytes).derivations == 4); // the control: with no delivered password the default is the third MAC try
 }
 
 TEST_CASE("pkcs12 operator password: a wrong one on a locked file is keystore_locked, its plain safes are read, no operator token",
@@ -811,11 +811,11 @@ TEST_CASE("pkcs12 operator password: a file with no MAC tries the four candidate
     CHECK(locked.file.objects.empty());
     CHECK(has_gap(locked.file, "partial", "keystore_locked"));
     CHECK(locked.derivations == 4); // four tries on the first safe, the second is not tried at all
-    // the control: no delivered password is the three tries the file always had
+    // the control: with no delivered password the first safe is tried with three candidates
     CHECK(read_p12(build_p12(op::kPassword, -1, safes)).derivations == 3);
 }
 
-TEST_CASE("pkcs12 operator password: no pointer gives the answers the three candidates always gave",
+TEST_CASE("pkcs12 operator password: with no pointer the three candidates are tried and none reads operator_password",
           "[certificates_keystore][passwords][operator]") {
     for (const char* sealed : {static_cast<const char*>(nullptr), "", "changeit"}) {
         const Read r = read_p12(build_p12(sealed, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}}), {}, nullptr);

@@ -1890,12 +1890,12 @@ TEST_CASE("scan secret_ref: apply_secret_ref hands the readers the delivered poi
         CHECK(r.error == "secret_not_delivered");
         CHECK(r.query_hash == a.query_hash); // the same binding as a delivered one: only the error differs
     }
-    // an earlier refusal is kept
+    // a refusal the request already carries is kept
     cd::Request bad = request_with({{"source_kinds", "nonsense"}}, cd::kScanSourceKinds);
     REQUIRE_FALSE(bad.error.empty());
-    const std::string earlier = bad.error;
+    const std::string carried = bad.error;
     CHECK(scan::apply_secret_ref(bad, "ref_a", nullptr) == nullptr);
-    CHECK(bad.error == earlier);
+    CHECK(bad.error == carried);
     // the hash carries no password and no reference text
     const std::string hash_text(reinterpret_cast<const char*>(a.query_hash.data()), a.query_hash.size());
     CHECK(hash_text.find("ref_a") == std::string::npos);

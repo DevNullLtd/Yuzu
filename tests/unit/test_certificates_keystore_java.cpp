@@ -498,7 +498,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     }
 }
 
-TEST_CASE("keystores: with no operator password every fixture answers as it did with three candidates",
+TEST_CASE("keystores: with no operator password the three candidates are tried and none reads operator_password",
           "[certificates_keystore][integrity][operator]") {
     expect_entries(read_with("a.keystore", fx::kJksChangeit, nullptr), {"jks", "default_password"});
     expect_entries(read_with("a.keystore", fx::kJksEmpty, nullptr), {"jks", "empty_password"});
