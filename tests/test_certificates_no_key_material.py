@@ -114,6 +114,11 @@ PKCS12_TEXT_FILES = {"certificates_scan.hpp", "cert_rows.hpp", KEYSTORE_FILE}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
+# The ABI-seam containment of `discover` and `scan` is the shared template (certificates_contained.hpp): a test
+# captures the template's log line (the exception text), so the recovery lives there and nowhere else.
+PLUGIN_FILE = "certificates_plugin.cpp"
+SLICE_CONTAINED = re.compile(r"\bint\s+run_slice_contained\s*\([^)]*\)\s*noexcept\s*\{")
+
 # ---- 2. Windows ----
 WIN_KEY_API = re.compile(
     r"\b(?:NCrypt\w+|CryptAcquire\w+|CryptReleaseContext|CryptExportKey|CryptGetUserKey|CryptImportKey|"
@@ -294,6 +299,22 @@ def asn1_item_findings(name: str, ident: str) -> list[str]:
     return out
 
 
+def containment_findings(name: str, ident: str) -> list[str]:
+    """`run_slice_contained` hands the slice to the shared `run_contained` template: no catch of its own and
+    exactly one call (the recovery that logs exception text is the header template a test can capture)."""
+    body = _function_body(ident, SLICE_CONTAINED)
+    if not body:
+        return [f"{name}: run_slice_contained not found (the containment of discover and scan: update this gate)"]
+    out = []
+    if re.search(r"\bcatch\b", body):
+        out.append(f"{name}: run_slice_contained holds a catch (the recovery is run_contained in "
+                   "certificates_contained.hpp, the one template a test captures)")
+    calls = len(re.findall(r"\brun_contained\s*\(", body))
+    if calls != 1:
+        out.append(f"{name}: run_slice_contained calls run_contained {calls} times (exactly one)")
+    return out
+
+
 def password_constant_findings(src: str) -> list[str]:
     """Once the keystore file holds the default-password constant, its literal appears exactly once (whole-file rule)."""
     code = lexh.lex(src)
@@ -322,6 +343,8 @@ def findings(name: str, src: str) -> list[str]:
     for m in PROVIDER_LOWER.finditer(ident):
         out.append(f"{name}: names {m.group(0)} (no provider is ever loaded: the reader uses the default provider "
                    "in a private context)")
+    if name == PLUGIN_FILE:
+        out.extend(containment_findings(name, ident))
     if name == KEYSTORE_FILE:
         out.extend(derivation_findings(name, ident))
         out.extend(asn1_item_findings(name, ident))
@@ -635,6 +658,18 @@ def self_check() -> list[str]:
                           ("certificates_plugin.cpp", f'log("tried {DEFAULT_PASSWORD}");\n')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
+    # the containment of discover and scan: the shared template only (a positive control first, then each mutation)
+    contained_good = ("int run_slice_contained(Ctx& ctx, Params p, bool scan) noexcept {\n"
+                      "  return run_contained([&] { return run_slice_action(ctx, p, scan); }, [&] {}, [&] {}, \"x\");\n"
+                      "}\n")
+    if findings(PLUGIN_FILE, contained_good):
+        errs.append(f"self-check: flagged the good containment shape: {findings(PLUGIN_FILE, contained_good)}")
+    for bad in (contained_good.replace("  return run_contained(", "  try { return run_contained(").replace(
+                    "\"x\");\n", "\"x\"); } catch (const std::exception& e) { spdlog::warn(\"{}\", e.what()); return 1; }\n"),
+                contained_good.replace("run_contained(", "run_slice_action_only("),
+                contained_good.replace("  return run_contained(", "  run_contained([] {}, [] {}, [] {}, \"y\");\n  return run_contained(")):
+        if not findings(PLUGIN_FILE, bad):
+            errs.append(f"self-check: did not flag the containment mutation {bad!r}")
     # no paging (#9314), and SQLite only on :memory: in the NSS reader
     if not findings("certificates_scan.hpp", "root.paged_dirs = true;\n"):
         errs.append("self-check: did not flag paged_dirs")
