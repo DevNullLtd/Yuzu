@@ -97,12 +97,6 @@ bool to_bool(const char* s) {
     return s != nullptr && s[0] == 't';
 }
 
-std::int64_t wall_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-}
-
 // SQLSTATE only: a Postgres message can quote the failing row.
 void log_failure(const char* op, const pg::PgResult& res) {
     const char* state = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
@@ -428,7 +422,7 @@ FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::str
 }
 
 bool FileSearchJobStore::revert_claim(const std::string& job_id, const std::string& agent_id,
-                                      const std::string& execution_id) {
+                                      const std::string& execution_id, std::int64_t now_ms) {
     if (!open_) {
         note_degrade(Dir::write, kReasonNotOpen);
         return false;
@@ -443,7 +437,7 @@ bool FileSearchJobStore::revert_claim(const std::string& job_id, const std::stri
         "UPDATE file_search_job_store.job_device SET state = 'pending', updated_at_ms = $4::bigint "
         "WHERE job_id = $1 AND agent_id = $2 AND execution_id = $3 AND state = 'in_flight' "
         "RETURNING agent_id",
-        std::vector<std::string>{job_id, agent_id, execution_id, std::to_string(wall_now_ms())});
+        std::vector<std::string>{job_id, agent_id, execution_id, std::to_string(now_ms)});
     return changed(Dir::write, "revert_claim", res);
 }
 
@@ -501,7 +495,7 @@ FileSearchJobStore::RecordResult
 FileSearchJobStore::record_answer(const std::string& job_id, const std::string& agent_id,
                                   const std::string& expected_execution_id,
                                   const DeviceUpdate& update,
-                                  const std::vector<std::string>& match_rows) {
+                                  const std::vector<std::string>& match_rows, std::int64_t now_ms) {
     const std::string& next = update.next_state;
     if (!open_) {
         note_degrade(Dir::write, kReasonNotOpen);
@@ -529,8 +523,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             "RETURNING agent_id",
             std::vector<std::string>{job_id, agent_id, expected_execution_id, update.cursor,
                                      std::to_string(update.stalls), std::to_string(update.restarts),
-                                     update.coverage, update.reason,
-                                     std::to_string(wall_now_ms())});
+                                     update.coverage, update.reason, std::to_string(now_ms)});
         if (!changed(Dir::write, "record_answer", r1))
             return false;
         // (2) Rows not already held, compared by FULL text (md5 only prefilters),

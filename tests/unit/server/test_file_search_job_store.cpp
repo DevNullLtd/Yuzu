@@ -200,10 +200,10 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
 
     (void)store.create_job(make_job("j"), {"a"}, {});
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
-    (void)store.revert_claim("j", "a", "e");
+    (void)store.revert_claim("j", "a", "e", 1);
     (void)store.advance_job("j", 1);
     (void)store.finish_job("j", "running", "failed", "x", 1);
-    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", ""}, {});
+    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", ""}, {}, 1);
     CHECK(writes("store_not_open") == 6.0);
 
     // Neither direction counted the other's reason.
@@ -230,8 +230,9 @@ TEST_CASE("FileSearchJobStore counts a write that could not run and never a guar
         CHECK_FALSE(fx.store().advance_job("nope", 1));                           // no such job
         CHECK_FALSE(fx.store().finish_job("nope", "canary", "failed", "x", 1));   // txn, no row
         CHECK_FALSE(claim(fx, "j1", "a1", 7, "e1").has_value());                  // wrong slice
-        CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1"));                   // not in flight
-        CHECK_FALSE(fx.store().record_answer("j1", "a1", "e1", answer("done"), {}).applied); // stale
+        CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1", 1));                // not in flight
+        const auto stale = fx.store().record_answer("j1", "a1", "e1", answer("done"), {}, 1);
+        CHECK_FALSE(stale.applied);
         CHECK(all_writes() == 0.0);
     }
 
@@ -432,9 +433,9 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     CHECK_FALSE(claim(fx, "j1", "a", 1, "x3").has_value()); // not pending
     CHECK(fx.store().count_in_flight() == 1);
 
-    CHECK_FALSE(fx.store().revert_claim("j1", "a", "other"));
-    CHECK(fx.store().revert_claim("j1", "a", won.execution_id));
-    CHECK_FALSE(fx.store().revert_claim("j1", "a", won.execution_id));
+    CHECK_FALSE(fx.store().revert_claim("j1", "a", "other", 1700));
+    CHECK(fx.store().revert_claim("j1", "a", won.execution_id, 1700));
+    CHECK_FALSE(fx.store().revert_claim("j1", "a", won.execution_id, 1700));
     CHECK(device(fx, "j1", "a").slices == 1); // never decremented
     CHECK(claim(fx, "j1", "a", 1, "x4").has_value());
 
@@ -445,26 +446,43 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     CHECK_FALSE(claim(fx, "j1", "b", 0, "x5").has_value());
 }
 
+TEST_CASE("FileSearchJobStore stamps a revert and a record with the time it is given",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+    CHECK(device(fx, "j1", "a").updated_at_ms == 1500); // the claim's own time
+
+    REQUIRE(fx.store().revert_claim("j1", "a", "x1", 1700));
+    CHECK(device(fx, "j1", "a").updated_at_ms == 1700);
+
+    REQUIRE(claim(fx, "j1", "a", 1, "x2").has_value());
+    REQUIRE(fx.store().record_answer("j1", "a", "x2", answer("pending", "tok"), {}, 1900).applied);
+    CHECK(device(fx, "j1", "a").updated_at_ms == 1900);
+}
+
 TEST_CASE("FileSearchJobStore record_answer: stale and replayed answers change nothing",
           "[pg][store][file_search_job]") {
     JobPg fx;
     create(fx, "j1", {"a"});
     REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
 
-    const auto stale = fx.store().record_answer("j1", "a", "x0", answer("done"), {"match|1"});
+    const auto stale = fx.store().record_answer("j1", "a", "x0", answer("done"), {"match|1"}, 1900);
     CHECK_FALSE(stale.applied);
     CHECK(match_count(fx, "j1", "a") == "0");
     CHECK(device(fx, "j1", "a").state == "in_flight");
     // Only the four answer states are accepted.
-    CHECK_FALSE(fx.store().record_answer("j1", "a", "x1", answer("capped"), {}).applied);
+    CHECK_FALSE(fx.store().record_answer("j1", "a", "x1", answer("capped"), {}, 1900).applied);
 
     FileSearchJobStore::DeviceUpdate update{"pending", "tok", 1, 1, "partial", "why"};
-    const auto first = fx.store().record_answer("j1", "a", "x1", update, {"match|1", "match|1"});
+    const auto first =
+        fx.store().record_answer("j1", "a", "x1", update, {"match|1", "match|1"}, 1900);
     REQUIRE(first.applied);
     CHECK(first.state == "pending");
     CHECK(first.matches == 1);
     CHECK(first.dropped == 0);
-    const auto replay = fx.store().record_answer("j1", "a", "x1", answer("done"), {"match|2"});
+    const auto replay =
+        fx.store().record_answer("j1", "a", "x1", answer("done"), {"match|2"}, 1900);
     CHECK_FALSE(replay.applied);
     CHECK(match_count(fx, "j1", "a") == "1");
     const auto d = device(fx, "j1", "a");
@@ -492,7 +510,8 @@ TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",
     other.back() = other.back() == 'a' ? 'b' : 'a';
 
     const auto r =
-        fx.store().record_answer("j1", "a", "x1", answer("pending", "tok"), {big, other, big});
+        fx.store().record_answer("j1", "a", "x1", answer("pending", "tok"), {big, other, big},
+                                 1900);
     REQUIRE(r.applied);
     CHECK(r.matches == 2);
     CHECK(r.dropped == 0);
@@ -501,7 +520,7 @@ TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",
                     "WHERE seq = 0") == std::to_string(big.size()));
 
     REQUIRE(claim(fx, "j1", "a", 1, "x2").has_value());
-    const auto again = fx.store().record_answer("j1", "a", "x2", answer("done"), {big});
+    const auto again = fx.store().record_answer("j1", "a", "x2", answer("done"), {big}, 1900);
     REQUIRE(again.applied);
     CHECK(again.matches == 2);
     CHECK(again.state == "done");
@@ -517,13 +536,13 @@ TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
     // A replay after a cursor restart: 30 held + 5 new is 35, not capped.
     auto rows = numbered("match|", 30);
     REQUIRE(fx.store()
-                .record_answer("j1", "replay", "x1-replay", answer("pending", "tok"), rows)
+                .record_answer("j1", "replay", "x1-replay", answer("pending", "tok"), rows, 1900)
                 .applied);
     REQUIRE(claim(fx, "j1", "replay", 1, "x2-replay").has_value());
     for (const auto& extra : numbered("match|new-", 5))
         rows.push_back(extra);
     const auto replayed =
-        fx.store().record_answer("j1", "replay", "x2-replay", answer("pending", "tok"), rows);
+        fx.store().record_answer("j1", "replay", "x2-replay", answer("pending", "tok"), rows, 1900);
     REQUIRE(replayed.applied);
     CHECK(replayed.matches == 35);
     CHECK(replayed.dropped == 0);
@@ -532,7 +551,8 @@ TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
 
     // A final answer with a 51st distinct row: capped, not done, in answer order.
     const auto over =
-        fx.store().record_answer("j1", "over", "x1-over", answer("done"), numbered("match|", 51));
+        fx.store().record_answer("j1", "over", "x1-over", answer("done"), numbered("match|", 51),
+                                 1900);
     REQUIRE(over.applied);
     CHECK(over.matches == 50);
     CHECK(over.dropped == 1);
@@ -542,15 +562,16 @@ TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
     CHECK(fx.scalar("SELECT \"row\" FROM file_search_job_store.job_match "
                     "WHERE agent_id = 'over' AND seq = 49") == "match|1049");
 
-    const auto with_cursor = fx.store().record_answer(
-        "j1", "full-cursor", "x1-full-cursor", answer("pending", "tok"), numbered("match|", 50));
+    const auto with_cursor = fx.store().record_answer("j1", "full-cursor", "x1-full-cursor",
+                                                      answer("pending", "tok"),
+                                                      numbered("match|", 50), 1900);
     REQUIRE(with_cursor.applied);
     CHECK(with_cursor.dropped == 0);
     CHECK(with_cursor.state == "capped");
     CHECK(device(fx, "j1", "full-cursor").row_capped);
 
     const auto exact = fx.store().record_answer("j1", "full-final", "x1-full-final", answer("done"),
-                                                numbered("match|", 50));
+                                                numbered("match|", 50), 1900);
     REQUIRE(exact.applied);
     CHECK(exact.state == "done");
     CHECK_FALSE(device(fx, "j1", "full-final").row_capped);
@@ -580,7 +601,7 @@ TEST_CASE("FileSearchJobStore: a failure between two writes undoes them all",
                          "FROM file_search_job_store.job_device WHERE job_id = 'j1'");
     };
     const auto record = [&] {
-        return fx.store().record_answer("j1", "a", "x1", answer("done", "tok"), {"match|1"});
+        return fx.store().record_answer("j1", "a", "x1", answer("done", "tok"), {"match|1"}, 1900);
     };
 
     CHECK_FALSE(record().applied);
@@ -618,7 +639,7 @@ TEST_CASE("FileSearchJobStore: a finished job holds no admission capacity",
         CHECK(d.reason == "job_failed");
 
     const auto late =
-        fx.store().record_answer("j1", "a1000", "x-a1000", answer("done"), {"match|late"});
+        fx.store().record_answer("j1", "a1000", "x-a1000", answer("done"), {"match|late"}, 1900);
     CHECK_FALSE(late.applied);
     CHECK(match_count(fx, "j1", "a1000") == "0");
     CHECK(device(fx, "j1", "a1000").state == "unknown");

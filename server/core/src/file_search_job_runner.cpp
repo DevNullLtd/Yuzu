@@ -218,7 +218,7 @@ void FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
                                        .restarts = step->restarts,
                                        .coverage = step->coverage,
                                        .reason = step->reason},
-                                      answer.matches);
+                                      answer.matches, now);
     }
 }
 
@@ -300,7 +300,8 @@ void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
                 // and does not wait out its answer timeout. If the slice was in fact sent, its
                 // late answer is dropped: the read and the record are keyed on the execution id,
                 // and the next claim mints a new one.
-                d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id);
+                d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id,
+                                       d_.now_ms());
                 throw;
             }
             if (!outcome.denied && outcome.sent > 0 &&
@@ -308,7 +309,7 @@ void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
                 ++in_flight;
                 continue;
             }
-            d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id);
+            d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id, d_.now_ms());
             // A refusal sends nothing and never ends the job: the chokepoint fails
             // closed, so a store it could not read looks like a refusal. The job waits
             // for its next tick.

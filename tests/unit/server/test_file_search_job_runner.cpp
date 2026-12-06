@@ -477,6 +477,9 @@ TEST_CASE("FileSearchJobRunner claims a device before dispatching it and reverts
     CHECK(fx.device(job, ids[1]).state == "pending");
     CHECK(fx.device(job, ids[2]).state == "pending");
     CHECK(fx.in_flight() == 1);
+    // The revert is stamped with the runner's clock, as the claim is (the fixture clock is 1970).
+    CHECK(fx.device(job, ids[1]).updated_at_ms == fx.now);
+    CHECK(fx.device(job, ids[2]).updated_at_ms == fx.now);
 
     const Sent& first = fx.sent.front();
     CHECK(first.plugin == "file_search");
@@ -1038,6 +1041,7 @@ TEST_CASE("FileSearchJobRunner: the job window ends a running job, keeping what 
     fx.now += 1000;
     runner.tick();
     REQUIRE(fx.device(job, "agent-a").state == "done");
+    CHECK(fx.device(job, "agent-a").updated_at_ms == fx.now); // a record carries the tick's clock
 
     // At the deadline b's answer is waiting: it is collected first and stands.
     fx.answer(fsj::slice_execution_id(job, "agent-b", 1), ok_answer(match_rows(1, 2)));

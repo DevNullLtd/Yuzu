@@ -21,6 +21,12 @@
 ///
 /// `create` may run on any thread; `tick` has one caller at a time. No store
 /// lease is held across a dispatch or a response read.
+///
+/// Clock: one wall clock, `Deps::now_ms`, stamps every durable time (a device's `updated_at_ms`
+/// and `dispatched_at_ms`, a job's window and deadlines) and is what the answer wait is measured
+/// against. They have to survive a process restart and a change of leader, which a monotonic
+/// reading does not, and a skewed clock moves a device toward `unknown`, never toward `done`.
+/// Deadlines are authored here from that clock and not in SQL from the database's.
 
 #include <cstddef>
 #include <cstdint>

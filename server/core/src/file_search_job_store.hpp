@@ -26,6 +26,14 @@
 /// one other schema read is the leader epoch fence in `claim_for_dispatch`).
 /// Acquires are bounded and no method hands a lease to its caller, so none is
 /// held across a dispatch.
+///
+/// Clock: the store has none. Every time it writes (`created_at_ms`, `updated_at_ms`,
+/// `dispatched_at_ms`, `completed_at_ms`) and every deadline it keeps is the epoch
+/// milliseconds its caller passes, so one clock stamps every column of a row. The runner passes
+/// its injected wall clock and not the database's: a deadline and an answer wait have to mean the
+/// same thing after a process restart and on the next leader, which a monotonic reading cannot.
+/// A clock that is wrong moves a device toward `unknown` (a wait that ends early or late), never
+/// toward `done`.
 
 #include <atomic>
 #include <cstddef>
@@ -168,10 +176,10 @@ public:
     claim_for_dispatch(const std::string& job_id, const std::string& agent_id, int expected_slices,
                        const std::string& execution_id, std::int64_t now_ms, const Fence& fence);
 
-    /// in_flight -> pending for a target that was not sent. `slices` stays, so an
+    /// in_flight -> pending for a target that was not sent, stamped `now_ms`. `slices` stays, so an
     /// execution id is never reused.
     bool revert_claim(const std::string& job_id, const std::string& agent_id,
-                      const std::string& execution_id);
+                      const std::string& execution_id, std::int64_t now_ms);
 
     /// canary -> running.
     bool advance_job(const std::string& job_id, std::int64_t now_ms);
@@ -183,14 +191,15 @@ public:
                     const std::string& to, const std::string& reason, std::int64_t now_ms);
 
     /// One slice's answer, in ONE transaction, only while the device is
-    /// `in_flight` on `expected_execution_id`. Stores, in answer order, each row
-    /// not already held (whole-text comparison) up to `kMaxMatchRows`. The device
+    /// `in_flight` on `expected_execution_id`; the device is stamped `now_ms`. Stores, in answer
+    /// order, each row not already held (whole-text comparison) up to `kMaxMatchRows`. The device
     /// becomes `capped` when a new row did not fit, or the store is full and
     /// `next_state` is `pending`; otherwise `next_state`.
     [[nodiscard]] RecordResult record_answer(const std::string& job_id, const std::string& agent_id,
                                              const std::string& expected_execution_id,
                                              const DeviceUpdate& update,
-                                             const std::vector<std::string>& match_rows);
+                                             const std::vector<std::string>& match_rows,
+                                             std::int64_t now_ms);
 
 private:
     enum class Dir { read, write };
