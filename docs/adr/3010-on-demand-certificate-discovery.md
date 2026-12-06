@@ -324,7 +324,9 @@ one filesystem, a mount beneath a network mount and the macOS data volume each a
 volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespace`, `duplicate_mount`, `behind_network_mount` or
 `firmlinks_only`; a walk from `/` therefore reads `partial` wherever a mount is refused. On Windows a fixed drive is a unit
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
-reached by two drive letters is walked twice.
+reached by two drive letters is walked twice. A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others: a
+name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
+`unsupported` with `format_unsupported` and is not read.
 
 **D10a holds for the walk.** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
