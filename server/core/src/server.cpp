@@ -2754,15 +2754,17 @@ public:
                                   {"reason", std::string(reason)}});
         // Collection-settings orphan sweep (#7274): one count per pass by the caller that asked
         // and how the pass ended, plus the groups whose rows were removed. Both label sets are
-        // closed and owned by the owner (`kTriggers`, `kResults`); all 3 x 4 series and the
+        // closed and owned by the owner (`kTriggers`, `kResults`); all 4 x 5 series and the
         // unlabelled counter are pre-seeded so the family and its HELP/TYPE exist before the
         // first pass.
         metrics_.describe("yuzu_server_collection_settings_orphan_sweep_total",
                           "Passes that reap the collection settings and history of a deleted "
-                          "management group, by trigger (boot, group_delete, put_recheck) and "
-                          "result (ok; capped: more groups remain than the per-pass cap; "
-                          "guard_declined: the root group was not found, or at boot no non-root "
-                          "group exists, so nothing was reaped; failed: the pass did not complete)",
+                          "management group, by trigger (boot, group_delete, put_recheck, "
+                          "delete_retry) and result (ok; capped: more groups remain than the "
+                          "per-pass cap; guard_declined: the root group was not found, or at boot "
+                          "no non-root group exists, so nothing was reaped; failed: the pass did "
+                          "not complete; would_wipe: the first boot pass declined to reap a "
+                          "suspiciously large set of orphans, nothing was reaped)",
                           "counter");
         for (const auto trigger : CollectionSettingsOrphanOwner::kTriggers)
             for (const auto result : CollectionSettingsOrphanOwner::kResults)
@@ -8407,6 +8409,12 @@ public:
                 auto r = mgmt_group_store_->create_group(g);
                 if (r)
                     spdlog::info("Auto-created root management group 'All Devices'");
+                else
+                    // A degraded read looks like an absent root: warn, so the boot collection
+                    // settings sweep's later guard decline is explained (#7274).
+                    spdlog::warn("Root management group 'All Devices' is absent and could not be "
+                                 "created: {}",
+                                 ::yuzu::log_key_token(r.error()));
             }
             agent_service_.set_mgmt_group_store(mgmt_group_store_.get());
             if (gateway_service_)
@@ -9571,15 +9579,21 @@ public:
 
         // #7274: the owner that reaps a deleted management group's collection settings and
         // history. It borrows the pool and reads management_group_store, so both stores must be
-        // open on this one pool. The boot pass runs once, synchronously, here: the root group is
-        // already ensured (above), and a failure logs and counts but never refuses the boot. A
-        // restart reaps anything a crash left. The two delete handlers and the settings PUT are
+        // open on this one pool. The boot sweep runs once, synchronously, here (up to
+        // `kBootMaxPasses` passes while the cap is hit): the root group is already ensured
+        // (above), and a failure logs and counts but never refuses the boot. A restart reaps what
+        // a crash left once a non-root group exists. The two delete handlers and the settings PUT are
         // wired to it below; a null owner means no reap on that surface.
         if (pg_pool_ && software_collection_settings_store_ &&
             software_collection_settings_store_->is_open() && mgmt_group_store_ &&
             mgmt_group_store_->is_open() && !startup_failed_) {
             collection_settings_orphan_owner_ =
                 std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
+            if (!mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId))
+                // An absent root here means the boot sweep's guard declines (guard_declined).
+                spdlog::warn("Root management group 'All Devices' is absent at the collection "
+                             "settings boot sweep; the sweep will decline (a degraded read looks "
+                             "the same as an absent root)");
             (void)collection_settings_orphan_owner_->sweep_at_boot();
         }
 

@@ -272,7 +272,6 @@ struct MemberWriteTrace {
     MemberFault fault{MemberFault::kNone};
     std::string sqlstate; // validated to [0-9A-Z]{5} or "-"
     std::string error;    // PQerrorMessage of the failing statement (logged via log_key_token only)
-    bool injected_unconfirmed{false}; // test hook: really committed, reported as unconfirmed
 };
 
 // Record the first failing statement: classify from its SQLSTATE while the result is alive.
@@ -312,14 +311,24 @@ std::string text_array_literal(const std::vector<std::string>& v) {
 }
 
 // Run `body` in ONE transaction under the membership bounds. The first statement of the
-// transaction sets both timeouts transaction-locally (`set_config(..., true)`: reset at COMMIT or
-// ROLLBACK, so nothing leaks to the pooled connection). Returns true only for an ACKNOWLEDGED
+// transaction sets the lock and statement timeouts and the idle-in-transaction bound
+// transaction-locally (`set_config(..., true)`: reset at COMMIT or ROLLBACK, so nothing leaks to
+// the pooled connection). The idle-in-transaction bound is what ends a zombie holder: a client
+// that vanished between this transaction's round trips (a network partition, a frozen process)
+// leaves its backend idle in transaction holding `FOR KEY SHARE` on every group the agent is in,
+// which blocks the group delete's subtree `FOR UPDATE` until the backend dies. A lock WAIT is not
+// idle time (the backend is executing a statement), so a waiter is unaffected. The server then
+// terminates the connection ("terminating connection due to idle-in-transaction timeout"), which
+// a live client sees as a failed statement with no SQLSTATE: reason `other`, never a hang. Unlike
+// the precedent (`rbac_admin_authority_owner.cpp`, `ca_store.cpp`), this statement does NOT raise
+// a stricter operator-set value: a lower non-zero current setting is kept. Returns true only for an ACKNOWLEDGED
 // COMMIT; on false `t.fault` says why. `inject` is the test-only commit fault (see
 // `ManagementGroupStore::CommitFaultForTest`): the three it honours here are
 // `kThrowAfterDelete` (a throw after the body), `kRollBackAfterDelete` (the callback asks for a
 // rollback after the body) and `kReportUnconfirmedAfterCommit` (really commit, report false).
 bool run_member_write(pg::PgPool& pool, std::int64_t lock_ms, std::int64_t statement_ms,
-                      ManagementGroupStore::CommitFaultForTest inject, MemberWriteTrace& t,
+                      std::int64_t idle_ms, ManagementGroupStore::CommitFaultForTest inject,
+                      MemberWriteTrace& t,
                       const std::function<bool(PGconn*, MemberWriteTrace&)>& body) {
     using Inject = ManagementGroupStore::CommitFaultForTest;
     bool committed = false;
@@ -329,10 +338,16 @@ bool run_member_write(pg::PgPool& pool, std::int64_t lock_ms, std::int64_t state
             pg::PgResult cfg = pg::exec_params(
                 c,
                 "SELECT set_config('lock_timeout', $1, true), "
-                "set_config('statement_timeout', $2, true)",
+                "set_config('statement_timeout', $2, true), "
+                "set_config('idle_in_transaction_session_timeout', "
+                "(CASE WHEN cur.v > 0 AND cur.v < $3::bigint THEN cur.v ELSE $3::bigint END)"
+                "::text || 'ms', true) "
+                "FROM (SELECT setting::bigint AS v FROM pg_settings "
+                "WHERE name = 'idle_in_transaction_session_timeout') cur",
                 std::vector<std::string>{std::to_string(lock_ms) + "ms",
-                                         std::to_string(statement_ms) + "ms"});
-            if (cfg.status() != PGRES_TUPLES_OK) {
+                                         std::to_string(statement_ms) + "ms",
+                                         std::to_string(idle_ms)});
+            if (cfg.status() != PGRES_TUPLES_OK || PQntuples(cfg.get()) != 1) {
                 note_member_failure(t, c, cfg);
                 return false;
             }
@@ -353,10 +368,8 @@ bool run_member_write(pg::PgPool& pool, std::int64_t lock_ms, std::int64_t state
             t.error = "an exception was thrown inside the membership transaction";
         }
     }
-    if (committed && inject == Inject::kReportUnconfirmedAfterCommit) {
+    if (committed && inject == Inject::kReportUnconfirmedAfterCommit)
         committed = false; // test-only: the rows ARE gone; report the acknowledgement as lost
-        t.injected_unconfirmed = true;
-    }
     if (committed)
         return true;
     if (t.fault == MemberFault::kNone)
@@ -370,7 +383,7 @@ bool run_member_write(pg::PgPool& pool, std::int64_t lock_ms, std::int64_t state
 // change the answer the caller returns. `subject` is the caller's already-neutralised tokens.
 void report_member_fault(yuzu::MetricsRegistry* metrics, std::string_view method,
                          const std::string& subject, const MemberWriteTrace& t,
-                         const std::string& pool_error) noexcept {
+                         pg::PgPool& pool) noexcept {
     try {
         if (metrics)
             metrics
@@ -381,6 +394,10 @@ void report_member_fault(yuzu::MetricsRegistry* metrics, std::string_view method
     } catch (...) {
     }
     try {
+        // `pool.last_error()` copies a string: evaluated here, inside the guard, so an allocation
+        // failure cannot escape this noexcept function.
+        const std::string pool_error =
+            t.fault == MemberFault::kNoConnection ? pool.last_error() : std::string();
         const std::string detail =
             t.fault == MemberFault::kNoConnection
                 ? (pool_error.empty() ? std::string() : ": " + ::yuzu::log_key_token(pool_error))
@@ -1158,7 +1175,7 @@ std::expected<bool, std::string> ManagementGroupStore::remove_member(const std::
     bool removed = false;
     const bool committed = run_member_write(
         pool_, member_lock_timeout_ms_.load(), member_statement_timeout_ms_.load(),
-        commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
+        member_idle_timeout_ms_.load(), commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
             pg::PgResult r = pg::exec_params(
                 c,
                 "DELETE FROM management_group_store.management_group_members "
@@ -1181,9 +1198,7 @@ std::expected<bool, std::string> ManagementGroupStore::remove_member(const std::
                       ::yuzu::log_id_token(agent_id);
         } catch (...) {
         }
-        report_member_fault(metrics_, "remove_member", subject, trace,
-                            trace.fault == MemberFault::kNoConnection ? pool_.last_error()
-                                                                      : std::string());
+        report_member_fault(metrics_, "remove_member", subject, trace, pool_);
         return std::unexpected(std::string("remove_member failed: ") +
                                std::string(member_fault_label(trace.fault)));
     }
@@ -1206,7 +1221,7 @@ bool ManagementGroupStore::delete_agent(std::string_view agent_id,
     std::vector<std::string> removed; // what the DELETE returned: PROVISIONAL until COMMIT acks
     const bool committed = run_member_write(
         pool_, member_lock_timeout_ms_.load(), member_statement_timeout_ms_.load(),
-        commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
+        member_idle_timeout_ms_.load(), commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
             // Step 1: FOR KEY SHARE on the group rows the agent belongs to, ascending by id, in
             // ONE statement (see the lock-order paragraph of the header: this orders the locks
             // within the statement only).
@@ -1227,6 +1242,15 @@ bool ManagementGroupStore::delete_agent(std::string_view agent_id,
                 locked.push_back(text_col(lk.get(), i, 0));
             if (locked.empty())
                 return true; // the agent is in no group: nothing to delete (idempotent)
+            {
+                std::function<void()> hook; // test-only: hold the transaction idle here
+                {
+                    std::lock_guard lk{commit_fault_mu_};
+                    hook = member_mid_txn_hook_;
+                }
+                if (hook)
+                    hook();
+            }
             // Step 2: delete only the agent's member rows in the groups just locked.
             pg::PgResult del = pg::exec_params(
                 c,
@@ -1249,9 +1273,7 @@ bool ManagementGroupStore::delete_agent(std::string_view agent_id,
             subject = "agent " + ::yuzu::log_id_token(agent);
         } catch (...) {
         }
-        report_member_fault(metrics_, "delete_agent", subject, trace,
-                            trace.fault == MemberFault::kNoConnection ? pool_.last_error()
-                                                                      : std::string());
+        report_member_fault(metrics_, "delete_agent", subject, trace, pool_);
         if (trace.fault == MemberFault::kCommitUnconfirmed) {
             // The DELETE ran and the COMMIT was not acknowledged: the rows may be gone. Log what
             // the DELETE returned, labelled PROVISIONAL, so an operator can check those groups.

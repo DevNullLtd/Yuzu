@@ -21,8 +21,7 @@
 /// READ COMMITTED snapshot: the group table, the settings table and the history table are read
 /// together, never in two snapshots that could disagree.
 ///
-/// LOCK ORDER (a change that inverts it can deadlock; RBAC's lifecycle batch inherits this
-/// paragraph): this owner takes NO lock in `management_group_store` (the group table is read
+/// LOCK ORDER (a change that inverts it can deadlock): this owner takes NO lock in `management_group_store` (the group table is read
 /// under the statement snapshot, never `FOR ...`), so it cannot join a cycle with a group delete,
 /// a group update or a membership delete. In the general pass the settings rows of the picked
 /// groups are locked first, ascending by group id, `FOR UPDATE ... SKIP LOCKED`; a row another
@@ -48,9 +47,25 @@
 ///    boot the root is recreated before the settings store is built (server.cpp, "Ensure root"),
 ///    so a root-only check could not tell a wiped groups table from a fresh one; requiring a
 ///    non-root group declines that case. Cost: a deployment whose only group is the root keeps
-///    any orphans until a second group exists. Residual, recorded: a groups table lost WHILE the
-///    server runs, followed by a group delete, passes the root-only guard and reaps up to one
-///    cap (200 groups) of settings; the cap bounds the loss.
+///    any orphans until a second group exists. Residual, recorded: a PARTIAL loss of the groups
+///    table that keeps the root row (a total loss removes the root, so the guard declines),
+///    followed by a group delete, passes the root-only guard and reaps the settings AND the
+///    actor-bearing history of up to one cap (200 groups) per pass; the cap is per pass, not a
+///    bound on the loss (each group delete runs a pass; each boot runs up to `kBootMaxPasses`,
+///    so up to 2000 groups per boot, on every replica). The reap is irreversible except from a
+///    backup. The would-wipe guard below narrows this at boot only.
+///
+/// WOULD-WIPE GUARD (boot, FIRST pass only): before it deletes anything, the first boot pass
+/// counts, in the same transaction and with a read-only statement, the orphan groups (the sweep's
+/// own predicate: a group id in the settings or history table and absent from the groups table)
+/// and the distinct groups in those two tables. It DECLINES (deletes nothing, counts result
+/// `would_wipe`, logs a WARN with both counts) when the orphans exceed
+/// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`: a restore of the groups table from
+/// an old backup, or a partial loss, looks exactly like that, and a genuine mass delete of that
+/// size is then reaped by later request-path passes (200 groups per delete) rather than lost. It
+/// is not evaluated on later boot passes (the orphan count shrinks as the sweep drains it) and
+/// not on request-path passes: a partial mitigation only, the 200-groups-per-delete amplification
+/// on the request path is unchanged.
 ///
 /// ONE CAP, ONE ORDERED CANDIDATE LIST: the cap counts GROUPS (200 per pass). Candidates are the
 /// distinct group ids of the settings table plus, when the history arm is on, of the history
@@ -71,8 +86,10 @@
 ///     failure is one log line and `result="failed"`; it never changes the HTTP answer or the
 ///     audit rows. A delete that ended unconfirmed triggers nothing; the next restart reaps it.
 ///  2. `sweep_at_boot()`: synchronous, once, after the settings store opens; up to
-///     `kBootMaxPasses` passes while `capped`, strong guard, history arm on. A failure logs and
-///     boot continues. A restart reaps anything a crash left.
+///     `kBootMaxPasses` passes while `capped`, strong guard, history arm on, would-wipe guard on
+///     the first pass; one info line at the start and one summary line (passes, groups reaped,
+///     result) at the end. A failure logs and boot continues. A restart reaps what a crash left
+///     once a non-root group exists (the strong guard).
 ///  3. `reap_group(id)`: after a settings put that may have landed (success or an unconfirmed
 ///     COMMIT). Its snapshot is taken after the put's COMMIT, so when the group is absent in it
 ///     the write is reaped, and when the group is present the later delete's own pass runs after
@@ -100,13 +117,18 @@
 /// (banned across schemas); (f) targeting the post-delete pass at the deleted subtree
 /// (`delete_group_recording_grants` returns grants and a total, not the deleted group ids).
 ///
-/// Never throws and never returns a group id: a result carries counts only, and a log line names
-/// counts and fixed tokens only, plus, on a failure, the bounded libpq error text passed through
-/// `log_key_token` (the rows removed carry actor names, which no line repeats).
-/// Counters are published only after the COMMIT is acknowledged: a statement that ran and a
-/// COMMIT that was not acknowledged is `failed`, logged "commit unconfirmed".
+/// Never throws and never RETURNS a group id: a result carries counts only. A reap log line names
+/// the reaped group ids (at most the first 50, then "and N more"; the cap bounds a pass at 200),
+/// each through `log_id_token`, plus counts and fixed tokens and, on a failure, the bounded libpq
+/// error text passed through `log_key_token` (the rows removed carry actor names, which no line
+/// repeats). No audit row is written for a reap.
+/// The reaped counter and the row counts are published only after the COMMIT is acknowledged: a
+/// statement that ran and a COMMIT that was not acknowledged is `failed` (the `failed` sweep
+/// counter itself IS published), logged "commit unconfirmed".
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -126,14 +148,19 @@ namespace yuzu::server {
 class CollectionSettingsOrphanOwner {
 public:
     /// Which caller asked; the closed `trigger` label of the sweep counter.
-    enum class Trigger { kBoot, kGroupDelete, kPutRecheck };
-    static constexpr std::array<std::string_view, 3> kTriggers{"boot", "group_delete",
-                                                               "put_recheck"};
+    /// `kDeleteRetry` is the single-group `reap_group` run by a group-delete handler on its
+    /// 404 arms and its unconfirmed arm (a retried delete after a lost reply finds the group
+    /// already gone and would otherwise reap nothing).
+    enum class Trigger { kBoot, kGroupDelete, kPutRecheck, kDeleteRetry };
+    static constexpr std::array<std::string_view, 4> kTriggers{"boot", "group_delete",
+                                                               "put_recheck", "delete_retry"};
 
     /// What one pass did; the closed `result` label of the sweep counter.
-    enum class Outcome { kOk, kCapped, kGuardDeclined, kFailed };
-    static constexpr std::array<std::string_view, 4> kResults{"ok", "capped", "guard_declined",
-                                                              "failed"};
+    /// `kWouldWipe` is the boot pass's first-pass refusal to reap a suspiciously large orphan
+    /// set (see "WOULD-WIPE GUARD" in the banner): nothing was deleted.
+    enum class Outcome { kOk, kCapped, kGuardDeclined, kFailed, kWouldWipe };
+    static constexpr std::array<std::string_view, 5> kResults{"ok", "capped", "guard_declined",
+                                                              "failed", "would_wipe"};
 
     /// The would-wipe check a pass runs first (see the banner).
     enum class Guard { kRootExists, kRootAndNonRoot };
@@ -144,10 +171,29 @@ public:
         std::int64_t settings_rows{0};  ///< rows removed from the settings table
         std::int64_t history_rows{0};   ///< rows removed from the history table
         std::int64_t skipped_locked{0}; ///< picked groups left because another transaction held the row
+        std::int64_t wipe_orphans{0};   ///< `kWouldWipe` only: orphan groups counted
+        std::int64_t wipe_total{0};     ///< `kWouldWipe` only: distinct groups counted
     };
 
     /// Groups per general pass (the single cap).
     static constexpr int kPassCapGroups = 200;
+    /// `sweep_pass` clamps its `cap` to [1, kMaxCapGroups] so the statement's `cap + 1` cannot
+    /// overflow an int.
+    static constexpr int kMaxCapGroups = 10000;
+    /// A pass that reaps at least this many groups logs at WARN (an operator who did not delete
+    /// that many should restore from backup).
+    static constexpr std::int64_t kReapWarnGroups = 50;
+    /// Would-wipe guard (boot, first pass only): decline when the orphan groups exceed
+    /// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`.
+    static constexpr std::int64_t kWouldWipeMinOrphans = 50;
+    static constexpr double kWouldWipeMaxFraction = 0.5;
+    [[nodiscard]] static constexpr bool would_wipe(std::int64_t orphans,
+                                                   std::int64_t total) noexcept {
+        const double threshold =
+            std::max(static_cast<double>(kWouldWipeMinOrphans),
+                     static_cast<double>(total) * kWouldWipeMaxFraction);
+        return static_cast<double>(orphans) > threshold;
+    }
     /// Passes the boot trigger may run while the previous one was `capped`.
     static constexpr int kBootMaxPasses = 10;
 
@@ -162,9 +208,11 @@ public:
     CollectionSettingsOrphanOwner(const CollectionSettingsOrphanOwner&) = delete;
     CollectionSettingsOrphanOwner& operator=(const CollectionSettingsOrphanOwner&) = delete;
 
-    /// One general pass (banner). `cap` is clamped to at least 1. Never throws.
-    [[nodiscard]] PassResult sweep_pass(Trigger trigger, Guard guard, bool history_arm,
-                                        int cap) const noexcept;
+    /// One general pass (banner). `cap` is clamped to [1, `kMaxCapGroups`]. `would_wipe_check`
+    /// (boot's first pass only) runs the read-only would-wipe count first, in the same
+    /// transaction. Never throws.
+    [[nodiscard]] PassResult sweep_pass(Trigger trigger, Guard guard, bool history_arm, int cap,
+                                        bool would_wipe_check = false) const noexcept;
 
     /// Trigger 2: up to `kBootMaxPasses` passes, strong guard, history arm on. The result sums the
     /// passes; its outcome is the last pass's (`capped` means the backlog outlasted the passes).
@@ -173,33 +221,42 @@ public:
     /// Trigger 1: ONE pass, root-only guard, history arm off, cap `kPassCapGroups`.
     [[nodiscard]] PassResult sweep_after_group_delete() const noexcept;
 
-    /// Trigger 3: the targeted statement for one group id (root-only guard, no cap, no SKIP
+    /// Triggers 3 and 4: the targeted statement for one group id (root-only guard, no cap, no SKIP
     /// LOCKED). `outcome` is `kOk` (including "group present, nothing to do"), `kGuardDeclined`
     /// (no root row) or `kFailed`; `groups` is 1 when rows of an absent group were removed.
-    [[nodiscard]] PassResult reap_group(const std::string& group_id) const noexcept;
+    /// `trigger` is `kPutRecheck` (after a settings put) or `kDeleteRetry` (a group-delete handler
+    /// retrying for an already-absent group).
+    [[nodiscard]] PassResult reap_group(const std::string& group_id,
+                                        Trigger trigger = Trigger::kPutRecheck) const noexcept;
 
-    /// Test seam: shorten the transaction-local timeouts. Not for production use.
+    /// Test seam: shorten the transaction-local timeouts (atomics, so a call racing a pass is
+    /// defined). Not for production use.
     void set_timeouts_for_test(std::chrono::milliseconds lock,
                                std::chrono::milliseconds statement) noexcept {
-        lock_timeout_ = lock;
-        statement_timeout_ = statement;
+        lock_timeout_ms_.store(lock.count());
+        statement_timeout_ms_.store(statement.count());
     }
 
     /// Test seam: really COMMIT, then report the acknowledgement as lost. Not for production use.
     void set_report_unconfirmed_after_commit_for_test(bool on) noexcept {
-        report_unconfirmed_for_test_ = on;
+        report_unconfirmed_for_test_.store(on);
     }
+
+    /// Test seam: throw from inside the transaction callback after the statement ran (the
+    /// transaction rolls back while unwinding). Not for production use.
+    void set_throw_in_transaction_for_test(bool on) noexcept { throw_in_txn_for_test_.store(on); }
 
 private:
     PassResult run(Trigger trigger, const char* sql, std::vector<std::string> params,
-                   bool targeted) const noexcept;
+                   bool targeted, bool would_wipe_check) const noexcept;
     void publish(Trigger trigger, const PassResult& r) const noexcept;
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_;
-    std::chrono::milliseconds lock_timeout_{kLockTimeout};
-    std::chrono::milliseconds statement_timeout_{kStatementTimeout};
-    bool report_unconfirmed_for_test_{false};
+    std::atomic<std::int64_t> lock_timeout_ms_{kLockTimeout.count()};
+    std::atomic<std::int64_t> statement_timeout_ms_{kStatementTimeout.count()};
+    std::atomic<bool> report_unconfirmed_for_test_{false};
+    std::atomic<bool> throw_in_txn_for_test_{false};
 };
 
 } // namespace yuzu::server

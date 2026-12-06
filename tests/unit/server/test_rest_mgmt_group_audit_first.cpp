@@ -3154,18 +3154,121 @@ TEST_CASE("DELETE /management-groups/{id}: an owner pass that fails leaves the 2
               .value() == 1.0);
 }
 
-TEST_CASE("DELETE /management-groups/{id}: a delete that did not happen reaps nothing (#7274)",
+TEST_CASE("DELETE /management-groups/{id}: a delete that did not happen reaps nothing beyond the "
+          "one group it named (#7274)",
           "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
     AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
     make_root_group(h);
-    seed_settings(h, "dead00000001"); // an orphan that a pass WOULD reap
+    seed_settings(h, "dead00000001"); // an orphan that a GENERAL pass would reap
 
     auto res = h.delete_group("ffffffffffff"); // no such group: 404
     REQUIRE(res);
     CHECK(res->status == 404);
-    CHECK(settings_rows_of(h, "dead00000001") == "1/1");
+    CHECK(settings_rows_of(h, "dead00000001") == "1/1"); // never the general pass
     CHECK(h.metrics
               .counter("yuzu_server_collection_settings_orphan_sweep_total",
                        {{"trigger", "group_delete"}, {"result", "ok"}})
               .value() == 0.0);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a retried delete (404, the group already gone) reaps "
+          "that one group's settings and history and changes nothing else (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string gone = "dead00000002";
+    seed_settings(h, gone);
+    seed_settings(h, "dead00000003"); // another group's orphan: not this request's business
+    const std::string live = make_group(h, "retry-live");
+    seed_settings(h, live);
+
+    SECTION("pre-read 404: the reply is the plain 404, no audit row, the named group is reaped") {
+        auto res = h.delete_group(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK(h.rows_of(kDelete).empty()); // the first 404 sits before the audit-first row
+        CHECK(settings_rows_of(h, gone) == "0/0");
+        CHECK(settings_rows_of(h, "dead00000003") == "1/1");
+        CHECK(settings_rows_of(h, live) == "1/1");
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "ok"}})
+                  .value() == 1.0);
+    }
+    SECTION("race 404: the group vanishes after the attempted row; the failure row and the 404 "
+            "stand and the group's rows are reaped") {
+        const std::string raced = make_group(h, "retry-raced");
+        seed_settings(h, raced);
+        h.after_attempted_hook = [&h, raced] {
+            CHECK(h.mgmt_bundle->delete_group(raced).has_value());
+        };
+        auto res = h.delete_group(raced);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        const auto rows = h.rows_of(kDelete);
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[0].result == "attempted");
+        CHECK(rows[1].result == "failure");
+        CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=retry-raced");
+        CHECK(settings_rows_of(h, raced) == "0/0");
+        CHECK(settings_rows_of(h, "dead00000003") == "1/1");
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "ok"}})
+                  .value() == 1.0);
+    }
+    SECTION("a failing reap leaves the 404 and the audit rows as they are") {
+        exec_on(h, "ALTER TABLE software_collection_settings_store.settings RENAME TO "
+                   "settings_gone");
+        auto res = h.delete_group(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK(h.rows_of(kDelete).empty());
+        CHECK(h.metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "failed"}})
+                  .value() == 1.0);
+    }
+}
+
+TEST_CASE("DELETE /management-groups/{id}: an unconfirmed delete answers outcome_unknown as before "
+          "and runs the single-group reap, which takes the rows only if the group is gone (#7274)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][7274]") {
+    AuditFirstHarness h{/*with_auth_db=*/false, /*with_orphan_owner=*/true};
+    make_root_group(h);
+    const std::string gid = make_group(h, "unknown-reap");
+    seed_settings(h, gid);
+    seed_settings(h, "dead00000003");
+
+    bool group_gone = false;
+    SECTION("the group did commit (the acknowledgement was lost): its rows are reaped") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+        group_gone = true;
+    }
+    SECTION("the group is still there (the delete rolled back): its rows are kept") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+    }
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["reason"] == "outcome_unknown");
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=unknown-reap");
+    CHECK(settings_rows_of(h, gid) == (group_gone ? "0/0" : "1/1"));
+    CHECK(settings_rows_of(h, "dead00000003") == "1/1"); // one group, never the general pass
+    CHECK(h.metrics
+              .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                       {{"trigger", "delete_retry"}, {"result", "ok"}})
+              .value() == 1.0);
 }

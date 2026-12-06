@@ -13,7 +13,11 @@
  *    arm off, boot passes);
  *  - `SKIP LOCKED` (a held orphan row is skipped, not waited on, and its history is kept);
  *  - the targeted statement (live group, root, orphan, history-only, no root, lock wait bound);
- *  - failure (a table renamed aside, an unacknowledged COMMIT): `failed`, counts not published;
+ *  - the would-wipe guard (boot, first pass only: declines over the threshold, not below it, not
+ *    on the request path, so a 250-group subtree delete still reaps);
+ *  - failure (a table renamed aside, an unacknowledged COMMIT, an exception thrown inside the
+ *    transaction): `failed`, counts not published; the transaction-local timeouts do not reach
+ *    the next lease; two sweeps racing on two threads reap every group once;
  *  - the settings PUT wiring: a group deleted between the PUT's reads and its write is reaped
  *    after a success AND after an unacknowledged COMMIT, a live group keeps its rows, and a null
  *    owner leaves the orphan for the boot pass;
@@ -39,6 +43,7 @@
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -328,6 +333,13 @@ TEST_CASE("orphan owner: the boot trigger runs further passes while capped (#727
     Rig r{db.dsn()};
     r.make_root();
     r.make_group(kLive, kRoot);
+    // 460 LIVE groups holding settings keep the first pass's would-wipe check quiet (450 orphans
+    // of 910 groups holding rows is below half): this case is about the further passes.
+    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
+           "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, 460) g");
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 460) g");
     r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
            "plugins_json, version, updated_at) SELECT 'f' || lpad(g::text, 5, '0'), 86400, '{}', "
            "repeat('a', 64), 1 FROM generate_series(1, 450) g");
@@ -342,7 +354,11 @@ TEST_CASE("orphan owner: the boot trigger runs further passes while capped (#727
     CHECK(res.history_rows == 450);
     CHECK(r.counter("boot", "capped") == 2.0); // 200 + 200, then 50
     CHECK(r.counter("boot", "ok") == 1.0);
-    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
+                   "group_id LIKE 'f%'") == 0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
+                   "group_id LIKE 'l%'") == 460); // the live groups keep theirs
+    CHECK(r.counter("boot", "would_wipe") == 0.0);
 }
 
 TEST_CASE("orphan owner: a settings row another transaction holds is skipped, not waited on, and "
@@ -355,6 +371,9 @@ TEST_CASE("orphan owner: a settings row another transaction holds is skipped, no
     r.seed("e01", 2);
     r.seed("e02", 2);
 
+    // Generous bounds: a wait on the held row would run to the 10 s lock timeout, so a 5 s bound
+    // proves "skipped, never waited on" without a wall-clock figure a loaded runner can miss.
+    r.owner.set_timeouts_for_test(std::chrono::seconds(10), std::chrono::seconds(20));
     yuzu::test::HeldLocks held{r.pool};
     held.run("SELECT 1 FROM software_collection_settings_store.settings WHERE group_id = 'e01' "
              "FOR UPDATE");
@@ -362,8 +381,7 @@ TEST_CASE("orphan owner: a settings row another transaction holds is skipped, no
     const auto t0 = std::chrono::steady_clock::now();
     const auto res = r.owner.sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot, true, 200);
     const auto elapsed = std::chrono::steady_clock::now() - t0;
-    // Well under the 1000 ms lock_timeout: the held row was skipped, never waited on.
-    CHECK(elapsed < std::chrono::milliseconds(800));
+    CHECK(elapsed < std::chrono::seconds(5));
     CHECK(res.outcome == Outcome::kOk);
     CHECK(res.groups == 1);
     CHECK(res.skipped_locked == 1);
@@ -505,6 +523,261 @@ TEST_CASE("orphan owner: a failed or unacknowledged pass is `failed` and publish
         CHECK(r.reaped() == 0.0);
         CHECK(r.n_settings("j01") == 0); // the rows really are gone: boot would find nothing
     }
+}
+
+TEST_CASE("orphan owner: the would-wipe threshold (#7274)", "[orphan_owner][7274]") {
+    using O = CollectionSettingsOrphanOwner;
+    static_assert(O::kWouldWipeMinOrphans == 50);
+    static_assert(O::kWouldWipeMaxFraction == 0.5);
+    // At or below the floor never declines, whatever the total.
+    CHECK_FALSE(O::would_wipe(0, 0));
+    CHECK_FALSE(O::would_wipe(50, 50));
+    CHECK_FALSE(O::would_wipe(50, 51));
+    // Above the floor: more than half of all groups holding rows declines.
+    CHECK(O::would_wipe(51, 51));
+    CHECK(O::would_wipe(51, 100));      // the floor, 50, is the larger threshold
+    CHECK_FALSE(O::would_wipe(100, 200)); // exactly half is not more than half
+    CHECK(O::would_wipe(101, 200));
+    CHECK_FALSE(O::would_wipe(60, 200));
+}
+
+TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and deletes nothing "
+          "(#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.seed(kLive, 1);
+    // 60 groups whose settings and history survive a groups table that lost them.
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 60) g");
+    r.exec("INSERT INTO software_collection_settings_store.settings_history (group_id, after_json, "
+           "actor, at) SELECT 'w' || lpad(g::text, 5, '0'), '{}', 'someone', 1 FROM "
+           "generate_series(1, 60) g");
+
+    const auto boot = r.owner.sweep_at_boot();
+    CHECK(boot.outcome == Outcome::kWouldWipe);
+    CHECK(boot.groups == 0);
+    CHECK(boot.wipe_orphans == 60);
+    CHECK(boot.wipe_total == 61); // the 60 orphans and the live group
+    CHECK(r.counter("boot", "would_wipe") == 1.0);
+    CHECK(r.counter("boot", "ok") == 0.0);
+    CHECK(r.reaped() == 0.0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 61);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history") ==
+          61);
+
+    SECTION("a pass that does not ask for the check reaps the same set: only the first boot pass "
+            "evaluates it") {
+        const auto pass = r.owner.sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot, true, 200);
+        CHECK(pass.outcome == Outcome::kOk);
+        CHECK(pass.groups == 60);
+    }
+    SECTION("the request-path pass reaps the same set (200 per pass): the guard is boot only") {
+        const auto pass = r.owner.sweep_after_group_delete();
+        CHECK(pass.outcome == Outcome::kOk);
+        CHECK(pass.groups == 60);
+        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+    }
+    SECTION("a no-root database is the guard's decline, never a would-wipe verdict") {
+        r.exec("DELETE FROM management_group_store.management_groups"); // the root and, by cascade, all
+        const auto again = r.owner.sweep_at_boot();
+        CHECK(again.outcome == Outcome::kGuardDeclined);
+        CHECK(r.counter("boot", "would_wipe") == 1.0); // still the one from above
+    }
+}
+
+TEST_CASE("orphan owner: no would-wipe decline below the threshold (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+
+    SECTION("at the floor (50 orphans)") {
+        r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, "
+               "'{}', repeat('a', 64), 1 FROM generate_series(1, 50) g");
+        const auto boot = r.owner.sweep_at_boot();
+        CHECK(boot.outcome == Outcome::kOk);
+        CHECK(boot.groups == 50);
+        CHECK(r.counter("boot", "would_wipe") == 0.0);
+    }
+    SECTION("60 orphans among 200 groups holding rows (less than half)") {
+        r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
+               "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, 140) g");
+        r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, "
+               "'{}', repeat('a', 64), 1 FROM generate_series(1, 140) g");
+        r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, "
+               "'{}', repeat('a', 64), 1 FROM generate_series(1, 60) g");
+        const auto boot = r.owner.sweep_at_boot();
+        CHECK(boot.outcome == Outcome::kOk);
+        CHECK(boot.groups == 60);
+        CHECK(r.counter("boot", "would_wipe") == 0.0);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 140);
+    }
+}
+
+TEST_CASE("orphan owner: a legitimate delete of a 250-group subtree still reaps on the request "
+          "path, 200 then 51 (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.make_group(kParent, kRoot);
+    r.seed(kParent, 1);
+    for (int i = 0; i < 250; ++i) {
+        char id[16];
+        std::snprintf(id, sizeof id, "c%011d", i);
+        r.make_group(id, kParent);
+        r.seed(id, 1);
+    }
+    REQUIRE(r.groups.delete_group_recording_grants(kParent, 100).has_value());
+
+    const auto first = r.owner.sweep_after_group_delete();
+    CHECK(first.outcome == Outcome::kCapped);
+    CHECK(first.groups == 200);
+    const auto second = r.owner.sweep_after_group_delete();
+    CHECK(second.outcome == Outcome::kOk);
+    CHECK(second.groups == 51); // the other 50 children and the parent
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
+                   "group_id <> $1", {kLive}) == 0);
+    CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+    CHECK(r.counter("group_delete", "capped") == 1.0);
+}
+
+TEST_CASE("orphan owner: the single-group reap on a delete retry counts its own trigger (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.seed("k01", 2);
+    r.seed("k02", 2);
+    r.seed(kLive, 2);
+
+    const auto res = r.owner.reap_group("k01", Trigger::kDeleteRetry);
+    CHECK(res.outcome == Outcome::kOk);
+    CHECK(res.groups == 1);
+    CHECK(r.n_settings("k01") == 0);
+    CHECK(r.n_history("k01") == 0);
+    CHECK(r.n_settings("k02") == 1); // one group only, never the general pass
+    CHECK(r.counter("delete_retry", "ok") == 1.0);
+    CHECK(r.counter("put_recheck", "ok") == 0.0);
+    // A live group named by a retry is left alone.
+    CHECK(r.owner.reap_group(kLive, Trigger::kDeleteRetry).groups == 0);
+    CHECK(r.n_settings(kLive) == 1);
+}
+
+TEST_CASE("orphan owner: the transaction-local timeouts do not reach the next lease (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    // ONE connection, so the lease taken after the pass IS the connection the pass used.
+    PgPool one{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(one.valid());
+    yuzu::MetricsRegistry metrics;
+    CollectionSettingsOrphanOwner owner{one, &metrics};
+    owner.set_timeouts_for_test(std::chrono::milliseconds(1234), std::chrono::milliseconds(4567));
+
+    const auto setting = [&](const char* name) {
+        auto lease = one.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(), (std::string("SELECT current_setting('") + name + "')").c_str(),
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    const std::string lock_before = setting("lock_timeout");
+    const std::string stmt_before = setting("statement_timeout");
+    CHECK(lock_before != "1234ms");
+    CHECK(stmt_before != "4567ms");
+
+    // The passes run (they decline: no root group exists in this database) inside a transaction
+    // that set the shortened timeouts; a plain lease on the same connection must see the pool
+    // values again.
+    (void)owner.sweep_after_group_delete();
+    (void)owner.reap_group("anything");
+    CHECK(setting("lock_timeout") == lock_before);
+    CHECK(setting("statement_timeout") == stmt_before);
+}
+
+TEST_CASE("orphan owner: two sweeps racing on two threads reap every group exactly once (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'r' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 120) g");
+    r.exec("INSERT INTO software_collection_settings_store.settings_history (group_id, after_json, "
+           "actor, at) SELECT 'r' || lpad(g::text, 5, '0'), '{}', 'someone', 1 FROM "
+           "generate_series(1, 120) g");
+    r.owner.set_timeouts_for_test(std::chrono::seconds(10), std::chrono::seconds(20));
+
+    std::atomic<bool> go{false};
+    CollectionSettingsOrphanOwner::PassResult a, b;
+    std::thread ta([&] {
+        while (!go.load())
+            std::this_thread::yield();
+        a = r.owner.sweep_pass(Trigger::kGroupDelete, Guard::kRootExists, false, 200);
+    });
+    std::thread tb([&] {
+        while (!go.load())
+            std::this_thread::yield();
+        b = r.owner.sweep_pass(Trigger::kGroupDelete, Guard::kRootExists, false, 200);
+    });
+    go.store(true);
+    ta.join();
+    tb.join();
+
+    CHECK(a.outcome != Outcome::kFailed);
+    CHECK(b.outcome != Outcome::kFailed);
+    // Each settings row is deleted by exactly one of the two passes (SKIP LOCKED skips a row the
+    // other holds; a row the other already deleted is not locked twice).
+    CHECK(a.settings_rows + b.settings_rows == 120);
+    CHECK(a.groups + b.groups == 120);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings WHERE "
+                   "group_id LIKE 'r%'") == 0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history "
+                   "WHERE group_id LIKE 'r%'") == 0);
+    // Nothing is left for a third pass.
+    CHECK(r.owner.sweep_after_group_delete().groups == 0);
+}
+
+TEST_CASE("orphan owner: an exception thrown inside the transaction is `failed`, rolls back and "
+          "never escapes (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    r.seed("t01", 2);
+    r.owner.set_throw_in_transaction_for_test(true);
+
+    CollectionSettingsOrphanOwner::PassResult general, boot, targeted;
+    REQUIRE_NOTHROW(general = r.owner.sweep_after_group_delete());
+    REQUIRE_NOTHROW(boot = r.owner.sweep_at_boot());
+    REQUIRE_NOTHROW(targeted = r.owner.reap_group("t01"));
+    CHECK(general.outcome == Outcome::kFailed);
+    CHECK(boot.outcome == Outcome::kFailed);
+    CHECK(targeted.outcome == Outcome::kFailed);
+    CHECK(general.groups == 0);
+    // The DELETE ran inside the transaction and the unwinding rolled it back.
+    CHECK(r.n_settings("t01") == 1);
+    CHECK(r.n_history("t01") == 2);
+    CHECK(r.counter("group_delete", "failed") == 1.0);
+    CHECK(r.counter("boot", "failed") == 1.0);
+    CHECK(r.counter("put_recheck", "failed") == 1.0);
+    CHECK(r.reaped() == 0.0);
+    r.owner.set_throw_in_transaction_for_test(false);
+    CHECK(r.owner.reap_group("t01").groups == 1); // the pool is still healthy afterwards
 }
 
 TEST_CASE("orphan owner: a settings PUT whose group is deleted before the write is cleaned up "

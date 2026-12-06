@@ -163,10 +163,18 @@ public:
     /// floor, so `transaction_timeout` is not available. Before this change the same paths could
     /// wait the pool's 30 s per statement. Both are set per transaction with `set_config(...,
     /// true)`, so they reset at COMMIT or ROLLBACK and never leak to the pooled connection, and
-    /// they REPLACE a DSN or pool value for these transactions. The group delete's own lock
-    /// waits are unchanged (they wait the pool default).
+    /// they REPLACE a DSN or pool value for these transactions (the idle-in-transaction bound
+    /// below keeps a lower non-zero one). The group delete's own lock waits are unchanged (they
+    /// wait the pool default).
     static constexpr std::chrono::milliseconds kMemberLockTimeout{2000};
     static constexpr std::chrono::milliseconds kMemberStatementTimeout{3000};
+    /// The idle-in-transaction bound of the same transactions (also transaction-local): a
+    /// holder that stops sending statements (a vanished client mid-transaction) is cut after
+    /// this long, so a zombie backend cannot hold `FOR KEY SHARE` on the agent's groups and block
+    /// a group delete indefinitely. A lock WAIT is not idle time. A lower non-zero value already
+    /// in force (an operator's DSN or role setting) is KEPT, never raised. The server terminates
+    /// the connection when it fires; the store reports reason `other`.
+    static constexpr std::chrono::milliseconds kMemberIdleInTxnTimeout{15000};
 
     /// The closed `reason` set of `yuzu_server_mgmt_group_member_write_fault_total` (pre-seeded
     /// in `server.cpp`). `lock_timeout` is SQLSTATE 55P03, `deadlock` 40P01, `query_canceled`
@@ -183,10 +191,12 @@ public:
 
     /// TEST-ONLY: replace the two bounds above on this instance (atomics, so a call racing a
     /// request is defined). No production code calls it.
-    void set_member_timeouts_for_test(std::chrono::milliseconds lock,
-                                      std::chrono::milliseconds statement) noexcept {
+    void set_member_timeouts_for_test(
+        std::chrono::milliseconds lock, std::chrono::milliseconds statement,
+        std::chrono::milliseconds idle = kMemberIdleInTxnTimeout) noexcept {
         member_lock_timeout_ms_.store(lock.count());
         member_statement_timeout_ms_.store(statement.count());
+        member_idle_timeout_ms_.store(idle.count());
     }
 
     /// How a `delete_group_recording_grants` whose transaction reached COMMIT ended.
@@ -307,6 +317,16 @@ public:
         commit_fault_.store(fault);
     }
 
+    /// TEST-ONLY: run `hook` inside `delete_agent`'s transaction, after the group rows are locked
+    /// and before the member rows are deleted, so a test can hold the transaction idle (a
+    /// vanished client) past `kMemberIdleInTxnTimeout` and watch the server cut it. A throw is a
+    /// fault like any other. Guarded by the same mutex as the commit-fault hook; no production
+    /// code calls it.
+    void set_member_mid_txn_hook_for_test(std::function<void()> hook) {
+        std::lock_guard lk{commit_fault_mu_};
+        member_mid_txn_hook_ = std::move(hook);
+    }
+
     // ── Membership ───────────────────────────────────────────────────────
     std::expected<void, std::string> add_member(const std::string& group_id,
                                                 const std::string& agent_id);
@@ -315,7 +335,7 @@ public:
     /// this call never removes).
     ///
     /// One short transaction under the bounds of `kMemberLockTimeout` and
-    /// `kMemberStatementTimeout` (see "Timeouts" below). The value is published only after the
+    /// `kMemberStatementTimeout` (see "Timeouts" above). The value is published only after the
     /// COMMIT is acknowledged. Every fault answers `remove_member failed: <reason>`, where
     /// `<reason>` is one of `kMemberFaultReasons` (the message is a store fault by
     /// `mgmt_group_error_is_store_fault`; the REST route answers 503 on any error from this
@@ -555,9 +575,11 @@ private:
     std::atomic<XactStatusFaultForTest> xact_status_fault_{XactStatusFaultForTest::kNone};
     std::mutex commit_fault_mu_;
     std::function<void()> commit_fault_hook_; // guarded by commit_fault_mu_
+    std::function<void()> member_mid_txn_hook_; // guarded by commit_fault_mu_
     // The membership-delete bounds in effect, milliseconds (kMember* in production).
     std::atomic<std::int64_t> member_lock_timeout_ms_{kMemberLockTimeout.count()};
     std::atomic<std::int64_t> member_statement_timeout_ms_{kMemberStatementTimeout.count()};
+    std::atomic<std::int64_t> member_idle_timeout_ms_{kMemberIdleInTxnTimeout.count()};
 
     /// How an unacknowledged COMMIT of the delete transaction `xact_id` for group `id` ended.
     DeleteOutcome resolve_unconfirmed_delete(const std::string& id, const std::string& xact_id);

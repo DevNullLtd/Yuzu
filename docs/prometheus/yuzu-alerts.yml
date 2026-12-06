@@ -7284,6 +7284,56 @@ groups:
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: mgmt_group_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/management-groups"
+      - alert: YuzuCollectionSettingsBootSweepFailed
+        # The collection-settings orphan sweep (#7274) ran at boot and either failed or
+        # REFUSED. result="failed": the pass did not complete, so the settings and history
+        # rows of deleted groups stay until a later pass succeeds (nothing is lost).
+        # result="would_wipe": the first boot pass declined to reap a suspiciously large
+        # orphan set (a restore of the groups table from an old backup, or a partial loss,
+        # looks exactly like that), so nothing was reaped on purpose.
+        # RAW value, deliberately NOT increase(): the boot pass runs BEFORE the listener
+        # opens, so the first scrape already reads the series at 1 and an increase() over a
+        # window never sees a step (the same blind spot YuzuEchoDbCorruptionDetected case 5
+        # records). A restart zeroes the counter, so the alert clears once a boot pass
+        # succeeds; a failing boot keeps it firing.
+        expr: |
+          sum by (instance) (yuzu_server_collection_settings_orphan_sweep_total{trigger="boot",result=~"failed|would_wipe"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings boot sweep failed or declined on {{ $labels.instance }}"
+          description: >-
+            The boot pass of the collection-settings orphan sweep ended failed or
+            would_wipe on {{ $labels.instance }}. failed means the settings and
+            history rows of deleted management groups stay until a later pass
+            succeeds; nothing is lost. would_wipe means the pass REFUSED to reap a
+            suspiciously large orphan set: confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not restart repeatedly. Follow
+            the runbook before restarting or deleting any group.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
+      - alert: YuzuCollectionSettingsSweepFailing
+        # The request-path collection-settings orphan sweep (#7274) keeps failing: after a
+        # group delete (group_delete), after a settings write (put_recheck) or on a
+        # delete retry (delete_retry). One failure loses nothing (the rows stay for a later
+        # pass), so the alert needs three in a day. Boot is a separate rule because its
+        # counter cannot be read with increase(). ok, capped, guard_declined and would_wipe
+        # never match.
+        expr: |
+          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings cleanup failing after {{ $labels.trigger }} on {{ $labels.instance }}"
+          description: >-
+            At least three collection-settings orphan sweeps with trigger
+            {{ $labels.trigger }} failed in the last day on {{ $labels.instance }}.
+            The settings and history rows of deleted groups stay until a later pass
+            succeeds; nothing is lost. Read the log line "CollectionSettingsOrphanOwner:
+            ... pass failed: reason=... sqlstate=..." and check the Postgres pool
+            first.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuAnalyticsStoreNotOpen
         # AnalyticsEventStore (ADR-0049) failed to open at boot and is
         # DEGRADED FOR THE ENTIRE PROCESS UPTIME — is_open() is latched

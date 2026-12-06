@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,7 +68,23 @@ constexpr const char* kSweepSql =
     " (SELECT count(*) FROM final) AS groups_reaped,"
     " (SELECT count(*) FROM picked) - (SELECT count(*) FROM final) AS skipped_locked,"
     " (SELECT count(*) FROM del_s) AS settings_rows,"
-    " (SELECT count(*) FROM del_h) AS history_rows";
+    " (SELECT count(*) FROM del_h) AS history_rows,"
+    " (SELECT string_agg(f.group_id, chr(31) ORDER BY f.group_id) FROM"
+    "  (SELECT group_id FROM final ORDER BY group_id LIMIT 51) f) AS reaped_ids";
+
+// Would-wipe count (boot only, first pass only; read-only). Parameter: $1 root group id. The
+// orphan predicate is the boot sweep's own (history arm on): a group id present in the settings
+// or the history table and absent from the groups table. `total` counts the distinct group ids
+// of the same two tables. Run in the same transaction as the sweep, before it.
+constexpr const char* kWouldWipeCountSql =
+    "WITH grp AS MATERIALIZED ("
+    " SELECT group_id FROM software_collection_settings_store.settings"
+    " UNION SELECT group_id FROM software_collection_settings_store.settings_history) "
+    "SELECT EXISTS (SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1)"
+    " AS root_ok,"
+    " (SELECT count(*) FROM grp WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
+    "   .management_groups g WHERE g.id = grp.group_id)) AS orphan_groups,"
+    " (SELECT count(*) FROM grp) AS total_groups";
 
 // Targeted statement. Parameters: $1 root group id, $2 the written group id. Root-only guard, no
 // cap, no SKIP LOCKED, no separate group read: ONE snapshot taken after the put's COMMIT.
@@ -109,6 +126,36 @@ static_assert(CollectionSettingsOrphanOwner::kResults[static_cast<std::size_t>(
                   CollectionSettingsOrphanOwner::Outcome::kFailed)] == "failed");
 static_assert(CollectionSettingsOrphanOwner::kResults[static_cast<std::size_t>(
                   CollectionSettingsOrphanOwner::Outcome::kGuardDeclined)] == "guard_declined");
+static_assert(CollectionSettingsOrphanOwner::kResults[static_cast<std::size_t>(
+                  CollectionSettingsOrphanOwner::Outcome::kWouldWipe)] == "would_wipe");
+static_assert(CollectionSettingsOrphanOwner::kTriggers[static_cast<std::size_t>(
+                  CollectionSettingsOrphanOwner::Trigger::kDeleteRetry)] == "delete_retry");
+
+// Group ids named in a reap log line: the first kLoggedIds, then "and N more".
+constexpr std::size_t kLoggedIds = 50;
+
+// Render the ids a sweep statement returned (chr(31)-separated, at most kLoggedIds + 1 of them)
+// for a log line, each through log_id_token, followed by "and N more" when `total` is larger.
+std::string render_reaped_ids(const std::string& packed, std::int64_t total) {
+    std::string out;
+    std::size_t shown = 0;
+    std::size_t pos = 0;
+    while (pos <= packed.size() && shown < kLoggedIds && !packed.empty()) {
+        const std::size_t next = packed.find('\x1f', pos);
+        const std::string id =
+            packed.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+        if (!out.empty())
+            out += ',';
+        out += ::yuzu::log_id_token(id);
+        ++shown;
+        if (next == std::string::npos)
+            break;
+        pos = next + 1;
+    }
+    if (total > static_cast<std::int64_t>(shown))
+        out += " and " + std::to_string(total - static_cast<std::int64_t>(shown)) + " more";
+    return out;
+}
 
 std::int64_t cell_i64(const pg::PgResult& r, int col) {
     const char* v = PQgetvalue(r.get(), 0, col);
@@ -155,7 +202,7 @@ void CollectionSettingsOrphanOwner::publish(Trigger trigger, const PassResult& r
 
 CollectionSettingsOrphanOwner::PassResult
 CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector<std::string> params,
-                                   bool targeted) const noexcept {
+                                   bool targeted, bool would_wipe_check) const noexcept {
     PassResult out; // outcome starts as kFailed
     // Written from INSIDE the transaction callback so the failing statement's own result is alive
     // when its SQLSTATE is read.
@@ -163,6 +210,7 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
     bool body_done = false;
     std::string sqlstate = "-";
     std::string error_text;
+    std::string reaped_ids; // chr(31)-separated, at most kLoggedIds + 1 (general pass only)
     PassResult staged;
     try {
         bool committed = pool_.with_txn_for(kAcquireTimeout, [&](PGconn* c) -> bool {
@@ -171,12 +219,34 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 c,
                 "SELECT set_config('lock_timeout', $1, true), "
                 "set_config('statement_timeout', $2, true)",
-                std::vector<std::string>{std::to_string(lock_timeout_.count()) + "ms",
-                                         std::to_string(statement_timeout_.count()) + "ms"});
+                std::vector<std::string>{std::to_string(lock_timeout_ms_.load()) + "ms",
+                                         std::to_string(statement_timeout_ms_.load()) + "ms"});
             if (cfg.status() != PGRES_TUPLES_OK) {
                 sqlstate = sqlstate_token(cfg.get());
                 error_text = PQerrorMessage(c);
                 return false;
+            }
+            if (would_wipe_check) {
+                // Read-only, same transaction, before any delete (boot's first pass only).
+                pg::PgResult cnt = pg::exec_params(
+                    c, kWouldWipeCountSql,
+                    std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId)});
+                if (cnt.status() != PGRES_TUPLES_OK || PQntuples(cnt.get()) != 1) {
+                    sqlstate = sqlstate_token(cnt.get());
+                    error_text = PQerrorMessage(c);
+                    return false;
+                }
+                const bool root_ok = cell_true(cnt, 0);
+                const std::int64_t orphans = cell_i64(cnt, 1);
+                const std::int64_t total = cell_i64(cnt, 2);
+                // No root row is the guard's case (`guard_declined`), never a would-wipe verdict.
+                if (root_ok && would_wipe(orphans, total)) {
+                    staged.outcome = Outcome::kWouldWipe;
+                    staged.wipe_orphans = orphans;
+                    staged.wipe_total = total;
+                    body_done = true; // nothing was deleted; the read-only transaction commits
+                    return true;
+                }
             }
             pg::PgResult res = pg::exec_params(c, sql, params);
             if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
@@ -190,6 +260,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 staged.settings_rows = cell_i64(res, 2);
                 staged.history_rows = cell_i64(res, 3);
                 staged.groups = (group_gone && staged.settings_rows + staged.history_rows > 0) ? 1 : 0;
+                if (staged.groups > 0 && params.size() > 1)
+                    reaped_ids = params[1];
                 staged.outcome = guard_ok ? Outcome::kOk : Outcome::kGuardDeclined;
             } else {
                 const bool guard_ok = cell_true(res, 0);
@@ -198,13 +270,17 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 staged.skipped_locked = cell_i64(res, 3);
                 staged.settings_rows = cell_i64(res, 4);
                 staged.history_rows = cell_i64(res, 5);
+                if (!PQgetisnull(res.get(), 0, 6))
+                    reaped_ids = PQgetvalue(res.get(), 0, 6);
                 staged.outcome = !guard_ok ? Outcome::kGuardDeclined
                                            : (capped ? Outcome::kCapped : Outcome::kOk);
             }
+            if (throw_in_txn_for_test_.load())
+                throw std::runtime_error("test fault: thrown inside the orphan transaction");
             body_done = true; // last: every statement succeeded, the callback asks to commit
             return true;
         });
-        if (committed && report_unconfirmed_for_test_)
+        if (committed && report_unconfirmed_for_test_.load())
             committed = false; // test-only: the rows ARE gone; report the acknowledgement as lost
         if (committed) {
             out = staged;
@@ -213,10 +289,20 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
         }
     } catch (const std::exception& e) {
         out = PassResult{};
-        error_text = e.what();
+        // An allocation failure here must not terminate this noexcept function: the text is
+        // diagnostic only, so a failed copy leaves it empty.
+        try {
+            error_text = e.what();
+        } catch (...) {
+            error_text.clear();
+        }
     } catch (...) {
         out = PassResult{};
-        error_text = "unknown exception";
+        try {
+            error_text = "unknown exception";
+        } catch (...) {
+            error_text.clear();
+        }
     }
 
     try {
@@ -228,6 +314,15 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          trigger_label(trigger), reason, sqlstate,
                          error_text.empty() ? std::string()
                                             : ": " + ::yuzu::log_key_token(error_text));
+        } else if (out.outcome == Outcome::kWouldWipe) {
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
+                         "groups holding collection settings or history are absent from the "
+                         "groups table (threshold: more than {} and more than {}% of them); "
+                         "nothing was reaped. If you did not delete this many groups, restore "
+                         "from backup; do not restart repeatedly",
+                         trigger_label(trigger), out.wipe_orphans, out.wipe_total,
+                         kWouldWipeMinOrphans,
+                         static_cast<int>(kWouldWipeMaxFraction * 100.0));
         } else if (out.outcome == Outcome::kGuardDeclined) {
             // At boot the root group has just been ensured, so a decline there means only the
             // root exists (a fresh or small deployment): normal, info. On the request path a
@@ -239,10 +334,22 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                         "reaped",
                         trigger_label(trigger));
         } else if (out.groups > 0 || out.skipped_locked > 0) {
-            spdlog::info("CollectionSettingsOrphanOwner: {} pass reaped groups={} settings_rows={} "
-                         "history_rows={} skipped_locked={}{}",
-                         trigger_label(trigger), out.groups, out.settings_rows, out.history_rows,
-                         out.skipped_locked, out.outcome == Outcome::kCapped ? " (capped)" : "");
+            const std::string ids = reaped_ids.empty() ? std::string() : " group_ids=[" +
+                                    render_reaped_ids(reaped_ids, out.groups) + "]";
+            if (out.groups >= kReapWarnGroups) {
+                spdlog::warn("CollectionSettingsOrphanOwner: {} pass reaped {} groups (settings_rows={} "
+                             "history_rows={} skipped_locked={}){}{}. If you did not delete this "
+                             "many groups, restore from backup",
+                             trigger_label(trigger), out.groups, out.settings_rows,
+                             out.history_rows, out.skipped_locked,
+                             out.outcome == Outcome::kCapped ? " (capped)" : "", ids);
+            } else {
+                spdlog::info("CollectionSettingsOrphanOwner: {} pass reaped groups={} settings_rows={} "
+                             "history_rows={} skipped_locked={}{}{}",
+                             trigger_label(trigger), out.groups, out.settings_rows,
+                             out.history_rows, out.skipped_locked,
+                             out.outcome == Outcome::kCapped ? " (capped)" : "", ids);
+            }
         }
     } catch (...) {
     }
@@ -251,15 +358,15 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
 }
 
 CollectionSettingsOrphanOwner::PassResult
-CollectionSettingsOrphanOwner::sweep_pass(Trigger trigger, Guard guard, bool history_arm,
-                                          int cap) const noexcept {
+CollectionSettingsOrphanOwner::sweep_pass(Trigger trigger, Guard guard, bool history_arm, int cap,
+                                          bool would_wipe_check) const noexcept {
     try {
         return run(trigger, kSweepSql,
-                   std::vector<std::string>{ManagementGroupStore::kRootGroupId,
+                   std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
                                             guard == Guard::kRootAndNonRoot ? "true" : "false",
                                             history_arm ? "true" : "false",
-                                            std::to_string(std::max(cap, 1))},
-                   /*targeted=*/false);
+                                            std::to_string(std::clamp(cap, 1, kMaxCapGroups))},
+                   /*targeted=*/false, would_wipe_check);
     } catch (...) {
         return PassResult{};
     }
@@ -268,16 +375,35 @@ CollectionSettingsOrphanOwner::sweep_pass(Trigger trigger, Guard guard, bool his
 CollectionSettingsOrphanOwner::PassResult
 CollectionSettingsOrphanOwner::sweep_at_boot() const noexcept {
     PassResult total;
+    int passes = 0;
+    try {
+        spdlog::info("CollectionSettingsOrphanOwner: boot sweep starting (up to {} passes of {} "
+                     "groups)",
+                     kBootMaxPasses, kPassCapGroups);
+    } catch (...) {
+    }
     for (int pass = 0; pass < kBootMaxPasses; ++pass) {
+        // The would-wipe check runs on the FIRST pass only: later passes see a shrinking orphan
+        // set, which would shift the verdict as the sweep drains it.
         const PassResult r = sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot,
-                                        /*history_arm=*/true, kPassCapGroups);
+                                        /*history_arm=*/true, kPassCapGroups,
+                                        /*would_wipe_check=*/pass == 0);
+        ++passes;
         total.outcome = r.outcome;
         total.groups += r.groups;
         total.settings_rows += r.settings_rows;
         total.history_rows += r.history_rows;
         total.skipped_locked += r.skipped_locked;
+        total.wipe_orphans = r.wipe_orphans;
+        total.wipe_total = r.wipe_total;
         if (r.outcome != Outcome::kCapped)
             break;
+    }
+    try {
+        spdlog::info("CollectionSettingsOrphanOwner: boot sweep finished passes={} groups_reaped={} "
+                     "result={}",
+                     passes, total.groups, result_label(total.outcome));
+    } catch (...) {
     }
     return total;
 }
@@ -289,13 +415,15 @@ CollectionSettingsOrphanOwner::sweep_after_group_delete() const noexcept {
 }
 
 CollectionSettingsOrphanOwner::PassResult
-CollectionSettingsOrphanOwner::reap_group(const std::string& group_id) const noexcept {
+CollectionSettingsOrphanOwner::reap_group(const std::string& group_id,
+                                          Trigger trigger) const noexcept {
     try {
         if (group_id.empty())
             return PassResult{.outcome = Outcome::kOk};
-        return run(Trigger::kPutRecheck, kTargetedSql,
-                   std::vector<std::string>{ManagementGroupStore::kRootGroupId, group_id},
-                   /*targeted=*/true);
+        return run(trigger, kTargetedSql,
+                   std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
+                                            group_id},
+                   /*targeted=*/true, /*would_wipe_check=*/false);
     } catch (...) {
         return PassResult{};
     }

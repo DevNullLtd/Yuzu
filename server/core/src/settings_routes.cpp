@@ -7349,6 +7349,13 @@ void SettingsRoutes::register_routes(
             }
             if (!existing->has_value()) {
                 refuse(404, "group not found");
+                // #7274: a retried delete after a lost reply finds the group already gone. Reap
+                // THIS group's collection settings and history (one group, root guard, absence
+                // checked inside the statement; never the general pass). Best effort: the reply,
+                // status, headers and audit rows are unchanged, and the owner never throws.
+                if (collection_settings_orphan_owner_ != nullptr)
+                    (void)collection_settings_orphan_owner_->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             }
             const std::string key = mgmt_group_delete_audit_key(*mgmt_group_store_, **existing);
@@ -7431,6 +7438,11 @@ void SettingsRoutes::register_routes(
                 log_unrecorded_cascade(*deleted, id, 0, CascadeLogReason::kOutcomeUnknown);
                 refuse(503, "The outcome of the delete is unknown; check the group and its roles "
                             "before trying again, it may have been, or may yet be, deleted");
+                // #7274: the group may be gone; the targeted reap deletes nothing unless it is
+                // absent (see the 404 arm above). The answer and audit rows are unchanged.
+                if (collection_settings_orphan_owner_ != nullptr)
+                    (void)collection_settings_orphan_owner_->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never
@@ -7440,6 +7452,10 @@ void SettingsRoutes::register_routes(
                         bound_audit, req, res, "management_group.delete", "failure",
                         "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", key));
                     refuse(404, "group not found");
+                    // #7274: the race 404 arm; same single-group reap as the pre-read 404.
+                    if (collection_settings_orphan_owner_ != nullptr)
+                        (void)collection_settings_orphan_owner_->reap_group(
+                            id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                     return;
                 }
                 // Anything else did not delete and is a fault, never a 404 (the root answer

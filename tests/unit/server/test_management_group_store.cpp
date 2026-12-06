@@ -3157,10 +3157,133 @@ TEST_CASE("ManagementGroupStore: a lock fault on delete_group_recording_grants i
     REQUIRE(store.is_open());
     const auto gid = dg_group(store, "lt-delete");
     OpenTxn writer(pool, grant_insert_sql(gid, "holder")); // KEY SHARE on the group row
+    // Source-only, not tested here (plan item 17): the HTTP mapping of this store fault to a 503
+    // `store_error` answer (the `else if (!deleted)` arm of the REST and Settings delete
+    // handlers, which sends only the exact text "group not found" to the 404). It is pinned
+    // here at the seam it depends on: the error is a store fault and is not that exact text.
     const auto res = store.delete_group_recording_grants(gid, 10);
     REQUIRE_FALSE(res.has_value());
     CHECK(mgmt_group_error_is_store_fault(res.error()));
     CHECK(res.error() != "group not found");
     writer.rollback();
     CHECK(store.get_group(gid).has_value()); // rolled back: nothing deleted
+}
+
+// -- The idle-in-transaction bound of the membership-delete transactions (UP-7) ------------------
+
+TEST_CASE("ManagementGroupStore: a delete_agent transaction left idle past the bound is cut by the "
+          "server, its group locks are freed and the answer is 'other', never a hang",
+          "[pg][management_group][members][member_bounds][idle_in_txn]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool lock_pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(lock_pool.valid());
+    // ONE store connection, so the pool-recovery check below uses the connection the server cut.
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto f = seed_delete_agent(store);
+    const auto all_a1 = sorted_ids({f.root, f.s1, f.s2, f.dyn});
+    store.set_member_timeouts_for_test(5000ms, 5000ms, 500ms); // idle bound lowered for the test
+
+    // The hook stands in for a client that vanished after taking the group locks: it holds the
+    // transaction idle for 2.5 s, which is five idle bounds. Then, from another connection, it
+    // asks whether a group delete's lock (FOR UPDATE on a group the agent belongs to) is free.
+    bool group_lock_free = false;
+    std::string probe_state;
+    store.set_member_mid_txn_hook_for_test([&] {
+        std::this_thread::sleep_for(2500ms);
+        auto lease = lock_pool.try_acquire_for(2s);
+        if (!lease)
+            return;
+        PgResult b{PQexec(lease.get(), "BEGIN")};
+        PgResult p{PQexec(lease.get(),
+                          ("SELECT 1 FROM management_group_store.management_groups WHERE id = '" +
+                           f.s1 + "' FOR UPDATE NOWAIT")
+                              .c_str())};
+        const char* st = p.get() ? PQresultErrorField(p.get(), PG_DIAG_SQLSTATE) : nullptr;
+        probe_state = st ? st : "";
+        group_lock_free = p.ok();
+        PgResult e{PQexec(lease.get(), "ROLLBACK")};
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(store.delete_agent("a1"));
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    store.set_member_mid_txn_hook_for_test({});
+
+    INFO("probe SQLSTATE: " << probe_state); // 55P03 would mean the zombie still held the lock
+    CHECK(group_lock_free);
+    CHECK(elapsed < 20s);
+    CHECK(member_fault_count(metrics, "delete_agent", "other") == 1.0);
+    // Nothing was deleted, and the store recovers: the next call (on a fresh connection) works.
+    CHECK(sorted_ids(store.get_agent_groups("a1").value()) == all_a1);
+    std::vector<std::string> removed;
+    CHECK(store.delete_agent("a1", &removed));
+    CHECK(sorted_ids(removed) == all_a1);
+}
+
+TEST_CASE("ManagementGroupStore: a stricter operator-set idle-in-transaction timeout is kept, "
+          "never raised",
+          "[pg][management_group][members][member_bounds][idle_in_txn]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    {
+        // An operator's per-database setting: 2 s, stricter than the store's 15 s default.
+        PgPool admin{{.conninfo = db.dsn(), .size = 1}};
+        REQUIRE(admin.valid());
+        auto lease = admin.acquire();
+        REQUIRE(lease);
+        PgResult r{PQexec(lease.get(),
+                          "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET "
+                          "idle_in_transaction_session_timeout = 2000', current_database()); "
+                          "END $$")};
+        INFO(PQerrorMessage(lease.get()));
+        REQUIRE(r.ok());
+    }
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}}; // connects after the setting: it inherits it
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto f = seed_delete_agent(store);
+    REQUIRE(show_setting(pool, "idle_in_transaction_session_timeout") == "2s");
+    // The store's own bound is the 15 s default here; the idle hold is 3.5 s. A raised bound
+    // would let the hold pass and the delete succeed; the kept 2 s cuts it.
+    store.set_member_mid_txn_hook_for_test([] { std::this_thread::sleep_for(3500ms); });
+    CHECK_FALSE(store.delete_agent("a1"));
+    store.set_member_mid_txn_hook_for_test({});
+    CHECK(member_fault_count(metrics, "delete_agent", "other") == 1.0);
+    CHECK(sorted_ids(store.get_agent_groups("a1").value()) ==
+          sorted_ids({f.root, f.s1, f.s2, f.dyn}));
+}
+
+TEST_CASE("ManagementGroupStore: the idle-in-transaction bound does not leak past COMMIT or "
+          "ROLLBACK to the next lease",
+          "[pg][management_group][members][member_bounds][idle_in_txn]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool lock_pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(lock_pool.valid());
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}}; // the same connection every time
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto f = seed_delete_agent(store);
+    const std::string idle_before = show_setting(pool, "idle_in_transaction_session_timeout");
+    store.set_member_timeouts_for_test(300ms, 5000ms, 7777ms);
+
+    SECTION("after a committed delete_agent and remove_member") {
+        CHECK(store.delete_agent("a1"));
+        CHECK(store.remove_member(f.s1, "a2").has_value());
+        CHECK(show_setting(pool, "idle_in_transaction_session_timeout") == idle_before);
+    }
+    SECTION("after a failed (rolled back) delete_agent and remove_member") {
+        OpenTxn locker(lock_pool, member_row_lock_sql(f.s1, "a1"));
+        CHECK_FALSE(store.delete_agent("a1"));
+        CHECK_FALSE(store.remove_member(f.s1, "a1").has_value());
+        locker.rollback();
+        CHECK(show_setting(pool, "idle_in_transaction_session_timeout") == idle_before);
+    }
 }

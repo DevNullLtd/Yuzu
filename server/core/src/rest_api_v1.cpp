@@ -5433,6 +5433,13 @@ void RestApiV1::register_routes(
             if (!existing->has_value()) {
                 res.status = 404;
                 res.set_content(detail::a4_error(res, "group not found"), "application/json");
+                // #7274: a retried delete after a lost reply finds the group already gone. Reap
+                // THIS group's collection settings and history (one group, root guard, absence
+                // checked inside the statement; never the general pass). Best effort: the reply,
+                // status, headers and audit rows are unchanged, and the owner never throws.
+                if (settings_orphan_owner != nullptr)
+                    (void)settings_orphan_owner->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             }
             const std::string key = mgmt_group_delete_audit_key(*mgmt_store, **existing);
@@ -5508,6 +5515,11 @@ void RestApiV1::register_routes(
                                                            "been, or may yet be, deleted",
                                             .reason = "outcome_unknown"}),
                     "application/json");
+                // #7274: the group may be gone; the targeted reap deletes nothing unless it is
+                // absent (see the 404 arm above). The answer and audit rows are unchanged.
+                if (settings_orphan_owner != nullptr)
+                    (void)settings_orphan_owner->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a fixed token.
@@ -5517,6 +5529,10 @@ void RestApiV1::register_routes(
                         "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", key));
                     res.status = 404;
                     res.set_content(detail::a4_error(res, "group not found"), "application/json");
+                    // #7274: the race 404 arm; same single-group reap as the pre-read 404.
+                    if (settings_orphan_owner != nullptr)
+                        (void)settings_orphan_owner->reap_group(
+                            id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                     return;
                 }
                 // Anything else did not delete and is a fault, never a 404 (the root answer

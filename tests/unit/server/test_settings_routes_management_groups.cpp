@@ -1689,3 +1689,90 @@ TEST_CASE("Settings group delete: an owner pass that fails leaves the 200, the f
                        {{"trigger", "group_delete"}, {"result", "failed"}})
               .value() == 1.0);
 }
+
+TEST_CASE("Settings group delete: a retried delete (404, the group already gone) reaps that one "
+          "group's collection settings and changes nothing else (#7274)",
+          "[pg][settings][management-groups][mgmt-audit-first][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    SoftwareCollectionSettingsStore settings{h.pool};
+    REQUIRE(settings.is_open());
+    yuzu::MetricsRegistry metrics;
+    CollectionSettingsOrphanOwner owner{h.pool, &metrics};
+    h.routes.set_collection_settings_orphan_owner(&owner);
+    make_root(h);
+    const std::string gone = "dead00000002";
+    seed_settings_rows(db.dsn(), gone);
+    seed_settings_rows(db.dsn(), "dead00000003");
+    const auto retry_ok = [&] {
+        return metrics
+            .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                     {{"trigger", "delete_retry"}, {"result", "ok"}})
+            .value();
+    };
+
+    SECTION("pre-read 404: no audit row, the named group's rows go, nothing else") {
+        auto res = h.del(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(h.delete_rows().empty());
+        CHECK(settings_rows_of(db.dsn(), gone) == "0/0");
+        CHECK(settings_rows_of(db.dsn(), "dead00000003") == "1/1");
+        CHECK(retry_ok() == 1.0);
+    }
+    SECTION("race 404: the group vanishes after the attempted row") {
+        const auto raced = make_group(h, "Retry Raced");
+        seed_settings_rows(db.dsn(), raced);
+        h.after_attempted_hook = [&h, raced] {
+            CHECK(h.mgmt_group_store.delete_group(raced).has_value());
+        };
+        auto res = h.del(raced);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        const auto rows = h.delete_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].result == "failure");
+        CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=Retry Raced");
+        CHECK(settings_rows_of(db.dsn(), raced) == "0/0");
+        CHECK(settings_rows_of(db.dsn(), "dead00000003") == "1/1");
+        CHECK(retry_ok() == 1.0);
+    }
+    SECTION("unconfirmed arm: the answer is outcome_unknown as before; the group's rows go only "
+            "when the group is gone") {
+        const auto gid = make_group(h, "Unknown Reap");
+        seed_settings_rows(db.dsn(), gid);
+        bool group_gone = false;
+        SECTION("it did commit") {
+            h.mgmt_group_store.set_commit_fault_for_test(
+                ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit, {},
+                ManagementGroupStore::XactStatusFaultForTest::kSkip);
+            group_gone = true;
+        }
+        SECTION("it rolled back") {
+            h.mgmt_group_store.set_commit_fault_for_test(
+                ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+                ManagementGroupStore::XactStatusFaultForTest::kSkip);
+        }
+        auto res = h.del(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto rows = h.delete_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=Unknown Reap");
+        CHECK(settings_rows_of(db.dsn(), gid) == (group_gone ? "0/0" : "1/1"));
+        CHECK(settings_rows_of(db.dsn(), "dead00000003") == "1/1");
+        CHECK(retry_ok() == 1.0);
+    }
+    SECTION("a failing reap leaves the 404 as it is") {
+        exec_sql(db.dsn(),
+                 "ALTER TABLE software_collection_settings_store.settings RENAME TO settings_gone");
+        auto res = h.del(gone);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(h.delete_rows().empty());
+        CHECK(metrics
+                  .counter("yuzu_server_collection_settings_orphan_sweep_total",
+                           {{"trigger", "delete_retry"}, {"result", "failed"}})
+                  .value() == 1.0);
+    }
+}
