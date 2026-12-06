@@ -618,3 +618,12 @@ Not run end to end: the reference configuration's live `mgmt_crl_source` has not
 real stack (`scripts/integration-test.sh` sets no source and no Common Test case covers the CRL); the
 unit, watcher and configuration tests are the evidence, and the first operator on the reference
 compose is the first real run.
+
+## Update (2026-12-06): ML-DSA-65 keys, ML-DSA-signed CRLs and TLS 1.3 on the management port (ADR-0074)
+
+Added by Nathan Dornbrook with ADR-0074's update of 2026-12-06, which makes mutual TLS, ML-KEM key exchange and ML-DSA certificates mandatory on every Yuzu gRPC hop. Edits, not inversions, of this ADR:
+
+- **The management hop runs TLS 1.3 with the hybrid group `X25519MLKEM768` only,** and both leaves are ML-DSA-65. `{allow_insecure_mgmt, true}` is re-opened by ADR-0074 D8's update; its fate is decided at that ADR's flip (slice S8).
+- **Pins keep their meaning.** A pin is the SHA-256 of the full-DER SubjectPublicKeyInfo, whatever the key type; only the pinned values change when the server's key does.
+- **The identity rule is unchanged in kind:** one byte-exact URI SAN, matched against any one SAN, and only as strong as the issuing CA's refusal to mint it for anyone else. (ADR-0074 D3 already moves its form to SPIFFE.)
+- **The CRL (A1 to A3) becomes ML-DSA-signed.** "Trusted by its signature only" (A2) and "fail closed, per stream, in every mode" (A3) stand: a CRL whose signature the gateway cannot verify, an ML-DSA one included, is refused and never evicts the one in force. Before the flip, a test on OTP 28.5 must show `yuzu_gw_mgmt_crl` verifying an ML-DSA-65 CRL signature; today that is known only from reading OTP's code. An empty ML-DSA-signed CRL is about 3.4 KB, which does not approach A6's size limits.

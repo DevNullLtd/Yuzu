@@ -630,3 +630,13 @@ so on a same-second tie whose caller serial is the lower one both leaves stay li
 re-enrolment (never zero); and no lock surrounds issuance, only the revoke. Review by 2027-03-01.
 An operator-revoked leaf cannot be cleared (#8255): an old revoked leaf of an id that also holds a
 newer live leaf blocks renewal and token re-enrolment of that id until it expires.
+
+## Update (2026-12-06): ML-DSA-65 keys, enrollment packages, and row size (ADR-0074, ADR-0077)
+
+On 2026-12-06 Nathan Dornbrook made ML-DSA-65 mandatory for every certificate on a Yuzu gRPC hop and for the CAs that issue them (ADR-0074, update of 2026-12-06). What that means for this store, decided here as a plan for the slices that carry it, not yet built:
+
+- **No schema change is needed for the key type.** `ca_root.algo` already records the issuing key's algorithm, `key_ref` stays opaque, `KeyProvider` holds PEM whatever the algorithm, and an ML-DSA key's SPKI SHA-256 is still the issuer key id, so pins and `fingerprint_sha256` keep their meaning.
+- **`publish_next_crl` keeps its contract;** only the signer's key type changes. Every signing site must pass no digest for an ML-DSA key (ADR-0074 D7's update), which is code, not schema.
+- **Enrollment package certificates (ADR-0077) are `ca_issued` rows with their own `purpose`,** so the revoked set and the CRL cover them, and the agent-only reads (`agent_leaf_state`, the `purpose = 'agent'` partial index) never count them. The purpose value and any migration land with slice S6.
+- **The server's durable copy of each agent leaf** (ADR-0074 D2's update) is new state. A Yuzu-issued leaf is already in `ca_issued.cert_pem`; a leaf the Yuzu CA did not issue is not. Where that copy lives (this schema or another store), its retention and its failover requirement (ADR-0074 D13) are decided in slice S6, under the PKI routed-concern row.
+- **Rows grow about tenfold.** An ML-DSA-65 agent leaf is about 7.6 KB as PEM (about 5.6 KB as DER), against about 0.7 KB for P-256. With 24-hour leaves (ADR-0074 D6) and the 13-month evidence window (ADR-0074 D5), that is roughly 0.6 TB of `cert_pem` per 100,000 agents over the window (an estimate). Wave 2's sizing of `ca_issued` uses these sizes, and decides whether to store DER.
