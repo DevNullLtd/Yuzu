@@ -455,8 +455,10 @@ inline constexpr std::size_t kPrefixNone = static_cast<std::size_t>(-1);
 /// component of a path is the watched key's own and is never a node. A TRAILING separator is not
 /// refused: for `A\B\` the cuts are `A` and `A\B`, and the last one names the watched key itself,
 /// so it is armed as a redundant node: a name-only notification on the watched key itself, which
-/// adds signals for changes among that key's own children (extra, harmless verifications). What
-/// Windows does with a key path spelled with a trailing separator is not measured.
+/// adds signals for changes among that key's own children (extra, harmless verifications). On one
+/// Windows rig an open of `Software\` under HKCU succeeded (RegOpenKeyExW, read only), and so
+/// did a doubled separator; a leading separator failed with ERROR_BAD_PATHNAME. Only the open
+/// was probed: how the notification behaves on such a path is not measured.
 [[nodiscard]] constexpr bool prefix_cut_usable(std::wstring_view path, std::size_t cut) noexcept {
     return detail::prefix_cut_usable_impl(path, cut);
 }
