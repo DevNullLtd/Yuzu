@@ -1983,6 +1983,8 @@ if build_server
       'unit/server/test_oidc_provider.cpp',
       'unit/server/test_oidc_https.cpp', # #5692: discovery + JWKS over TLS, incl. the handler-thread leg
       'unit/server/test_egress_classifier_parity.cpp', # WP10: server oidc_egress_policy.hpp vs the agent twin outbound_address_policy.hpp over one address table
+      'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
+      'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
@@ -5044,6 +5046,17 @@ test('server httplib clients use harden_outbound_client lexical gate (#8209)',
   args: [files('test_server_http_no_decompress_lexical.py')],
   suite: 'docs',
   timeout: 60,
+)
+
+# #8277: every outbound connection construct under server/core/src is classified (guarded by the
+# shared destination guard, own policy, or intentionally fixed with a reason), and the guarded files
+# call the guard, pin the connect and (ClickHouse sink) never follow redirects. Lexical; carries its
+# own mutation self-test.
+test('server outbound destination guard wiring lexical gate (#8277)',
+  _python3_test,
+  args: [files('test_server_outbound_destination_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared
