@@ -7179,6 +7179,13 @@ void SettingsRoutes::register_routes(
             refuse_text("parent group not found");
             return;
         }
+        // The same membership set the REST and MCP twins hold (mgmt_group_limits.hpp): an empty
+        // form value still means `static`; any other value must be `static` or `dynamic`. Fixed
+        // text, no audit row, like the two refusals above.
+        if (!mtype.empty() && !mgmt_group_membership_type_ok(mtype)) {
+            refuse_text(std::string(kMgmtGroupMembershipTypeText));
+            return;
+        }
         // A fault of the store itself: fixed text, never the store's own (libpq) message.
         const auto store_fault = [&]() {
             static const std::string kMsg = "Management group store unavailable, try again";

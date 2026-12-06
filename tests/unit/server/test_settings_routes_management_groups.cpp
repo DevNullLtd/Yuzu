@@ -429,6 +429,20 @@ TEST_CASE("Settings group create: refusals decided without a write burn no audit
         CHECK(res->body.find("parent group not found") != std::string::npos);
         CHECK(res->body.find("<img") == std::string::npos);
     }
+    SECTION("a membership_type outside {static, dynamic} (SG-5)") {
+        for (const char* bad : {"manual", "Static", "DYNAMIC", "%20static"}) {
+            INFO("membership_type=" << bad);
+            auto res = h.sink.Post("/api/settings/management-groups",
+                                   std::string("name=Typed&parent_id=&membership_type=") + bad,
+                                   "application/x-www-form-urlencoded");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(res->body.find("<span class=\"feedback-error\">membership_type must be "
+                                 "&#39;static&#39; or &#39;dynamic&#39;</span>") !=
+                  std::string::npos);
+        }
+        CHECK(h.group_names().empty());
+    }
     SECTION("hierarchy depth overflow") {
         std::string prev_id;
         for (int i = 0; i < 6; ++i) {
@@ -1590,4 +1604,19 @@ TEST_CASE("Settings group delete: a cascade row lost part way stops the writer, 
     CHECK(log.find("3 grant(s) not recorded") != std::string::npos);
     CHECK(log.find(gid + ":u3:Viewer") != std::string::npos);
     CHECK(log.find(gid + ":u1:Viewer") == std::string::npos);
+}
+
+TEST_CASE("Settings group create: an empty membership_type still means static and dynamic is accepted",
+          "[pg][settings][management-groups][mgmt-audit-first][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
+    MgmtGroupsHarness h(db.dsn());
+    auto e = h.sink.Post("/api/settings/management-groups",
+                         "name=EmptyType&parent_id=&membership_type=",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(e);
+    auto d = h.sink.Post("/api/settings/management-groups",
+                         "name=DynType&parent_id=&membership_type=dynamic",
+                         "application/x-www-form-urlencoded");
+    REQUIRE(d);
+    CHECK(h.group_names().size() == 2);
 }
