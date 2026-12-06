@@ -133,8 +133,9 @@ struct GuardianReconcileFlowDeps {
     /// resolver (`guardian_directory_route.hpp`) refuses an empty id, or one the registry no
     /// longer holds, on every arm (this replica's registry only; on the not_needed arm a
     /// re-registration served by another replica is not seen): the outcome is `undelivered` and
-    /// the reconcile is retried. A re-registration after that compare and before the send is not
-    /// closed (see that header).
+    /// the reconcile is retried (the cross-replica case on the directory arm repeats the refusal
+    /// each slot, see that header). A re-registration after that compare and before the send is
+    /// not closed (see that header).
     std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
                                    const std::string& push_bytes,
                                    const std::string& session_id_at_start)>

@@ -24,7 +24,7 @@ The old resolver read the registry session once before the directory read (`loca
 it. The new resolver reads it once as its first statement (compared against the expected id) and once after
 the directory read, so on the routed arm the count is unchanged at two reads: the old pre-read is replaced
 by the top compare, not removed. **The `not_needed` and no-store arms gain one `session_id_of` read that
-they did not make before** (the top compare runs on every arm before the early return). Each registry call
+they did not make before** (the top compare runs on every resolver arm before the early return). Each registry call
 takes its own short lock; none is held across the directory read, as before. A claim of "one fewer registry
 session read" was NOT confirmed by the diff and is not made.
 
@@ -34,7 +34,7 @@ session read" was NOT confirmed by the diff and is not made.
 `reinterpret_cast` stream pointer on a session so `needs_directory_consult` reads false. The pointer targets
 a member `char` of the helper, is only null-checked by the registry and is never dereferenced, and the
 destructor takes `stream_mu` and nulls it, so every exit path of the case (including a failed `REQUIRE`)
-clears it before the storage is gone. The helper is non-copyable. One older case in the same file
+clears it before the storage is gone. The helper is non-copyable. It is used by the three cases that need a live stand-in: the two live-stream cases with a store wired and the no-store case with a matching expected session. One older case in the same file
 (`a session that can deliver, or no store, never consults the directory`) keeps its own inline stand-in of
 the same kind, nulled by a statement at the end of the case rather than by a destructor; its stand-in handling
 predates this change and is not altered by it (the change only adds the fourth argument to its resolver calls).

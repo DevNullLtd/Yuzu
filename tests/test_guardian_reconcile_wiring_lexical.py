@@ -164,8 +164,9 @@ Invariants over the WIRING (server.cpp):
      switches on `route.kind` right after
      `resolve_guardian_directory_route(registry_, gateway_route_store_.get(), agent_id, session_id)`
      (the session id the run started with is the resolver's 4th argument, #8906; the resolver,
-     which this gate does not read, refuses an empty or no-longer-held id first on every arm, and
-     that is pinned by the behavioural tests in test_guardian_directory_route.cpp), and in
+     which this gate does not read, refuses an empty or no-longer-held id first on every arm
+     (this replica's registry only), and that is pinned by the behavioural tests in
+     test_guardian_directory_route.cpp), and in
      each of its two sending arms (`send_system_reserved(agent_id, cmd, kPush)` for `not_needed`,
      `registry_.send_via_directory(agent_id, cmd, route.cluster_id)` for `routed`) the two
      `steady_clock::now()` reads are the statements immediately before and after the send

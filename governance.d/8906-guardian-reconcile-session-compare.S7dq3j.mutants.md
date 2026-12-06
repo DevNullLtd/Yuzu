@@ -101,8 +101,9 @@ statement's empty clause (M1 leaves it green); R-4b, R-5d and R-5e do, and M2 sh
 ## The lexical gate, M8 to M11
 
 M8 to M11 are mutations of the server wiring that `tests/test_guardian_reconcile_wiring_lexical.py` is meant
-to catch. **They were not run as code edits.** The gate carries its own self-test, which applies in-memory
-mutations to a copy of the source and requires the gate to flag each one
+to catch. **They were not run as code edits, and no manual run of them is claimed.** The only evidence for M8 to
+M11 is the gate's own self-test, which applies in-memory mutations to a copy of the source and requires the gate
+to flag each one
 (`test_flow_mutations_are_caught`, `test_wiring_mutations_are_caught_first_half` and
 `test_wiring_mutations_are_caught_second_half`). The entries that concern the new argument chain are:
 
@@ -115,9 +116,11 @@ mutations to a copy of the source and requires the gate to flag each one
   registry re-read to the resolver as the session id", "passes an empty session id to the resolver",
   "signature swaps agent_id and session_id", beside the existing "takes the route from another agent".
 
-The record of the manual runs does not say which of those entries each of M8 to M11 stands for, so this file
-does not map them one to one. The gate does not read the resolver; the resolver's own behaviour is pinned by
-the route cases above.
+This file does not map those entries to M8 to M11 one to one. The gate does not read the resolver; the
+resolver's own behaviour is pinned by the route cases above.
+
+R-8a and R-8b were NOT mutation-checked individually. Their value is guarding a mutant that special-cases an
+empty registry id; no such mutant was run.
 
 ## Restored-green evidence
 

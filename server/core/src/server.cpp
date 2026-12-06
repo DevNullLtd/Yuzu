@@ -15108,7 +15108,9 @@ private:
     ///    not seen) and with or without a store, when `session_id` is empty or the registry no
     ///    longer holds it, and compares again after the directory read. A refusal is `no_route`,
     ///    counted `undelivered`, and the reconcile is retried (its claim is kept, then admitted
-    ///    again). That closes a re-registration completing before the resolver's compare,
+    ///    again; after a re-registration served by another replica the directory arm repeats the
+    ///    refusal each slot until this replica's entry is dropped or reaped). That closes a
+    ///    re-registration completing before the resolver's compare,
     ///    including across the dispatch-record write in `build_classified_command`. It does not
     ///    close the gap between the last compare and the registry's own lookup at send time
     ///    (`send_via_directory`'s or `send_to`'s `agents_.find`), which is not covered by one

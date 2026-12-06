@@ -23,8 +23,9 @@
 /// id to whatever session exists at send time, so the caller hands in that starting session id
 /// (`expected_session_id`) and the first thing decided here is whether the registry still holds it
 /// (this replica's registry only: `session_id_of` reads the local agent map, so on the `not_needed`
-/// arm a re-registration served by another replica is not seen, because this replica's own entry is
-/// unchanged until its disconnect or reap; on the directory arm the row's session id sees it).
+/// arm (direct-stream or gateway-attached) a re-registration served by another replica is not seen,
+/// because this replica's own entry is unchanged until its disconnect or reap; on the directory arm
+/// the row's session id sees it, once that replica's route row has landed).
 ///
 /// Every refusal fails CLOSED, and each is a distinct, tested outcome:
 ///  - `unreadable`: the directory read degraded. Nothing may be sent; the caller aborts the
@@ -33,7 +34,10 @@
 ///    before anything else and again after the directory read), or no routable row, or a row
 ///    that does not describe the expected session (another session id, no session, an expired
 ///    lease, no cluster). Sending would queue the push for a superseded registration's cluster
-///    while reporting success. The caller counts it `undelivered` and the reconcile is retried.
+///    while reporting success. The caller counts it `undelivered` and the reconcile is retried
+///    (after a same-replica re-registration; on the directory arm, after a re-registration served
+///    by another replica, the refusal repeats each slot until this replica's entry is dropped or
+///    reaped).
 ///  - `routed`: the registry still holds the expected session, and the row is `routable` (DB
 ///    clock), names a cluster, and its `session_id` equals the expected session id.
 ///  - `not_needed`: the registry still holds the expected session and it can deliver (or no store
