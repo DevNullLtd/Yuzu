@@ -69,6 +69,7 @@
 #include "execution_scope_rules.hpp" // #4030: execution_visible/confined_projection — reused from
                                      // the #3789 GET /api/executions precedent, not re-derived
 #include "guardian_order_json.hpp" // UP-14: the shared JSON of a device's ordering block
+#include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"
 #include "guardian_schema_registry.hpp"
 #include "http_route_sink.hpp"
@@ -2475,14 +2476,14 @@ const std::string& openapi_spec() {
         R"json(,
     "/guaranteed-state/rules": {
       "get": {"operationId": "getGuaranteedStateRules", "summary": "List Guaranteed State rules", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Read.", "responses": {"200": {"description": "{data:[rule], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/GuaranteedStateRule"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Service-scoped API token — the rule catalogue isn't owned by any one IT service, so this fleet-wide read cannot be confined to the token's service."}, "503": {"description": "Guaranteed-state store degraded, retryable (standard error envelope, retry_after_ms: 5000)"}}},
-      "post": {"operationId": "postGuaranteedStateRules", "summary": "Create a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Write. rule_id must match [A-Za-z0-9._-]+. Structured authoring: pass spark/assertion/remediation {type, params} blocks; remediation.params resilience policy is validated (mode persist|backoff|bounded + bounds). Validation failures use the standard error envelope.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuaranteedStateRule"}}}}, "responses": {"201": {"description": "Rule created", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"rule_id": {"type": "string"}}, "required": ["rule_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Missing required fields, invalid JSON, invalid resilience params, or version not a JSON integer from 1 to 2147483647"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — rule authoring cannot be confined to the token's service."}, "409": {"description": "Conflicting rule_id or name"}, "503": {"description": "service unavailable"}}}
+      "post": {"operationId": "postGuaranteedStateRules", "summary": "Create a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Write. rule_id must match [A-Za-z0-9._-]+. Structured authoring: pass spark/assertion/remediation {type, params} blocks; remediation.params resilience policy is validated (mode persist|backoff|bounded + bounds). Validation failures use the standard error envelope.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuaranteedStateRule"}}}}, "responses": {"201": {"description": "Rule created", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"rule_id": {"type": "string"}}, "required": ["rule_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Missing required fields, invalid JSON, invalid resilience params, version not a JSON integer from 1 to 2147483647, a top-level member of the wrong JSON type (rule_id, name, enforcement_mode, severity, os_target, scope_expr, scope and yaml_source are strings, enabled is a boolean, spark, assertion and remediation are objects; null is a wrong type), a severity other than critical, high, medium or low, an os_target other than windows, linux, macos or empty, or a scope_expr (or its scope alias) over 2048 bytes. Each refusal writes one denied audit row and stores nothing"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — rule authoring cannot be confined to the token's service."}, "409": {"description": "Conflicting rule_id or name"}, "503": {"description": "service unavailable"}}}
     },
     "/guaranteed-state/schemas": {
       "get": {"operationId": "getGuaranteedStateSchemas", "summary": "Guard authoring schema registry", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Read. Static catalog of spark/assertion/remediation types with per-type JSON Schemas (discriminated subschemas for value-dependent formats; resilience policy subschema for remediation). Cacheable via ETag/If-None-Match (304).", "responses": {"200": {"description": "Schema catalog", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuardianSchemaCatalog"}}}}, "304": {"description": "Not modified (ETag matched)"}}}
     },
     "/guaranteed-state/rules/{rule_id}": {
       "get": {"operationId": "getGuaranteedStateRulesByRuleId", "summary": "Get a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Read.", "parameters": [{"name": "rule_id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "{data:rule, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/GuaranteedStateRule"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Service-scoped API token — this read cannot be confined to the token's service."}, "404": {"description": "Rule not found"}, "503": {"description": "Guaranteed-state store degraded, retryable (standard error envelope, retry_after_ms: 5000)"}}},
-      "put": {"operationId": "putGuaranteedStateRulesByRuleId", "summary": "Update a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Write. Version is incremented on every successful update.", "parameters": [{"name": "rule_id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuaranteedStateRule"}}}}, "responses": {"200": {"description": "Rule updated", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"updated": {"type": "boolean", "enum": [true]}, "version": {"type": "integer", "description": "New version, previous version plus one."}}, "required": ["updated", "version"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — rule authoring cannot be confined to the token's service."}, "404": {"description": "Rule not found"}, "409": {"description": "Conflicting name"}, "503": {"description": "The pre-update rule lookup hit a degraded guaranteed-state store, retryable (standard error envelope, retry_after_ms: 5000)"}}},
+      "put": {"operationId": "putGuaranteedStateRulesByRuleId", "summary": "Update a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Write. Version is incremented on every successful update.", "parameters": [{"name": "rule_id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuaranteedStateRule"}}}}, "responses": {"200": {"description": "Rule updated", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"updated": {"type": "boolean", "enum": [true]}, "version": {"type": "integer", "description": "New version, previous version plus one."}}, "required": ["updated", "version"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON; a top-level member of the wrong JSON type (as for create); a present scope of any type (use scope_expr); a body rule_id that names another rule (equal or omitted is accepted); a severity, os_target or scope_expr outside the values create accepts; or a changed enforcement_mode. Each refusal writes one denied audit row and changes nothing. A rule already stored with another severity or os_target stays editable by an update that omits the field"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — rule authoring cannot be confined to the token's service."}, "404": {"description": "Rule not found"}, "409": {"description": "Conflicting name"}, "503": {"description": "The pre-update rule lookup hit a degraded guaranteed-state store, retryable (standard error envelope, retry_after_ms: 5000)"}}},
       "delete": {"operationId": "deleteGuaranteedStateRulesByRuleId", "summary": "Delete a Guaranteed State rule", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Delete.", "parameters": [{"name": "rule_id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Rule deleted", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"deleted": {"type": "boolean", "enum": [true]}}, "required": ["deleted"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — rule authoring cannot be confined to the token's service."}, "404": {"description": "Rule not found, or the store faulted on the delete (the audit row tells them apart: denied for a missing rule, failure for a store fault)"}}}
     },
     "/guaranteed-state/rules/{rule_id}/status": {
@@ -19388,6 +19389,22 @@ void RestApiV1::register_routes(
                             "application/json");
             return;
         }
+        // A present member of the wrong JSON type, outside its value set or over its bound is a 400
+        // here, before any `body.value(...)` read (which THROWS on a wrong-typed member and would
+        // leave an uncaught exception). One denied row, a literal detail, never the caller's bytes.
+        if (const auto refusal = guardian::check_rule_body(body, guardian::RuleBodyMode::Create)) {
+            res.status = 400;
+            res.set_content(detail::error_json_a4(400, std::string(refusal->message), cid,
+                                                  "correct the field and re-send"),
+                            "application/json");
+            const auto rid_it = body.find("rule_id");
+            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
+                     rid_it != body.end() && rid_it->is_string()
+                         ? audit_token(rid_it->get_ref<const std::string&>())
+                         : std::string{},
+                     refusal->audit_detail());
+            return;
+        }
         GuaranteedStateRuleRow row;
         row.rule_id = body.value("rule_id", "");
         row.name = body.value("name", "");
@@ -19730,16 +19747,24 @@ void RestApiV1::register_routes(
                               "invalid JSON body");
                      return;
                  }
+                 // A present member of the wrong JSON type, an unused `scope` or a body rule_id
+                 // that names another rule, a value outside its set or a scope_expr over its bound
+                 // is a 400 here, before any `body.value(...)` read. Those reads THROW on a
+                 // wrong-typed member (nlohmann::json::type_error; no server-wide exception
+                 // handler is installed on web_server_, so httplib answers HTTP 500 with an empty
+                 // body). They are well-typed from here on, so the reads below stay as written.
+                 if (const auto refusal =
+                         guardian::check_rule_body(body, guardian::RuleBodyMode::Update, id)) {
+                     res.status = 400;
+                     res.set_content(
+                         detail::error_json_a4(400, std::string(refusal->message), cid,
+                                               "correct the field and re-send"),
+                         "application/json");
+                     audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState", id,
+                              refusal->audit_detail());
+                     return;
+                 }
                  auto updated = existing_rule;
-                 // Use body.value<T>(k, default) rather than body["k"].get<T>()
-                 // so a type-mismatched JSON field (e.g. {"enabled": "yes"})
-                 // falls back to the existing value rather than throwing
-                 // nlohmann::json::type_error. nlohmann throws from get<T>() on
-                 // mismatch; without a server-wide set_exception_handler on
-                 // web_server_ (none installed), httplib's default path returns
-                 // HTTP 500 with an empty body. That converts a client-error
-                 // request-shape mistake into a server-error alertable event.
-                 // Mirrors the POST handler's body.value(...) pattern.
                  updated.name = body.value("name", updated.name);
                  updated.enabled = body.value("enabled", updated.enabled);
                  // Mode (Watch/Enforce) is IMMUTABLE after creation — a different

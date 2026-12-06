@@ -1513,6 +1513,227 @@ TEST_CASE("REST gs.rules: PUT with malformed body → 400 + denied audit",
     CHECK(denied.detail.find("invalid JSON") != std::string::npos);
 }
 
+// ── SG-5: wrong-typed top-level rule fields, out-of-set values, unused fields ───────────────────
+//
+// `body.value("<k>", default)` THROWS on a present member of another JSON type. TestRouteSink calls
+// the handler directly and does not catch, so the red run of these cases is an uncaught exception
+// (in production httplib answers an empty 500); green is a 400 with exactly one `denied` row and no
+// rule written.
+
+namespace {
+
+nlohmann::json sg5_wrong_value(const std::string& field, int variant) {
+    const bool is_string = field != "enabled" && field != "spark" && field != "assertion" &&
+                           field != "remediation";
+    const bool is_bool = field == "enabled";
+    const nlohmann::json all[] = {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+                                  nlohmann::json::array({"x"}), nlohmann::json("s"),
+                                  nlohmann::json::object({{"a", 1}})};
+    int seen = 0;
+    for (const auto& v : all) {
+        const bool right = (is_string && v.is_string()) || (is_bool && v.is_boolean()) ||
+                           (!is_string && !is_bool && v.is_object());
+        if (right)
+            continue;
+        if (seen++ == variant)
+            return v;
+    }
+    return nlohmann::json(nullptr);
+}
+
+const char* const kSg5Fields[] = {"rule_id",     "name",      "enforcement_mode", "severity",
+                                  "os_target",   "scope_expr", "scope",            "yaml_source",
+                                  "enabled",     "spark",     "assertion",        "remediation"};
+
+} // namespace
+
+TEST_CASE("REST gs.rules: create refuses every wrong-typed top-level field with a 400, one denied "
+          "row and nothing written",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    for (const char* field : kSg5Fields) {
+        for (int variant = 0; variant < 5; ++variant) {
+            INFO(field << " variant " << variant);
+            auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(
+                "r-t" + std::to_string(++n), "name-t" + std::to_string(n)));
+            body[field] = sg5_wrong_value(field, variant);
+            const auto rows_before = h.audit_log.size();
+            auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find(std::string(field) + " must be a JSON") != std::string::npos);
+            REQUIRE(h.audit_log.size() == rows_before + 1);
+            CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+            CHECK(h.audit_log.back().result == "denied");
+            CHECK(h.audit_log.back().detail == std::string("invalid ") + field + " type");
+        }
+    }
+    CHECK(h.store->rule_count() == 0);
+}
+
+TEST_CASE("REST gs.rules: create refuses a severity or os_target outside its set and a scope over "
+          "2048 bytes; the exact tokens and the scope alias are accepted",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    const auto post = [&](const std::string& key, const nlohmann::json& value) {
+        auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(
+            "r-v" + std::to_string(++n), "name-v" + std::to_string(n)));
+        if (key == "scope") // the alias: drop scope_expr so the alias is the effective scope
+            body.erase("scope_expr");
+        body[key] = value;
+        return h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+    };
+    for (const char* bad : {"Critical", "HIGH", "", "info", " low"}) {
+        INFO("severity=" << bad);
+        auto res = post("severity", bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("severity must be one of critical, high, medium, low") !=
+              std::string::npos);
+        CHECK(h.audit_log.back().detail == "invalid severity value");
+    }
+    for (const char* bad : {"Windows", "darwin", "all", "macOS"}) {
+        INFO("os_target=" << bad);
+        auto res = post("os_target", bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("os_target must be windows, linux, macos or empty") !=
+              std::string::npos);
+    }
+    {
+        auto res = post("scope_expr", std::string(2049, 'a'));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("scope_expr must be at most 2048 bytes") != std::string::npos);
+        auto alias = post("scope", std::string(2049, 'a')); // the alias is bounded too
+        REQUIRE(alias);
+        CHECK(alias->status == 400);
+    }
+    CHECK(h.store->rule_count() == 0);
+    for (const char* sev : {"critical", "high", "medium", "low"}) {
+        auto res = post("severity", sev);
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    for (const char* os : {"windows", "linux", "macos", ""}) {
+        auto res = post("os_target", os);
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    auto edge = post("scope_expr", std::string(2048, 'a'));
+    REQUIRE(edge);
+    CHECK(edge->status == 201);
+    auto alias_ok = post("scope", "tag:env=prod");
+    REQUIRE(alias_ok);
+    CHECK(alias_ok->status == 201);
+}
+
+TEST_CASE("REST gs.rules: update refuses a wrong-typed field, an unused scope, a mismatched body "
+          "rule_id and an out-of-set value, each with one denied row; nothing is written",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-u", "rule-u"))
+                ->status == 201);
+    h.audit_log.clear();
+
+    const auto put = [&](const nlohmann::json& body) {
+        const auto before = h.audit_log.size();
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/r-u", body.dump());
+        REQUIRE(res);
+        const auto rows = h.audit_log.size() - before;
+        return std::pair{std::move(res), rows};
+    };
+
+    SECTION("every wrong-typed top-level field") {
+        for (const char* field : kSg5Fields) {
+            if (std::string(field) == "scope")
+                continue; // refused as an unused field below
+            for (int variant = 0; variant < 5; ++variant) {
+                INFO(field << " variant " << variant);
+                auto [res, rows] = put({{field, sg5_wrong_value(field, variant)}});
+                CHECK(res->status == 400);
+                CHECK(rows == 1);
+                CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+                CHECK(h.audit_log.back().result == "denied");
+                CHECK(h.audit_log.back().target_id == "r-u");
+                CHECK(h.audit_log.back().detail == std::string("invalid ") + field + " type");
+            }
+        }
+    }
+    SECTION("a present scope of any type is refused; scope_expr is the field") {
+        for (const nlohmann::json& v :
+             {nlohmann::json("tag:x=y"), nlohmann::json(""), nlohmann::json(5)}) {
+            auto [res, rows] = put({{"scope", v}});
+            CHECK(res->status == 400);
+            CHECK(rows == 1);
+        }
+        auto [res, rows] = put({{"scope", "tag:x=y"}});
+        CHECK(res->body.find("scope is not accepted here; use scope_expr") != std::string::npos);
+    }
+    SECTION("a body rule_id that names another rule is refused; the same id or none is accepted") {
+        auto [bad, rows] = put({{"rule_id", "another-rule"}});
+        CHECK(bad->status == 400);
+        CHECK(rows == 1);
+        CHECK(bad->body.find("rule_id in the body must match the URL, or be omitted") !=
+              std::string::npos);
+        auto [same, r2] = put({{"rule_id", "r-u"}, {"severity", "low"}});
+        CHECK(same->status == 200);
+        auto [none, r3] = put({{"severity", "medium"}});
+        CHECK(none->status == 200);
+    }
+    SECTION("severity, os_target and scope_expr values") {
+        auto [s, r1] = put({{"severity", "Critical"}});
+        CHECK(s->status == 400);
+        auto [o, r2] = put({{"os_target", "darwin"}});
+        CHECK(o->status == 400);
+        auto [e, r3] = put({{"scope_expr", std::string(2049, 'a')}});
+        CHECK(e->status == 400);
+        CHECK(r1 == 1);
+        CHECK(r2 == 1);
+        CHECK(r3 == 1);
+        auto [ok, r4] = put({{"scope_expr", std::string(2048, 'a')}, {"os_target", "macos"}});
+        CHECK(ok->status == 200);
+    }
+    auto stored = h.store->get_rule("r-u");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    // The refusals wrote nothing: only the accepted calls of the sections that ran may have bumped it.
+    CHECK((*stored)->name == "rule-u");
+}
+
+TEST_CASE("REST gs.rules: a stored rule holding a legacy severity or os_target stays editable by an "
+          "update that omits the field",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    REQUIRE(h.sink
+                .Post("/api/v1/guaranteed-state/rules",
+                      RestGsHarness::make_rule_body("r-legacy", "rule-legacy"))
+                ->status == 201);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        auto r = yuzu::server::pg::exec_params(
+            conn.get(),
+            "UPDATE guaranteed_state_store.guaranteed_state_rules SET severity = 'Critical', "
+            "os_target = 'Windows' WHERE rule_id = 'r-legacy'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    auto res = h.sink.Put("/api/v1/guaranteed-state/rules/r-legacy", R"({"enabled":false})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    auto stored = h.store->get_rule("r-legacy");
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->severity == "Critical"); // the legacy value is kept
+    CHECK((*stored)->os_target == "Windows");
+    CHECK((*stored)->enabled == false);
+}
+
 TEST_CASE("REST gs.rules: delete unknown id → 404 + denied audit",
           "[pg][rest][guaranteed_state][not_found]") {
     RestGsHarness h;

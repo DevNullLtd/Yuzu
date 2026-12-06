@@ -26,6 +26,8 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::server::guardian {
@@ -116,6 +118,79 @@ inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at mo
 
 [[nodiscard]] constexpr bool rule_scope_expr_ok(std::string_view v) noexcept {
     return v.size() <= kRuleScopeExprMaxBytes;
+}
+
+// ── The one check of a whole rule body ───────────────────────────────────────────────────────────
+
+enum class RuleBodyMode {
+    Create, // REST create: the `scope` alias of `scope_expr` is still accepted
+    Update, // REST update and both MCP tools: `scope` is refused; a body `rule_id` must match
+};
+
+enum class RuleBodyRefusalKind { Type, Unused, Value };
+
+struct RuleBodyRefusal {
+    std::string_view field;   // the member the refusal is about (a literal)
+    std::string_view message; // the fixed refusal text (a literal)
+    RuleBodyRefusalKind kind;
+
+    /// The audit detail: a closed literal built from `field` only ("invalid scope_expr type").
+    [[nodiscard]] std::string audit_detail() const {
+        switch (kind) {
+        case RuleBodyRefusalKind::Type:
+            return "invalid " + std::string(field) + " type";
+        case RuleBodyRefusalKind::Unused:
+            return "unused " + std::string(field) + " field";
+        case RuleBodyRefusalKind::Value:
+            break;
+        }
+        return "invalid " + std::string(field) + " value";
+    }
+};
+
+inline constexpr std::string_view kRuleScopeUnusedText = "scope is not accepted here; use scope_expr";
+inline constexpr std::string_view kRuleIdMismatchText =
+    "rule_id in the body must match the URL, or be omitted";
+
+/// The first refusal of a rule body, in this order: an unused `scope` (update and MCP), the type table,
+/// the other unused field (a mismatched body rule_id), then the value sets and bound; nullopt when
+/// the body passes. Checked only on PRESENT members (an absent one keeps its default on create and its stored value on update). `url_rule_id` is the id in the URL
+/// for a REST update (empty for create and for MCP, whose id is an argument, not a body member).
+/// Never throws; `body` must be a JSON object.
+[[nodiscard]] inline std::optional<RuleBodyRefusal> check_rule_body(const nlohmann::json& body,
+                                                                    RuleBodyMode mode,
+                                                                    std::string_view url_rule_id = {}) {
+    // A present `scope` of ANY type is refused on update and on the MCP tools (the type row of
+    // `scope` applies to REST create only, where the alias is accepted), so this runs first.
+    if (mode == RuleBodyMode::Update && body.contains("scope"))
+        return RuleBodyRefusal{"scope", kRuleScopeUnusedText, RuleBodyRefusalKind::Unused};
+
+    if (const auto* bad = first_wrong_typed_rule_field(body))
+        return RuleBodyRefusal{bad->name, bad->message, RuleBodyRefusalKind::Type};
+
+    if (mode == RuleBodyMode::Update) {
+        if (!url_rule_id.empty()) {
+            const auto it = body.find("rule_id"); // a string: the type table has run
+            if (it != body.end() && it->get_ref<const std::string&>() != url_rule_id)
+                return RuleBodyRefusal{"rule_id", kRuleIdMismatchText, RuleBodyRefusalKind::Unused};
+        }
+    }
+
+    const auto str = [&](std::string_view key) -> const std::string* {
+        const auto it = body.find(key);
+        return it != body.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
+    };
+    if (const auto* sv = str("severity"); sv && !rule_severity_ok(*sv))
+        return RuleBodyRefusal{"severity", kRuleSeverityText, RuleBodyRefusalKind::Value};
+    if (const auto* os = str("os_target"); os && !rule_os_target_ok(*os))
+        return RuleBodyRefusal{"os_target", kRuleOsTargetText, RuleBodyRefusalKind::Value};
+    // On create the effective scope is `scope_expr`, else the `scope` alias.
+    const std::string* scope = str("scope_expr");
+    if (!scope && mode == RuleBodyMode::Create)
+        scope = str("scope");
+    if (scope && !rule_scope_expr_ok(*scope))
+        return RuleBodyRefusal{"scope_expr", kRuleScopeExprText, RuleBodyRefusalKind::Value};
+    return std::nullopt;
 }
 
 } // namespace yuzu::server::guardian
