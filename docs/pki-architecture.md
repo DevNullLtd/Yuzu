@@ -144,7 +144,7 @@ holds key material, only metadata; see "Key custody + threat model" below. Table
   **Retention (decided 2026-12-06, not yet built):** a pass clears `cert_pem` on a
   non-revoked row 90 days after its `not_after`, only once a CA-signed daily issuance
   batch lists the row, and keeps the row; a second pass deletes a non-revoked row 13 months
-  plus a 30-day margin after its `not_after`. Neither touches a revoked row, and both follow
+  plus a 30-day margin after its `not_after` (later while a hold for a late-delivered result is live). Neither touches a revoked row, and both follow
   `docs/clock-guarded-retention.md`. ADR-0053's update of 2026-12-06 states them in full,
   with what the kept row must hold for ADR-0074 D5's 13-month window and how the signed
   batches (kept in `ca_issuance_batch` and in D5's export) keep it tamper-evident. The PEM
