@@ -2560,7 +2560,10 @@ What differs from the OTP `ssl` path:
 boot: `yuzu_gw_ktls:stats()` in a remote shell (`ok`, `tls_refused`, `closed`,
 `install_failed`); they are not exported as metrics yet, and a failed handshake
 writes no log line. `/readyz` reports a `ktls` check that fails when a
-`ktls => true` listener has no live context or the NIF is not loaded.
+`ktls => true` listener has no live context, the NIF is not loaded (a hot load
+unloads it; connections are then refused without a crash report), or the kernel
+stopped taking kernel TLS (re-probed every minute, so a `tls` module unloaded
+after boot shows within about a minute, with a WARNING).
 
 **Refusals at start**, each a `listen_failed` reason in the boot log:
 

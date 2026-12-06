@@ -125,6 +125,15 @@ ktls_readiness_test() ->
         ok = yuzu_gw_ktls_transport:set_ctx(self(), make_ref()),
         try
             ?assertEqual({<<"ktls">>, yuzu_gw_ktls_nif:loaded() =:= true},
+                         yuzu_gw_health:check_ktls()),
+            %% the kernel re-probe (every reload tick) reporting no kernel TLS
+            ok = yuzu_gw_ktls_transport:set_kernel_ok(false),
+            try
+                ?assertEqual({<<"ktls">>, false}, yuzu_gw_health:check_ktls())
+            after
+                ok = yuzu_gw_ktls_transport:set_kernel_ok(true)
+            end,
+            ?assertEqual({<<"ktls">>, yuzu_gw_ktls_nif:loaded() =:= true},
                          yuzu_gw_health:check_ktls())
         after
             ok = yuzu_gw_ktls_transport:clear_ctx(self())

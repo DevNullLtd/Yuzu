@@ -26,7 +26,7 @@
 -module(yuzu_gw_ktls_transport).
 -behaviour(ranch_transport).
 
--export([set_ctx/2, clear_ctx/1, owner/0, ready/0, peer_cert/0]).
+-export([set_ctx/2, clear_ctx/1, owner/0, ready/0, kernel_ok/0, set_kernel_ok/1, peer_cert/0]).
 -export([name/0, secure/0, messages/0, listen/1, accept/2, handshake/2, handshake/3,
          handshake_continue/2, handshake_continue/3, handshake_cancel/1, connect/3, connect/4,
          recv/3, recv_proxy_header/2, send/2, sendfile/2, sendfile/4, sendfile/5, setopts/2,
@@ -35,6 +35,7 @@
 
 -define(KEY, {?MODULE, ctx}).
 -define(CERT_KEY, {?MODULE, peer_cert}).
+-define(KERNEL_KEY, {?MODULE, kernel_ok}).
 
 %% @doc Install (or replace) the node's kTLS server context, owned by Owner
 %% (the listener). A replacement applies to handshakes that start after it.
@@ -64,10 +65,25 @@ owner() ->
 -spec ready() -> boolean().
 ready() ->
     yuzu_gw_ktls_nif:loaded() =:= true andalso
+        kernel_ok() andalso
         case owner() of
             Pid when is_pid(Pid) -> erlang:is_process_alive(Pid);
             undefined -> false
         end.
+
+%% @doc Record whether the kernel still takes TCP_ULP "tls" (the listener
+%% re-runs yuzu_gw_ktls:probe_kernel/0 every reload tick, so a `tls' module
+%% unloaded after boot turns readiness red within a minute). Written only on a
+%% change: a persistent_term write is a global GC.
+-spec kernel_ok() -> boolean().
+kernel_ok() -> persistent_term:get(?KERNEL_KEY, true).
+
+-spec set_kernel_ok(boolean()) -> ok.
+set_kernel_ok(Ok) when is_boolean(Ok) ->
+    case persistent_term:get(?KERNEL_KEY, true) of
+        Ok -> ok;
+        _ -> persistent_term:put(?KERNEL_KEY, Ok)
+    end.
 
 %% @doc The client certificate (DER) the kTLS handshake of THIS process's
 %% connection witnessed, or `undefined' (none requested, none presented, or
@@ -89,7 +105,12 @@ handshake(CSocket, Timeout) -> handshake(CSocket, [], Timeout).
 handshake(CSocket, _Opts, Timeout) ->
     case persistent_term:get(?KEY, undefined) of
         {_Owner, Ctx} ->
-            case yuzu_gw_ktls:handshake(CSocket, Ctx, Timeout) of
+            %% a hot load of yuzu_gw_ktls_nif leaves its functions unloaded
+            %% (no upgrade callback): refuse the connection quietly instead of
+            %% crashing every connection process (/readyz reports it)
+            case try yuzu_gw_ktls:handshake(CSocket, Ctx, Timeout)
+                 catch error:nif_not_loaded -> {error, ktls_nif_not_loaded}
+                 end of
                 {ok, undefined} ->
                     {ok, CSocket};
                 {ok, Der} when is_binary(Der) ->

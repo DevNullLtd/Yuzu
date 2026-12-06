@@ -476,6 +476,7 @@ start_ktls1(Ref, Tls0, Trans0, Proto0) ->
     maybe
         {ok, Ctx} ?= yuzu_gw_ktls:new_ctx(Tls),
         ok ?= yuzu_gw_ktls:probe_kernel(),
+        ok = yuzu_gw_ktls_transport:set_kernel_ok(true),
         ok = yuzu_gw_ktls_transport:set_ctx(self(), Ctx),
         #{socket_opts := SocketOpts} = Trans0,
         {Trans, Dyn} = case {maps:is_key(dynamic_buffer, Proto0),
@@ -509,9 +510,21 @@ ktls_reload_timer() ->
 %% that does not build, keeps the current one and is tried again next time; a
 %% WARNING is logged once when that state is entered (and once more for each
 %% further distinct failure), not every 60 s, and a NOTICE when it clears.
-ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
+ktls_reload(#{tls0 := Tls0} = Ktls) ->
+    ok = ktls_kernel_check(),
+    %% the default suites come from a read of the certificate of its own: take
+    %% the token on both sides of it, and only act on a tick where they agree,
+    %% so a key-type swap landing between the reads cannot pair the new key
+    %% with the old suites (the next tick sees the settled files)
+    Before = yuzu_gw_ktls:files_token(Tls0),
     Tls = ktls_tls(Tls0),
-    {Next, Failed1} = case yuzu_gw_ktls:files_token(Tls) of
+    case yuzu_gw_ktls:files_token(Tls) of
+        Before -> ktls_reload(Tls, Before, Ktls);
+        _ -> Ktls#{timer => ktls_reload_timer()}
+    end.
+
+ktls_reload(Tls, Seen, #{token := Token, failed := Failed} = Ktls) ->
+    {Next, Failed1} = case Seen of
         Token ->
             {Token, cleared(Failed)};
         unreadable ->
@@ -539,6 +552,23 @@ ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
             end
     end,
     Ktls#{token => Next, failed => Failed1, timer => ktls_reload_timer()}.
+
+%% A `tls' module unloaded after boot fails every key install; re-probe each
+%% tick and report it through readiness (yuzu_gw_ktls_transport:ready/0).
+ktls_kernel_check() ->
+    %% an unloaded NIF is readiness's other half (it says so itself); only a
+    %% loaded one can tell us about the kernel
+    Ok = case yuzu_gw_ktls_nif:loaded() of
+             true -> try yuzu_gw_ktls:probe_kernel() =:= ok catch _:_ -> false end;
+             _ -> yuzu_gw_ktls_transport:kernel_ok()
+         end,
+    case yuzu_gw_ktls_transport:kernel_ok() of
+        Ok -> ok;
+        true -> logger:warning("gateway kTLS listener: the kernel no longer takes "
+                               "TCP_ULP \"tls\" (module unloaded?); not ready");
+        false -> logger:notice("gateway kTLS listener: the kernel takes kernel TLS again")
+    end,
+    yuzu_gw_ktls_transport:set_kernel_ok(Ok).
 
 cleared(undefined) -> undefined;
 cleared(_) ->
