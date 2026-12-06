@@ -127,7 +127,7 @@ Notification" and "Planned stop".
 
 `yuzu_gw_registration_replay_triggered_total{trigger}` gained the values
 `notify_loss` (a full replay started because a held `CONNECTED` was lost),
-`server_lost_state` (a heartbeat verdict showed the server lost its state) and
+`server_lost_state` (a heartbeat verdict's `directory_unknown_session_count` showed the server lost its state) and
 `manual`; `breaker` is no longer incremented, because a breaker recovery no
 longer replays every agent. `yuzu_gw_upstream_rpc_errors_total{code}` gained the
 value `connection_lost` (a call ended because its upstream connection closed or
@@ -248,7 +248,7 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_register_refused_total` | counter | `reason` | Registers the edge refused before any upstream call |
 | `yuzu_gw_registration_replay_total` | counter | | Registration replay attempts |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | `node` | Agents queued for registration replay |
-| `yuzu_gw_registration_replay_triggered_total` | counter | `trigger` | Registration replays started: `heartbeat` (a heartbeat verdict named sessions the server does not know; only those are replayed), `server_lost_state` (a verdict named at least half of its batch, and at least one session per 64 agents held, or was truncated: every agent is replayed, at most once a minute), `notify_loss` (a held `CONNECTED` was lost: every agent is replayed), `manual` (a full replay asked for by hand). `breaker` is kept at 0: since #5695 a breaker recovery replays nothing |
+| `yuzu_gw_registration_replay_triggered_total` | counter | `trigger` | Registration replays started: `heartbeat` (a heartbeat verdict listed sessions for replay: sessions the server does not know, and sessions it knows but this replica cannot deliver to; only those are replayed), `server_lost_state` (the verdict's `directory_unknown_session_count` was at least half of its batch, and at least one session per 64 agents held, or the verdict was truncated with at least one such session: every agent is replayed, at most once a minute), `notify_loss` (a held `CONNECTED` was lost: every agent is replayed), `manual` (a full replay asked for by hand). `breaker` is kept at 0: since #5695 a breaker recovery replays nothing |
 | `yuzu_gw_guardian_forward_accepted_total` | counter | | Guardian drift events accepted for forwarding |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | `reason` | Guardian drift events dropped (`circuit_open`, `at_capacity`) |
 | `yuzu_gw_heartbeat_rejected_total` | counter | `reason` | Heartbeats refused for want of a usable session binding |

@@ -2367,6 +2367,7 @@ TEST_CASE("BatchHeartbeat verdict: the listed unknown set is capped, truncation 
         CHECK(resp.unknown_session_ids_size() == kTestUnknownCap);
         CHECK_FALSE(resp.unknown_session_ids_truncated());
         CHECK(f.desync("renew_leases", "unknown_session") == kTestUnknownCap);
+        CHECK(resp.directory_unknown_session_count() == static_cast<std::uint32_t>(kTestUnknownCap));
     }
     SECTION("cap + 1: cap listed (distinct), truncated, desync counts the full set") {
         const auto input = make_ids(kTestUnknownCap + 1);
@@ -2381,6 +2382,9 @@ TEST_CASE("BatchHeartbeat verdict: the listed unknown set is capped, truncation 
         std::sort(listed.begin(), listed.end());
         CHECK(std::adjacent_find(listed.begin(), listed.end()) == listed.end());
         CHECK(f.desync("renew_leases", "unknown_session") == kTestUnknownCap + 1);
+        // The count is taken before the listing cap: it exceeds the listed ids.
+        CHECK(resp.directory_unknown_session_count() ==
+              static_cast<std::uint32_t>(kTestUnknownCap + 1));
     }
 }
 
@@ -2502,6 +2506,7 @@ TEST_CASE("BatchHeartbeat verdict: a mixed batch lists exactly the distinct unkn
     CHECK(resp.acknowledged_count() == 2);
     CHECK(listed_unknown(resp) == std::vector<std::string>{"gw-session-mixed-unknown"});
     CHECK_FALSE(resp.unknown_session_ids_truncated());
+    CHECK(resp.directory_unknown_session_count() == 1); // #9214: the one directory-unknown id
     // Counted per entry (the duplicate over-length id is two entries).
     CHECK(h.metrics
               .counter("yuzu_server_gateway_route_desync_total",
@@ -3045,6 +3050,9 @@ TEST_CASE("WS-5 BatchHeartbeat: server-only restart reconcile lists the director
     auto resp = batch_hb(other.svc, {sid});
     CHECK(resp.acknowledged_count() == 1);
     CHECK(listed_unknown(resp) == std::vector<std::string>{sid});
+    // #9214: listed only so the gateway replays it (the directory knows it): not a lost-state
+    // signal, so the gateway must not replay every agent for it.
+    CHECK(resp.directory_unknown_session_count() == 0);
     auto after = owner.store.lookup_route(agent);
     REQUIRE(after.has_value());
     REQUIRE(after->has_value());
@@ -3063,6 +3071,7 @@ TEST_CASE("WS-5 BatchHeartbeat: server-only restart reconcile lists the director
     auto resp2 = batch_hb(other.svc, {sid});
     CHECK(resp2.acknowledged_count() == 1);
     CHECK(listed_unknown(resp2) == std::vector<std::string>{sid});
+    CHECK(resp2.directory_unknown_session_count() == 0); // the self-heal listing, #9214
     REQUIRE(other.registry.set_gateway_route(agent, sid, "node-ws5", {}));
     auto resp3 = batch_hb(other.svc, {sid});
     CHECK(resp3.acknowledged_count() == 1);
