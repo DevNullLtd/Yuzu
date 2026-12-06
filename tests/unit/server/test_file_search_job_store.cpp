@@ -646,7 +646,7 @@ TEST_CASE("FileSearchJobStore start_trial opens the trial window once",
     CHECK_FALSE(fx.store().start_trial("j1", 9000)); // set once: no later call moves it
     CHECK(deadline("j1").value_or(-1) == 5000);
 
-    // A job no longer on trial refuses it, and a missing job is a miss: neither is a degrade.
+    // A job that is past its trial refuses it, and a missing job is a miss: neither is a degrade.
     create(fx, "j2", numbered("b", 8));
     REQUIRE(fx.store().advance_job("j2", 1));
     CHECK_FALSE(fx.store().start_trial("j2", 5000));
