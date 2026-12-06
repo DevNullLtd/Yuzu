@@ -545,6 +545,9 @@ DirectorySync::http_get(const std::string& url, const std::string& bearer_token)
 
 std::expected<std::string, std::string>
 DirectorySync::acquire_token(const EntraConfig& config) {
+    // Defence in depth for any caller that reaches the token endpoint without sync_entra.
+    if (!is_valid_entra_tenant_id(config.tenant_id))
+        return std::unexpected("tenant_id is not a valid Entra tenant id");
     auto token_url = "https://login.microsoftonline.com/" + config.tenant_id +
                      "/oauth2/v2.0/token";
 
@@ -778,6 +781,12 @@ std::expected<DirectorySync::ApplyCounts, std::string>
 DirectorySync::sync_entra(const EntraConfig& config) {
     if (config.tenant_id.empty() || config.client_id.empty() || config.client_secret.empty()) {
         return std::unexpected("Entra config incomplete: tenant_id, client_id, and client_secret required");
+    }
+    // Authoritative shape check, before the re-entrancy guard, the status write and every log
+    // line that names the tenant (a test hook that replaces acquire_token bypasses the check
+    // there). The value is never echoed.
+    if (!is_valid_entra_tenant_id(config.tenant_id)) {
+        return std::unexpected("Entra config invalid: tenant_id is not a valid Entra tenant id");
     }
 
     // ADR-1007: re-entrancy guard, whole-operation scope. A concurrent
