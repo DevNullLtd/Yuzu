@@ -50,8 +50,8 @@ or not what git tracks), the test fails. Each call is bounded: an overrunning
 git is killed, its pipes are drained for at most GIT_DRAIN seconds more and it
 is waited for at most GIT_DRAIN seconds after that, so neither a process it
 started that keeps the pipes open nor a git that does not exit (stuck in
-uninterruptible I/O, say) holds the call; such a git is left unreaped. The
-work-tree reads that follow have no bound.
+uninterruptible I/O, say) holds the call; a git that does not exit is left
+unreaped. The work-tree reads that follow have no bound.
 
 What it pins in those files:
 
@@ -302,8 +302,8 @@ def run_git(root, *args, env=None, note=""):
     except subprocess.TimeoutExpired as e:
         err = (e.stderr or b"").decode("utf-8", "replace").strip()
         detail = f"; its stderr so far: {err}" if err else ""
-        raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root} (or left a process "
-                           f"holding its output){detail}{note}") from e
+        raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root}, or left a process "
+                           f"holding its output open{detail}{note}") from e
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode("utf-8", "replace").strip()
         detail = f": {err}" if err else ""
@@ -550,8 +550,8 @@ def tag_step_problems(job, job_steps, meta_steps):
         return [f"{where} has {len(tag_steps)} steps running `image-publish.sh tag`, expected exactly one"]
     step = tag_steps[0]
     metas = [s for s in job_steps if id(s) in meta_steps and isinstance(s, dict)]
-    found = [f"{where}: a metadata-action step's id {s['id']!r} is not read as text; give it a name "
-             f"that starts with a letter or `_`"
+    found = [f"{where}: a metadata-action step's id {s['id']!r} is not read as text (YAML reads "
+             f"it as a number, a boolean or null); rename it to start with a letter or `_`"
              for s in metas if "id" in s and not isinstance(s["id"], str)]
     meta_ids = sorted({s["id"].lower() for s in metas if isinstance(s.get("id"), str)})
     env = step.get("env")
