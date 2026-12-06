@@ -782,6 +782,15 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     }
 }
 
+/// The answer for a listing that ended with an exception: one directory that could not be listed. Fixed text: what() of a
+/// listing can carry a path.
+[[nodiscard]] inline fsw::ListResult listing_threw() {
+    spdlog::warn("certificates: a directory listing ended with an exception");
+    fsw::ListResult r;
+    r.error = true;
+    return r;
+}
+
 inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
     if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
         v.push_back(std::move(s));
@@ -791,6 +800,26 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
 
 /// The reader of a walk source over `root`.
 [[nodiscard]] inline ReadFn file_reader(FileRoot root, FileLeg leg) {
+    // A listing that ends with an exception is that directory's gap: the walker reads an error listing as one gap and goes
+    // on, so a throwing directory costs the walk that directory and nothing after it. Every leg, rig and wrapper reaches the
+    // walker through this reader, so the one catch is here.
+    if (leg.fs.list)
+        leg.fs.list = [inner = std::move(leg.fs.list)](const std::string& dir, std::size_t cap) {
+            try {
+                return inner(dir, cap);
+            } catch (...) {
+                return detail::listing_threw();
+            }
+        };
+    if (leg.fs.list_page)
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page)](const std::string& dir, const fsw::ListFloor& floor,
+                                                                std::size_t cap, const std::function<bool()>& stop) {
+            try {
+                return inner(dir, floor, cap, stop);
+            } catch (...) {
+                return detail::listing_threw();
+            }
+        };
     return [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;
         const auto resume = detail::decode_file_pos(position);
@@ -977,10 +1006,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                                             stop_seen = true;
                                         return stop_seen;
                                     });
-        } catch (...) { // fixed text: what() of a listing can carry a path. A throw that repeats would hold the walk at this
-                        // position for good (the same cursor goes back every time), so it is a stall: a try at the position
-                        // this read started from, counted below, and what the walk had found is read again by the retry
-            spdlog::warn("certificates: a directory listing ended with an exception");
+        } catch (...) { // a throw outside a listing (the stop hook, an allocation; a listing's own throw is a gap above).
+                        // Fixed text: what() can carry a path. A throw that repeats would hold the walk at this position for
+                        // good (the same cursor goes back every time), so it is a stall: a try at the position this read
+                        // started from, counted below, and what the walk had found is read again by the retry
+            spdlog::warn("certificates: a walk ended with an exception outside a listing");
             found.reset();
             res = {};
             res.stop = fsw::Stop::budget_time;

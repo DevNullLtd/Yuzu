@@ -934,8 +934,9 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
             CHECK(log[i - 1] == "pace"); // each call is preceded by the pace hook
         }
 
-    // a hook that throws in a listing is a stall of the unit, never a clean answer and never a failed slice with the
-    // cursor it was given: three tries end the root as partial|no_progress and the slice finishes
+    // a hook that throws in a listing is that directory's gap, never a clean answer and never a failed slice with the
+    // cursor it was given: the root cannot be listed, so the unit reads partial|unreadable_directory at once and the
+    // slice finishes
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
@@ -949,7 +950,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     for (const auto& row : listing.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit_state = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(unit_state == "partial|no_progress");
+    CHECK(unit_state == "partial|unreadable_directory");
     // a hook that throws only in a content read is that file's gap: the unit is partial|unreadable_file and the slice
     // finishes with no certificate (the root's listing is the first paced call, the read of a.pem the second)
     Rig reads;

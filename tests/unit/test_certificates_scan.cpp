@@ -2203,73 +2203,136 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     CHECK(any_row_has(slice, "b.pem"));
 }
 
-// ---- a listing that throws is a stall, never the cursor it was given ----
+// ---- a listing that throws is that directory's gap, never a try ----
 
-TEST_CASE("scan throw: a listing that throws counts as a try, the third skips its directory and the sibling is read",
-          "[certificates_scan][stall][throw]") {
-    StallRig rig;
-    rig.mem.add_file("/r/a/x.dat", "");
-    rig.mem.add_file("/r/b/c.pem", "");
-    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    int cuts = 1; // the first read enters /r/a (a cut page is an advance); every listing of /r/a after it throws
-    rig.cut = [&](const std::string& dir) { return dir == "/r/a" && cuts-- > 0; };
-    rig.throws = [](const std::string& dir) { return dir == "/r/a"; };
-    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
-    LogCapture log;
+namespace {
 
-    const cd::Chunk entered = read("", 256, 1u << 24);
-    REQUIRE(entered.ok);
-    CHECK(depth_of(entered) == 1);
-    CHECK(tries_of(entered) == 0);
-    const cd::Chunk one = read(entered.end_position, 256, 1u << 24);
-    REQUIRE(one.ok); // never a failed slice with the cursor it was given
-    CHECK_FALSE(one.finished);
-    CHECK(tries_of(one) == 1);
-    CHECK(one.end_position != entered.end_position);
-    CHECK(one.gaps.empty());
-    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
-    CHECK(tries_of(two) == 2);
-    const cd::Chunk skipped = read(two.end_position, 256, 1u << 24);
-    REQUIRE(skipped.ok);
-    CHECK_FALSE(skipped.finished); // the directory is given up, the unit goes on
-    CHECK(has_gap(skipped, "no_progress"));
-    CHECK(depth_of(skipped) == 0);
-    CHECK(tries_of(skipped) == 0);
-    const Walked rest = walk_all_from(read, skipped.end_position);
-    REQUIRE(rest.items.size() == 1); // the sibling is read
-    CHECK(rest.items[0].occ.store_or_path == "/r/b/c.pem");
-    const std::string logged = log.text();
-    CHECK(logged.find("secret-store") == std::string::npos); // fixed text: what() reaches no log line
-    CHECK(logged.find("Alice Example") == std::string::npos);
-    CHECK(logged.find("a directory listing ended with an exception") != std::string::npos);
+/// Every slice of a walk, each cursor read in turn: what it delivered and the highest try count a cursor held.
+struct TriedWalk {
+    Walked walked;
+    std::uint32_t tries = 0;
+};
 
-    // a throw from the root's own listing is the same count, and the third try ends the root
-    StallRig top;
-    top.mem.add_file("/r/b/c.pem", "");
-    top.throws = [](const std::string&) { return true; };
-    const auto top_read = cd::file_reader(pem_only_root(true), top.leg());
-    const cd::Chunk first = top_read("", 256, 1u << 24);
-    REQUIRE(first.ok);
-    CHECK_FALSE(first.finished);
-    CHECK(tries_of(first) == 1);
-    CHECK(tries_of(top_read(first.end_position, 256, 1u << 24)) == 2);
-    const cd::Chunk ended = top_read(top_read(first.end_position, 256, 1u << 24).end_position, 256, 1u << 24);
-    CHECK(ended.finished);
-    CHECK(has_gap(ended, "no_progress"));
-    CHECK(ended.items.empty());
+TriedWalk walk_counting_tries(const cd::ReadFn& read) {
+    TriedWalk out;
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (auto& g : c.gaps)
+            out.walked.gaps.push_back(g);
+        for (auto& i : c.items)
+            out.walked.items.push_back(std::move(i));
+        if (c.finished)
+            return out;
+        out.tries = std::max(out.tries, tries_of(c));
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
 }
 
-TEST_CASE("scan throw: a listing that throws once is read on the retry, and a root check that throws is a failed unit",
+/// What a listing that threw leaves: one unreadable_directory gap, no try, the fixed line logged once and no what() text.
+void expect_listing_gap(const TriedWalk& w, const LogCapture& log, std::size_t items) {
+    CHECK(w.tries == 0);
+    CHECK(w.walked.items.size() == items);
+    REQUIRE(w.walked.gaps.size() == 1);
+    CHECK(w.walked.gaps[0].state == "partial");
+    CHECK(w.walked.gaps[0].reason == "unreadable_directory");
+    const std::string logged = log.text();
+    const std::string line = "a directory listing ended with an exception";
+    CHECK(logged.find(line) != std::string::npos);
+    CHECK(logged.find(line) == logged.rfind(line));
+    CHECK(logged.find("secret-store") == std::string::npos); // fixed text: what() reaches no log line
+    CHECK(logged.find("Alice Example") == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("scan throw: a listing that throws is that directory's gap wherever the walk stands, and what follows it is read",
           "[certificates_scan][stall][throw]") {
+    SECTION("the thrower first, from an empty cursor") {
+        StallRig rig;
+        rig.mem.add_file("/r/a/x.dat", "");
+        rig.mem.add_file("/r/b/c.pem", "");
+        rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        rig.throws = [](const std::string& dir) { return dir == "/r/a"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/b/c.pem");
+
+        // through the driver: the unit is partial with the reason, and no row holds the exception text
+        std::vector<cd::Source> plan(1);
+        plan[0].id = "walk:/r";
+        plan[0].kind = "file";
+        plan[0].read = cd::file_reader(pem_only_root(true), rig.leg());
+        const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+        for (const auto& row : slice.rows) {
+            CHECK(row.find("secret-store") == std::string::npos);
+            CHECK(row.find("Alice Example") == std::string::npos);
+        }
+        CHECK(any_row_has(slice, "coverage|walk:/r|file|partial|unreadable_directory"));
+    }
+    SECTION("the thrower after a clean sibling") {
+        StallRig rig;
+        rig.mem.add_file("/r/a/x.dat", "");
+        rig.mem.add_file("/r/b/y.dat", "");
+        rig.mem.add_file("/r/c/c.pem", "");
+        rig.tree.files["/r/c/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        rig.throws = [](const std::string& dir) { return dir == "/r/b"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/c/c.pem");
+    }
+    SECTION("the root's own listing") {
+        StallRig rig;
+        rig.mem.add_file("/r/b/c.pem", "");
+        rig.throws = [](const std::string& dir) { return dir == "/r"; };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), rig.leg()));
+        expect_listing_gap(w, log, 0); // the root cannot be listed: the unit ends with its one gap
+    }
+    SECTION("a listing that is not paged") {
+        FakeTree tree;
+        tree.files["/r/a/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        tree.files["/r/b/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileLeg leg = tree.leg();
+        const auto inner = leg.fs.list;
+        leg.fs.list = [inner](const std::string& dir, std::size_t cap) {
+            if (dir == "/r/a")
+                throw std::runtime_error("/home/alice/secret-store CN=Alice Example");
+            return inner(dir, cap);
+        };
+        LogCapture log;
+        const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(false), leg));
+        expect_listing_gap(w, log, 1);
+        CHECK(w.walked.items[0].occ.store_or_path == "/r/b/b.pem");
+    }
+}
+
+TEST_CASE("scan throw: a listing that throws once is that directory's gap with no second try, and a root check that throws is a failed unit",
+          "[certificates_scan][stall][throw]") {
+    const auto tree_of = [](StallRig& rig) {
+        for (const char* path : {"/r/a/a.pem", "/r/b/b.pem", "/r/c/c.pem"}) {
+            rig.mem.add_file(path, "");
+            rig.tree.files[path] = pem_of(raw_of(corpus::kRsaLeafHex));
+        }
+    };
     StallRig once;
-    once.mem.add_file("/r/a/x.dat", "");
-    once.mem.add_file("/r/b/c.pem", "");
-    once.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree_of(once);
     int throws_left = 1;
     once.throws = [&](const std::string& dir) { return dir == "/r/b" && throws_left-- > 0; };
-    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), once.leg()));
-    CHECK(walked.items.size() == 1); // the control: the file is delivered, nothing is skipped
-    CHECK(walked.gaps.empty());
+    LogCapture once_log;
+    const TriedWalk w = walk_counting_tries(cd::file_reader(pem_only_root(true), once.leg()));
+    expect_listing_gap(w, once_log, 2); // /r/b is not listed again: its certificate is not read, its siblings are
+
+    StallRig calm; // the control: the same tree with no throw delivers all three and says nothing
+    tree_of(calm);
+    const TriedWalk control = walk_counting_tries(cd::file_reader(pem_only_root(true), calm.leg()));
+    CHECK(control.walked.items.size() == 3);
+    CHECK(control.walked.gaps.empty());
 
     StallRig root;
     cd::FileLeg leg = root.leg();
@@ -2281,4 +2344,33 @@ TEST_CASE("scan throw: a listing that throws once is read on the retry, and a ro
     CHECK(c.failure.reason == "read_failed");
     CHECK(log.text().find("secret-store") == std::string::npos);
     CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
+}
+
+TEST_CASE("scan throw: a stop hook that throws is a try at the position the read started from, and the third ends the root",
+          "[certificates_scan][stall][throw]") {
+    StallRig rig;
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileLeg leg = rig.leg();
+    leg.stop = []() -> bool { throw std::runtime_error("/home/alice/secret-store CN=Alice Example"); };
+    const auto read = cd::file_reader(pem_only_root(true), leg);
+    LogCapture log;
+
+    const cd::Chunk one = read("", 256, 1u << 24);
+    REQUIRE(one.ok); // never a failed slice with the cursor it was given
+    CHECK_FALSE(one.finished);
+    CHECK(tries_of(one) == 1);
+    CHECK(one.gaps.empty());
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    REQUIRE(two.ok);
+    CHECK(tries_of(two) == 2);
+    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
+    REQUIRE(three.ok);
+    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
+    CHECK(has_gap(three, "no_progress"));
+    CHECK(three.items.empty());
+    const std::string logged = log.text();
+    CHECK(logged.find("a walk ended with an exception outside a listing") != std::string::npos);
+    CHECK(logged.find("secret-store") == std::string::npos);
+    CHECK(logged.find("Alice Example") == std::string::npos);
 }
