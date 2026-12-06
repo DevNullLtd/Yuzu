@@ -104,8 +104,12 @@ agents/core/src/spark_registry.cpp:
      sweep's `chain_due_locked(` before the first `path_verify_interval().count() > 0`, the wake's
      `chain_wake_locked(` before the first `verify_interval.count() > 0`). Moving either call into
      or after the guard makes the chain a function of the interval, the one coupling D2 rules out
-     (M11). The bodies are read from the first Idle case of `sweep_locked` up to its first `break;`
-     and of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
+     (M11). `sweep_locked` and `next_wake_locked` are themselves DEFINED ONCE and inline (a declaration
+     or a second definition makes the body lookup read the wrong body), each holds exactly one
+     Idle case, and EVERY call of the helper in that case precedes the periodic guard (the last
+     call is the one compared, so a second call planted inside or after the guard is refused). The
+     bodies are read from the Idle case of `sweep_locked` up to its first `break;` and of
+     `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
 
   7. The probe launch (#7877 R3 PR-A; lexical pin 11 of this gate, the pin-9 shape for the
      other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
@@ -570,21 +574,32 @@ def consumer_problems(t):
         ("sweep_locked", SWEEP_HEADER, "chain_due_locked(", SWEEP_PERIODIC_GUARD, "break;"),
         ("next_wake_locked", NEXT_WAKE_HEADER, "chain_wake_locked(", WAKE_PERIODIC_GUARD, "continue;"),
     ):
+        found = _defined_once(t, header, "chain pin 6b")
+        out.extend(found)
+        if found:
+            continue
         body = body_of(t, header)
         idle = slice_between(body, IDLE_CASE, end)
         if idle is None:
             out.append(f"{SOURCE}: cannot find the Idle case (`{IDLE_CASE}` up to `{end}`) of"
                        f" `{header}` (chain pin 6b)")
             continue
-        at, periodic = idle.find(call), idle.find(guard)
+        if body.count(IDLE_CASE) != 1:
+            out.append(f"{SOURCE}: expected exactly 1 `{IDLE_CASE}` in `{header}`, found"
+                       f" {body.count(IDLE_CASE)}: the slice below reads the first one only"
+                       f" (chain pin 6b)")
+            continue
+        # Every call must lead the first guard, so the LAST call is the one compared: a second
+        # call planted inside or after the guard cannot hide behind an earlier compliant one.
+        at, periodic = idle.rfind(call), idle.find(guard)
         if at < 0:
             out.append(f"{SOURCE}: the Idle case of {what} must call `{call}...)` (chain pin 6b)")
         elif periodic < 0:
             out.append(f"{SOURCE}: cannot find the periodic guard `{guard}` in the Idle case of"
                        f" {what} (chain pin 6b)")
         elif at > periodic:
-            out.append(f"{SOURCE}: in the Idle case of {what} the call `{call}...)` must PRECEDE the"
-                       f" periodic guard `{guard}`: a call inside or after it makes the chain a"
+            out.append(f"{SOURCE}: in the Idle case of {what} every call `{call}...)` must PRECEDE"
+                       f" the periodic guard `{guard}`: a call inside or after it makes the chain a"
                        f" function of the interval (chain pin 6b)")
     return out
 
@@ -1245,6 +1260,7 @@ class RegistryRootGuardPin(unittest.TestCase):
         due_test = "if (!w.chain.owed() || !w.armed"
         wake_test = "if (w.armed && w.chain.owed() && w.chain.snap == 0)"
         no_stage = "const bool chain_staged = false;"
+        sweep_def = "void sweep_locked(SweepWork& work) {"
         cases = {
             # 6b, M11: the sweep's call inside the periodic guard, or after it, or gone
             "the due call moved inside the periodic guard (M11)":
@@ -1328,6 +1344,37 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the due helper only declared (the definition elsewhere under another name)":
                 (mutate(GOOD, due_def, "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now);\n    bool other(RegWatch& w) {"),
                  "is only declared here, not defined"),
+            # 6b: the two functions whose Idle cases are read (qe-8): each defined once, one Idle
+            # case, every call before the guard, and a token in a comment or a string counts for nothing
+            "sweep_locked forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    void sweep_locked(SweepWork& work);"),
+                 "expected exactly 1 occurrence of `void sweep_locked(SweepWork& work)`"),
+            "next_wake_locked forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    Clock::time_point next_wake_locked(Clock::time_point now) const;"),
+                 "expected exactly 1 occurrence of `Clock::time_point next_wake_locked(Clock::time_point now) const`"),
+            "sweep_locked defined twice":
+                (mutate(GOOD, sweep_def, "void sweep_locked(SweepWork& work) {}\n    " + sweep_def),
+                 "expected exactly 1 occurrence of `void sweep_locked(SweepWork& work)`"),
+            "sweep_locked only declared (the definition elsewhere under another name)":
+                (mutate(GOOD, sweep_def, "void sweep_locked(SweepWork& work);\n    void other(SweepWork& work) {"),
+                 "is only declared here, not defined"),
+            "the sweep's Idle case present twice":
+                (mutate(GOOD, "                break;\n            }\n            }\n        }\n    }\nprivate:",
+                        "                break;\n            }\n            case ProbeState::Idle: { break; }\n            }\n        }\n    }\nprivate:"),
+                 "expected exactly 1 `case ProbeState::Idle:`"),
+            "a second due call inside the periodic guard beside the compliant first one":
+                (mutate(GOOD, "w.last_verify_at = now;", "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);"),
+                 "every call `chain_due_locked(...)` must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "a second wake call after the periodic guard beside the compliant first one":
+                (mutate(GOOD, "w->last_verify_at + verify_interval);\n                continue;\n",
+                        "w->last_verify_at + verify_interval);\n                chain_wake_locked(*w, wake);\n                continue;\n"),
+                 "every call `chain_wake_locked(...)` must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the due call only in a string literal":
+                (mutate(GOOD, due_call, 'const bool chain_staged = false; const char* s = "chain_due_locked(w, work, now)";'),
+                 "must call `chain_due_locked(...)`"),
+            "the sweep's periodic guard only in a comment":
+                (mutate(GOOD, sweep_guard, "// path_verify_interval().count() > 0\n                if (w.armed && interval_on(w)) {"),
+                 "cannot find the periodic guard"),
         }
         for name, (mutated, text) in cases.items():
             with self.subTest(mutation=name):
@@ -1351,6 +1398,12 @@ class RegistryRootGuardPin(unittest.TestCase):
                         "bool chain_staged = false;\n                if (w.armed) {\n"
                         "                    chain_staged = chain_due_locked(w, work, now);\n                }")
         self.assertEqual(problems(nested), [])
+        # The guard's own text in a comment and in a string, ahead of the real call, moves nothing.
+        decoy = mutate(GOOD, "const bool chain_staged = chain_due_locked(w, work, now);",
+                       "// path_verify_interval().count() > 0 is tested below\n"
+                       '                const char* g = "path_verify_interval().count() > 0";\n'
+                       "                const bool chain_staged = chain_due_locked(w, work, now);")
+        self.assertEqual(problems(decoy), [])
 
     def test_chain_allowed_shapes_stay_clean(self):
         # Things the chain pins must NOT flag: a READ of r.key, `r.key == x`, a name that only
@@ -1536,6 +1589,18 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the wake helper forward-declared before its definition":
                 (mutate(src, class_head, "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake)"
                                          " const;\n" + class_head), "chain pin 6a"),
+            "sweep_locked forward-declared before its definition (qe-8)":
+                (mutate(src, class_head, "void sweep_locked(SweepWork& work);\n" + class_head), "chain pin 6b"),
+            "next_wake_locked forward-declared before its definition (qe-8)":
+                (mutate(src, class_head, "Clock::time_point next_wake_locked(Clock::time_point now) const;\n"
+                                         + class_head), "chain pin 6b"),
+            "a second due call inside the periodic guard beside the compliant first one (qe-8)":
+                (mutate(src, sweep_stamp, "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);\n"
+                                          "                    if (!chain_staged) {"), "chain pin 6b"),
+            "a second wake call after the periodic guard beside the compliant first one (qe-8)":
+                (mutate(src, wake_clause + "\n                continue;",
+                        wake_clause + "\n                chain_wake_locked(*w, wake);\n                continue;"),
+                 "chain pin 6b"),
         }
         for name, (mutated, pin) in cases.items():
             with self.subTest(mutation=name):

@@ -6,8 +6,8 @@
 // ([spark][mechanism][7877]) plus [r3chain] (commit A-9), so it runs in the dedicated agent shard
 // F on every OS; that also keeps shard F non-empty on Linux and macOS.
 //
-// This file holds the pure cases L2, L3, L6, L7, L8 and L9 (constants, the cause table, predicates,
-// the transient/permanent classification of a partial cause) and L1, the chain-debt table, plus a
+// This file holds the pure cases L2, L3, L6, L7, L8 and L9 (constants, the cause table and its warn
+// text, predicates, the transient/permanent classification of a partial cause) and L1, the chain-debt table, plus a
 // floor_due case (a never-launched watch is due at once). L1 drives the header's five debt transitions and the fire-converted
 // helper through a small test-local model of the rows (the ROWS legend in the header); the model
 // owns every field the header does not (probe state, the staged purpose, the retry deadline, the
@@ -337,6 +337,65 @@ TEST_CASE("Registry chain L8: is_partial is false for off, complete and root onl
     CHECK(is_partial(ChainCause::install_failed));
     CHECK(is_partial(ChainCause::stale));
     CHECK(is_partial(ChainCause::no_wait));
+}
+
+TEST_CASE("Registry chain L8: chain_cause_text names every cause with its exact text",
+          "[spark][mechanism][7877][r3chain]") {
+    // The text a ChainPartial warn carries (spark_registry.cpp stages it for a partial install).
+    // Mutation: a text reworded, swapped between two causes or dropped for one cause (vanished
+    // had no executed test before this case) fails the exact comparison; a cause added to the enum
+    // without a row here fails the size check.
+    struct Row {
+        ChainCause cause;
+        const char* text;
+    };
+    constexpr std::array<Row, 14> kRows{{
+        {ChainCause::off, "complete"},
+        {ChainCause::complete, "complete"},
+        {ChainCause::root, "complete"},
+        {ChainCause::denied, "an ancestor could not be opened or watched"},
+        {ChainCause::denied_pair, "two adjacent ancestors could not be opened or watched"},
+        {ChainCause::top_unreadable, "the top ancestor could not be opened or watched"},
+        {ChainCause::vanished, "an ancestor was absent when it was opened"},
+        {ChainCause::notify_failed, "a notification could not be registered on an ancestor"},
+        {ChainCause::budget, "the time budget for opening ancestors was spent"},
+        {ChainCause::exhausted, "a resource was exhausted while arming the chain"},
+        {ChainCause::too_deep, "the path is too deep for the chain"},
+        {ChainCause::no_wait, "the chain has no wait to deliver its signals"},
+        {ChainCause::install_failed, "the chain install failed"},
+        {ChainCause::stale, "the installed chain no longer matches the held depth"},
+    }};
+    static_assert(kRows.size() == kChainCauseCount, "one row per ChainCause");
+    for (std::size_t i = 0; i < kRows.size(); ++i) {
+        INFO("cause " << static_cast<int>(kRows[i].cause));
+        CHECK(static_cast<std::size_t>(kRows[i].cause) == i); // the rows follow declaration order
+        CHECK(std::string_view(chain_cause_text(kRows[i].cause)) == kRows[i].text);
+    }
+}
+
+TEST_CASE("Registry chain L8: the partial causes read distinct and non-empty, the rest read complete",
+          "[spark][mechanism][7877][r3chain]") {
+    // Mutation: two partial causes sharing one text (an operator could not tell them apart), an
+    // empty text, or a partial cause reading "complete" or "unknown".
+    std::vector<std::string_view> partial_texts;
+    for (const auto c : all_causes()) {
+        const std::string_view text = chain_cause_text(c);
+        INFO("cause " << static_cast<int>(c));
+        CHECK_FALSE(text.empty());
+        if (is_partial(c)) {
+            CHECK(text != "complete");
+            CHECK(text != "unknown");
+            partial_texts.push_back(text);
+        } else {
+            CHECK(text == "complete"); // off, complete and root are never staged
+        }
+    }
+    CHECK(partial_texts.size() == kChainCauseCount - 3); // every cause but off, complete and root
+    std::sort(partial_texts.begin(), partial_texts.end());
+    CHECK(std::adjacent_find(partial_texts.begin(), partial_texts.end()) == partial_texts.end());
+    // A value outside the enum is not a cause: the switch falls to its last statement.
+    CHECK(std::string_view(chain_cause_text(static_cast<ChainCause>(kChainCauseCount))) ==
+          "unknown");
 }
 
 TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t",

@@ -1357,11 +1357,21 @@ struct RegistryMechanismDebugCounters {
     /// same kind had been emitted on the same watch inside the hold-off (#8848). Each is a line
     /// not logged; the flag stays clear, so the next occurrence after the hold-off warns.
     std::uint64_t warns_suppressed_holdoff{0};
-    /// Installs by outcome; every install is also counted under its cause in `chain_partial_total`.
+    /// Installs by outcome: `chain_installed_total` counts each replacement install (a KEEP over
+    /// the installed chain and an install that failed at its entry are not installs) and
+    /// `chain_installed_partial` those whose recorded cause is_partial.
     std::uint64_t chain_installed_total{0};
     std::uint64_t chain_installed_partial{0};
-    /// Installs by cause, indexed by static_cast<std::size_t>(registry_chain::ChainCause). The
-    /// cause `complete`, `root` and `off` are not partial causes (a reviewer sums the table).
+    /// Chain outcomes by cause, indexed by static_cast<std::size_t>(registry_chain::ChainCause).
+    /// Three sites count into it (spark_registry.cpp): every replacement install, under the cause
+    /// it recorded (`complete`, `root` or a partial cause, the same installs as
+    /// `chain_installed_total`); an install that failed at its entry, under `install_failed`
+    /// (counted every time, and not an install; the watch keeps its old chain); and a KEEP over a
+    /// chain whose node count no longer matches the held depth, under `stale` (once per episode,
+    /// the same events as `chain_kept_stale`, and not an install). So the table sums to
+    /// `chain_installed_total` plus the `install_failed` slot plus `chain_kept_stale`, not to
+    /// `chain_installed_total` alone, and the slot of `off` stays 0 (no install records `off`).
+    /// `complete` and `root` are not partial causes; `stale` and `install_failed` are.
     std::array<std::uint64_t, registry_chain::kChainCauseCount> chain_partial_total{};
     std::uint64_t chain_signals{0};           ///< a chain callback reached the point where debt was recorded
     std::uint64_t chain_callbacks_entered{0}; ///< a chain callback was entered, before it took the lock

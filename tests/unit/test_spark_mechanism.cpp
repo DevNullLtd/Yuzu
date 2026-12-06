@@ -33226,6 +33226,15 @@ TEST_CASE("Registry chain (real mechanism): a node whose registration is refused
     run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
                    registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
 }
+// W10h: a node whose open answers "not found" is the cause `vanished`, not `denied` (the same
+// shape as W10d with the other answer; the only executed case that reaches `vanished`).
+// Mutation pinned: the open's classification collapsing ERROR_FILE_NOT_FOUND into `denied`.
+TEST_CASE("Registry chain (real mechanism): a node whose open finds no key is a partial chain "
+          "with the cause vanished (#7877 R3 A-5, W10h)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    run_w10_stage({"chain_w10h", RegistryChainStage::open, 2, ERROR_FILE_NOT_FOUND, false,
+                   registry_chain::ChainCause::vanished, ChainRig::kNodes - 1, 1, 1});
+}
 // W10f: the install stage throws at its entry. The result's chain goes to the pass's off-lock
 // disposal (the handles return to what a chainless watch owns), nothing is installed, and the
 // cause is `install_failed`. Section 2 is the keep half: a watch that already HOLDS a chain keeps
@@ -35674,7 +35683,8 @@ constexpr const char* kScratchHivePrefix = "Yuzu_r3_";
 class PrivScope {
 public:
     explicit PrivScope(const wchar_t* name) {
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_))
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                                &token_.h))
             return;
         TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 1;
@@ -35682,7 +35692,7 @@ public:
         if (!::LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
             return;
         DWORD prev_len = 0;
-        if (!::AdjustTokenPrivileges(token_, FALSE, &tp, sizeof(prev_), &prev_, &prev_len))
+        if (!::AdjustTokenPrivileges(token_.h, FALSE, &tp, sizeof(prev_), &prev_, &prev_len))
             return;
         if (::GetLastError() == ERROR_NOT_ALL_ASSIGNED) {
             not_held_ = true; // the privilege is not held by this token: an environment premise
@@ -35692,10 +35702,9 @@ public:
         changed_ = prev_len != 0;
     }
     ~PrivScope() {
+        // token_ (a UniqueHandle) is closed after this body, so the restore runs on a live token.
         if (changed_)
-            ::AdjustTokenPrivileges(token_, FALSE, &prev_, 0, nullptr, nullptr);
-        if (token_ != nullptr)
-            ::CloseHandle(token_);
+            ::AdjustTokenPrivileges(token_.h, FALSE, &prev_, 0, nullptr, nullptr);
     }
     PrivScope(const PrivScope&) = delete;
     PrivScope& operator=(const PrivScope&) = delete;
@@ -35706,7 +35715,7 @@ public:
     [[nodiscard]] bool not_held() const { return not_held_; }
 
 private:
-    HANDLE token_{nullptr};
+    UniqueHandle token_;
     TOKEN_PRIVILEGES prev_{};
     bool ok_{false};
     bool changed_{false};

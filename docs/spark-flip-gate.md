@@ -1928,8 +1928,7 @@ flip, with a red-first test each:
       evidence; the chain is on whenever an interval is set); a lane-full repair case, an everything-refused-then-recovery case and a
       case where the log hook and the failed-result hook both throw were not built (the first two are covered in
       substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
-      with the existing seams); a registry path with a doubled separator is not cut specially; the warn-slot
-      lookup has no `std::unreachable`; one lexical pin reads only the first occurrence of its token; and the Linux
+      with the existing seams); a registry path with a doubled separator is not cut specially; and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate or
       the one-component early return (the Windows cases do). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
       sampled check off (86400 s) and assert that the watches return; in 5 of 60 isolated rig runs (and 2 of 40 in an instrumented loop) one watch stayed at

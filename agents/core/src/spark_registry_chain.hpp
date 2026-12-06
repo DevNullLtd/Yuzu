@@ -193,6 +193,45 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
     return false; // an out-of-range value is not transient
 }
 
+/// The static text a ChainPartial warn names for an installed chain's cause (never a path or a
+/// name). A switch over every cause with a default-less shape, but NOT a compile-time guard: MSVC
+/// does not warn about an unhandled enumerator here (C4061/C4062 are off), so an unhandled cause
+/// reads as "unknown". The guards are the static_assert on kChainCauseCount above and the model
+/// test that pins the exact text of every cause (test_spark_registry_chain.cpp). The non-partial
+/// causes (off, complete, root) are never staged and read as "complete". Moved here from
+/// spark_registry.cpp so that the text is compiled and tested on every platform.
+[[nodiscard]] constexpr const char* chain_cause_text(ChainCause c) noexcept {
+    switch (c) {
+    case ChainCause::off:
+    case ChainCause::complete:
+    case ChainCause::root:
+        return "complete";
+    case ChainCause::denied:
+        return "an ancestor could not be opened or watched";
+    case ChainCause::denied_pair:
+        return "two adjacent ancestors could not be opened or watched";
+    case ChainCause::top_unreadable:
+        return "the top ancestor could not be opened or watched";
+    case ChainCause::vanished:
+        return "an ancestor was absent when it was opened";
+    case ChainCause::notify_failed:
+        return "a notification could not be registered on an ancestor";
+    case ChainCause::budget:
+        return "the time budget for opening ancestors was spent";
+    case ChainCause::exhausted:
+        return "a resource was exhausted while arming the chain";
+    case ChainCause::too_deep:
+        return "the path is too deep for the chain";
+    case ChainCause::no_wait:
+        return "the chain has no wait to deliver its signals";
+    case ChainCause::install_failed:
+        return "the chain install failed";
+    case ChainCause::stale:
+        return "the installed chain no longer matches the held depth";
+    }
+    return "unknown";
+}
+
 // -- Install predicates ------------------------------------------------------------------------
 
 /// The node count a COMPLETE chain holds for a result whose held key has `held` components: the

@@ -5279,10 +5279,14 @@ floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
 on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
 parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
-`[f2sentinel]` selection, cross-platform pure cases included (38 of the 84 cases; the 38 are the
-whole of E on Linux): 84 cases in 66 s standalone on
+`[f2sentinel]` selection, cross-platform pure cases included. It is 89 cases on the current tree
+(38 cross-platform pure cases, the whole of E on Linux, plus 51 Windows mechanism cases), counted
+at commit 8a85db83ed: the 38 from `yuzu_agent_tests --list-tests '[f2sentinel]'` on a Linux
+build, the 51 as the `TEST_CASE` headers in `test_spark_mechanism.cpp` that carry the tag (the same
+count run at 05790d14ab gives 84, 38 plus 46). The timing is older than the count: 84 cases in 66 s
+standalone on
 the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
-measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). Re-measure it whenever a case
+measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). The 89-case selection has not been timed. Re-measure it whenever a case
 is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
 given a longer timeout. No contention figure was measured for any agent shard: the only
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
@@ -5290,9 +5294,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 61 Windows chain cases of
-`test_spark_mechanism.cpp` and the 38 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 99 cases in all, so it is non-empty on Linux and macOS (38
+does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
+`test_spark_mechanism.cpp` and the 40 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 102 cases in all, so it is non-empty on Linux and macOS (40
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5301,7 +5305,8 @@ which is why F exists; with them out D is 100 cases and 117 to 118 s (98 passed,
 is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that
 timeout, and the timeout is deliberately not raised.
 
-Measured on one Windows rig (an elevated Administrator token, December 2026), under the real
+Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (the
+three cause-text cases that make it 102, two pure model cases and the W10h Windows case, joined later and were not timed on the rig), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
 all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all

@@ -202,11 +202,12 @@
  *     such an ancestor is an event and not only something the next sample finds. The chain can
  *     be PARTIAL: an ancestor that was refused, absent, unreadable or beyond the time budget, a
  *     path deeper than 63 ancestors and a failed wait leave part of the path unwatched
- *     (registry_chain::ChainCause names the cause), and a change there is found only by the
- *     next sample. The wait is ONE-SHOT: it is armed only by an install (a commit or a
- *     verification harvest), so after a signal the chain is deaf until the verification that
- *     answers it installs again, and a verification that cannot decide strikes (the third
- *     consecutive strike faults the watch, about three floors, 15 s, from the signal). The
+ *     (registry_chain::ChainCause names the cause), and a persistent change there is found by
+ *     the next sample, while a rename away and back through it inside one interval is found by
+ *     neither an event nor a sample. The wait is ONE-SHOT: it is armed only by an install (a
+ *     commit or a verification harvest), so after a signal the chain is deaf until the
+ *     verification that answers it installs again, and a verification that cannot decide strikes
+ *     (the third consecutive strike faults the watch, about three floors, 15 s, from the signal). The
  *     interval is the one enable switch: 0 means no chain and no extra open, and a positive
  *     value is not a rate governor (an event verification runs up to once per watch per floor
  *     whatever the interval). The ChainPartial warn is a first-occurrence marker, not a
@@ -782,44 +783,6 @@ static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 [[nodiscard]] bool name_worth_confirming(const ProbeResult& r, bool non_root) noexcept {
     return non_root && r.ok && r.mode == WatchMode::Target && r.key_name_queried &&
            r.key_name_status == 0;
-}
-
-/// The static text a ChainPartial warn names for an installed chain's cause (never a path or a
-/// name). A switch over every cause with a default-less shape, but NOT a compile-time guard: MSVC
-/// does not warn about an unhandled enumerator here (C4061/C4062 are off), so an unhandled cause
-/// reads as "unknown". The real guard is the static_assert on registry_chain::kChainCauseCount in
-/// spark_registry_chain.hpp; the non-partial causes are never staged and read as "complete".
-[[nodiscard]] constexpr const char* chain_cause_text(registry_chain::ChainCause c) noexcept {
-    using registry_chain::ChainCause;
-    switch (c) {
-    case ChainCause::off:
-    case ChainCause::complete:
-    case ChainCause::root:
-        return "complete";
-    case ChainCause::denied:
-        return "an ancestor could not be opened or watched";
-    case ChainCause::denied_pair:
-        return "two adjacent ancestors could not be opened or watched";
-    case ChainCause::top_unreadable:
-        return "the top ancestor could not be opened or watched";
-    case ChainCause::vanished:
-        return "an ancestor was absent when it was opened";
-    case ChainCause::notify_failed:
-        return "a notification could not be registered on an ancestor";
-    case ChainCause::budget:
-        return "the time budget for opening ancestors was spent";
-    case ChainCause::exhausted:
-        return "a resource was exhausted while arming the chain";
-    case ChainCause::too_deep:
-        return "the path is too deep for the chain";
-    case ChainCause::no_wait:
-        return "the chain has no wait to deliver its signals";
-    case ChainCause::install_failed:
-        return "the chain install failed";
-    case ChainCause::stale:
-        return "the installed chain no longer matches the held depth";
-    }
-    return "unknown";
 }
 
 class WindowsRegistryMechanism;
@@ -1665,7 +1628,10 @@ struct SweepWork {
 /// The slot of a warn kind in the hold-off tables (RegWatch::last_warn_at, the `warned_ever`
 /// bit). The static_asserts below are the guard that ties the table to the enum and to the public
 /// StagedWarnKind (a seventh kind fails them until it is given a slot); the switch itself is not
-/// one: MSVC does not warn about an unhandled enumerator (C4061/C4062 are off).
+/// one: MSVC does not warn about an unhandled enumerator (C4061/C4062 are off). Nothing in this
+/// file forms a kind from an integer, so control never leaves the switch: the closing
+/// `std::unreachable()` says so, the same closing statement as guardian_backend.hpp's two enum
+/// switches.
 [[nodiscard]] constexpr std::size_t warn_index(SweepWork::StagedWarn::Kind kind) noexcept {
     switch (kind) {
     case SweepWork::StagedWarn::Kind::NameMissing:
@@ -1681,7 +1647,7 @@ struct SweepWork {
     case SweepWork::StagedWarn::Kind::ChainPartial:
         return 5;
     }
-    return kWarnKinds; // unreachable: an out-of-range kind indexes nothing (the callers never pass one)
+    std::unreachable();
 }
 static_assert(static_cast<std::size_t>(SweepWork::StagedWarn::Kind::ChainPartial) + 1 == kWarnKinds,
               "kWarnKinds must count every StagedWarn::Kind: extend warn_index with the new kind");
@@ -2947,7 +2913,7 @@ private:
             // flag); try-guarded inside, so a failure drops the diagnostic and never the install.
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::ChainPartial, w,
                               static_cast<LONG>(res.chain_err), /*win32=*/true,
-                              chain_cause_text(cause));
+                              registry_chain::chain_cause_text(cause));
         else
             w.chain_partial_warned = false; // a complete (or root) chain ends the episode
         if (registry_chain::is_transient_partial(cause) && !registry_chain::is_partial(previous_cause) &&
