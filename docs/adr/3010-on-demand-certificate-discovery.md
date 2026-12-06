@@ -326,7 +326,7 @@ volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespac
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
 reached by two drive letters is walked twice.
 
-**D6 holds for the walk.** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
+**D10a holds for the walk.** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
 `user_dir_unmeasured`, until #9317 and #9311 are measured; Linux homes are read. The rule is applied to every entry of a
 listing (a pruned entry is retyped, never erased, so a page that ends in them still reaches the entries after it), to every
 unit root and to every refused mount: a volume mounted at or beneath a user directory is neither a unit nor a note. On Windows the

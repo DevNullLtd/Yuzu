@@ -409,7 +409,7 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK_FALSE(cw::user_dir_pruned("/Applications", "Safari.app", v));
 }
 
-TEST_CASE("walk plan: D6 holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",
+TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (a volume mounted in a user directory)",
           "[certificates_walk][plan]") {
     const std::vector<yuzu::shared::MountEntry> controls = {mount("/", "apfs", 1), mount("/Users/Shared/vol", "apfs", 20),
                                                             mount("/Volumes/Ext", "apfs", 21),
