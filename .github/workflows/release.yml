@@ -483,6 +483,11 @@ jobs:
       # yuzu_gw_config_files_tests reads the SHIPPED sys.config files; a layout
       # it cannot find the repository root in must fail the release, not skip.
       YUZU_REQUIRE_CONFIG_FILES_TEST: "1"
+      # The packages are image-only for kTLS (docs/user-manual/gateway.md):
+      # build no kTLS NIF here whatever headers Big Tam has, so provisioning
+      # libssl-dev cannot change what the tarball, .deb and .rpm carry. The
+      # "Assert no kTLS NIF in the gateway packages" step below enforces it.
+      YUZU_GW_KTLS_NIF: disabled
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -613,6 +618,32 @@ jobs:
           bash deploy/packaging/rpm/build-gateway-rpm.sh \
             --rel-dir gateway/_build/prod/rel/yuzu_gw \
             --version "$RPM_VERSION" $PRE_FLAG --output .
+
+      # kTLS is container-image-only: fail the release if the NIF reached any
+      # gateway package (YUZU_GW_KTLS_NIF=disabled above should prevent it).
+      - name: Assert no kTLS NIF in the gateway packages
+        run: |
+          set -euo pipefail
+          found=0
+          check() {  # $1 = artifact, $2 = its file list (captured first so a
+                     # listing failure stops the step under set -e)
+            if grep -q 'yuzu_gw_ktls_nif\.so' <<<"$2"; then
+              echo "::error::$1 contains the kTLS NIF (packages are image-only)"; found=1
+            fi
+          }
+          list=$(tar tzf yuzu-gateway-linux-x64.tar.gz); check yuzu-gateway-linux-x64.tar.gz "$list"
+          n=0
+          for f in ./yuzu-gateway*.deb; do
+            [ -e "$f" ] || continue; n=$((n+1))
+            list=$(dpkg-deb -c "$f"); check "$f" "$list"
+          done
+          for f in ./yuzu-gateway*.rpm; do
+            [ -e "$f" ] || continue; n=$((n+1))
+            list=$(rpm2cpio "$f" | cpio -t --quiet); check "$f" "$list"
+          done
+          [ "$n" -ge 2 ] || { echo "::error::expected a gateway .deb and .rpm to check, found $n"; exit 1; }
+          [ "$found" -eq 0 ]
+          echo "no kTLS NIF in the tarball and $n packages"
 
       # ── Gateway SBOMs (CycloneDX + SPDX), one per shipped file ──────
       # Each artifact is unpacked and scanned on its own, so the SBOM lists the

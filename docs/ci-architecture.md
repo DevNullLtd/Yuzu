@@ -1036,8 +1036,9 @@ with the script, which prints the reports when run by hand. A red non-PR run ope
 Accepted residual (owner Nathan, 2026-12-06): a red run, and the issue it opens, is public, so anyone can see THAT a
 failure exists and when; not where or how. No CI leg is set up to run the live kernel-TLS eunit tests or the NIF's
 kernel paths on a real kernel (nothing sets `YUZU_REQUIRE_KTLS_TESTS`): a self-hosted Big Tam job (needs `libssl-dev`
-and the `tls` module) is deferred to wave 2. Installing `libssl-dev` on Big Tam also changes what the release packages
-carry: `release.yml` `build-gateway` runs there, so its tarball, `.deb` and `.rpm` would then contain the NIF.
+and the `tls` module) is deferred to wave 2. Installing `libssl-dev` on Big Tam does not change what the release
+packages carry: `release.yml` `build-gateway` sets `YUZU_GW_KTLS_NIF=disabled`, and its "Assert no kTLS NIF in the
+gateway packages" step fails the release if the NIF is in the tarball, `.deb` or `.rpm`.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 

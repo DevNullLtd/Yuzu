@@ -15,7 +15,10 @@
 # back to OTP ssl), so a missing .so is loud where it matters. Set
 # YUZU_GW_KTLS_NIF=required (the gateway Dockerfiles do) to make a missing
 # header fail `rebar3 compile' instead. When the headers are present a compile
-# error always fails the build.
+# error always fails the build. Set YUZU_GW_KTLS_NIF=disabled (the release
+# workflow's package build does) to build no NIF whatever headers the host has,
+# so the tarball, .deb and .rpm stay image-only. Any other non-empty value is
+# refused.
 #
 # CC overrides the compiler. The output goes to a temporary name and is
 # renamed, so parallel rebar3 runs sharing this priv/ never load a
@@ -25,6 +28,18 @@ cd "$(dirname "$0")/.."
 : "${ERLANG_ROOT_DIR:?set by rebar3 for hooks}"
 : "${ERLANG_ERTS_VER:?set by rebar3 for hooks}"
 mkdir -p priv
+case "${YUZU_GW_KTLS_NIF:-}" in
+    ''|required) ;;
+    disabled)
+        echo "build_ktls_nif.sh: NOTICE: YUZU_GW_KTLS_NIF=disabled; the kTLS NIF is not built" >&2
+        rm -f priv/yuzu_gw_ktls_nif.so
+        exit 0
+        ;;
+    *)
+        echo "build_ktls_nif.sh: YUZU_GW_KTLS_NIF must be unset, required or disabled (got '${YUZU_GW_KTLS_NIF}')" >&2
+        exit 1
+        ;;
+esac
 tmp="priv/yuzu_gw_ktls_nif.so.tmp.$$"
 probe="priv/.ktls_probe.$$.c"
 trap 'rm -f "$tmp" "$probe"' EXIT

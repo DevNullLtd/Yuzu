@@ -2472,7 +2472,8 @@ turns it on.
 
 **Support status: experimental, opt-in, container images only.** The NIF is built
 into the gateway images; the release tarball and the `.deb`/`.rpm` packages are built
-on a host without the OpenSSL headers and do not carry it, so `ktls => true` on a package install refuses to start
+without it, and the release fails if it is found in one, so `ktls => true` on a
+package install refuses to start
 (`ktls_nif_not_loaded`); carrying the NIF in the packages is planned, not done. Keep
 pilots and production on OTP `ssl` until this mode is declared supported. A stricter
 agent-listener posture (TLS 1.3 only, a hybrid post-quantum key exchange, a required
