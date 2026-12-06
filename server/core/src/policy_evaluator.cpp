@@ -1712,8 +1712,8 @@ void PolicyEvaluator::collect_ready() {
         // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`. A check
         // of a `certificates` read action (`list`, `details` or `discover`), flagged by the stored-row
         // tier but ungated, IS dispatched; its answer is withheld by this exclusion and every target
-        // reads `unknown`. `certificates.scan` carries an execute gate, so a check of it is refused
-        // like a Forensics action and shows `blocked`.
+        // reads `unknown`. `certificates.scan` and `certificates.walk` carry an execute gate, so a check of
+        // either is refused like a Forensics action and shows `blocked`.
         const auto tier = d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
