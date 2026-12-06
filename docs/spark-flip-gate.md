@@ -1937,7 +1937,9 @@ flip, with a red-first test each:
       policy) are of lower priority. The other tracking issues of the chain row are #9603 (the measurements), #9654 (test gaps) and #9655
       (the Linux model's fidelity). (d) The #7658 counter export is a NAMED PR-B precondition, not only "owed before relied on":
       it must carry the chain counters (partial, starved, install failed, lines held off) and the verify-lane counters
-      `verify_workers_active` and `verify_admission_rejected`, because today a partial chain is invisible to the fleet. (e) REG-15-I2
+      `verify_workers_active` and `verify_admission_rejected`, because today a partial chain is invisible to the fleet. Note that an exported
+      `chain_debt_starved` reads 0 for a watch whose launches the lane keeps refusing (residual (5) of the register below), so the refusal
+      counters `chain_verify_refused` and `verify_admission_rejected` must be exported and read alongside it. (e) REG-15-I2
       (owner ruling 2026-11-16: the default is off because Security-log eviction cannot be undone) was reasoned on one open per key
       per interval. Owner Ruling 36 (2026-11-24, #7877 comment 7129473622, cited as Owner Ruling 36 in #9604) scheduled the 60 s flip once
       the chain exists and says it does not authorize the `prefer_spark` flip; it did not re-rule the cost. The chain makes the cost
@@ -1958,7 +1960,7 @@ flip, with a red-first test each:
       the end-to-end latency and the rename-loop throughput (no bound recorded: owner decision; the throughput is recorded and never
       enforced); the `stop()` duration at scale (#9603 probe UP-13; no bound recorded: owner decision); the sweeper cost at 50, 200 and 500 watches (the delivery plan's acceptance as #9603 quotes it: CPU below 1 percent of one
       core at 500 idle watches, `mu_` held below 5 ms per pass at p99); and the lane-pinned scenario, a verification lane full of chain
-      verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision). (j) Residuals (1) to (4) of the
+      verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision). (j) Residuals (1) to (5) of the
       register below are carried while dormant on the author's judgment alone: each must be fixed, or accepted by the owner on record,
       before PR-B. (k) Two further trackers: #9023 (applying the held R2 closure edits to this document; acceptance criterion 5 of #9604, which blocks
       the flip: applied, or explicitly deferred by the owner, before PR-B opens) and #9021 (the R2 measurement and CI evidence debt,
@@ -2272,7 +2274,7 @@ flip, with a red-first test each:
       one for a transient cause, the periodic repair is pulled forward to about one floor, ONCE. A first-commit partial
       chain gets no pull (it waits for its first periodic verification, up to the interval), and a cause that persists
       after the one repair waits the full interval again.
-    - **Residuals of the chain found by the final-range review (R3 PR-A; none closed; each is dormant while `prefer_spark_` is false AND
+    - **Residuals of the chain found by the final-range review and the review rounds after it ((1) to (4) by the final-range run, (5) by a later review round) (R3 PR-A; none closed; each is dormant while `prefer_spark_` is false AND
       the factory path-verification interval is 0, so no shipped agent can reach it).**
       (1) No backoff on the periodic re-arm of a partial chain (g4-up-3). A watch whose chain stays partial, or that is in Ancestor
       mode, re-arms its chain at every periodic verification. For a permanent cause (`denied`, `vanished`, `notify_failed`) that
@@ -2284,7 +2286,7 @@ flip, with a red-first test each:
       shared 4-slot lane and admission backoff, and the full-lane restamp wake); the periodic re-arm backoff itself is not in its body, it is
       a drafted comment that has not been posted.
       (2) The unnamed-watch strike counts any signal (g4-up-4). The strike of an event verification of a watch that recorded no key name
-      does not look at what changed: three signals at least one floor apart fault the watch with no rename, once per watch. A standard
+      does not look at what changed: three signals at least one floor apart fault the watch with no rename, once per unnamed episode. A standard
       user's own sibling churn under `HKU\<SID>` can do it, after about three floors (15 s), costing a Faulted edge, a 30 s deaf
       retry and a resync. Carried while dormant for the same two reasons (author judgment), and because the ladder is bounded to one per unnamed
       episode; owner ruling pending. Tracker: to be filed (the text is drafted).
@@ -2296,7 +2298,19 @@ flip, with a red-first test each:
       (4) `stop()` closes handles one at a time with no bound (g4-up-6). Each watch can now hold up to 63 more handles, and a close
       stalled by a long hive operation (an open stalled up to 1.3 s in an earlier measurement; the close was not measured) could push a
       service stop past the service-control timeout and the stop watchdog (#3737). Carried while dormant for the same two reasons (author judgment);
-      owner ruling pending. Tracker: #9603 (its probe UP-13 measures `stop()` duration; 256 watches at depth 20 during a large hive save).
+      owner ruling pending. Tracker: #9603 (its probe UP-13 measures `stop()` wall time at 50, 200 and 500 watches, each at depth 8 and at depth 63).
+      (5) The starvation line cannot see a persistent launch refusal (g8f-sre-1, g8f-up-1). The seventh per-watch warning latches only
+      from Idle visits: the watch must be Idle with its chain debt due at two visits at least three floors (15 s at the 5 s floor)
+      apart, with no launch between them (the verification lane had no room, or the sweeper did not reach the watch in time). A
+      launch the lane declines parks the watch Deferred on the 50 ms to 30 s admission back-off, and a Deferred watch returns to Idle
+      only through Pending, which ends the episode, so a persistent launch refusal, and any chain-on interval of 15 s or less under a
+      lane that stays saturated, never produce the line. They are visible only through the counters `chain_verify_refused` and
+      `verify_admission_rejected`, which are test-only until #7658, and an exported `chain_debt_starved` would read 0 for them. The
+      option the owner may choose instead: also stop clearing the episode on a Pending periodic verification of an armed watch, so a
+      refusal loop accumulates time; its cost is that the false fire returns after a periodic verification that stays in flight for
+      more than 15 s (the case the clear on Pending was added to fix). Carried while dormant on the same two grounds (author
+      judgment); owner ruling pending. Tracker: #9651 covers only the lane half (outcomes 2 and 3); the text for a tracker comment is
+      drafted in `final/issue-edits.md` (the #9651 comment, point 3) and has not been posted.
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
@@ -4836,7 +4850,7 @@ at that point, or no later than the PR-5 merge if that comes first, they must be
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
 
-**A fifth deliverable (Gate 8 enterprise-readiness, #7877 R3 PR-A), owned by the PR-5 author:** when `prefer_spark_` flips, remove every hard-coded sentence saying the Registry spark is "not enabled in any shipped agent" (each is true today and false after the flip), in these files: the `--spark-registry-path-verify-interval` help text in `agents/core/src/main.cpp`; the effective-state boot line in `agents/core/src/agent.cpp` (inside the `_WIN32` block that logs it); the Registry paragraph of `deploy/config/yuzu-agent.env.example`; the Registry paragraph of `docs/user-manual/guaranteed-state.md` (around line 82); and the changelog fragment `changelog.d/7877-registry-ancestor-chain.security.md` (the fragment in the tree until release; after release the flip's own fragment states the new posture instead). The PR-B interval-default flip removes only the interval layer, so it does not remove these sentences: they stay true until `prefer_spark_` is true for some agent.
+**A fifth deliverable (Gate 8 enterprise-readiness, #7877 R3 PR-A), owned by the PR-5 author:** when `prefer_spark_` flips, remove every hard-coded sentence saying the Registry spark is "not enabled in any shipped agent" (each is true today and false after the flip), in these files: the `--spark-registry-path-verify-interval` help text in `agents/core/src/main.cpp`; the effective-state boot line in `agents/core/src/agent.cpp` (inside the `_WIN32` block that logs it); the Registry paragraph of `deploy/config/yuzu-agent.env.example`; the Registry paragraph of `docs/user-manual/guaranteed-state.md` (around line 82, the sentence "not enabled in any shipped agent" in the chain's heading) AND the `--spark-registry-path-verify-interval` paragraph of the same file (around line 838, which says "No shipped agent arms a Registry spark watch today": a second sentence that is false after the flip); and the changelog fragment `changelog.d/7877-registry-ancestor-chain.security.md` (the fragment in the tree until release; after release the flip's own fragment states the new posture instead). The PR-B interval-default flip removes only the interval layer, so it does not remove these sentences: they stay true until `prefer_spark_` is true for some agent.
 
 **Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
 present-tense statements that these lines are written synchronously, and that a blocked log sink
