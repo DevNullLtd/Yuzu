@@ -40,9 +40,10 @@ cat > "$work/bin/psql" <<'EOF'
 sql="${!#}"
 rows() { while IFS= read -r line; do printf '%s\r\n' "$line"; done < "$1"; }
 case "$sql" in
-  *WITH\ \(FORCE\)) [[ -f "$FAKE_DIR/fail_force" ]] && { echo "fake psql: ERROR: must be owner" >&2; exit 1; }
+  *WITH\ \(FORCE\)) [[ -f "$FAKE_DIR/fail_force" ]] && exit 124  # as timeout 60 reports
                     printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
-  DROP\ DATABASE*) printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
+  DROP\ DATABASE*) [[ -f "$FAKE_DIR/fail_plain" ]] && { echo "ERROR: database is being accessed by other users" >&2; exit 1; }
+                    printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
   *rolsuper*) [[ -f "$FAKE_DIR/fail_super" ]] && { echo "fake psql: timeout" >&2; exit 124; }
               printf 't\r\n' ;;
   *count\(\*\)*NOT\ \(*) printf '0\r\n' ;;
@@ -110,14 +111,24 @@ touch "$work/fail_super"
 run_case "a failed superuser check turns the run red" 1 2
 rm -f "$work/fail_super"
 
-# 4. Pass A's FORCE drops fail (privileges, server error, timeout): pass B's
+# 4. Pass A's FORCE drops time out (or fail on privileges, a server error): pass B's
 #    drop still runs, and the run is red. (Pass B failing without FORCE is the
 #    designed veto of a racing connection and stays green.)
 printf '%s\n' yuzu_test_1700000000_a yuzu_test_1700000000_b > "$work/pass_a"
 printf '%s\n' yuzu_test_old_x > "$work/pass_b"
 touch "$work/fail_force"
 run_case "a failed FORCE drop turns the run red" 1 1
+grep -q "FORCE drop of yuzu_test_1700000000_a failed (timed out after 60 s)" "$work/out" \
+  || { echo "FAIL: the FORCE-drop warning does not say it timed out"; failures=$((failures + 1)); }
 rm -f "$work/fail_force"
+
+# 5. Pass B's drop (no FORCE) fails because a connection raced in: that is the
+#    designed veto, so the database stays and the run stays green.
+printf '%s\n' yuzu_test_1700000000_a > "$work/pass_a"
+printf '%s\n' yuzu_test_old_x > "$work/pass_b"
+touch "$work/fail_plain"
+run_case "a vetoed pass-B drop stays green" 0 1
+rm -f "$work/fail_plain"
 
 if (( failures )); then
   echo "$failures failure(s)"
