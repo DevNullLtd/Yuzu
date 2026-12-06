@@ -79,9 +79,10 @@ inline constexpr std::array<CommandCapability, 6> kPluginActionCatalogueCertific
         // of the device that runs it, and reports the certificates in them with every decoded data point. It
         // writes nothing, never parses or returns a private key and fetches no secret: the keystore passwords it tries are
         // none, empty and Java's default. Gated AdminOrApproval because it opens files nobody named, unlike
-        // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param: its sealed `cursor`
-        // is agent-issued, the server never retains the `cursor` request parameter, and an approval ticket is
-        // spent by one dispatch (a resumed slice is a new dispatch).
+        // `discover`'s fixed OS stores. Like `discover` it declares NO continuation_param (the one row of this
+        // plugin that does is `walk`, below): its sealed `cursor` is agent-issued, the server never retains the
+        // `cursor` request parameter, and an approval ticket is spent by one dispatch (a resumed slice is a new
+        // dispatch).
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
