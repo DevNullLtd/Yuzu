@@ -507,19 +507,15 @@ ktls_reload(#{tls := Tls, token := Token} = Ktls) ->
                     logger:notice("gateway kTLS listener: certificate files changed; "
                                   "new handshakes use them"),
                     New;
-                {error, Reason} ->
+                {error, {Class, _}} ->
+                    %% the class only: the detail can name a file
                     logger:warning("gateway kTLS listener: certificate files changed but "
                                    "the new context does not build (~0p); keeping the "
-                                   "current one", [reason_class(Reason)]),
+                                   "current one", [Class]),
                     Token
             end
     end,
     Ktls#{token => Next, timer => ktls_reload_timer()}.
-
-%% The shape of a context error, without its text (which can name a file).
-reason_class({Tag, _}) when is_atom(Tag) -> Tag;
-reason_class(Tag) when is_atom(Tag) -> Tag;
-reason_class(_) -> other.
 
 transport_opts(Entry, Tls) ->
     #{port := Port} = Listen = maps:get(listen, Entry),

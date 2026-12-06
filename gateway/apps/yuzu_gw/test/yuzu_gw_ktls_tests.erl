@@ -20,12 +20,20 @@
 %%%   - behind a PROXY-protocol relay the header's address is the origin and
 %%%     the client certificate still reaches the handler (TLS end to end);
 %%%   - ALPN settles on h2 (an http/1.1-only client is refused), the listener
-%%%     is TLS 1.2 only, and the handshakes are counted.
+%%%     is TLS 1.2 only, and the handshakes are counted;
+%%%   - a rotated certificate and key are served after the listener's file
+%%%     check, and a pair that does not build keeps the current context;
+%%%   - PARITY: the same five clients (no certificate, the CA-issued agent
+%%%     certificate, a self-signed one, an expired CA-issued one, and the
+%%%     agent's certificate without its key) get the same outcome from an OTP
+%%%     ssl listener and a kTLS listener, for the witnessing and the one-way
+%%%     posture, and the outcome is the one the posture promises.
 %%% Only one kTLS listener can run per node, so each posture has its own setup.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_ktls_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 %% the service of the listeners here
 -export([heartbeat/2]).
@@ -136,6 +144,186 @@ proxied_test_() ->
                                 cert_origin_of(S, undefined))
                end}]
          end).
+
+%%%-------------------------------------------------------------------
+%%% Live: parity with the OTP ssl path, client by client
+%%%-------------------------------------------------------------------
+
+%% The same clients against an OTP ssl listener and a kTLS listener of the
+%% same posture; what the handler sees (the witnessed leaf, byte for byte, and
+%% the witnessing marker) or the refusal must be the same on both.
+parity_test_() ->
+    {setup,
+     fun parity_setup/0,
+     fun parity_cleanup/1,
+     fun(#{} = S) ->
+             [{"witnessing: " ++ Label ++ " gets the same outcome on ssl and kTLS",
+               fun() -> parity(S, witness, Client) end}
+              || {Label, Client} <- clients()]
+             ++ [{"one-way: " ++ Label ++ " gets the same outcome on ssl and kTLS",
+                  fun() -> parity(S, oneway, Client) end}
+                 || {Label, Client} <- clients()];
+        ({skip, Why}) ->
+             skipped("parity", Why)
+     end}.
+
+clients() ->
+    [{"no certificate", undefined},
+     {"the agent's CA-issued certificate", "agent"},
+     {"a self-signed certificate (bad: no chain to the CA)", "selfs"},
+     {"an EXPIRED CA-issued certificate", "expired"},
+     {"the agent's certificate without its key", wrong_key}].
+
+parity_setup() ->
+    case live_kernel() of
+        ok ->
+            case yuzu_gw_authz_tests:setup_certs() of
+                {error, Why} ->
+                    {skip, {certs, Why}};
+                Certs = #{dir := Dir, ca := Ca} ->
+                    {ok, _} = application:ensure_all_started(ssl),
+                    ok = make_expired(Certs),
+                    Base = #{certfile => filename:join(Dir, "gw.pem"),
+                             keyfile => filename:join(Dir, "gw.key"), cacertfile => Ca},
+                    Witness = Base#{verify => verify_peer, fail_if_no_peer_cert => false,
+                                    witness_client_cert => true},
+                    OneWay = Base#{verify => verify_none, fail_if_no_peer_cert => false},
+                    Start = fun(Name, Tls) ->
+                                yuzu_gw_test_listener:start(
+                                  #{name => Name, service_protos => [agent_pb],
+                                    services => #{?SVC => ?MODULE}, tls => Tls})
+                            end,
+                    %% one kTLS listener per node: the one-way pair runs after the
+                    %% witnessing pair, on a listener started then (parity/3)
+                    {SslW, SslWPid} = Start(parity_ssl_witness, Witness),
+                    {SslO, SslOPid} = Start(parity_ssl_oneway, OneWay),
+                    #{certs => Certs, start => Start, ktls_tls => #{witness => Witness#{ktls => true},
+                                                                  oneway => OneWay#{ktls => true}},
+                      ssl_ports => #{witness => SslW, oneway => SslO},
+                      listeners => [SslWPid, SslOPid]}
+            end;
+        {skip, _} = Skip ->
+            Skip
+    end.
+
+parity_cleanup({skip, _}) ->
+    ok;
+parity_cleanup(#{certs := Certs, listeners := Pids}) ->
+    [ok = yuzu_gw_test_listener:stop(P) || P <- Pids],
+    yuzu_gw_authz_tests:cleanup_certs(Certs).
+
+parity(#{start := Start, ktls_tls := KTls, ssl_ports := SslPorts} = S, Posture, Client) ->
+    {KPort, KPid} = Start(list_to_atom("parity_ktls_" ++ atom_to_list(Posture)),
+                          maps:get(Posture, KTls)),
+    try
+        Ssl = outcome(S#{port => maps:get(Posture, SslPorts)}, Client),
+        Ktls = outcome(S#{port => KPort}, Client),
+        ?assertEqual(Ssl, Ktls),
+        %% and the outcome is the one the posture promises
+        ?assertEqual(expected(S, Posture, Client), Ktls)
+    after
+        ok = yuzu_gw_test_listener:stop(KPid)
+    end.
+
+outcome(#{certs := #{dir := Dir}} = S, wrong_key) ->
+    case raw_connect(S, [{certfile, filename:join(Dir, "agent.pem")},
+                         {keyfile, filename:join(Dir, "selfs.key")}]) of
+        {ok, connected} -> served;
+        {error, _} -> refused
+    end;
+outcome(S, Leaf) ->
+    cert_of(S, Leaf).
+
+%% wrong_key is `refused' in BOTH postures: the OTP client itself will not use a
+%% certificate with a key that does not match it, so on the one-way listener
+%% (which asks for no certificate) the refusal is the client's. The row proves
+%% the two paths agree; it does not on its own prove the SERVER checks
+%% CertificateVerify (OpenSSL always does; the fuzz harness drives it with
+%% mutated client records). The same holds for the ssl path's CH-3 test in
+%% yuzu_grpc_client_tls_tests.
+expected(_S, _Posture, wrong_key) -> refused;
+expected(_S, witness, undefined) -> {none, true};
+expected(S, witness, Leaf) -> {der(S, Leaf), true};
+expected(_S, oneway, _Leaf) -> {none, false}.
+
+%% expired.pem: agent.pem re-signed by the test CA with a validity that ended in
+%% 2020, and agent.key as its key.
+make_expired(#{dir := Dir}) ->
+    {ok, CaKeyPem} = file:read_file(filename:join(Dir, "ca.key")),
+    [CaKey] = [public_key:pem_entry_decode(E) || {'ECPrivateKey', _, _} = E
+                                                   <- public_key:pem_decode(CaKeyPem)],
+    {ok, AgentPem} = file:read_file(filename:join(Dir, "agent.pem")),
+    [{'Certificate', AgentDer, not_encrypted} | _] = public_key:pem_decode(AgentPem),
+    #'OTPCertificate'{tbsCertificate = Tbs} = public_key:pkix_decode_cert(AgentDer, otp),
+    Expired = Tbs#'OTPTBSCertificate'{
+                serialNumber = Tbs#'OTPTBSCertificate'.serialNumber + 1,
+                validity = #'Validity'{notBefore = {utcTime, "200101000000Z"},
+                                       notAfter = {utcTime, "200102000000Z"}}},
+    Der = public_key:pkix_sign(Expired, CaKey),
+    ok = file:write_file(filename:join(Dir, "expired.pem"),
+                         public_key:pem_encode([{'Certificate', Der, not_encrypted}])),
+    {ok, _} = file:copy(filename:join(Dir, "agent.key"), filename:join(Dir, "expired.key")),
+    ok.
+
+%%%-------------------------------------------------------------------
+%%% Live: the context follows its certificate files
+%%%-------------------------------------------------------------------
+
+reload_test_() ->
+    {setup,
+     fun reload_setup/0,
+     fun cleanup/1,
+     fun(#{} = S) ->
+             [{"a rotated certificate and key are served by new handshakes after the check; "
+               "a file that does not build keeps the current context",
+               fun() -> reload(S) end}];
+        ({skip, Why}) ->
+             skipped("reload", Why)
+     end}.
+
+reload_setup() ->
+    case live_kernel() of
+        ok ->
+            case yuzu_gw_authz_tests:setup_certs() of
+                {error, Why} ->
+                    {skip, {certs, Why}};
+                Certs = #{dir := Dir, ca := Ca} ->
+                    {ok, _} = application:ensure_all_started(ssl),
+                    [{ok, _} = file:copy(filename:join(Dir, "gw" ++ Ext), filename:join(Dir, "live" ++ Ext))
+                     || Ext <- [".pem", ".key"]],
+                    Tls = #{certfile => filename:join(Dir, "live.pem"),
+                            keyfile => filename:join(Dir, "live.key"),
+                            cacertfile => Ca, ktls => true, verify => verify_none},
+                    {Port, Pid} = yuzu_gw_test_listener:start(
+                                    #{name => ktls_reload, service_protos => [agent_pb],
+                                      services => #{?SVC => ?MODULE}, tls => Tls}),
+                    #{certs => Certs, port => Port, listener => Pid, relay => undefined}
+            end;
+        {skip, _} = Skip ->
+            Skip
+    end.
+
+reload(#{certs := #{dir := Dir}, listener := Pid} = S) ->
+    Recheck = fun() -> Pid ! ktls_reload, _ = sys:get_state(Pid), ok end,
+    ?assertEqual(der(S, "gw"), server_cert(S)),
+    [{ok, _} = file:copy(filename:join(Dir, "srv" ++ Ext), filename:join(Dir, "live" ++ Ext))
+     || Ext <- [".pem", ".key"]],
+    ok = Recheck(),
+    ?assertEqual(der(S, "srv"), server_cert(S)),
+    %% a key that does not match the certificate: the context does not build
+    {ok, _} = file:copy(filename:join(Dir, "gw.key"), filename:join(Dir, "live.key")),
+    ok = Recheck(),
+    ?assertEqual(der(S, "srv"), server_cert(S)).
+
+%% The SHA-256 (hex) of the leaf a fresh handshake is served.
+server_cert(#{port := Port, certs := #{ca := Ca}}) ->
+    {ok, Sock} = ssl:connect("127.0.0.1", Port,
+                             [{cacertfile, Ca}, {verify, verify_peer}, {versions, ['tlsv1.2']},
+                              {server_name_indication, "localhost"},
+                              {alpn_advertised_protocols, [<<"h2">>]}], 5000),
+    {ok, Der} = ssl:peercert(Sock),
+    ok = ssl:close(Sock),
+    binary:encode_hex(crypto:hash(sha256, Der)).
 
 %%%-------------------------------------------------------------------
 %%% Fixture
