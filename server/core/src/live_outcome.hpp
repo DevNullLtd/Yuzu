@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <string_view>
 
 namespace yuzu::server::live {
@@ -78,6 +79,39 @@ record_lookup_degrade_label(std::string_view reason) noexcept {
             return kRecordLookupDegradeReasons[i];
     return "other";
 }
+
+/// The SECOND degraded-record-read counter, for the poll surfaces other than the device card (the
+/// Echo tree and hardware CI polls now, the DEX perf polls later): `kPollRecordLookupDegradedMetric
+/// {surface, reason}`. Same rule as the first: it moves only on a real lookup degrade (the
+/// `PollBindVerdict::degrade_reason` of `decide_poll_record_bind`), never on a miss, a mismatch or
+/// an owner refusal, so it signals nothing about which command ids exist. It is a SEPARATE series
+/// from `kLiveRecordLookupDegradedMetric` (whose alert is sized for the device card's poll volume)
+/// and no alert is attached to it. `reason` is the SAME closed set as the first counter.
+inline constexpr char kPollRecordLookupDegradedMetric[] =
+    "yuzu_server_poll_record_lookup_degraded_total";
+
+/// The closed `surface` label set of `kPollRecordLookupDegradedMetric`; `other` is last. Adding a
+/// surface means inserting it before `other` and nothing else here changes.
+inline constexpr std::array<std::string_view, 3> kPollRecordDegradeSurfaces = {
+    "echo_tree", "hardware_ci", "other"};
+static_assert(kPollRecordDegradeSurfaces.back() == std::string_view("other"),
+              "`other` must be the last entry: poll_record_degrade_surface_label() stops one short");
+
+/// The metric label for a surface text: the matching entry (the label is that entry, never the
+/// argument), else `other`, so an unexpected string is never a label value.
+[[nodiscard]] constexpr std::string_view
+poll_record_degrade_surface_label(std::string_view surface) noexcept {
+    for (std::size_t i = 0; i + 1 < kPollRecordDegradeSurfaces.size(); ++i)
+        if (surface == kPollRecordDegradeSurfaces[i])
+            return kPollRecordDegradeSurfaces[i];
+    return "other";
+}
+
+/// What a route that binds a poll to its dispatch record is handed to report a lookup degrade:
+/// `(surface, reason)`, both raw text (the implementation collapses each onto its closed label
+/// set). An empty function counts nothing. The route includes no metrics header: the server builds
+/// it once from the registry (`make_poll_record_degrade_fn`, poll_record_degrade_metric.hpp).
+using PollRecordDegradeFn = std::function<void(std::string_view surface, std::string_view reason)>;
 
 /// Every value `kind_label` can return: the 22 live kind names (the rows of the kind table in
 /// live_model.cpp, served or not) and `unknown`, so the boot-time pre-seeding walks the closed set.
