@@ -306,6 +306,19 @@ TEST_CASE("FileSearchJobStore list_active reports a lease timeout and a query er
     }
 }
 
+TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial deadline",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a"});
+    CHECK(fx.scalar("SELECT version FROM public.schema_meta "
+                    "WHERE store = 'file_search_job_store'") == "2");
+    CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
+                    "WHERE job_id = 'j1'") == "0");
+    CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
+                    "WHERE table_schema = 'file_search_job_store' AND table_name = 'jobs' "
+                    "AND column_name = 'canary_deadline_ms'") == "YES");
+}
+
 TEST_CASE("FileSearchJobStore is not open on a migration failure", "[pg][store][file_search_job]") {
     YUZU_REQUIRE_PG_MIGRATION_DB(db);
     {

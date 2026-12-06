@@ -81,6 +81,17 @@ const std::vector<pg::PgMigration>& migrations() {
             "  PRIMARY KEY (job_id, agent_id, seq),"
             "  FOREIGN KEY (job_id, agent_id) REFERENCES job_device (job_id, agent_id)"
             "    ON DELETE CASCADE);"},
+        // Migration 2, additive: the state the busy bound (#9228) and the trial rules (#9235)
+        // need, and the two indexes the bounded reads use. The trial deadline is unset until the
+        // trial's first dispatch. The pending index carries the WHOLE order the ready read sorts
+        // in: `create_job` gives every device of a job the same `updated_at_ms`, so an index that
+        // stopped there would leave a whole new job to be sorted on every read.
+        {2, "ALTER TABLE jobs ALTER COLUMN canary_deadline_ms DROP NOT NULL;"
+            "ALTER TABLE job_device ADD COLUMN busy INT NOT NULL DEFAULT 0;"
+            "CREATE INDEX job_device_pending_idx"
+            "  ON job_device (job_id, updated_at_ms, canary DESC, agent_id)"
+            "  WHERE state = 'pending';"
+            "CREATE INDEX job_device_canary_idx ON job_device (job_id) WHERE canary;"},
     };
     return kMigrations;
 }
