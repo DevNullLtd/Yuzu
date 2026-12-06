@@ -39,6 +39,13 @@ clears it before the storage is gone. The helper is non-copyable. It is used by 
 the same kind, nulled by a statement at the end of the case rather than by a destructor; its stand-in handling
 predates this change and is not altered by it (the change only adds the fourth argument to its resolver calls).
 
+Round 4 (`9dbf0d10ce`, after the range pinned above) adds one more test-side owner in the same file: the case
+`a session re-registered during the directory read ...` holds a database `ACCESS EXCLUSIVE` lock through the
+RAII `HeldLocks` and runs the resolver on one worker thread owned by the RAII `Workers`; its destructor rolls
+the lock back and joins on every exit path, including a failed `REQUIRE`. The shared test pool grows from 2
+to 3 connections so the holder, the parked read and the lock-waiter probe each get one. No production file
+changes in that commit.
+
 ## What is NOT introduced
 
 No new background loop, sampler, thread or timer; no change to lock order; no new allocation pattern in
