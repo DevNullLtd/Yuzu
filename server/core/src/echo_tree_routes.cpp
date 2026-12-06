@@ -132,8 +132,8 @@ constexpr const char* kServiceScopedRunRefusal =
 // The capture-sources push reads no result, so the run arms' reason (its results could not be read
 // back) does not apply to it. A service-scoped token is refused there by owner ruling (#9163): a
 // token confined to a service does not change what a device captures, which stays with an operator
-// session. Refused before any permission probe, the result counter and any dispatch, and with one
-// `failure` audit row.
+// session. Refused after the permission checks and before the result counter and any dispatch, with
+// one `failure` audit row.
 constexpr const char* kServiceScopedPushRefusal =
     "Service-scoped API tokens cannot change capture sources. Use an operator session.";
 
@@ -1440,27 +1440,6 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
             res.status = 400;
             return;
         }
-        // Refused before any permission probe, the result counter and any dispatch: see
-        // `kServiceScopedPushRefusal`. After the device id checks, so the id that reaches
-        // `target_id` is the audit-safe one. The one `failure` row names the operator account
-        // that minted the token and carries no request text. A row that cannot be stored does not
-        // change the refusal (nothing was going to be sent): the header carries the signal.
-        if (is_service_scoped_session(*session)) {
-            if (audit_as_session_fn_) {
-                const AuditFn refusal_audit =
-                    [this, &session](const httplib::Request& rq, const std::string& action,
-                                     const std::string& result, const std::string& target_type,
-                                     const std::string& target_id, const std::string& text) {
-                        return audit_as_session_fn_(
-                            rq, *session, auth::role_to_string(auth::effective_role(*session)),
-                            action, result, target_type, target_id, text);
-                    };
-                audit_service_scoped_refusal(refusal_audit, req, res, "echo.sources.configure",
-                                             device);
-            }
-            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
-            return;
-        }
         if (!scoped_perm_fn_(req, res, "Infrastructure", "Read", device)) {
             push_toast(res, "The push was refused by the permission check.", "error");
             return;
@@ -1473,6 +1452,31 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         if (!dispatch_fn_) {
             push_refusal(res, "Live device dispatch is unavailable on this server.",
                          "Live device dispatch is unavailable on this server.");
+            return;
+        }
+        // Refused after the permission checks (so a token is audited only for a device it may
+        // act on, as at the run arms) and before the `attempted` row, the result counter and any
+        // dispatch: see `kServiceScopedPushRefusal`. The one `failure` row names the operator
+        // account that minted the token and carries no request text. A row that cannot be stored
+        // does not change the refusal (nothing was going to be sent): the header carries the signal.
+        if (is_service_scoped_session(*session)) {
+            if (audit_as_session_fn_) {
+                const AuditFn refusal_audit =
+                    [this, &session](const httplib::Request& rq, const std::string& action,
+                                     const std::string& result, const std::string& target_type,
+                                     const std::string& target_id, const std::string& text) {
+                        return audit_as_session_fn_(
+                            rq, *session, auth::role_to_string(auth::effective_role(*session)),
+                            action, result, target_type, target_id, text);
+                    };
+                audit_service_scoped_refusal(refusal_audit, req, res, "echo.sources.configure",
+                                             device);
+            } else {
+                // A wiring fault, not an audit-store outage: the refusal stands with no row.
+                spdlog::error("capture-sources push: no session-bound audit writer wired, the "
+                              "service-scoped refusal wrote no audit row");
+            }
+            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
             return;
         }
         // Allowlist of source names — never interpolate an arbitrary token into the

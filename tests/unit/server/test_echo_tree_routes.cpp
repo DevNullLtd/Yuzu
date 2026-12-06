@@ -2554,8 +2554,9 @@ TEST_CASE("capture-sources push: every result series exists before the first pus
                         "}") != std::string::npos);
 }
 
-// #9163: owner ruling, the push is refused for a service-scoped token. The refusal comes before any
-// permission probe, the result counter and any dispatch, and it writes one `failure` audit row.
+// #9163: owner ruling, the push is refused for a service-scoped token. The refusal comes after the
+// Read and Execute checks (so a row is written only for a device the token may act on), before the
+// result counter and any dispatch, and it writes one `failure` audit row.
 TEST_CASE("capture-sources push: a service-scoped token is refused before anything happens",
           "[echo][routes][capture-sources][metrics][owner_bind]") {
     const auto no_series_counted = [](EchoHarness& h) {
@@ -2575,14 +2576,39 @@ TEST_CASE("capture-sources push: a service-scoped token is refused before anythi
         CHECK(toast_of(*r).at("level") == "error");
         CHECK(r->get_header_value("Sec-Audit-Failed").empty());
         CHECK(h.dispatch_calls == 0);
+        CHECK(h.write_probes == 0);
+        CHECK(h.scoped_calls == 2); // the Read and the Execute check both ran first
         CHECK(h.find_audit("echo.sources.configure", "attempted") == nullptr);
         CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
         const auto* row = h.find_audit("echo.sources.configure", "failure");
         REQUIRE(row != nullptr);
         CHECK(row->target_id == "dev-A");
         CHECK(row->detail == "service_scoped_refused");
+        CHECK(row->principal == "alice"); // the minting account, stamped by the session-bound writer
         CHECK(h.audit_log.size() == 1);
         no_series_counted(h);
+    }
+    SECTION("a device the token may not read gets the gate's refusal and no row from this arm") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.allow_read = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") ==
+              std::string::npos);
+        CHECK(h.find_audit("echo.sources.configure", "failure") == nullptr);
+        CHECK(h.dispatch_calls == 0);
+        no_series_counted(h);
+    }
+    SECTION("without Execute the Execute note is shown and no row is written") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.allow_execute = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("needs the <b>Execute</b> permission") != std::string::npos);
+        CHECK(h.find_audit("echo.sources.configure", "failure") == nullptr);
+        CHECK(h.dispatch_calls == 0);
     }
     SECTION("a row that cannot be stored flags the response and the refusal stands") {
         EchoHarness h;
@@ -2599,7 +2625,8 @@ TEST_CASE("capture-sources push: a service-scoped token is refused before anythi
     SECTION("an unsafe device id is refused first and writes no row") {
         EchoHarness h;
         h.service_scoped = true;
-        const auto r = h.sink.Post("/fragments/echo/capture-sources/push?device=a%0Ab&changes=process%3Don", "");
+        const auto r = h.sink.Post(
+            "/fragments/echo/capture-sources/push?device=a%0Ab&changes=process%3Don", "");
         REQUIRE(r);
         CHECK(r->status == 400);
         CHECK(h.audit_log.empty());

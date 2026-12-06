@@ -33,7 +33,9 @@ ECHO TREE (server/core/src/echo_tree_routes.{hpp,cpp} + server.cpp):
      first call, `/capture-sources/load` first call) calls `is_service_scoped_session(` BEFORE its first
      `dispatch_fn_("echo"` call; `/process-tree/detail` refuses a service-scoped session before
      `cache_render_detail(` and keeps the username comparison. (The capture-sources PUSH arm
-     dispatches a write whose result is never polled; it is not a run arm of this kind.)
+     dispatches a write whose result is never polled, so it is not a run arm of this kind; it
+     refuses a service-scoped session by owner ruling, after its Read and Execute checks and before
+     its first dispatch, which is pinned here too.)
   5. echo_tree_routes.cpp names neither `execution_owner_key` nor the headers that define it.
   6. The only direct call of the response reader in echo_tree_routes.cpp is the ONE `responses_fn(`
      inside `poll_command` (behind the bound check); no route calls `responses_fn_(` itself (every
@@ -257,6 +259,20 @@ def problems(files: dict[str, str]) -> list[str]:
                         f'dispatch_fn_("echo" call')
         if "kServiceScopedRunRefusal" not in b[i_ref:i_dis if i_dis > 0 else None]:
             errs.append(f"{ECHO_CPP}: {route} must answer the service-scoped refusal note")
+    push_b = route_body(cpp, "/fragments/echo/capture-sources/push")
+    if push_b is None:
+        errs.append(f"{ECHO_CPP}: route /fragments/echo/capture-sources/push not found")
+    else:
+        i_read = push_b.find('scoped_perm_fn_(req, res, "Infrastructure", "Read"')
+        i_exec = push_b.find("can_execute(req, device)")
+        i_ref = push_b.find("is_service_scoped_session(")
+        i_dis = push_b.find('dispatch_fn_("echo"')
+        if not (0 <= i_read < i_exec < i_ref < i_dis):
+            errs.append(f"{ECHO_CPP}: /capture-sources/push must call is_service_scoped_session( AFTER "
+                        f"its Read and Execute checks and BEFORE its first "
+                        f'dispatch_fn_("echo" call')
+        if "kServiceScopedPushRefusal" not in push_b[i_ref:i_dis if i_dis > 0 else None]:
+            errs.append(f"{ECHO_CPP}: /capture-sources/push must answer the service-scoped refusal note")
     d = route_body(cpp, "/fragments/echo/process-tree/detail")
     if d is None:
         errs.append(f"{ECHO_CPP}: route /fragments/echo/process-tree/detail not found")
@@ -478,6 +494,12 @@ def self_test(files: dict[str, str]) -> list[str]:
     expect_fail("the capture-sources refusal removed", ECHO_CPP,
                 "            if (is_service_scoped_session(*session)) {\n                audit_service_scoped_refusal(audit_fn_, req, res, \"echo.sources.read\", device);\n                note(res, kServiceScopedRunRefusal);\n                return;\n            }\n            const auto caller = caller_fn_(req);\n            const auto sout",
                 "            const auto caller = caller_fn_(req);\n            const auto sout")
+    expect_fail("the push refusal removed", ECHO_CPP,
+                "            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);\n",
+                "            (void)0;\n")
+    expect_fail("the push refusal moved before the Read check", ECHO_CPP,
+                '        if (!scoped_perm_fn_(req, res, "Infrastructure", "Read", device)) {\n            push_toast(res, "The push was refused by the permission check."',
+                '        if (is_service_scoped_session(*session)) {\n            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);\n            return;\n        }\n        if (!scoped_perm_fn_(req, res, "Infrastructure", "Read", device)) {\n            push_toast(res, "The push was refused by the permission check."')
     expect_fail("the /detail service-scoped refusal removed", ECHO_CPP,
                 "if (is_service_scoped_session(*session) || principal.empty() ||",
                 "if (principal.empty() ||")
