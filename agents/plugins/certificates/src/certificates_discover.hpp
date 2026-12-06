@@ -935,10 +935,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
                 return process(entry.name, path, admit);
-            } catch (const std::exception& e) {
-                spdlog::warn("certificates: a file's read or parse threw: {}", e.what()); // no path, no file name
-            } catch (...) {
-                spdlog::warn("certificates: a file's read or parse threw a non-standard exception");
+            } catch (...) { // fixed text: what() of a reader or a parser can carry a path or a certificate subject
+                spdlog::warn("certificates: a file's read or parse threw");
             }
             return emit_gap(path, {"partial", "unreadable_file"});
         };

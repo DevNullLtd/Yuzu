@@ -40,6 +40,9 @@
 #include "fs_walk_fixture_tree.hpp"
 
 
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
@@ -53,6 +56,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1987,4 +1991,60 @@ TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are 
         }
     CHECK(coverage_rows == 1);
     CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
+}
+
+// ---- what a throw leaves in a row or a log line ----
+
+namespace {
+
+/// Captures spdlog output for one case and restores the default logger.
+class LogCapture {
+public:
+    LogCapture() : saved_(spdlog::default_logger()) {
+        auto logger = std::make_shared<spdlog::logger>("certificates_capture", std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_));
+        logger->set_level(spdlog::level::trace);
+        logger->set_pattern("%v");
+        spdlog::set_default_logger(logger);
+    }
+    ~LogCapture() { spdlog::set_default_logger(saved_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    [[nodiscard]] std::string text() const { return stream_.str(); }
+
+private:
+    std::ostringstream stream_;
+    std::shared_ptr<spdlog::logger> saved_;
+};
+
+} // namespace
+
+TEST_CASE("scan log: an exception whose what() holds a path and a subject reaches neither a row nor a log line",
+          "[certificates_scan][log]") {
+    const std::string secret = "/home/alice/secret-store CN=Alice Example";
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string& bytes) -> cd::ParsedFile {
+        if (name == "a.pem")
+            throw std::runtime_error(secret);
+        return cd::parse_cert_file(name, bytes);
+    };
+    LogCapture log;
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "walk:/r";
+    plan[0].kind = "file";
+    plan[0].read = cd::file_reader(root, tree.leg());
+    const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    for (const auto& row : slice.rows) {
+        CHECK(row.find("secret-store") == std::string::npos);
+        CHECK(row.find("Alice Example") == std::string::npos);
+    }
+    const std::string logged = log.text();
+    CHECK(logged.find("secret-store") == std::string::npos);
+    CHECK(logged.find("Alice Example") == std::string::npos);
+    // the control: the fixed line is logged, once, and the file after the throwing one is read
+    CHECK(logged.find("a file's read or parse threw") != std::string::npos);
+    CHECK(logged.find("a file's read or parse threw") == logged.rfind("a file's read or parse threw"));
+    CHECK(any_row_has(slice, "b.pem"));
 }
