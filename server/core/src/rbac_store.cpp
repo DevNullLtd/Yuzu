@@ -814,7 +814,11 @@ void RbacStore::seed_defaults() {
                   ") ON CONFLICT DO NOTHING",
                   {std::string(role), std::string(type), std::string(op)}))
             return; // txn destructor rolls back
-        txn.commit();
+        if (!txn.commit())
+            spdlog::error("RbacStore: seed_defaults could not commit the grant {} {}:{}; the "
+                          "transaction did not complete and the grant may be missing until the "
+                          "next start",
+                          role, type, op);
     };
 
     // Administrator: CRUD on everything + targeted Push + Attest + Rotate
