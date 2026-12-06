@@ -9180,8 +9180,9 @@ struct ScratchDir {
 };
 
 /// Parks every probe whose base directory matches until release(); counts
-/// what it saw. Mirrors ProbeGate above but keyed on File's std::wstring probe_hook signature
-/// (spark_mechanism.hpp's FileMechanismTestControls).
+/// what it saw, keyed on File's std::wstring probe_hook signature (spark_mechanism.hpp's
+/// FileMechanismTestControls). Unlike ProbeGate above, `mu`, `cv` and `open` are NOT exposed (they
+/// live in State): a case parks and unparks through hook_for() and release() only.
 ///
 /// LIFETIME (#8985 adversarial review B1, applied here to every case that uses this type): the
 /// hook runs on a DETACHED probe worker, and a bounded drain is not a lifetime guarantee for a
@@ -9206,7 +9207,7 @@ struct FileProbeGate {
     FileProbeGate(const FileProbeGate&) = delete;
     FileProbeGate& operator=(const FileProbeGate&) = delete;
     std::function<void(std::wstring_view)> hook_for(const std::filesystem::path& match_dir) {
-        return [st = st, match = match_dir.wstring()](std::wstring_view dir) {
+        return [st = this->st, match = match_dir.wstring()](std::wstring_view dir) {
             struct Inside {
                 std::atomic<int>& n;
                 explicit Inside(std::atomic<int>& n_) : n(n_) {
@@ -12742,8 +12743,7 @@ TEST_CASE("File mechanism (Windows, direct): an unwatch and a re-watch landing b
 
     {
         FileMechanismTestControls ctl;
-        // `st` rides along only to keep the gate alive for as long as any copy of this hook
-        // (a probe worker holds one) exists.
+        // `st` is captured redundantly: gate_hook already shares the gate's state.
         ctl.probe_hook = [st, gate_hook = occupy.hook_for(s.dir)](std::wstring_view dir) {
             gate_hook(dir);
         };
@@ -15472,8 +15472,8 @@ struct ThreadJoiner8985f {
 
 /// Shared-owned park state for a File probe hook (case 8). It predates the same fix in
 /// FileProbeGate (above), which now also captures a shared_ptr and never `this`; case 8 keeps this
-/// separate type because its park-by-directory shape and its releaser were what the rig verified
-/// (adversarial review B1). The hook runs on a DETACHED probe worker, so a failed REQUIRE can
+/// separate type so the rig evidence recorded below for it stays valid (adversarial review B1).
+/// The hook runs on a DETACHED probe worker, so a failed REQUIRE can
 /// unwind the test frame while a launched worker has not yet entered the hook, and a bounded drain
 /// is not a lifetime guarantee for a detached worker (docs/testing/unit-test-conventions.md). Here
 /// the hook captures a shared_ptr to this state, so the state lives as long as the hook object

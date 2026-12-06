@@ -8285,9 +8285,10 @@ groups:
   #     #     widen the threshold / `for:` for that window. Measure the real cold-pass
   #     #     time in the flip validation stage (CH-C) before picking final numbers.
   #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Linux
-  #     #     does not count suspended time; Windows is not measured here), so a morning wake-wave of laptops
-  #     #     can transiently breach the threshold across many endpoints at once with
-  #     #     no worker fault. `for: 10m` absorbs a single machine, not a wave.
+  #     #     does not count suspended time; Windows is not measured here), so a
+  #     #     morning wake-wave of laptops can transiently breach the threshold across many
+  #     #     endpoints at once with no worker fault. `for: 10m` absorbs a single machine,
+  #     #     not a wave.
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or

@@ -46,8 +46,9 @@
  * catch`) the Scope is a local of the try body, so it is destroyed during unwinding BEFORE the
  * handler runs (pinned by a test). A dead or stopped worker therefore never reads stalled.
  *
- * LIMITS. The steady clock is not guaranteed to advance while the machine is suspended on every
- * platform; a resume can make one interval look long. `steady_ns << 1` overflows after about 146
+ * LIMITS. Whether the steady clock counts time spent suspended differs by platform and is not
+ * measured on Windows; where it does count it, a resume makes one interval look long.
+ * `steady_ns << 1` overflows after about 146
  * years of steady-clock time. Concurrent ordering is argued here, not tested.
  */
 #pragma once

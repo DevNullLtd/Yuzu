@@ -5639,9 +5639,6 @@ private:
             }
             sentinel_skipped_ = false;
             lk.unlock();
-            // The message says "one pass", but the interval it reports also counts any wait for
-            // mu_ and the off-lock tail after lk.unlock() (it is the whole stretch the pulse
-            // brackets, not only the pass body).
             // No mechanism lock is held here. If the interval that is ending ran past the stall
             // deadline, the mechanism read inert from the deadline until now: say so once, off
             // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
@@ -5655,6 +5652,9 @@ private:
                 const auto deadline =
                     std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)};
                 if (ran > deadline) {
+                    // The text says "one pass", but `ran` is the whole stretch the pulse brackets:
+                    // it also counts any wait for mu_ and the previous pass's off-lock tail
+                    // (log_pass_outcome, FilePassWork destruction), not only the pass body.
                     try {
                         spdlog::warn(
                             "spark_file: worker ran one pass for {} ms (stall deadline {} ms): "
