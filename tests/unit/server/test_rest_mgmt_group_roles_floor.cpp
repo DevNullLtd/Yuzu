@@ -25,6 +25,7 @@
  * SKIPs when YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
+#include "mgmt_group_body_shape.hpp"
 #include "mgmt_group_error.hpp"
 #include "management_group_store.hpp"
 #include "rbac_store.hpp"
@@ -2017,4 +2018,51 @@ TEST_CASE("POST /management-groups/{id}/roles: a lost group_not_found failure ro
     CHECK(res->status == 404);
     CHECK(res->has_header("Sec-Audit-Failed"));
     REQUIRE(h.audits.size() == 1); // the attempted row only
+}
+
+// ── mgmt_group_body_shape.hpp: the one body-shape check (no database) ───────────
+
+TEST_CASE("mgmt_group_body_is_object_of_strings: the type table", "[mgmt_group][body_shape]") {
+    using yuzu::server::kMgmtGroupMemberBodyFields;
+    using yuzu::server::kMgmtGroupRoleBodyFields;
+    using yuzu::server::kMgmtGroupWriteBodyFields;
+    using yuzu::server::mgmt_group_body_is_object_of_strings;
+    using nlohmann::json;
+
+    // An empty object, a named string and an UNNAMED wrong-typed field are all accepted.
+    CHECK(mgmt_group_body_is_object_of_strings(json::object(), kMgmtGroupWriteBodyFields));
+    CHECK(mgmt_group_body_is_object_of_strings(json{{"name", "x"}}, kMgmtGroupWriteBodyFields));
+    CHECK(mgmt_group_body_is_object_of_strings(json{{"unrelated", 5}}, kMgmtGroupWriteBodyFields));
+
+    // Every wrong JSON kind in a named field is refused, null included (present, not a string).
+    for (const json& bad : {json(5), json(nullptr), json(true), json::array(), json::object()}) {
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"name", bad}}, kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"scope_expression", bad}},
+                                                         kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"agent_id", bad}},
+                                                         kMgmtGroupMemberBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"principal_type", bad}},
+                                                         kMgmtGroupRoleBodyFields));
+    }
+
+    // A body that is not an object is refused for every field set.
+    for (const json& bad : {json(5), json(nullptr), json("s"), json::array(), json(true)}) {
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupMemberBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupRoleBodyFields));
+    }
+}
+
+TEST_CASE("mgmt_group_body_shape: each fixed text names every field of its set",
+          "[mgmt_group][body_shape]") {
+    using namespace yuzu::server;
+    const auto names_all = [](std::string_view text, auto fields) {
+        for (const char* f : fields)
+            if (text.find(f) == std::string_view::npos)
+                return false;
+        return true;
+    };
+    CHECK(names_all(kMgmtGroupWriteBodyShapeText, kMgmtGroupWriteBodyFields));
+    CHECK(names_all(kMgmtGroupMemberBodyShapeText, kMgmtGroupMemberBodyFields));
+    CHECK(names_all(kMgmtGroupRoleBodyShapeText, kMgmtGroupRoleBodyFields));
 }

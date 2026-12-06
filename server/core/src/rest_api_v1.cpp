@@ -26,6 +26,7 @@
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_error.hpp" // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_delete_key.hpp" // mgmt_group_delete_audit_key: the delete audit detail, REST and Settings
+#include "mgmt_group_body_shape.hpp" // one body-shape check for the group REST routes (names the string fields)
 #include "mgmt_group_limits.hpp" // name / agent id / group id bounds and clean-text rule (REST, MCP, Settings)
 #include "rbac_text.hpp" // rbac_text_is_clean - the one clean-text predicate for RBAC identifiers
 #include "rbac_enforcement_read.hpp" // GET /api/v1/rbac/enforcement: the builder shared with MCP get_rbac_enforcement
@@ -5197,17 +5198,11 @@ void RestApiV1::register_routes(
             // The body must be an object whose fields, when present, are strings: checked here,
             // before the accessors below can throw (a bare 500, or one after the `attempted`
             // row).
-            constexpr std::array<const char*, 5> kFields = {"name", "description", "parent_id",
-                                                            "membership_type", "scope_expression"};
-            bool shape_ok = body.is_object();
-            for (const char* f : kFields)
-                shape_ok = shape_ok && (!body.contains(f) || body[f].is_string());
-            if (!shape_ok) {
+            if (!mgmt_group_body_is_object_of_strings(body, kMgmtGroupWriteBodyFields)) {
                 res.status = 400;
-                res.set_content(detail::a4_error(res, "the body must be a JSON object whose name, "
-                                                      "description, parent_id, membership_type and "
-                                                      "scope_expression are strings"),
-                                "application/json");
+                res.set_content(
+                    detail::a4_error(res, std::string(kMgmtGroupWriteBodyShapeText)),
+                    "application/json");
                 return;
             }
 
@@ -5961,16 +5956,10 @@ void RestApiV1::register_routes(
                   // A body that is not an object, or a field of the wrong JSON type, is a 400
                   // here, before the accessor below can throw (a bare 500). It is not defaulted
                   // either: a numeric principal_type must not read as "user".
-                  const auto is_string_or_absent = [&body](const char* key) {
-                      return !body.contains(key) || body[key].is_string();
-                  };
-                  if (!body.is_object() || !is_string_or_absent("principal_type") ||
-                      !is_string_or_absent("principal_id") || !is_string_or_absent("role_name")) {
+                  if (!mgmt_group_body_is_object_of_strings(body, kMgmtGroupRoleBodyFields)) {
                       res.status = 400;
                       res.set_content(
-                          detail::a4_error(res, "the body must be a JSON object whose "
-                                                "principal_type, principal_id and role_name are "
-                                                "strings"),
+                          detail::a4_error(res, std::string(kMgmtGroupRoleBodyShapeText)),
                           "application/json");
                       return;
                   }
@@ -6180,15 +6169,9 @@ void RestApiV1::register_routes(
             // The body must be an object whose three fields, when present, are strings: checked
             // here, before the accessors below can throw (a bare 500). Not defaulted either: a
             // numeric principal_type must not read as "user".
-            const auto is_string_or_absent = [&body](const char* key) {
-                return !body.contains(key) || body[key].is_string();
-            };
-            if (!body.is_object() || !is_string_or_absent("principal_type") ||
-                !is_string_or_absent("principal_id") || !is_string_or_absent("role_name")) {
+            if (!mgmt_group_body_is_object_of_strings(body, kMgmtGroupRoleBodyFields)) {
                 res.status = 400;
-                res.set_content(detail::a4_error(res, "the body must be a JSON object whose "
-                                                      "principal_type, principal_id and role_name "
-                                                      "are strings"),
+                res.set_content(detail::a4_error(res, std::string(kMgmtGroupRoleBodyShapeText)),
                                 "application/json");
                 return;
             }
