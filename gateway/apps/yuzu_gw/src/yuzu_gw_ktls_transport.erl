@@ -26,7 +26,7 @@
 -module(yuzu_gw_ktls_transport).
 -behaviour(ranch_transport).
 
--export([set_ctx/2, clear_ctx/1, owner/0, peer_cert/0]).
+-export([set_ctx/2, clear_ctx/1, owner/0, ready/0, peer_cert/0]).
 -export([name/0, secure/0, messages/0, listen/1, accept/2, handshake/2, handshake/3,
          handshake_continue/2, handshake_continue/3, handshake_cancel/1, connect/3, connect/4,
          recv/3, recv_proxy_header/2, send/2, sendfile/2, sendfile/4, sendfile/5, setopts/2,
@@ -55,6 +55,19 @@ owner() ->
         {Owner, _} -> Owner;
         undefined -> undefined
     end.
+
+%% @doc Whether a kTLS listener can complete a handshake now: the NIF is
+%% loaded (a hot load of yuzu_gw_ktls_nif leaves it unloaded) and a live
+%% listener owns a context (an orphaned ranch listener whose owner died has
+%% none, and refuses every connection with no_ktls_context). The readiness
+%% probe (yuzu_gw_health) reads it for a listener configured `ktls => true'.
+-spec ready() -> boolean().
+ready() ->
+    yuzu_gw_ktls_nif:loaded() =:= true andalso
+        case owner() of
+            Pid when is_pid(Pid) -> erlang:is_process_alive(Pid);
+            undefined -> false
+        end.
 
 %% @doc The client certificate (DER) the kTLS handshake of THIS process's
 %% connection witnessed, or `undefined' (none requested, none presented, or

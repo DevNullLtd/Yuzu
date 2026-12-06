@@ -74,8 +74,42 @@ without_nif_nothing_falls_back_test() ->
             ?assertEqual(undefined, yuzu_gw_ktls_transport:owner())
     end.
 
+%% Readiness (yuzu_gw_health:check_ktls/0): a `ktls => true' listener is ready
+%% only while the NIF is loaded and a live listener owns the context.
+ktls_readiness_test() ->
+    Old = application:get_env(yuzu_gw, grpc_listeners),
+    Undo = fun() -> case Old of
+                        {ok, V} -> application:set_env(yuzu_gw, grpc_listeners, V);
+                        undefined -> application:unset_env(yuzu_gw, grpc_listeners)
+                    end end,
+    try
+        application:set_env(yuzu_gw, grpc_listeners, [#{name => plain, tls => #{}}]),
+        ?assertEqual({<<"ktls">>, true}, yuzu_gw_health:check_ktls()),
+        application:set_env(yuzu_gw, grpc_listeners, [#{name => k, tls => #{ktls => true}}]),
+        undefined = yuzu_gw_ktls_transport:owner(),
+        ?assertEqual({<<"ktls">>, false}, yuzu_gw_health:check_ktls()),
+        Dead = spawn(fun() -> ok end),
+        MRef = erlang:monitor(process, Dead),
+        receive {'DOWN', MRef, process, Dead, _} -> ok end,
+        ok = yuzu_gw_ktls_transport:set_ctx(Dead, make_ref()),
+        try
+            ?assertEqual({<<"ktls">>, false}, yuzu_gw_health:check_ktls())
+        after
+            ok = yuzu_gw_ktls_transport:clear_ctx(Dead)
+        end,
+        ok = yuzu_gw_ktls_transport:set_ctx(self(), make_ref()),
+        try
+            ?assertEqual({<<"ktls">>, yuzu_gw_ktls_nif:loaded() =:= true},
+                         yuzu_gw_health:check_ktls())
+        after
+            ok = yuzu_gw_ktls_transport:clear_ctx(self())
+        end
+    after
+        Undo()
+    end.
+
 files_token_test() ->
-    Dir = filename:join(temp_base(), "yuzu_test_ktls_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    Dir = filename:join(temp_base(), "yuzu_test_ktls_" ++ os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive]))),
     ok = filelib:ensure_dir(filename:join(Dir, "x")),
     try
         [C, K, Ca] = [filename:join(Dir, F) || F <- ["c.pem", "k.pem", "ca.pem"]],

@@ -2470,23 +2470,39 @@ encrypts and decrypts the records (about 4 KB of kernel memory per connection). 
 default is `false`: OTP `ssl`, as before. Nothing in the shipped configurations
 turns it on.
 
+**Support status: experimental, opt-in, container images only.** The NIF is built
+into the gateway images; the release tarball and the `.deb`/`.rpm` packages do not
+carry it, so `ktls => true` on a package install refuses to start
+(`ktls_nif_not_loaded`). Keep pilots and production on OTP `ssl` until this mode
+is declared supported. TLS 1.3 and a post-quantum key exchange are planned for it
+separately; today it is TLS 1.2 only, like the `ssl` path.
+
 What it requires, all checked when the listener starts (the gateway refuses to boot
 rather than fall back to OTP `ssl`):
 
-- **Linux with the `tls` kernel module.** Load it on the host (`modprobe tls`, and
+- **Linux 5.1 or later with the `tls` kernel module** (AES-256-GCM kernel TLS in
+  both directions arrived in 5.1; check that your distribution ships `tls.ko`,
+  which some put in an extra-modules package). Load it on the host (`modprobe tls`, and
   `echo tls > /etc/modules-load.d/tls.conf` to keep it across reboots). A container
   cannot load it: without `CAP_NET_ADMIN` the kernel refuses to auto-load the module,
   so it must already be loaded on the host. The listener tests the kernel with one
   loopback connection of its own and refuses to start with
-  `{ktls_kernel_refused, 2}` (ENOENT) when the module is missing. macOS and Windows
-  have no kernel TLS: there the listener always refuses.
+  `{ktls_kernel_refused, 2}` (ENOENT) when the module is missing. That test only
+  attaches the `tls` layer: a kernel that has the module but not AES-256-GCM in
+  both directions starts, and then fails every handshake's key install (counted
+  `install_failed`), so check the kernel version. macOS and Windows have no kernel
+  TLS: there the listener always refuses. Not tested: Docker's default seccomp
+  profile with the reference compose's `cap_drop: [ALL]`, a Kubernetes
+  `restricted` pod, and SELinux enforcing on RHEL. The calls are `setsockopt`
+  `TCP_ULP` and `SOL_TLS` on the gateway's own sockets; check them on your
+  platform before relying on it.
 - **The NIF.** It is built by `rebar3 compile` on Linux when a C compiler, the
   kernel UAPI headers and the OpenSSL 3 headers are present (Debian/Ubuntu
   `libssl-dev`, RHEL/Rocky `openssl-devel`, Alpine `build-base openssl-dev
   linux-headers`); the gateway images build it, and their build fails without it.
   A build host without the headers skips it with a NOTICE, and a `ktls => true`
   listener on that build refuses to start with `ktls_nif_not_loaded`. It links the
-  host's `libssl.so.3` and `libcrypto.so.3`.
+  host's `libssl.so.3` and `libcrypto.so.3` (in the image, the image's).
 - **One of the agent listener's two postures.** One-way (`verify => verify_none`)
   or witnessing (`verify => verify_peer, fail_if_no_peer_cert => false,
   witness_client_cert => true`, the shipped posture). On a witnessing listener the
@@ -2502,13 +2518,32 @@ rather than fall back to OTP `ssl`):
   `ECDHE-ECDSA-AES256-GCM-SHA384` (what agents negotiate with the generated EC
   certificates) and `ECDHE-RSA-AES256-GCM-SHA384`. The other suites of `ciphers`
   are dropped; a `ciphers` list with neither refuses boot (`ktls_no_cipher`).
+  Suites must be given as OpenSSL name strings: an OTP suite tuple in `ciphers`
+  never counts as one.
+- **A full-chain `certfile`.** The NIF sends the chain that `certfile` holds and
+  nothing more. OTP `ssl` adds intermediates it finds in `cacertfile`; the NIF does
+  not, so a leaf issued by an intermediate needs that intermediate in `certfile`
+  (the generated default certificates are issued by the root, and need nothing).
+- **No `delay_send` in `listen.socket_opts`** (`ktls_delay_send`): the last
+  handshake flight must have left the gateway before the kernel takes over the
+  sending side.
 
 What differs from the OTP `ssl` path:
 
 - The listener reads `certfile`, `keyfile` and (when witnessing) `cacertfile` once,
   and checks them every 60 seconds; a change builds a new context for the handshakes
-  that start after it (a NOTICE line), and one that does not build keeps the
-  current context (a WARNING line). Connections already up are not affected.
+  that start after it (a NOTICE line). Files that cannot be read, or a change that
+  does not build, keep the current context with one WARNING line (not one a
+  minute), and a NOTICE when the files are usable again. With `ciphers` unset the
+  suites follow the new certificate's key type, so a rotation from an EC key to an
+  RSA key works. Connections already up are not affected.
+- The ECDHE groups are X25519, P-256 and P-384 (OTP `ssl` also offers P-521, X448
+  and the Brainpool curves). Yuzu agents offer X25519, P-256 and P-384.
+- The cryptographic module is different. On the `ssl` path OTP's `crypto`
+  (OpenSSL, as built into the image) does all of TLS. With `ktls => true` the
+  handshake runs in OpenSSL's `libssl`/`libcrypto` with the default provider (no
+  FIPS provider is loaded), and the record encryption runs in the Linux kernel
+  crypto API, a separate module. FIPS mode is claimed for neither.
 - After the handshake a TLS alert, a `close_notify` or a renegotiation request from
   the agent ends the connection, and the gateway closes without sending
   `close_notify`. Agents do not send any of these on a live connection. A TLS 1.3
@@ -2518,8 +2553,29 @@ What differs from the OTP `ssl` path:
   `ssl` path: the header is read before the handshake, so the client certificate
   still reaches the gateway.
 
-Handshake counts since boot: `yuzu_gw_ktls:stats()` in a remote shell (`ok`,
-`tls_refused`, `closed`, `install_failed`). They are not exported as metrics yet.
+**Checking it is on.** The listener's `up` log line reads `ktls=true`. `ss -tni` (a recent iproute2)
+on the host shows `tcp-ulp-tls` on agent connections. Handshake counts since
+boot: `yuzu_gw_ktls:stats()` in a remote shell (`ok`, `tls_refused`, `closed`,
+`install_failed`); they are not exported as metrics yet, and a failed handshake
+writes no log line. `/readyz` reports a `ktls` check that fails when a
+`ktls => true` listener has no live context or the NIF is not loaded.
+
+**Refusals at start**, each a `listen_failed` reason in the boot log:
+
+| Reason | Cause | Fix |
+|---|---|---|
+| `{ktls_kernel_refused, 2}` | `tls` module not loaded | `modprobe tls` on the host, and the `modules-load.d` line |
+| `ktls_nif_not_loaded`, `{ktls_nif_not_loaded, _}` | NIF not built (package install, or a build host without the headers) | use the gateway image |
+| `ktls_requires_one_way_or_witness` | a mutual-TLS map | one-way or witnessing posture |
+| `ktls_only_on_agent_listener` | the listener routes `ManagementService` or has an `auth_fun` | only on the agent listener |
+| `{ktls_no_cipher, _}` | no AES-256-GCM suite in `ciphers` | add one, as a name string |
+| `ktls_delay_send` | `delay_send` in `socket_opts` | remove it |
+| `{ktls_listener_exists, _}` | a second kTLS listener on the node | one per gateway |
+
+**Turning it off.** Set `ktls => false` (or remove the key) and restart the
+gateway. Nothing is stored; agents reconnect with a full handshake on the `ssl`
+path. Upgrades are restart-based: hot-loading `yuzu_gw_ktls_nif` (`l/1`, a relup)
+unloads the NIF and every new kTLS handshake then fails until a restart.
 
 #### Enabling agent-listener TLS — order of operations + caveats (#1244)
 

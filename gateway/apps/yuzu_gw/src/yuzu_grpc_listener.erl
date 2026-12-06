@@ -458,14 +458,20 @@ start_ktls(Ref, Tls0, Trans0, Proto0) ->
         Owner when is_pid(Owner), Owner =/= self() ->
             case is_process_alive(Owner) of
                 true -> {error, {ktls_listener_exists, Owner}};
-                false -> start_ktls1(Ref, Tls0, Trans0, Proto0)
+                false ->
+                    %% the owner was killed (terminate/2 never ran), so its
+                    %% Ranch listener may still be accepting under ranch_sup;
+                    %% stop it, or the restart below fails `already_started'
+                    %% and leaves that orphan refusing every handshake
+                    _ = (catch cowboy:stop_listener(Ref)),
+                    start_ktls1(Ref, Tls0, Trans0, Proto0)
             end;
         _ ->
             start_ktls1(Ref, Tls0, Trans0, Proto0)
     end.
 
 start_ktls1(Ref, Tls0, Trans0, Proto0) ->
-    Tls = Tls0#{ciphers => maps:get(ciphers, Tls0, default_ciphers(maps:get(certfile, Tls0)))},
+    Tls = ktls_tls(Tls0),
     Token = yuzu_gw_ktls:files_token(Tls),
     maybe
         {ok, Ctx} ?= yuzu_gw_ktls:new_ctx(Tls),
@@ -484,8 +490,15 @@ start_ktls1(Ref, Tls0, Trans0, Proto0) ->
         {ok, Sup} ?= ranch:start_listener(Ref, yuzu_gw_ktls_transport,
                                           Trans#{connection_type => supervisor},
                                           cowboy_clear, Proto),
-        {ok, Sup, #{tls => Tls, token => Token, timer => ktls_reload_timer()}}
+        {ok, Sup, #{tls0 => Tls0, tls => Tls, token => Token, failed => undefined,
+                    timer => ktls_reload_timer()}}
     end.
+
+%% The map's `ciphers', or (unset) the defaults for the certificate's key type,
+%% read again at every reload so a rotation from an EC to an RSA key (or back)
+%% does not keep suites the new key cannot serve.
+ktls_tls(Tls0) ->
+    Tls0#{ciphers => maps:get(ciphers, Tls0, default_ciphers(maps:get(certfile, Tls0)))}.
 
 ktls_reload_timer() ->
     erlang:send_after(?KTLS_RELOAD_MS, self(), ktls_reload).
@@ -493,29 +506,43 @@ ktls_reload_timer() ->
 %% A changed certificate, key or CA file: build a new context and install it
 %% for the handshakes that start from now on (connections already handed to
 %% the kernel are not affected). A file that cannot be read now, or a context
-%% that does not build, keeps the current one and is tried again next time.
-ktls_reload(#{tls := Tls, token := Token} = Ktls) ->
-    Next = case yuzu_gw_ktls:files_token(Tls) of
+%% that does not build, keeps the current one and is tried again next time; a
+%% WARNING is logged once when that state is entered (and once more for each
+%% further distinct failure), not every 60 s, and a NOTICE when it clears.
+ktls_reload(#{tls0 := Tls0, token := Token, failed := Failed} = Ktls) ->
+    Tls = ktls_tls(Tls0),
+    {Next, Failed1} = case yuzu_gw_ktls:files_token(Tls) of
         Token ->
-            Token;
+            {Token, cleared(Failed)};
         unreadable ->
-            Token;
+            Failed =:= unreadable orelse
+                logger:warning("gateway kTLS listener: a certificate, key or CA file "
+                               "cannot be read; keeping the current context until it can"),
+            {Token, unreadable};
+        New when New =:= Failed ->
+            {Token, Failed};
         New ->
             case yuzu_gw_ktls:new_ctx(Tls) of
                 {ok, Ctx} ->
                     ok = yuzu_gw_ktls_transport:set_ctx(self(), Ctx),
                     logger:notice("gateway kTLS listener: certificate files changed; "
                                   "new handshakes use them"),
-                    New;
+                    {New, undefined};
                 {error, {Class, _}} ->
                     %% the class only: the detail can name a file
                     logger:warning("gateway kTLS listener: certificate files changed but "
                                    "the new context does not build (~0p); keeping the "
                                    "current one", [Class]),
-                    Token
+                    {Token, New}
             end
     end,
-    Ktls#{token => Next, timer => ktls_reload_timer()}.
+    Ktls#{tls => Tls, token => Next, failed => Failed1, timer => ktls_reload_timer()}.
+
+cleared(undefined) -> undefined;
+cleared(_) ->
+    logger:notice("gateway kTLS listener: certificate files are back to the ones "
+                  "in use"),
+    undefined.
 
 transport_opts(Entry, Tls) ->
     #{port := Port} = Listen = maps:get(listen, Entry),
@@ -835,8 +862,16 @@ check_ktls(Entry, #{ktls := true} = Tls) ->
                maps:get(witness_client_cert, Tls, false)},
     AgentOnly = routes_agent(Entry) andalso not routes_service(Entry, ?MGMT_SERVICE)
         andalso not maps:is_key(auth_fun, Entry),
+    %% delay_send leaves the last flight queued in the driver when TLS_TX is
+    %% installed (yuzu_gw_ktls:flushed/1 would then refuse every handshake)
+    DelaySend = case maps:get(listen, Entry, undefined) of
+                    #{socket_opts := Opts} when is_list(Opts) ->
+                        lists:member({delay_send, true}, Opts);
+                    _ -> false
+                end,
     case {AgentOnly, Posture} of
         {false, _} -> {error, ktls_only_on_agent_listener};
+        {true, _} when DelaySend -> {error, ktls_delay_send};
         {true, {verify_none, false, false}} -> check_ktls_ciphers(Tls);
         {true, {verify_peer, false, true}} -> check_ktls_ciphers(Tls);
         {true, _} -> {error, ktls_requires_one_way_or_witness}

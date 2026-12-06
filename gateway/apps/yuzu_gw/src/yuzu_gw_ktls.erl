@@ -162,6 +162,7 @@ next(Sock, Fd, Conn, Deadline, pending, N, {continue, Out}) ->
 next(Sock, Fd, Conn, Deadline, pending, N, {tx_ready, Out}) ->
     maybe
         ok ?= send(Sock, Out),
+        ok ?= flushed(Sock),
         ok ?= install(Conn, Fd, ulp),
         ok ?= install(Conn, Fd, tx),
         loop(Sock, Fd, Conn, Deadline, done, N)
@@ -173,6 +174,7 @@ next(Sock, Fd, Conn, _Deadline, pending, _N, {done, Out, #{version := <<"TLSv1.2
         ok ?= install(Conn, Fd, ulp),
         ok ?= install(Conn, Fd, rx),
         ok ?= tag(last_flight, send(Sock, Out)),
+        ok ?= flushed(Sock),
         ok ?= install(Conn, Fd, tx),
         {ok, maps:get(peer_cert, Info)}
     end;
@@ -187,6 +189,18 @@ next(Sock, _Fd, _Conn, _Deadline, _, _N, {error, Reason, Alert}) ->
     {error, {tls, Reason}};
 next(_Sock, _Fd, _Conn, _Deadline, Tx, _N, Other) ->
     {error, {tls, {unexpected, Tx, element(1, Other)}}}.
+
+%% gen_tcp:send/2 returns once the inet driver has the bytes, not once the
+%% kernel does: any still queued in the driver (a full send buffer, or
+%% delay_send) would be written AFTER TLS_TX is installed and so be encrypted a
+%% second time as application data. inet:getstat/2 is ordered behind the
+%% driver's queue, so send_pend 0 here means the flight is in the kernel.
+flushed(Sock) ->
+    case inet:getstat(Sock, [send_pend]) of
+        {ok, [{send_pend, 0}]} -> ok;
+        {ok, _} -> {error, {install, tx, send_pending}};
+        {error, _} = E -> E
+    end.
 
 install(Conn, Fd, Which) ->
     case yuzu_gw_ktls_nif:install(Conn, Fd, Which) of

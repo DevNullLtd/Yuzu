@@ -514,8 +514,12 @@ pieces of code:
   or judges it, and still checks key possession, as on the `ssl` path), refuses a
   mutual-TLS map and the management listener at boot, and never falls back to
   `ssl`. It never carries an `auth_fun`, so the never-an-auth_fun-on-`:50051` rule
-  is unaffected. Details: `docs/user-manual/gateway.md`, "Kernel TLS on the agent
-  listener".
+  is unaffected. It does change the cryptographic module: the handshake runs in
+  the host's (in the image, the image's) OpenSSL with the default provider, and
+  record encryption in the Linux kernel crypto API; FIPS mode is claimed for
+  neither. It sends only the chain in `certfile`, so a leaf issued by an
+  intermediate needs a full-chain `certfile`. Experimental, image-only. Details:
+  `docs/user-manual/gateway.md`, "Kernel TLS on the agent listener".
 - **Its upstream channel** to the C++ server is a channel of the gateway's own
   gRPC client (`yuzu_grpc_client` over gun, `{yuzu_gw, [{upstream_client, ...}]}`;
   until 2026-10-11 a grpcbox client channel under `{grpcbox, [{client, ...}]}`),

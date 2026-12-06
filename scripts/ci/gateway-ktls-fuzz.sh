@@ -20,7 +20,11 @@
 #
 # Needs clang with libFuzzer (Ubuntu: clang + libclang-rt-<ver>-dev), OpenSSL 3
 # headers (libssl-dev), <linux/tls.h> (linux-libc-dev), openssl(1). Linux only.
-# CC overrides the compiler.
+# CC overrides the compiler. KTLS_FUZZ_REDACT_INPUTS=1 strips libFuzzer's dump of
+# a crashing input (hex, escaped and Base64 lines) from the logs before any is
+# printed, for runs whose logs are public and unwatched (the workflow sets it on
+# push and scheduled runs; SECURITY.md). GITHUB_STEP_SUMMARY, when set, gets each
+# mode's statistics and corpus size.
 set -euo pipefail
 
 if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]*$ ]]; then
@@ -71,6 +75,18 @@ rc=0
 wait "$raw_pid" || { echo "::error title=kTLS fuzz::raw mode failed (exit $?), see logs/raw.log" >&2; rc=1; }
 wait "$client_pid" || { echo "::error title=kTLS fuzz::client mode failed (exit $?), see logs/client.log" >&2; rc=1; }
 
+redact() {
+    # libFuzzer prints a crashing unit of up to 256 bytes as a hex array, then as
+    # an escaped string on the next line, and later as "Base64: ..."
+    awk 'skip { skip = 0; print "[input redacted]"; next }
+         /^0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*,?$/ { skip = 1; print "[input redacted]"; next }
+         /^Base64: / { print "Base64: [redacted]"; next }
+         { print }' "$1" >"$1.tmp" && mv "$1.tmp" "$1"
+}
+if [ "${KTLS_FUZZ_REDACT_INPUTS:-0}" = 1 ]; then
+    for f in "$work"/logs/*.log; do redact "$f"; done
+fi
+
 for mode in raw client; do
     tail -n 40 "$work/logs/$mode.log"
     # The harness prints, at exit: runs=N steps continue=C tx_ready=T done=D error=E
@@ -78,6 +94,9 @@ for mode in raw client; do
     runs=$(sed -nE 's/.*runs=([0-9]+).*/\1/p' <<<"$stats")
     done_n=$(sed -nE 's/.* done=([0-9]+).*/\1/p' <<<"$stats")
     echo "$mode: ${stats:-no harness statistics line}"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        echo "- $mode: ${stats:-no harness statistics line}" >>"$GITHUB_STEP_SUMMARY"
+    fi
     if [ "$rc" -eq 0 ]; then
         if [ -z "$runs" ] || [ "$runs" -eq 0 ]; then
             echo "::error title=kTLS fuzz::$mode mode reported no runs (hollow run)" >&2; rc=1
@@ -94,5 +113,7 @@ for mode in raw client; do
     rm -rf "$work/corpus/$mode.min" && mkdir "$work/corpus/$mode.min"
     "$work/bin/$bin" -merge=1 "$work/corpus/$mode.min" "$work/corpus/$mode" >"$work/logs/$mode-merge.log" 2>&1
     rm -rf "$work/corpus/$mode" && mv "$work/corpus/$mode.min" "$work/corpus/$mode"
-    echo "$mode corpus: $(find "$work/corpus/$mode" -type f | wc -l) files, $(du -sh "$work/corpus/$mode" | cut -f1)"
+    line="$mode corpus: $(find "$work/corpus/$mode" -type f | wc -l) files, $(du -sh "$work/corpus/$mode" | cut -f1)"
+    echo "$line"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "- $line" >>"$GITHUB_STEP_SUMMARY"; fi
 done

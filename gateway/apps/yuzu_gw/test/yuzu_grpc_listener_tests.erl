@@ -915,4 +915,10 @@ validate_ktls_test_() ->
      ?_assertEqual({error, ktls_only_on_agent_listener}, refused(Mgmt#{tls => OneWay})),
      ?_assertEqual({error, ktls_only_on_agent_listener}, refused(Both#{tls => OneWay})),
      ?_assertMatch({error, {ktls_no_cipher, _}},
-                   refused(#{tls => OneWay#{ciphers => ["ECDHE-ECDSA-AES128-GCM-SHA256"]}}))].
+                   refused(#{tls => OneWay#{ciphers => ["ECDHE-ECDSA-AES128-GCM-SHA256"]}})),
+     %% delay_send would leave the last flight in the driver at TLS_TX install
+     ?_assertEqual({error, ktls_delay_send},
+                   refused(#{tls => OneWay,
+                             listen => #{port => 0, socket_opts => [{delay_send, true}]}})),
+     ?_assertEqual(ok, refused(#{tls => OneWay,
+                                 listen => #{port => 0, socket_opts => [{delay_send, false}]}}))].
