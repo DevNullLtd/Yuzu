@@ -4246,6 +4246,7 @@ TEST_CASE("ResponseStore keeps terminal evidence scoped to one response attempt"
           "[pg][response_store][response_provenance]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    yuzu::MetricsRegistry metrics;
     ResponseStore store{pool};
     const std::string attempt = "12345678-1234-4123-8123-123456789000";
     const std::string retry = "12345678-1234-4123-8123-123456789001";
@@ -4392,10 +4393,12 @@ TEST_CASE("ResponseStore keeps terminal evidence scoped to one response attempt"
         frame.response_frame_position = 1;
         frame.response_completeness = 1;
         CHECK(store.store(frame) == StoreOutcome::Failed);
+        store.set_metrics(&metrics);
         CHECK(store.finalize_terminal_status(std::string("cmd\0x", 5), "device", 1, "", "exec", 1,
                                              attempt, 1, 1) == FR::Error);
         CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, "", 0, 1) == FR::Error);
         CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
                                              0, 42) == FR::Error);
+        CHECK(cap_dropped(metrics, "malformed_identity_field") == 3.0);
     }
 }

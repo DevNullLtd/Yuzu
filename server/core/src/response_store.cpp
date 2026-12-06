@@ -923,8 +923,10 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
     std::optional<uint64_t> response_frame_count, int response_completeness) {
     if (has_embedded_nul(instruction_id) || has_embedded_nul(agent_id) || has_embedded_nul(execution_id) ||
         (!response_attempt_id.empty() && !response_frame_count) ||
-        !valid_frame_provenance(response_attempt_id, 0, response_frame_count, response_completeness))
+        !valid_frame_provenance(response_attempt_id, 0, response_frame_count, response_completeness)) {
+        note_ingest_dropped(metrics_, kReasonMalformedIdentity);
         return FinalizeResult::Error;
+    }
     if (!open_)
         return FinalizeResult::Error;
     auto lease = pool_.try_acquire_for(kIngestTimeout);
