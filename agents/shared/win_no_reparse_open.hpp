@@ -207,8 +207,9 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     return owned;
 }
 
-/// The one NtCreateFile open behind the three below: `path` (`X:\...` or `X:/...`) is resolved
-/// relative to the verified volume-root handle with OBJ_DONT_REPARSE. `access`, `share_access` and
+/// The one NtCreateFile open behind open_file_no_reparse, open_dir_no_reparse and
+/// open_file_for_delete_no_reparse: `path` (`X:\...` or `X:/...`) is resolved relative to the verified
+/// volume-root handle with OBJ_DONT_REPARSE. `access`, `share_access` and
 /// `create_options` are NtCreateFile's DesiredAccess, ShareAccess and CreateOptions; the
 /// disposition is always FILE_OPEN, so nothing is ever created. The status mapping is the file
 /// banner's.
