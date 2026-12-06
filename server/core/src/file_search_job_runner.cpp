@@ -26,7 +26,8 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
             .cursor = d.cursor,
             .stalls = d.stalls,
             .restarts = d.restarts,
-            .reason = d.reason};
+            .reason = d.reason,
+            .busy = d.busy};
 }
 
 } // namespace
@@ -217,7 +218,8 @@ void FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
                                        .stalls = step->stalls,
                                        .restarts = step->restarts,
                                        .coverage = step->coverage,
-                                       .reason = step->reason},
+                                       .reason = step->reason,
+                                       .busy = step->busy},
                                       answer.matches, now);
     }
 }

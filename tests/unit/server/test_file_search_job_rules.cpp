@@ -33,13 +33,13 @@ SliceAnswer judge(std::vector<std::string> rows, bool terminal = true, bool satu
 }
 
 DeviceView in_flight(std::string cursor = {}, int stalls = 0, int restarts = 0,
-                     std::string reason = {}) {
-    return {DeviceState::in_flight, std::move(cursor), stalls, restarts, std::move(reason)};
+                     std::string reason = {}, int busy = 0) {
+    return {DeviceState::in_flight, std::move(cursor), stalls, restarts, std::move(reason), busy};
 }
 
 /// The view the store would hold after `step`.
 DeviceView stored(const DeviceStep& s) {
-    return {s.next_state, s.cursor, s.stalls, s.restarts, s.reason};
+    return {s.next_state, s.cursor, s.stalls, s.restarts, s.reason, s.busy};
 }
 
 SliceAnswer answer_of(SliceOutcome outcome, std::string reason = "none", std::string cursor = {}) {
@@ -268,6 +268,78 @@ TEST_CASE("busy retries the same cursor without a stall", "[file_search_job]") {
     CHECK(step->cursor == "c");
     CHECK(step->stalls == 2);
     CHECK(step->reason == "device_busy");
+}
+
+TEST_CASE("the 120th busy answer in a row ends the device, and any other answer resets the count",
+          "[file_search_job]") {
+    const SliceAnswer busy = answer_of(SliceOutcome::busy, "device_busy");
+    DeviceView view = in_flight("c");
+    for (int n = 1; n < kMaxDeviceBusy; ++n) {
+        const auto step = next_device_step(view, busy);
+        REQUIRE(step);
+        REQUIRE(step->next_state == DeviceState::pending);
+        CHECK(step->busy == n);
+        CHECK(step->stalls == 0);
+        CHECK(step->cursor == "c");
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+    REQUIRE(view.busy == kMaxDeviceBusy - 1);
+
+    // The 119th busy answer left it pending; a different answer starts the count again.
+    const auto other = next_device_step(view, answer_of(SliceOutcome::unknown, "answer_timeout"));
+    REQUIRE(other);
+    CHECK(other->busy == 0);
+    CHECK(other->next_state == DeviceState::pending);
+    const auto ok = next_device_step(view, answer_of(SliceOutcome::ok, "none", "d"));
+    REQUIRE(ok);
+    CHECK(ok->busy == 0);
+    const auto restart = next_device_step(in_flight("c", 0, 0, "", 119),
+                                          answer_of(SliceOutcome::invalid, "bad_cursor"));
+    REQUIRE(restart);
+    CHECK(restart->busy == 0);
+
+    const auto last = next_device_step(view, busy);
+    REQUIRE(last);
+    CHECK(last->next_state == DeviceState::unknown);
+    CHECK(last->reason == kReasonBusyLimit);
+    CHECK(last->busy == kMaxDeviceBusy);
+    CHECK(last->cursor == "c");
+    CHECK(last->stalls == 0);
+}
+
+TEST_CASE("an ok answer that returns the cursor it was sent is a stall, not progress",
+          "[file_search_job]") {
+    const SliceAnswer same = answer_of(SliceOutcome::ok, "none", "c");
+    DeviceView view = in_flight("c");
+    for (int stall = 1; stall <= kMaxDeviceStalls; ++stall) {
+        const auto step = next_device_step(view, same);
+        REQUIRE(step);
+        CHECK(step->stalls == stall);
+        CHECK(step->cursor == "c");
+        CHECK(step->reason == kReasonCursorNotAdvancing);
+        CHECK(step->coverage.empty());
+        CHECK(step->next_state ==
+              (stall < kMaxDeviceStalls ? DeviceState::pending : DeviceState::unknown));
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+
+    // A cursor that moved is progress and resets the count; so is the first page, which was sent no
+    // cursor, and a final answer, which carries none.
+    const auto moved =
+        next_device_step(in_flight("c", 2), answer_of(SliceOutcome::ok, "none", "d"));
+    REQUIRE(moved);
+    CHECK(moved->next_state == DeviceState::pending);
+    CHECK(moved->stalls == 0);
+    CHECK(moved->cursor == "d");
+    const auto first = next_device_step(in_flight(), same);
+    REQUIRE(first);
+    CHECK(first->stalls == 0);
+    CHECK(first->cursor == "c");
+    const auto done = next_device_step(in_flight("c", 2), answer_of(SliceOutcome::ok));
+    REQUIRE(done);
+    CHECK(done->next_state == DeviceState::done);
 }
 
 TEST_CASE("the third stall ends the device, and progress resets the count", "[file_search_job]") {

@@ -140,7 +140,7 @@ FileSearchJobStore::JobRow read_job(PGresult* res, int i) {
 
 constexpr const char* kDeviceCols =
     "agent_id, canary, state, cursor, slices, stalls, restarts, matches, row_capped, coverage, "
-    "reason, execution_id, dispatched_at_ms, updated_at_ms";
+    "reason, execution_id, dispatched_at_ms, updated_at_ms, busy";
 
 FileSearchJobStore::DeviceRow read_device(PGresult* res, int i) {
     FileSearchJobStore::DeviceRow d;
@@ -159,6 +159,7 @@ FileSearchJobStore::DeviceRow read_device(PGresult* res, int i) {
     d.execution_id = PQgetvalue(res, i, c++);
     d.dispatched_at_ms = to_i64(PQgetvalue(res, i, c++));
     d.updated_at_ms = to_i64(PQgetvalue(res, i, c++));
+    d.busy = to_int(PQgetvalue(res, i, c++));
     return d;
 }
 
@@ -529,12 +530,13 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             conn,
             "UPDATE file_search_job_store.job_device "
             "SET cursor = $4, stalls = $5::int, restarts = $6::int, coverage = $7, reason = $8, "
-            "    updated_at_ms = $9::bigint "
+            "    updated_at_ms = $9::bigint, busy = $10::int "
             "WHERE job_id = $1 AND agent_id = $2 AND execution_id = $3 AND state = 'in_flight' "
             "RETURNING agent_id",
             std::vector<std::string>{job_id, agent_id, expected_execution_id, update.cursor,
                                      std::to_string(update.stalls), std::to_string(update.restarts),
-                                     update.coverage, update.reason, std::to_string(now_ms)});
+                                     update.coverage, update.reason, std::to_string(now_ms),
+                                     std::to_string(update.busy)});
         if (!changed(Dir::write, "record_answer", r1))
             return false;
         // (2) Rows not already held, compared by FULL text (md5 only prefilters),

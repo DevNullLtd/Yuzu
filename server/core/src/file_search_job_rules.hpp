@@ -43,6 +43,11 @@ inline constexpr std::size_t kConfirmAbove = 100;
 ///    them yet.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
+/// Busy answers in a row that end a device `unknown` with reason `busy_limit`. A device answers
+/// `busy` while it runs another slice, and two jobs on one device make the later one read `busy`
+/// for as many slices as the earlier one needs (one slice a tick, so 120 is about an hour of
+/// ticks). A busy answer is not a stall, so this is its own ceiling.
+inline constexpr int kMaxDeviceBusy = 120;
 inline constexpr std::int64_t kSliceAnswerTimeoutMs = 120'000;
 /// The trial's time box: at this age a `canary` job is decided on the answers it has.
 inline constexpr std::int64_t kCanaryWindowMs = 300'000;
@@ -184,6 +189,8 @@ inline constexpr std::string_view kReasonAnswerTooLarge = "answer_too_large";
 inline constexpr std::string_view kReasonNoSearchRow = "no_search_row";
 inline constexpr std::string_view kReasonBadCursor = "bad_cursor";
 inline constexpr std::string_view kReasonCanaryNoAnswer = "canary_no_answer";
+inline constexpr std::string_view kReasonBusyLimit = "busy_limit";
+inline constexpr std::string_view kReasonCursorNotAdvancing = "cursor_not_advancing";
 
 /// What response_store.cpp appends, on its own line, when it cuts a row's output or drops rows past
 /// the per-agent cap (kTruncationMarker, kRowCapMarker there; private to that file).
@@ -310,6 +317,7 @@ struct DeviceView {
     int stalls{0};
     int restarts{0};
     std::string reason;
+    int busy{0}; ///< consecutive `busy` answers
 };
 
 /// What to record for a device after an answer.
@@ -320,9 +328,20 @@ struct DeviceStep {
     int restarts{0};
     std::string coverage; ///< "complete" or "partial" on `done`, otherwise empty
     std::string reason;
+    int busy{0}; ///< consecutive `busy` answers, zero after any other answer
 };
 
 /// nullopt: record nothing (the answer is still pending, or the device is not in flight).
+///
+/// Two bounds end a device that would otherwise wait for the job window. kMaxDeviceBusy busy
+/// answers in a row end it `unknown`/`busy_limit`. An `ok` answer that returns the cursor it was
+/// sent moved nothing, and counts as a stall (`cursor_not_advancing`): equal positions give equal
+/// tokens (file_search_volumes.hpp), so byte equality is a sound test.
+///
+/// ponytail: a cursor that keeps changing without finishing (A, B, A) is not seen here, and the job
+/// window ends it; a per-device slice ceiling would. An attempt that was never sent is not bounded
+/// either, by decision: a device that is unreachable stays pending for the job window, so one that
+/// comes online inside it is still searched. Its cost is bounded by the free slots and the tick.
 [[nodiscard]] inline std::optional<DeviceStep> next_device_step(const DeviceView& view,
                                                                 const SliceAnswer& answer) {
     if (view.state != DeviceState::in_flight || answer.outcome == SliceOutcome::pending)
@@ -332,9 +351,15 @@ struct DeviceStep {
     step.stalls = view.stalls;
     step.restarts = view.restarts;
     step.reason = answer.reason;
+    step.busy = answer.outcome == SliceOutcome::busy ? view.busy : 0;
     switch (answer.outcome) {
     case SliceOutcome::pending: // returned above
-    case SliceOutcome::busy:    // pending again, same cursor, no stall
+        break;
+    case SliceOutcome::busy: // pending again, same cursor, no stall, until the busy bound
+        if (++step.busy >= kMaxDeviceBusy) {
+            step.next_state = DeviceState::unknown;
+            step.reason = kReasonBusyLimit;
+        }
         break;
     case SliceOutcome::unknown:
     case SliceOutcome::failed:
@@ -353,6 +378,13 @@ struct DeviceStep {
         }
         break;
     case SliceOutcome::ok:
+        if (!answer.cursor.empty() && answer.cursor == view.cursor) {
+            // The cursor it was sent: nothing moved. A stall, and the cursor is kept.
+            step.reason = kReasonCursorNotAdvancing;
+            if (++step.stalls >= kMaxDeviceStalls)
+                step.next_state = DeviceState::unknown;
+            break;
+        }
         step.cursor = answer.cursor;
         step.stalls = 0;
         if (answer.cursor.empty()) {

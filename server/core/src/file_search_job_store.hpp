@@ -97,6 +97,7 @@ public:
         std::string execution_id; ///< of the latest claim
         std::int64_t dispatched_at_ms{0};
         std::int64_t updated_at_ms{0};
+        int busy{0}; ///< consecutive `busy` answers
     };
 
     /// What one slice's answer does to its device.
@@ -107,6 +108,7 @@ public:
         int restarts{0};
         std::string coverage;
         std::string reason;
+        int busy{0}; ///< consecutive `busy` answers after this one
     };
 
     struct RecordResult {

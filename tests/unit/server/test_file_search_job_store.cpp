@@ -151,7 +151,7 @@ FileSearchJobStore::DeviceRow device(JobPg& fx, const std::string& job_id,
 
 FileSearchJobStore::DeviceUpdate answer(const std::string& next_state,
                                         const std::string& cursor = "") {
-    return {next_state, cursor, 0, 0, "complete", ""};
+    return {next_state, cursor, 0, 0, "complete", "", 0};
 }
 
 std::string match_count(JobPg& fx, const std::string& job_id, const std::string& agent) {
@@ -203,7 +203,7 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.revert_claim("j", "a", "e", 1);
     (void)store.advance_job("j", 1);
     (void)store.finish_job("j", "running", "failed", "x", 1);
-    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", ""}, {}, 1);
+    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", "", 0}, {}, 1);
     CHECK(writes("store_not_open") == 6.0);
 
     // Neither direction counted the other's reason.
@@ -487,7 +487,7 @@ TEST_CASE("FileSearchJobStore record_answer: stale and replayed answers change n
     // Only the four answer states are accepted.
     CHECK_FALSE(fx.store().record_answer("j1", "a", "x1", answer("capped"), {}, 1900).applied);
 
-    FileSearchJobStore::DeviceUpdate update{"pending", "tok", 1, 1, "partial", "why"};
+    FileSearchJobStore::DeviceUpdate update{"pending", "tok", 1, 1, "partial", "why", 7};
     const auto first =
         fx.store().record_answer("j1", "a", "x1", update, {"match|1", "match|1"}, 1900);
     REQUIRE(first.applied);
@@ -506,6 +506,7 @@ TEST_CASE("FileSearchJobStore record_answer: stale and replayed answers change n
     CHECK(d.coverage == "partial");
     CHECK(d.reason == "why");
     CHECK(d.matches == 1);
+    CHECK(d.busy == 7); // the consecutive busy count round-trips
 }
 
 TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",

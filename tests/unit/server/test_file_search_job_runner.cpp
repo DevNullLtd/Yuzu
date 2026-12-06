@@ -968,6 +968,60 @@ TEST_CASE("FileSearchJobRunner: a failed response read changes nothing", "[pg][f
     }
 }
 
+TEST_CASE("FileSearchJobRunner: a device that only answers busy ends at the busy bound",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, {"agent-1"});
+    runner.tick();
+    REQUIRE(fx.sent.size() == 1);
+
+    // 119 busy answers are already recorded: one more ends it.
+    fx.exec("UPDATE file_search_job_store.job_device SET busy = 119 WHERE job_id = '" + job + "'");
+    fx.answer(fx.sent.back().execution_id, trailer("busy", "device_busy"));
+    fx.now += 1000;
+    runner.tick();
+    const auto row = fx.device(job, "agent-1");
+    CHECK(row.state == "unknown");
+    CHECK(row.reason == "busy_limit");
+    CHECK(row.busy == fsj::kMaxDeviceBusy);
+    CHECK(fx.in_flight() == 0); // its slot is free again
+    CHECK(fx.job(job).status == "complete");
+    CHECK(fx.sent.size() == 1);
+}
+
+TEST_CASE("FileSearchJobRunner: an answer that returns the cursor it was sent ends the device",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, {"agent-1"});
+    runner.tick();
+    const auto reply = [&](const std::string& output) {
+        REQUIRE_FALSE(fx.sent.empty());
+        fx.answer(fx.sent.back().execution_id, output);
+        fx.now += 1000;
+        runner.tick();
+    };
+
+    reply(ok_answer("", "tok")); // the first page: a cursor, and progress
+    CHECK(fx.device(job, "agent-1").cursor == "tok");
+    CHECK(fx.device(job, "agent-1").stalls == 0);
+    for (int stall = 1; stall < fsj::kMaxDeviceStalls; ++stall) {
+        reply(ok_answer("", "tok")); // the same cursor again: a stall
+        const auto row = fx.device(job, "agent-1");
+        CHECK(row.state == "in_flight"); // sent again in the same tick
+        CHECK(row.stalls == stall);
+        CHECK(row.reason == "cursor_not_advancing");
+    }
+    reply(ok_answer("", "tok"));
+    const auto row = fx.device(job, "agent-1");
+    CHECK(row.state == "unknown");
+    CHECK(row.reason == "cursor_not_advancing");
+    CHECK(row.stalls == fsj::kMaxDeviceStalls);
+    CHECK(row.cursor == "tok");
+    CHECK(fx.job(job).status == "complete");
+}
+
 TEST_CASE("FileSearchJobRunner: the row cap counts distinct matches across a cursor restart",
           "[pg][file_search_job]") {
     RunnerPg fx;
