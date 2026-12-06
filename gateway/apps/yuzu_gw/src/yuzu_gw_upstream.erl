@@ -3511,7 +3511,7 @@ maybe_full_replay(Unknown, #{batch := Batch, truncated := Truncated}, State)
          andalso Unknown >= verdict_floor(agents_held())),
     case Evidence andalso cooled_down(State) of
         true ->
-            logger:info("Registration replay: the server does not know ~b of the ~s "
+            logger:info("Registration replay: the route directory does not know ~b of the ~s "
                         "session(s) of a heartbeat batch~s; replaying every agent",
                         [Unknown, case Batch of undefined -> "?"; _ -> integer_to_list(Batch) end,
                          case Truncated of true -> " (list truncated)"; false -> "" end]),

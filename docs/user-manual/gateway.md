@@ -3557,10 +3557,9 @@ and the gateway replays the agents the verdict lists. If the server's route
 directory also lost those sessions and does not know most of that batch, the
 gateway replays every agent it holds (see "Several agents and a long outage" and
 "What starts a full replay" below).
-Restart the gateway to deploy this behaviour; the wire format is unchanged, so
-an old gateway with a new server, or a new gateway with an old server, still
-works (the old pairing simply keeps the behaviour described under "Without the
-reconcile" below).
+Restart the gateway to deploy this behaviour. It needs the server and the gateway
+of the same build: the server sets `directory_unknown_session_count` and the
+gateway reads it.
 
 **Upgrade day.** The server is upgraded first, so the server restart that ships
 this fix meets the old gateway, and agents behind it can read offline after that
@@ -3769,8 +3768,8 @@ recovery replays nothing, and the server's heartbeat verdict decides:
   least one session per 64 agents this node holds (at least 1, at most 16), or that
   the server marked truncated while reporting at least one such session, is evidence
   that the server lost its state: the gateway then replays every agent it holds
-  (`trigger="server_lost_state"`, INFO line `Registration replay: the server does
-  not know N of the M session(s) of a heartbeat batch; replaying every agent`).
+  (`trigger="server_lost_state"`, INFO line `Registration replay: the route directory
+  does not know N of the M session(s) of a heartbeat batch; replaying every agent`).
   A session the directory knows but that the answering replica has no local entry or
   delivery path for is listed only so the gateway replays it. With several upstream
   servers that is routine, so it is not counted and never starts a full replay;
@@ -3782,7 +3781,7 @@ When the server's route directory has lost the sessions (a database wipe, for
 example), every agent is unknown, so the first verdict that reaches the server
 starts the full replay. A server restart with the database intact is different:
 its sessions are known to the directory but have no local entry, so they are only
-listed, and the gateway replays the listed ones (up to 4096 a heartbeat round),
+listed, and the gateway replays the listed ones (up to 4096 per verdict),
 never every agent at once. The figure below was measured in the scale suite's
 `server_crash` case before the full-replay trigger became the directory-unknown
 count (#9214) and has not been measured again: at 5,000 agents the replay of
