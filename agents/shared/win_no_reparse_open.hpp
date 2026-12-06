@@ -331,13 +331,13 @@ open_file_no_reparse(const std::wstring& path,
 /// Open the bare root `X:\` of a volume as a directory handle for listing: step 1 of the mechanism,
 /// returned on its own. The handle is the one `no_reparse_detail::open_volume_root` makes: the traverse
 /// right first, retried once without it, and checked by its own attributes to be a directory and not
-/// a reparse point. `ok` carries the owned handle; every
-/// other answer is `refused` with no handle and `nt_status` 0: a character that is not a drive letter
-/// (no OS call is made), no such volume, access denied, a root that is a reparse point or not a
-/// directory. It never answers `absent` or `unsupported`. The handle is synchronous with list access:
-/// list it with GetFileInformationByHandleEx(FileIdBothDirectoryInfo). No name below the drive letter
-/// is resolved. The caller asks the drive type first (fs_walk_win.hpp does, before every open), and
-/// the CreateFileW has no deadline of its own.
+/// a reparse point. `ok` carries the owned handle; every other answer is `refused` with no handle and
+/// `nt_status` 0: a character that is not a drive letter (no OS call is made), no such volume, access
+/// denied, a root that is a reparse point or not a directory. It never answers `absent` or
+/// `unsupported`. The handle is synchronous with list access: list it with
+/// GetFileInformationByHandleEx(FileIdBothDirectoryInfo). No name below the drive letter is resolved.
+/// The caller asks the drive type first (fs_walk_win.hpp does, before every open), and the CreateFileW
+/// has no deadline of its own.
 [[nodiscard]] inline NoReparseOpenResult open_drive_root_no_reparse(wchar_t drive_letter) {
     NoReparseOpenResult result; // refused, no handle, nt_status 0
     if (!is_drive_letter(drive_letter))
