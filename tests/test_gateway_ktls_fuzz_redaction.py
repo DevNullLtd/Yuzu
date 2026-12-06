@@ -11,10 +11,10 @@ libFuzzer log, then asserts that:
   - a log that cannot be redacted (awk failing) is replaced by the placeholder,
     never left as it was;
 
-and pins, lexically, the three lines that make it apply to every run: the EXIT
+and pins, lexically, the four things that make it apply to every run: the EXIT
 trap, the workflow's KTLS_FUZZ_REDACT_INPUTS: '1', that the workflow uploads
-nothing, and that the script prints no log tail when redaction is on. Uses the host's awk (BWK awk on macOS, mawk or gawk on
-Linux). Stdlib only; skips (77) without bash.
+nothing, and that the script prints no log tail when redaction is on. Uses the
+host's awk (BWK awk on macOS, mawk or gawk on Linux). Stdlib only; skips (77) without bash.
 """
 import os
 import pathlib

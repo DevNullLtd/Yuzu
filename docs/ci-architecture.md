@@ -1029,9 +1029,9 @@ the three named previous days, saved only by non-PR runs whose fuzz step passed,
 repository is public and the NIF parses unauthenticated bytes, so no run, of any trigger, publishes a reproducer or a
 crash location (`SECURITY.md`): nothing is uploaded, the step log carries only each mode's statistics, never a sanitizer
 report, and the logs left on the runner are redacted of input bytes (`KTLS_FUZZ_REDACT_INPUTS=1`). Reproduce locally
-with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a `gateway-ktls-fuzz-broken`
-issue, which a human closes after the fix; a memory-safety finding is triaged under `SECURITY.md`, not in that issue.
-Each mode's statistics and corpus size go to the job summary.
+with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a
+`gateway-ktls-fuzz-broken` issue, which a human closes after the fix; a memory-safety finding is triaged under
+`SECURITY.md`, not in that issue. Each mode's statistics and corpus size go to the job summary.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 

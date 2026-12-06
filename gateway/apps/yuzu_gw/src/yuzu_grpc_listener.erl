@@ -512,7 +512,7 @@ ktls_reload_timer() ->
 %% further distinct failure), not every 60 s, and a NOTICE when it clears.
 ktls_reload(#{tls0 := Tls0} = Ktls) ->
     ok = ktls_kernel_check(),
-    %% the default suites come from a read of the certificate of its own: take
+    %% the default suites come from a separate read of the certificate: take
     %% the token on both sides of it, and only act on a tick where they agree,
     %% so a key-type swap landing between the reads cannot pair the new key
     %% with the old suites (the next tick sees the settled files)
@@ -556,9 +556,9 @@ ktls_reload(Tls, Seen, #{token := Token, failed := Failed} = Ktls) ->
 %% A `tls' module unloaded after boot fails every key install; re-probe each
 %% tick and report it through readiness (yuzu_gw_ktls_transport:ready/0).
 ktls_kernel_check() ->
-    %% an unloaded NIF is readiness's other half (it says so itself); only a
-    %% loaded one can tell us about the kernel. Only the kernel's own refusal
-    %% of TCP_ULP "tls" changes the flag: a probe that failed for another
+    %% ready/0 checks the NIF separately; only a loaded one can tell us about
+    %% the kernel. A clean probe turns the flag on, and only the kernel's own
+    %% refusal of TCP_ULP "tls" turns it off: a probe that failed for another
     %% reason (a loopback socket error, EMFILE) says nothing about the kernel,
     %% so it keeps the last answer and the next tick probes again.
     Prev = yuzu_gw_ktls_transport:kernel_ok(),
