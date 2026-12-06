@@ -54,10 +54,14 @@
  * when set but broken.
  */
 
+#include "mcp_input_schema.hpp"     // compile_input_schema: the served-schema differential test
 #include "mcp_server_testonly.hpp" // input_schemas_for_test — SHOULD #3's schema<->header sync test
 #include "mfa_step_up.hpp"          // StepUpFn, the step-up seam the REST routes call
+#include "openapi_spec_access.hpp" // openapi_spec_json: the served spec the DELETE schema is pinned to
 #include "pg/pg_raii.hpp"           // PgConn/PgResult — the list-route query-failure test
+#include "pg/pg_exec.hpp"           // exec_params: direct grant-row insert for over-length ids
 #include "rbac_admin_predicate.hpp" // kRbacAdminGateUnavailableAuditReason
+#include "rbac_assignable_principal.hpp" // the ONE principal_id validator under test
 #include "rbac_assignable_roles.hpp"
 #include "web_utils.hpp" // audit_token — C5's expected-neutralization oracle
 
@@ -2987,4 +2991,1195 @@ TEST_CASE("unassign_rbac_role: a control byte in the role is refused and no role
     CHECK(unassign_elevations_cleared_suffix(0).empty());
     CHECK(unassign_elevations_cleared_suffix(-1).empty());
     CHECK(unassign_elevations_cleared_suffix(4) == " elevations_cleared=4");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// SSO principals on the fleet-wide assignment surface. `principal_id` is either a strict local
+// username or an exact lower-case `oidc:` / `saml:` id (rbac_assignable_principal.hpp); the
+// revoke addresses an SSO id through `DELETE .../assignments?principal_id=` because the id cannot
+// be a path segment. Both transports and both DELETE forms share one validator and one audit
+// treatment.
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+
+namespace {
+
+const std::string kOidcId = "oidc:https://idp.example.test/realm#sub-123";
+const std::string kOidcId2 = "oidc:https://idp.example.test/realm#sub-456";
+const std::string kSamlId = "saml:https://idp.example.test/entity#alice@example.test";
+
+/// Ids the helper must refuse, each with a one-line reason for the failure message.
+std::vector<std::pair<std::string, std::string>> refused_principal_ids() {
+    return {
+        {"engine:vuln", "reserved engine namespace"},
+        {"Engine:vuln", "mixed-case engine prefix"},
+        {"ENGINE:vuln", "upper-case engine prefix"},
+        {"ad:corp#bob", "ad: prefix"},
+        {"AD:corp#bob", "upper-case ad: prefix"},
+        {"OIDC:iss#sub", "upper-case oidc prefix"},
+        {"Oidc:iss#sub", "mixed-case oidc prefix"},
+        {"SAML:iss#sub", "upper-case saml prefix"},
+        {"oidc:", "bare oidc prefix"},
+        {"saml:", "bare saml prefix"},
+        {"oidc:" + std::string(251, 'a'), "256 bytes, one over the limit"},
+        {"oidc:iss#sub\r\nrbac.role.assigned result=success", "CRLF injection"},
+        {"oidc:iss#sub\x1b[31mFAKE", "ANSI escape"},
+        {std::string("oidc:iss#sub\0x", 14), "embedded NUL"},
+        {"oidc:iss#sub\x7f", "DEL"},
+        {"oidc:iss #sub", "space"},
+        {"oidc:iss;#sub", "semicolon"},
+        {"oidc:iss=#sub", "equals sign"},
+        {"oidc:iss\\#sub", "backslash"},
+        {"oidc:iss'#sub", "single quote"},
+        {"oidc:iss\"#sub", "double quote"},
+        {"oidc:iss`#sub", "backtick"},
+        {"jane:doe", "colon in a non-SSO id"},
+        {"", "empty"},
+    };
+}
+
+/// The `data` object of a successful unassign body, compared whole by the callers so an added or
+/// dropped field fails the test.
+nlohmann::json unassign_data(const httplib::Response& res) {
+    const auto j = nlohmann::json::parse(res.body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    REQUIRE(j.contains("data"));
+    return j["data"];
+}
+
+/// Ids that are NOT well-formed UTF-8 (PostgreSQL's definition: no overlong form, surrogate,
+/// truncated sequence, lone continuation byte or value above U+10FFFF). They cannot ride a JSON
+/// body (the parser refuses them), so they are exercised on the query form and the helper only.
+std::vector<std::pair<std::string, std::string>> malformed_utf8_principal_ids() {
+    return {
+        {"oidc:\xFF", "0xFF is never valid UTF-8"},
+        {"oidc:abc\xE2\x82", "truncated three-byte sequence"},
+        {"oidc:abc\xF0\x9F\x98", "truncated four-byte sequence"},
+        {"oidc:\xC0\xAF", "overlong two-byte encoding of '/'"},
+        {"oidc:\xE0\x80\xAF", "overlong three-byte encoding of '/'"},
+        {"oidc:\xED\xA0\x80", "UTF-16 surrogate U+D800"},
+        {"oidc:\xF4\x90\x80\x80", "above U+10FFFF"},
+        {"saml:\x80", "lone continuation byte"},
+        {"saml:iss#\xC3", "truncated two-byte sequence at the end"},
+    };
+}
+
+} // namespace
+
+TEST_CASE("is_rbac_assignable_principal: a strict username or an exact lower-case oidc:/saml: id, "
+          "nothing else",
+          "[rbac][a2][validation]") {
+    CHECK(is_rbac_assignable_principal("jane"));
+    CHECK(is_rbac_assignable_principal("Jane.Doe_1-x"));
+    CHECK(is_rbac_assignable_principal(std::string(64, 'a')));
+    CHECK_FALSE(is_rbac_assignable_principal(std::string(65, 'a')));
+    CHECK(is_rbac_assignable_principal(kOidcId));
+    CHECK(is_rbac_assignable_principal(kSamlId));
+    // The length limit is 255 bytes for the whole id.
+    CHECK(is_rbac_assignable_principal("oidc:" + std::string(250, 'a')));
+    CHECK_FALSE(is_rbac_assignable_principal("oidc:" + std::string(251, 'a')));
+    for (const auto& [id, why] : refused_principal_ids()) {
+        INFO(why);
+        CHECK_FALSE(is_rbac_assignable_principal(id));
+    }
+}
+
+TEST_CASE("REST assign: an oidc: and a saml: principal id are accepted, audited neutralised, and "
+          "stored under the exact id",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    for (const auto& id : {kOidcId, kSamlId}) {
+        INFO(id);
+        nlohmann::json body = {{"principal_type", "user"}, {"principal_id", id}};
+        auto res = h.assign_rest("Operator", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["data"]["principal_id"] == id);
+        // No sign-in row exists for either (a saml: id never has one).
+        CHECK(j["data"]["target_provisioned"] == "false");
+        CHECK(holds_role(h, id, "Operator"));
+        CHECK(audit_find(h, "rbac.role.assigned", "success", audit_token(id)) != nullptr);
+    }
+    // A provisioned OIDC row reads true.
+    REQUIRE(h.seed_sso_row(kOidcId2));
+    auto res = h.assign_rest(
+        "Viewer", nlohmann::json{{"principal_type", "user"}, {"principal_id", kOidcId2}}.dump());
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(res->body.find(R"("target_provisioned":"true")") != std::string::npos);
+}
+
+TEST_CASE("REST assign: a refused principal id is 400, grants nothing, and reaches the audit row "
+          "only neutralised",
+          "[pg][rest][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    for (const auto& [id, why] : refused_principal_ids()) {
+        if (id.empty())
+            continue; // an empty id is the separate "principal_id is required" 400
+        INFO(why);
+        h.audit_log.clear();
+        nlohmann::json body = {{"principal_type", "user"}, {"principal_id", id}};
+        auto res = h.assign_rest("Operator", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("invalid principal_id format") != std::string::npos);
+        CHECK(h.rbac->get_principal_roles("user", id).empty());
+        CHECK_FALSE(any_success_row(h));
+        const auto* row = audit_find(h, "rbac.role.assigned", "denied", audit_token(id));
+        REQUIRE(row != nullptr);
+        CHECK(row->detail == "invalid principal_id format");
+        for (const auto& a : h.audit_log) {
+            CHECK(a.target_id.find('\r') == std::string::npos);
+            CHECK(a.target_id.find('\n') == std::string::npos);
+            CHECK(a.target_id.find('\x1b') == std::string::npos);
+            CHECK(a.target_id.find('\0') == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("REST DELETE .../assignments?principal_id=: an SSO id is revoked, audited neutralised, "
+          "and the step-up label is the query form's",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Viewer"}).has_value());
+
+    auto res = h.unassign_rest_by_query("Operator", kOidcId);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(R"("unassigned":true)") != std::string::npos);
+    CHECK(unassign_data(*res) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    CHECK_FALSE(holds_role(h, kOidcId, "Operator"));
+    const auto* row = audit_find(h, "rbac.role.unassigned", "success", audit_token(kOidcId));
+    REQUIRE(row != nullptr);
+    CHECK(row->detail.rfind("Operator; removed=true", 0) == 0);
+    REQUIRE_FALSE(h.step_up_actions.empty());
+    CHECK(h.step_up_actions.back() == "DELETE /api/v1/rbac/roles/{name}/assignments");
+
+    // An idempotent repeat is still success, reported as removed=false.
+    auto again = h.unassign_rest_by_query("Operator", kOidcId);
+    REQUIRE(again);
+    CHECK(again->status == 200);
+    CHECK(unassign_data(*again) == nlohmann::json({{"unassigned", true}, {"removed", false}}));
+    CHECK(audit_count(h, "rbac.role.unassigned") == 2);
+
+    // The saml: grant goes the same way; the other principal's grant is untouched.
+    auto saml = h.unassign_rest_by_query("Viewer", kSamlId);
+    REQUIRE(saml);
+    CHECK(saml->status == 200);
+    CHECK_FALSE(holds_role(h, kSamlId, "Viewer"));
+}
+
+TEST_CASE("REST DELETE: the path form keeps its label, still revokes a plain username, and cannot "
+          "address an SSO id",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", "jane", "Operator"}).has_value());
+
+    auto res = h.unassign_rest("Operator", "jane");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(unassign_data(*res) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    REQUIRE_FALSE(h.step_up_actions.empty());
+    CHECK(h.step_up_actions.back() == "DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}");
+    // The query form addresses a plain username too.
+    REQUIRE(h.rbac->assign_role({"user", "jane", "Viewer"}).has_value());
+    auto q = h.unassign_rest_by_query("Viewer", "jane");
+    REQUIRE(q);
+    CHECK(q->status == 200);
+    CHECK_FALSE(holds_role(h, "jane", "Viewer"));
+
+    // An SSO id has no path-segment form: the encoded id does not match the route at all.
+    CHECK_FALSE(h.sink.Delete("/api/v1/rbac/roles/Operator/assignments/oidc%3Aiss%23sub"));
+    CHECK_FALSE(h.sink.Delete("/api/v1/rbac/roles/Operator/assignments/" + kOidcId));
+}
+
+TEST_CASE("REST DELETE ?principal_id=: a missing, empty, repeated or refused id is 400, removes "
+          "nothing and is audited neutralised",
+          "[pg][rest][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "jane", "Operator"}).has_value());
+
+    for (const std::string path : {"/api/v1/rbac/roles/Operator/assignments",
+                                   "/api/v1/rbac/roles/Operator/assignments?principal_id=",
+                                   "/api/v1/rbac/roles/Operator/assignments?other=jane"}) {
+        INFO(path);
+        h.audit_log.clear();
+        auto res = h.sink.Delete(path);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        // The refusal is audited, not only answered: one denied row with the fixed detail, an
+        // empty (neutralised) target because no id was supplied, and no success row.
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log.front().action == "rbac.role.unassigned");
+        CHECK(h.audit_log.front().result == "denied");
+        CHECK(h.audit_log.front().target_type == "User");
+        CHECK(h.audit_log.front().target_id == audit_token(""));
+        CHECK(h.audit_log.front().detail == "principal_id missing or repeated");
+    }
+    // Repeated: refused, never resolved by position.
+    {
+        h.audit_log.clear();
+        auto res = h.sink.Delete(
+            "/api/v1/rbac/roles/Operator/assignments?principal_id=jane&principal_id=" +
+            RbacRoleHarness::percent_encode(kOidcId));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log.front().action == "rbac.role.unassigned");
+        CHECK(h.audit_log.front().result == "denied");
+        CHECK(h.audit_log.front().detail == "principal_id missing or repeated");
+        // The target is the first value httplib hands back, neutralised; nothing is removed.
+        CHECK(h.audit_log.front().target_id == "jane");
+    }
+    CHECK(holds_role(h, "jane", "Operator"));
+    CHECK(holds_role(h, kOidcId, "Operator"));
+
+    for (const auto& [id, why] : refused_principal_ids()) {
+        if (id.empty())
+            continue;
+        INFO(why);
+        h.audit_log.clear();
+        auto res = h.unassign_rest_by_query("Operator", id);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK_FALSE(any_success_row(h));
+        const auto* row = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
+        REQUIRE(row != nullptr);
+        CHECK(row->detail == "invalid principal_id format");
+        for (const auto& a : h.audit_log) {
+            CHECK(a.target_id.find('\r') == std::string::npos);
+            CHECK(a.target_id.find('\n') == std::string::npos);
+            CHECK(a.target_id.find('\x1b') == std::string::npos);
+        }
+    }
+    CHECK(holds_role(h, kOidcId, "Operator"));
+}
+
+TEST_CASE("REST unassign: an SSO administrator caller may not remove their own Administrator "
+          "grant, by either transport of the id",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.use_real_sessions(); // a user Administrator unassign clears durable elevations
+    h.make_sso_caller_admin(kOidcId);
+    REQUIRE(h.seed_sso_row(kOidcId2));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId2, "Administrator"}).has_value());
+
+    auto res = h.unassign_rest_by_query("Administrator", kOidcId);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+    const auto* row = audit_find(h, "rbac.role.unassigned", "denied", audit_token(kOidcId));
+    REQUIRE(row != nullptr);
+    CHECK(row->detail == "self_admin_unassign_blocked");
+
+    // The same caller may revoke another SSO administrator while one remains.
+    auto other = h.unassign_rest_by_query("Administrator", kOidcId2);
+    REQUIRE(other);
+    CHECK(other->status == 200);
+    CHECK_FALSE(holds_role(h, kOidcId2, "Administrator"));
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+}
+
+TEST_CASE("REST assign and unassign: an SSO administrator caller (RBAC on, provisioned row) is "
+          "admitted, and a caller with no sign-in row is not",
+          "[pg][rest][rbac][a2][sso]") {
+    {
+        RbacRoleHarness h;
+        h.make_sso_caller_admin(kOidcId);
+        auto res = h.assign_rest(
+            "Operator", nlohmann::json{{"principal_type", "user"}, {"principal_id", kOidcId2}}.dump());
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        CHECK(holds_role(h, kOidcId2, "Operator"));
+        auto un = h.unassign_rest_by_query("Operator", kOidcId2);
+        REQUIRE(un);
+        CHECK(un->status == 200);
+    }
+    {
+        // A saml: caller holds the grant but has no auth.users row, so the regime check refuses.
+        RbacRoleHarness h;
+        h.session_user = kSamlId;
+        h.session_auth_source = "saml";
+        REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
+        REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+        auto res = h.assign_rest(
+            "Operator", nlohmann::json{{"principal_type", "user"}, {"principal_id", "jane"}}.dump());
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(h.rbac->get_principal_roles("user", "jane").empty());
+    }
+}
+
+TEST_CASE("REST unassign: the last-Administrator guard counts a provisioned SSO administrator and "
+          "ignores an SSO grant with no row",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.use_real_sessions(); // a user Administrator unassign clears durable elevations
+    h.make_caller_admin(/*rbac_on=*/false);
+    // One provisioned SSO administrator and one ghost grant (no auth.users row): only the
+    // first is a counted survivor, so removing it is refused although two grants exist.
+    REQUIRE(h.seed_sso_row(kOidcId));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Administrator"}).has_value());
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+
+    auto res = h.unassign_rest_by_query("Administrator", kOidcId);
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find("zero administrators") != std::string::npos);
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+    CHECK(h.metrics
+              .counter("yuzu_server_rbac_last_admin_guard_refused_total", {{"transport", "rest"}})
+              .value() == 1);
+
+    // The ghost was never counted, so removing it is not a last-Administrator event.
+    auto ghost = h.unassign_rest_by_query("Administrator", kSamlId);
+    REQUIRE(ghost);
+    CHECK(ghost->status == 200);
+
+    // With a second provisioned SSO administrator the first can go.
+    REQUIRE(h.seed_sso_row(kOidcId2));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId2, "Administrator"}).has_value());
+    auto ok = h.unassign_rest_by_query("Administrator", kOidcId);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(holds_role(h, kOidcId2, "Administrator"));
+}
+
+TEST_CASE("REST unassign by query: the same gates as the path form (non-admin, MCP-tier, "
+          "service-scoped, step-up, cross-site, audit-fail-closed)",
+          "[pg][rest][rbac][a2][sso]") {
+    SECTION("a non-administrator is refused 403") {
+        RbacRoleHarness h;
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(holds_role(h, kOidcId, "Operator"));
+    }
+    SECTION("an MCP-tier bearer token is refused 403") {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        h.rest_session_mcp_tier = "supervised";
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(holds_role(h, kOidcId, "Operator"));
+    }
+    SECTION("a service-scoped token is refused") {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        h.session_token_scope_service = "payments";
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(holds_role(h, kOidcId, "Operator"));
+    }
+    SECTION("a failing step-up stops the route before any change") {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        h.step_up = [](const httplib::Request&, httplib::Response& res,
+                       const yuzu::server::auth::Session&, const std::string&) {
+            res.status = 401;
+            return false;
+        };
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(holds_role(h, kOidcId, "Operator"));
+    }
+    SECTION("a cookie session naming another site is refused before any change") {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+        h.session_auth_source = "local";
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(holds_role(h, kOidcId, "Operator"));
+    }
+    SECTION("a dropped audit row fails closed with 503, the removal already committed") {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+        h.audit_allow = false;
+        auto res = h.unassign_rest_by_query("Operator", kOidcId);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK_FALSE(holds_role(h, kOidcId, "Operator"));
+    }
+}
+
+TEST_CASE("RbacStore::unassign_role: an SSO grant on a row locks and counts through the one "
+          "fragment (a sole provisioned SSO administrator is a counted survivor)",
+          "[pg][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    REQUIRE(h.seed_sso_row(kOidcId));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Administrator"}).has_value());
+    const auto refused = h.rbac->unassign_role_detailed("user", kOidcId, "Administrator");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(is_rbac_last_admin_refusal(refused.error()));
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+}
+
+// ── MCP twins ──────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("MCP assign_rbac_role / unassign_rbac_role: an oidc: and a saml: id round-trip, with the "
+          "neutralised audit target",
+          "[pg][mcp][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    for (const auto& id : {kOidcId, kSamlId}) {
+        INFO(id);
+        auto a = h.mcp_call_tool_approved(
+            "assign_rbac_role",
+            {{"principal_type", "user"}, {"principal_id", id}, {"role", "Operator"}});
+        REQUIRE(a);
+        auto aj = nlohmann::json::parse(a->body, nullptr, false);
+        REQUIRE_FALSE(aj.is_discarded());
+        REQUIRE_FALSE(aj.contains("error"));
+        CHECK(holds_role(h, id, "Operator"));
+        CHECK(audit_find(h, "rbac.role.assigned", "success", audit_token(id)) != nullptr);
+
+        auto u = h.mcp_call_tool_approved("unassign_rbac_role",
+                                          {{"principal_id", id}, {"role", "Operator"}});
+        REQUIRE(u);
+        auto uj = nlohmann::json::parse(u->body, nullptr, false);
+        REQUIRE_FALSE(uj.is_discarded());
+        REQUIRE_FALSE(uj.contains("error"));
+        CHECK_FALSE(holds_role(h, id, "Operator"));
+        CHECK(audit_find(h, "rbac.role.unassigned", "success", audit_token(id)) != nullptr);
+    }
+}
+
+TEST_CASE("MCP assign_rbac_role / unassign_rbac_role: a refused principal id is invalid params "
+          "and grants or removes nothing",
+          "[pg][mcp][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+
+    for (const auto& [id, why] : refused_principal_ids()) {
+        if (id.empty())
+            continue;
+        INFO(why);
+        // The served input schema's `pattern` and `maxLength` refuse these before the approval
+        // gate, so no ticket is minted: a direct call is the right shape.
+        auto a = h.mcp_call_tool("assign_rbac_role", {{"principal_type", "user"},
+                                                      {"principal_id", id},
+                                                      {"role", "Operator"}});
+        REQUIRE(a);
+        auto aj = nlohmann::json::parse(a->body, nullptr, false);
+        REQUIRE_FALSE(aj.is_discarded());
+        REQUIRE(aj.contains("error"));
+        CHECK(aj["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(h.rbac->get_principal_roles("user", id).empty());
+
+        auto u = h.mcp_call_tool("unassign_rbac_role",
+                                 {{"principal_id", id}, {"role", "Operator"}});
+        REQUIRE(u);
+        auto uj = nlohmann::json::parse(u->body, nullptr, false);
+        REQUIRE_FALSE(uj.is_discarded());
+        REQUIRE(uj.contains("error"));
+        CHECK(uj["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    }
+    CHECK(holds_role(h, kOidcId, "Operator"));
+    CHECK_FALSE(any_success_row(h));
+    for (const auto& a : h.audit_log) {
+        CHECK(a.target_id.find('\r') == std::string::npos);
+        CHECK(a.target_id.find('\n') == std::string::npos);
+        CHECK(a.target_id.find('\x1b') == std::string::npos);
+        CHECK(a.target_id.find('\0') == std::string::npos);
+    }
+}
+
+TEST_CASE("is_rbac_assignable_principal and the MCP handlers: an oidc: id within 255 characters "
+          "but over 255 bytes is refused, because the limit is in bytes",
+          "[pg][mcp][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    // 120 three-byte characters (U+20AC): 125 characters in all, 365 bytes. A character-counting
+    // limit of 255 would admit it, so only a byte-counting helper refuses it.
+    std::string id = "oidc:";
+    for (int i = 0; i < 120; ++i)
+        id += "\xE2\x82\xAC";
+    std::size_t characters = 0;
+    for (const unsigned char c : id)
+        if ((c & 0xC0) != 0x80)
+            ++characters;
+    REQUIRE(characters <= 255);
+    REQUIRE(id.size() > 255);
+
+    CHECK_FALSE(is_rbac_assignable_principal(id));
+
+    // At the supervised tier the schema gate refuses this FIRST (its `maxLength` counts bytes, as
+    // the helper does), so the handler's own call of the helper is not reached by this id: the
+    // handler's refusal branch and its `rbac.role.unassigned` denied row have no MCP reach (see the
+    // schema-gate audit test and the schema/helper differential test below). Invalid params
+    // either way.
+    auto a = h.mcp_call_tool("assign_rbac_role",
+                             {{"principal_type", "user"}, {"principal_id", id}, {"role", "Operator"}});
+    REQUIRE(a);
+    auto aj = nlohmann::json::parse(a->body, nullptr, false);
+    REQUIRE_FALSE(aj.is_discarded());
+    REQUIRE(aj.contains("error"));
+    CHECK(aj["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(h.rbac->get_principal_roles("user", id).empty());
+
+    auto u = h.mcp_call_tool("unassign_rbac_role", {{"principal_id", id}, {"role", "Operator"}});
+    REQUIRE(u);
+    auto uj = nlohmann::json::parse(u->body, nullptr, false);
+    REQUIRE_FALSE(uj.is_discarded());
+    REQUIRE(uj.contains("error"));
+    CHECK(uj["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK_FALSE(any_success_row(h));
+}
+
+TEST_CASE("MCP unassign_rbac_role: an SSO administrator may not remove their own Administrator "
+          "grant, and the last provisioned SSO administrator is refused",
+          "[pg][mcp][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.use_real_sessions(); // a user Administrator unassign clears durable elevations
+    h.make_sso_caller_admin(kOidcId);
+
+    // Sole counted administrator is also the caller: the self-target guard answers first.
+    auto self = h.mcp_call_tool_approved("unassign_rbac_role",
+                                         {{"principal_id", kOidcId}, {"role", "Administrator"}});
+    REQUIRE(self);
+    auto sj = nlohmann::json::parse(self->body, nullptr, false);
+    REQUIRE(sj.contains("error"));
+    CHECK(sj["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+
+    // Another SSO administrator is the only other counted grant; once the caller is the sole
+    // survivor, removing that one leaves the caller, so it goes; the guard never empties the set.
+    REQUIRE(h.seed_sso_row(kOidcId2));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId2, "Administrator"}).has_value());
+    auto other = h.mcp_call_tool_approved("unassign_rbac_role",
+                                          {{"principal_id", kOidcId2}, {"role", "Administrator"}});
+    REQUIRE(other);
+    CHECK(nlohmann::json::parse(other->body, nullptr, false).contains("error") == false);
+    CHECK_FALSE(holds_role(h, kOidcId2, "Administrator"));
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+}
+
+TEST_CASE("MCP: the assign and unassign principal_id schemas admit an oidc:/saml: id and bound its "
+          "length",
+          "[pg][mcp][rbac][a2][sso]") {
+    const auto schemas = yuzu::server::mcp::input_schemas_for_test();
+    for (const char* tool : {"assign_rbac_role", "unassign_rbac_role"}) {
+        INFO(tool);
+        const auto it = std::find_if(schemas.begin(), schemas.end(),
+                                     [&](const auto& s) { return s.name == tool; });
+        REQUIRE(it != schemas.end());
+        const auto schema = nlohmann::json::parse(it->schema_json, nullptr, false);
+        REQUIRE_FALSE(schema.is_discarded());
+        const auto& prop = schema["properties"]["principal_id"];
+        CHECK(prop["maxLength"] == 255);
+        CHECK(prop["pattern"].get<std::string>().find("oidc|saml") != std::string::npos);
+        CHECK(prop["description"].get<std::string>().find("oidc:") != std::string::npos);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// Fix round 1: `removed` on the unassign answer, strict UTF-8 on the principal id, the schema/helper
+// differential, and what the MCP schema gate writes.
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("is_rbac_assignable_principal: malformed UTF-8 is refused, well-formed multibyte is not",
+          "[rbac][a2][sso][validation]") {
+    for (const auto& [id, why] : malformed_utf8_principal_ids()) {
+        INFO(why);
+        CHECK_FALSE(is_rbac_assignable_principal(id));
+    }
+    // Well-formed multibyte text still passes (U+00E9 two bytes, U+20AC three, U+1F600 four).
+    CHECK(is_rbac_assignable_principal("oidc:https://idp.example.test/\xC3\xA9#sub"));
+    CHECK(is_rbac_assignable_principal("saml:iss#\xE2\x82\xAC"));
+    CHECK(is_rbac_assignable_principal("oidc:iss#\xF0\x9F\x98\x80"));
+    // The byte limit is unchanged: 255 bytes of multibyte text passes, 256 does not.
+    std::string at_limit = "oidc:";
+    for (int i = 0; i < 83; ++i)
+        at_limit += "\xE2\x82\xAC"; // 5 + 249 = 254
+    at_limit += "a";                // 255
+    REQUIRE(at_limit.size() == 255);
+    CHECK(is_rbac_assignable_principal(at_limit));
+    CHECK_FALSE(is_rbac_assignable_principal(at_limit + "a"));
+}
+
+TEST_CASE("REST DELETE ?principal_id=: a malformed-UTF-8 id is 400 (a caller mistake), never a "
+          "retryable 503 store fault, and is audited neutralised",
+          "[pg][rest][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+
+    for (const auto& [id, why] : malformed_utf8_principal_ids()) {
+        INFO(why);
+        h.audit_log.clear();
+        auto res = h.unassign_rest_by_query("Operator", id);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("invalid principal_id format") != std::string::npos);
+        CHECK_FALSE(any_success_row(h));
+        const auto* row = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
+        REQUIRE(row != nullptr);
+        CHECK(row->detail == "invalid principal_id format");
+    }
+    CHECK(holds_role(h, kOidcId, "Operator"));
+}
+
+TEST_CASE("REST DELETE: the path form is the removal route for a stored plain id over 64 bytes "
+          "(the query form and POST refuse it), and a 64-byte plain id works on both DELETE forms",
+          "[pg][rest][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    const std::string at_limit(64, 'a');
+    REQUIRE(h.rbac->assign_role({"user", at_limit, "Operator"}).has_value());
+
+    // The path form's URL pattern fixes only the character class, so it deliberately does not run
+    // the 64-byte username check: a stored id the other forms refuse can be cleared only here.
+    // The over-length rows are inserted directly because assign_role-level routes refuse them.
+    for (const size_t len : {size_t{65}, size_t{255}}) {
+        const std::string id(len, 'a');
+        INFO("plain id of " << len << " bytes");
+        {
+            auto lease = h.auth_db.pool().acquire();
+            REQUIRE(lease);
+            auto ins = yuzu::server::pg::exec_params(
+                lease.get(),
+                "INSERT INTO rbac_store.principal_roles (principal_type, principal_id, role_name) "
+                "VALUES ('user', $1, 'Operator')",
+                std::vector<std::string>{id});
+            REQUIRE(ins.status() == PGRES_COMMAND_OK);
+        }
+        REQUIRE(holds_role(h, id, "Operator"));
+
+        // Query form: refused, audited neutralised, the row is untouched.
+        h.audit_log.clear();
+        auto q = h.unassign_rest_by_query("Operator", id);
+        REQUIRE(q);
+        CHECK(q->status == 400);
+        CHECK(q->body.find("invalid principal_id format") != std::string::npos);
+        CHECK_FALSE(any_success_row(h));
+        const auto* qrow = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
+        REQUIRE(qrow != nullptr);
+        CHECK(qrow->detail == "invalid principal_id format");
+        CHECK(holds_role(h, id, "Operator"));
+
+        // POST: refused.
+        h.audit_log.clear();
+        auto post = h.assign_rest(
+            "Operator", nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
+        REQUIRE(post);
+        CHECK(post->status == 400);
+        const auto* prow = audit_find(h, "rbac.role.assigned", "denied", audit_token(id));
+        REQUIRE(prow != nullptr);
+        CHECK(prow->detail == "invalid principal_id format");
+        CHECK(holds_role(h, id, "Operator"));
+
+        // Path form: removes it, with a success audit row.
+        h.audit_log.clear();
+        auto p = h.unassign_rest("Operator", id);
+        REQUIRE(p);
+        CHECK(p->status == 200);
+        CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+        CHECK_FALSE(holds_role(h, id, "Operator"));
+        const auto* prow_ok = audit_find(h, "rbac.role.unassigned", "success", audit_token(id));
+        REQUIRE(prow_ok != nullptr);
+        CHECK(prow_ok->detail == "Operator; removed=true");
+    }
+    // The grant at the limit is untouched by everything above.
+    CHECK(holds_role(h, at_limit, "Operator"));
+
+    // A 64-byte plain id is accepted on both forms (path form first, then re-granted for query).
+    auto p = h.unassign_rest("Operator", at_limit);
+    REQUIRE(p);
+    CHECK(p->status == 200);
+    CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    REQUIRE(h.rbac->assign_role({"user", at_limit, "Operator"}).has_value());
+    auto q = h.unassign_rest_by_query("Operator", at_limit);
+    REQUIRE(q);
+    CHECK(q->status == 200);
+    CHECK(unassign_data(*q) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+}
+
+TEST_CASE("rbac_audit_target: an id at or under 256 bytes is exactly audit_token, a longer one is "
+          "cut and carries its length, and the result is always valid UTF-8",
+          "[rbac][a2][validation][audit]") {
+    // At the bound: unchanged, so every id a route accepts keeps its audit target unchanged.
+    for (const size_t len : {size_t{1}, size_t{64}, size_t{255}, size_t{256}}) {
+        const std::string id(len, 'a');
+        CHECK(rbac_audit_target(id) == audit_token(id));
+    }
+    // Over the bound: the first 256 bytes plus the full length, nothing else.
+    for (const size_t len : {size_t{257}, size_t{3000}, size_t{8192}}) {
+        const std::string id(len, 'a');
+        INFO("len " << len);
+        const std::string t = rbac_audit_target(id);
+        CHECK(t == std::string(256, 'a') + "...len=" + std::to_string(len));
+        CHECK(t.size() < 300);
+    }
+    // Control bytes, spaces and '=' in the kept slice are neutralised exactly as audit_token does.
+    const std::string noisy = std::string("a\nb c=d,") + std::string(300, 'x');
+    CHECK(rbac_audit_target(noisy).substr(0, 8) == audit_token("a\nb c=d,"));
+    CHECK(rbac_audit_target(noisy).find('\n') == std::string::npos);
+    // A cut that lands inside a multi-byte character cannot leave invalid UTF-8 in the row.
+    std::string multi(255, 'a');
+    multi += "\xC3\xA9"; // U+00E9, bytes 255 and 256: the cut keeps the lead byte only
+    multi += std::string(100, 'b');
+    const std::string cut = rbac_audit_target(multi);
+    CHECK(sanitize_utf8_strict(cut) == cut);
+    CHECK(cut.find("...len=" + std::to_string(multi.size())) != std::string::npos);
+}
+
+// This test pins the call-site contract (the bounded target reaches every audit row). It cannot see
+// the btree refusal itself: the harness audit sink is in memory and the id is one repeated
+// character, which compresses far below the index limit. The real-index proof is
+// "AuditStore: a long random principal id ..." in test_audit_store.cpp.
+TEST_CASE("REST A2: a stored principal id of 3000 bytes is removable on the path form and every "
+          "audit row for it carries a bounded target",
+          "[pg][rest][rbac][a2][validation][audit]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    const std::string id(3000, 'a');
+    {
+        auto lease = h.auth_db.pool().acquire();
+        REQUIRE(lease);
+        auto ins = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO rbac_store.principal_roles (principal_type, principal_id, role_name) "
+            "VALUES ('user', $1, 'Operator')",
+            std::vector<std::string>{id});
+        REQUIRE(ins.status() == PGRES_COMMAND_OK);
+    }
+    REQUIRE(holds_role(h, id, "Operator"));
+    const std::string target = rbac_audit_target(id);
+    REQUIRE(target.size() < 300);
+
+    // Refusals carry the bounded target, not the 3000-byte id.
+    h.audit_log.clear();
+    auto q = h.unassign_rest_by_query("Operator", id);
+    REQUIRE(q);
+    CHECK(q->status == 400);
+    CHECK(audit_find(h, "rbac.role.unassigned", "denied", target) != nullptr);
+    auto post = h.assign_rest("Operator",
+                              nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
+    REQUIRE(post);
+    CHECK(post->status == 400);
+    CHECK(audit_find(h, "rbac.role.assigned", "denied", target) != nullptr);
+
+    // The removal succeeds and its success row carries the bounded target.
+    h.audit_log.clear();
+    auto p = h.unassign_rest("Operator", id);
+    REQUIRE(p);
+    CHECK(p->status == 200);
+    CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    CHECK_FALSE(holds_role(h, id, "Operator"));
+    const auto* ok = audit_find(h, "rbac.role.unassigned", "success", target);
+    REQUIRE(ok != nullptr);
+    CHECK(ok->detail == "Operator; removed=true");
+    // No audit row of this request embeds the full id.
+    for (const auto& a : h.audit_log)
+        CHECK(a.target_id.size() < 300);
+}
+
+TEST_CASE("MCP assign_rbac_role/unassign_rbac_role: an over-length principal id is refused before "
+          "the handler, so no audit row of either tool can embed it",
+          "[pg][mcp][rbac][a2][validation][audit]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    // The input-schema gate refuses a plain id over 64 bytes before any approval ticket is minted
+    // and before the handler runs, so the handler's own `rbac_audit_target` rows cannot be reached
+    // with an over-length id over MCP (the helper itself is pinned by its unit test). What is pinned
+    // here is the reachable contract: the refusal is a schema error, nothing is granted, and no
+    // audit row of the call carries the 3000-byte id.
+    const std::string id(3000, 'a');
+    for (const std::string tool : {"assign_rbac_role", "unassign_rbac_role"}) {
+        INFO(tool);
+        h.audit_log.clear();
+        nlohmann::json args = {{"principal_id", id}, {"role", "Operator"}};
+        if (tool == "assign_rbac_role")
+            args["principal_type"] = "user";
+        auto res = h.mcp_call_tool(tool, args);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(res->body.find(id) == std::string::npos);
+        CHECK(h.rbac->get_principal_roles("user", id).empty());
+        for (const auto& a : h.audit_log)
+            CHECK(a.target_id.size() < 300);
+    }
+
+    // The invalid_role_name row runs after the id validator, so its id is one the validator
+    // admitted. This pins that the row exists with that target and detail; it does not
+    // distinguish the shared helper from a plain neutralisation for an id this short.
+    h.audit_log.clear();
+    auto badrole = h.mcp_call_tool_approved("unassign_rbac_role",
+                                            {{"principal_id", "jane"}, {"role", "Op\x01"}});
+    REQUIRE(badrole);
+    const auto* r_row = audit_find(h, "rbac.role.unassigned", "denied", "jane");
+    REQUIRE(r_row != nullptr);
+    CHECK(r_row->detail == "invalid_role_name");
+}
+
+TEST_CASE("OpenAPI: both REST unassign operations document `removed` as a required boolean, and "
+          "the handler's answer carries exactly the documented keys",
+          "[pg][rest][rbac][a2][sso][openapi]") {
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json(), nullptr, false);
+    REQUIRE_FALSE(spec.is_discarded());
+
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    for (const bool path_form : {true, false}) {
+        INFO((path_form ? "path form" : "query form"));
+        const std::string spec_path = path_form ? "/rbac/roles/{name}/assignments/{principal_id}"
+                                                : "/rbac/roles/{name}/assignments";
+        REQUIRE(spec["paths"].contains(spec_path));
+        REQUIRE(spec["paths"][spec_path].contains("delete"));
+        const auto& ok = spec["paths"][spec_path]["delete"]["responses"]["200"];
+        const auto& data = ok["content"]["application/json"]["schema"]["properties"]["data"];
+        REQUIRE(data.contains("properties"));
+        REQUIRE(data["properties"].contains("removed"));
+        CHECK(data["properties"]["removed"]["type"] == "boolean");
+        REQUIRE(data.contains("required"));
+        const auto& req = data["required"];
+        CHECK(std::find(req.begin(), req.end(), "removed") != req.end());
+        CHECK(std::find(req.begin(), req.end(), "unassigned") != req.end());
+
+        // The real answer (a removal and then a no-op) carries a boolean `removed` and no key
+        // the schema does not list, and every listed key is present: a handler/schema drift
+        // in either direction fails here.
+        for (const bool expect_removed : {true, false}) {
+            INFO((expect_removed ? "removal" : "idempotent repeat"));
+            if (expect_removed)
+                REQUIRE(h.rbac->assign_role({"user", "jane", "Operator"}).has_value());
+            auto res = path_form ? h.unassign_rest("Operator", "jane")
+                                 : h.unassign_rest_by_query("Operator", "jane");
+            REQUIRE(res);
+            REQUIRE(res->status == 200);
+            const auto body = unassign_data(*res);
+            REQUIRE(body.contains("removed"));
+            CHECK(body["removed"].is_boolean());
+            CHECK(body["removed"].get<bool>() == expect_removed);
+            for (const auto& [key, value] : body.items()) {
+                INFO("response key " << key);
+                CHECK(data["properties"].contains(key));
+            }
+            for (const auto& key : req) {
+                INFO("required key " << key);
+                CHECK(body.contains(key.get<std::string>()));
+            }
+        }
+    }
+}
+
+TEST_CASE("REST assign and DELETE ?principal_id=: a well-formed multibyte SSO id round-trips",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    const std::string id = "oidc:https://idp.example.test/\xC3\xA9#sub-\xE2\x82\xAC";
+    auto a = h.assign_rest("Operator",
+                           nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
+    REQUIRE(a);
+    CHECK(a->status == 201);
+    CHECK(holds_role(h, id, "Operator"));
+    auto u = h.unassign_rest_by_query("Operator", id);
+    REQUIRE(u);
+    CHECK(u->status == 200);
+    CHECK(unassign_data(*u) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    CHECK_FALSE(holds_role(h, id, "Operator"));
+}
+
+TEST_CASE("REST unassign: the answer says whether a grant was removed (removed true, then false), "
+          "and a truncated or mistyped id is removed=false with the real grant still live",
+          "[pg][rest][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "jane", "Viewer"}).has_value());
+
+    const nlohmann::json kRemoved = {{"unassigned", true}, {"removed", true}};
+    const nlohmann::json kNothing = {{"unassigned", true}, {"removed", false}};
+
+    // A truncated SSO id (query form) and a typo'd username (path form): 200, nothing removed.
+    auto truncated = h.unassign_rest_by_query("Operator", kOidcId.substr(0, kOidcId.size() - 1));
+    REQUIRE(truncated);
+    CHECK(truncated->status == 200);
+    CHECK(unassign_data(*truncated) == kNothing);
+    CHECK(holds_role(h, kOidcId, "Operator"));
+    auto typo = h.unassign_rest("Viewer", "jan");
+    REQUIRE(typo);
+    CHECK(typo->status == 200);
+    CHECK(unassign_data(*typo) == kNothing);
+    CHECK(holds_role(h, "jane", "Viewer"));
+    // The audit row says the same (removed=false) for the no-op.
+    const auto* noop = audit_find(h, "rbac.role.unassigned", "success",
+                                  audit_token(kOidcId.substr(0, kOidcId.size() - 1)));
+    REQUIRE(noop != nullptr);
+    CHECK(noop->detail == "Operator; removed=false");
+
+    // The right ids remove it (true), and a repeat is a no-op (false), on both forms.
+    auto q1 = h.unassign_rest_by_query("Operator", kOidcId);
+    REQUIRE(q1);
+    CHECK(unassign_data(*q1) == kRemoved);
+    auto q2 = h.unassign_rest_by_query("Operator", kOidcId);
+    REQUIRE(q2);
+    CHECK(unassign_data(*q2) == kNothing);
+    auto p1 = h.unassign_rest("Viewer", "jane");
+    REQUIRE(p1);
+    CHECK(unassign_data(*p1) == kRemoved);
+    auto p2 = h.unassign_rest("Viewer", "jane");
+    REQUIRE(p2);
+    CHECK(unassign_data(*p2) == kNothing);
+}
+
+TEST_CASE("MCP unassign_rbac_role: the payload carries removed (true, then false) beside unassigned",
+          "[pg][mcp][rbac][a2][sso]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+
+    const auto payload_of = [](const httplib::Response& res) {
+        const auto body = nlohmann::json::parse(res.body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE_FALSE(body.contains("error"));
+        return body["result"]["structuredContent"];
+    };
+    auto first = h.mcp_call_tool_approved("unassign_rbac_role",
+                                          {{"principal_id", kOidcId}, {"role", "Operator"}});
+    REQUIRE(first);
+    CHECK(payload_of(*first) == nlohmann::json({{"unassigned", true},
+                                                {"removed", true},
+                                                {"principal_id", kOidcId},
+                                                {"role", "Operator"}}));
+    auto second = h.mcp_call_tool_approved("unassign_rbac_role",
+                                           {{"principal_id", kOidcId}, {"role", "Operator"}});
+    REQUIRE(second);
+    CHECK(payload_of(*second) == nlohmann::json({{"unassigned", true},
+                                                 {"removed", false},
+                                                 {"principal_id", kOidcId},
+                                                 {"role", "Operator"}}));
+    // A truncated id removes nothing and says so.
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Viewer"}).has_value());
+    const auto short_id = kOidcId.substr(0, kOidcId.size() - 1);
+    auto wrong = h.mcp_call_tool_approved("unassign_rbac_role",
+                                          {{"principal_id", short_id}, {"role", "Viewer"}});
+    REQUIRE(wrong);
+    CHECK(payload_of(*wrong)["removed"] == false);
+    CHECK(holds_role(h, kOidcId, "Viewer"));
+}
+
+TEST_CASE("MCP: the unassign_rbac_role output schema documents removed and requires it",
+          "[pg][mcp][rbac][a2]") {
+    RbacRoleHarness h;
+    auto res = h.mcp_call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("result"));
+    int seen = 0;
+    for (const auto& t : body["result"]["tools"]) {
+        if (t.value("name", "") != "unassign_rbac_role")
+            continue;
+        ++seen;
+        const auto& schema = t["outputSchema"];
+        CHECK(schema["properties"]["removed"]["type"] == "boolean");
+        const auto& req = schema["required"];
+        CHECK(std::find(req.begin(), req.end(), "removed") != req.end());
+        CHECK(std::find(req.begin(), req.end(), "unassigned") != req.end());
+    }
+    CHECK(seen == 1);
+}
+
+TEST_CASE("MCP schema and helper agree on principal_id: every id the helper accepts passes the "
+          "served schema, every id it refuses fails it (bytes, not characters)",
+          "[mcp][rbac][a2][sso][validation]") {
+    const auto schemas = yuzu::server::mcp::input_schemas_for_test();
+
+    // Accepted: plain usernames, the 255-byte edge in ASCII and in multibyte text, non-ASCII ids.
+    std::vector<std::pair<std::string, std::string>> corpus = {
+        {"jane", "username"},
+        {std::string(64, 'a'), "64-byte username"},
+        {kOidcId, "oidc id"},
+        {kSamlId, "saml id"},
+        {"oidc:" + std::string(250, 'a'), "255 bytes, ASCII"},
+        {"oidc:iss#\xC3\xA9", "non-ASCII U+00E9"},
+        {"oidc:iss#\xC2\x85", "U+0085 (a C1 control the helper does not refuse)"},
+        {"oidc:iss#\xE2\x80\xA8", "U+2028 line separator"},
+        {"saml:\xF0\x9F\x98\x80", "four-byte character"},
+    };
+    std::string multibyte_at_limit = "oidc:";
+    for (int i = 0; i < 83; ++i)
+        multibyte_at_limit += "\xE2\x82\xAC";
+    multibyte_at_limit += "a";
+    REQUIRE(multibyte_at_limit.size() == 255);
+    corpus.push_back({multibyte_at_limit, "255 bytes, multibyte"});
+    // Refused: one byte over, in ASCII and in multibyte text (character count is far under 255).
+    corpus.push_back({"oidc:" + std::string(251, 'a'), "256 bytes, ASCII"});
+    corpus.push_back({multibyte_at_limit + "a", "256 bytes, multibyte"});
+    std::string multibyte_over = "oidc:";
+    for (int i = 0; i < 120; ++i)
+        multibyte_over += "\xE2\x82\xAC";
+    corpus.push_back({multibyte_over, "365 bytes, 125 characters"});
+    for (const auto& [id, why] : refused_principal_ids())
+        if (!id.empty())
+            corpus.push_back({id, "refused list: " + why});
+    // Malformed UTF-8 is deliberately NOT in this corpus: RE2 decodes leniently (it accepts an
+    // overlong three-byte form, a surrogate and a value above U+10FFFF inside a negated class), so
+    // the schema alone does not refuse every such id. None of them can reach the schema: a JSON
+    // body carrying one is refused as a parse error first (the test below loops the whole list).
+
+    for (const char* tool : {"assign_rbac_role", "unassign_rbac_role"}) {
+        const auto it = std::find_if(schemas.begin(), schemas.end(),
+                                     [&](const auto& s) { return s.name == tool; });
+        REQUIRE(it != schemas.end());
+        auto compiled = yuzu::server::mcp::compile_input_schema(it->schema_json);
+        REQUIRE(compiled.has_value());
+        for (const auto& [id, why] : corpus) {
+            INFO(tool << ": " << why << " (" << id.size() << " bytes)");
+            nlohmann::json args = {{"principal_id", id}, {"role", "Operator"}};
+            if (std::string_view(tool) == "assign_rbac_role")
+                args["principal_type"] = "user";
+            const bool schema_ok = !compiled->validate(args).has_value();
+            CHECK(schema_ok == is_rbac_assignable_principal(id));
+        }
+    }
+}
+
+TEST_CASE("MCP at the supervised tier: the schema gate refuses a bad principal_id first, so the "
+          "handler's own refusal branch and its rbac.role.unassigned denied row are not reached by "
+          "any id; the row written is the gate's mcp.<tool> row",
+          "[pg][mcp][rbac][a2][sso][validation]") {
+    // WHAT THIS PINS (agent-visible audit contract, C-2/QE-1). The #2405 schema gate runs before
+    // any approval ticket work, for every approval-gated tool, i.e. for both of these at the
+    // supervised tier (the only tier with Security:Write). The served pattern and `maxLength`
+    // count what the helper counts (maxLength is BYTES, enforced by mcp_input_schema.cpp), and a
+    // JSON body cannot carry malformed UTF-8 (the parser refuses it, below), so no id passes the
+    // schema and then fails `is_rbac_assignable_principal`: the differential test above proves
+    // the two agree on the corpus. The handler's `invalid principal_id format` branch (and its
+    // `rbac.role.unassigned` / `denied` row) is therefore defence in depth with no reach from
+    // MCP here. That row IS exercised on the REST query form (the 400 tests above).
+    //
+    // What an MCP caller sees instead is ONE row from the gate, written by `mcp_audit` as
+    //   action = "mcp.<tool>", result = "denied", target_type = "mcp_tool", target_id = "<tool>",
+    //   detail = "arguments do not match the tool input schema at '/principal_id' correlation_id=<cid>"
+    // The refused id is NOT in the row at all (the target is the tool name and the path is the
+    // property name), so there is nothing to neutralise.
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+
+    for (const char* bad : {"engine:vuln", "ad:corp#bob", "Engine:vuln", "OIDC:iss#sub", "oidc:"}) {
+        INFO(bad);
+        for (const char* tool : {"assign_rbac_role", "unassign_rbac_role"}) {
+            INFO(tool);
+            h.audit_log.clear();
+            nlohmann::json args = {{"principal_id", bad}, {"role", "Operator"}};
+            if (std::string_view(tool) == "assign_rbac_role")
+                args["principal_type"] = "user";
+            auto res = h.mcp_call_tool(tool, args);
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(body.is_discarded());
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            REQUIRE(h.audit_log.size() == 1);
+            const auto& row = h.audit_log.front();
+            CHECK(row.action == std::string("mcp.") + tool);
+            CHECK(row.result == "denied");
+            CHECK(row.target_type == "mcp_tool");
+            CHECK(row.target_id == tool);
+            CHECK(row.detail.rfind("arguments do not match the tool input schema at "
+                                   "'/principal_id' correlation_id=",
+                                   0) == 0);
+            CHECK(row.detail.find(bad) == std::string::npos);
+            // No domain row: neither the handler's refusal nor a success.
+            CHECK(audit_count(h, "rbac.role.unassigned") == 0);
+            CHECK(audit_count(h, "rbac.role.assigned") == 0);
+        }
+    }
+    CHECK(holds_role(h, kOidcId, "Operator"));
+}
+
+TEST_CASE("MCP: an id with malformed UTF-8 never reaches a tool, because the JSON-RPC body is "
+          "refused as a parse error",
+          "[pg][mcp][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Operator"}).has_value());
+
+    for (const auto& [id, why] : malformed_utf8_principal_ids()) {
+        INFO(why);
+        const std::string body =
+            std::string(R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":)"
+                        R"({"name":"unassign_rbac_role","arguments":{"principal_id":")") +
+            id + R"(","role":"Operator"}}})";
+        auto res = h.mcp_call(body);
+        REQUIRE(res);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["code"] == yuzu::server::mcp::kParseError);
+    }
+    CHECK(holds_role(h, kOidcId, "Operator"));
+    CHECK_FALSE(any_success_row(h));
+}
+
+TEST_CASE("last-Administrator guard, pinned residual: a provisioned ACTIVE SSO administrator row "
+          "holding the grant is counted as a survivor, whatever happened to the person in the IdP",
+          "[pg][rbac][a2][sso][guard_residual]") {
+    // This pins the guard's COUNTING RULE as it stands, the documented residual in
+    // docs/user-manual/rbac.md. It does not run the deprovision flow, so a change confined to
+    // deprovision_revoke.cpp would not flip it; a change to the rule (the guard reading credentials,
+    // or a deactivation hook on the row) does. SCIM
+    // deprovisioning revokes sessions, API tokens and the login (deprovision_revoke.cpp) but does
+    // not deactivate an SSO `auth.users` row, and the guard counts "an Administrator grant on a
+    // principal with an ACTIVE auth.users row". The guard reads only the row and the grant, never
+    // credentials, so the state a deprovisioned SSO administrator leaves behind is exactly a
+    // provisioned, active row holding the grant; no credential helper needs to run to build it.
+    // When the rule changes, the FIRST check below flips: change it deliberately, with the doc.
+    RbacRoleHarness h;
+    h.use_real_sessions(); // a user Administrator unassign clears durable elevations
+    REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
+    REQUIRE(h.auth_db->upsert_user("guard_resid_local", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "guard_resid_local", "Administrator"}).has_value());
+    REQUIRE(h.seed_sso_row(kOidcId)); // "deprovisioned" in the IdP, row still active
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Administrator"}).has_value());
+
+    // The local administrator can be removed because the (deprovisioned) SSO row counts as a
+    // survivor: the fleet is left with no person who can actually sign in as an administrator.
+    const auto removed = h.rbac->unassign_role_detailed("user", "guard_resid_local", "Administrator");
+    REQUIRE(removed.has_value());
+    CHECK(removed->removed);
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+
+    // Control: an SSO administrator grant with NO row (a SAML id never has one) is not counted, so
+    // the same removal is refused when it is the only other grant.
+    REQUIRE(h.auth_db->upsert_user("guard_resid_local2", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "guard_resid_local2", "Administrator"}).has_value());
+    REQUIRE(h.rbac->unassign_role_detailed("user", kOidcId, "Administrator").has_value());
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+    const auto refused =
+        h.rbac->unassign_role_detailed("user", "guard_resid_local2", "Administrator");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(is_rbac_last_admin_refusal(refused.error()));
 }
