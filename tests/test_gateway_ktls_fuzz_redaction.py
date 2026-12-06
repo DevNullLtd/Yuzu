@@ -63,8 +63,10 @@ def run(work, path_prefix=None):
 
 
 def main():
-    if not shutil.which("bash"):
-        print("SKIP: bash not found")
+    # Not on Windows: there `bash` can be the WSL stub (as in
+    # test_check_release_artifacts.py); Linux CI covers it.
+    if os.name == "nt" or not shutil.which("bash"):
+        print("SKIP: needs a POSIX bash")
         return 77
     failures = []
     with tempfile.TemporaryDirectory(prefix="yuzu_test_ktls_redact_") as d:
