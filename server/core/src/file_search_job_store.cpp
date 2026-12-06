@@ -7,6 +7,7 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "pg/pg_retention_guard.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -31,6 +32,26 @@ static_assert(FileSearchJobStore::kMaxMatchRows == 50,
               "migration 1 spells this number in the job_match.seq CHECK");
 static_assert(file_search_job::kMaxMatchRowBytes == 196'608,
               "migration 3 spells this number in the job_match_row_bytes CHECK");
+static_assert(FileSearchJobStore::kPruneCapPerPass == 5'000,
+              "the job statement of the prune spells this number as its LIMIT");
+static_assert(FileSearchJobStore::kRetentionWindowMs == 7'776'000'000LL,
+              "the prune's every-pass job statement spells this window in milliseconds");
+
+// The prune's job statement, spelled once and set in both optional slots of the shared guard
+// (ClockGuardedPruneSpec::after_delete_sql and ::every_pass_sql). It removes a TERMINAL job row,
+// created before the cutoff, that has no device row left, 5,000 at most. `$1` is the guard's bound
+// value: the delete's own cutoff in the first slot, the pass's clock reading in the second (so the
+// second spells the window itself). Compile-time text only.
+#define YUZU_FS_JOB_PRUNE_SQL(CUTOFF)                                                             \
+    "DELETE FROM file_search_job_store.jobs WHERE ctid IN ("                                      \
+    "SELECT j.ctid FROM file_search_job_store.jobs j "                                            \
+    "WHERE j.status IN ('complete','failed','cancelled') AND j.created_at_ms < " CUTOFF " "       \
+    "AND NOT EXISTS (SELECT 1 FROM file_search_job_store.job_device d WHERE d.job_id = j.job_id) " \
+    "LIMIT 5000)"
+constexpr std::string_view kJobPruneAfterDeleteSql = YUZU_FS_JOB_PRUNE_SQL("$1::bigint");
+constexpr std::string_view kJobPruneEveryPassSql =
+    YUZU_FS_JOB_PRUNE_SQL("($1::bigint - 7776000000)");
+#undef YUZU_FS_JOB_PRUNE_SQL
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the
@@ -101,6 +122,12 @@ const std::vector<pg::PgMigration>& migrations() {
             "  CHECK (octet_length(\"row\") <= 196608);"},
         // Migration 4: no md5 column; a match row is compared whole.
         {4, "ALTER TABLE job_match DROP COLUMN IF EXISTS row_md5;"},
+        // Migration 5: the retention prune's bookkeeping table and the index its probe uses. The
+        // index is on the settle time of a settled device (kSettledAtExpr spells the same text).
+        {5, "CREATE TABLE IF NOT EXISTS retention_meta ("
+            "  key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS job_device_settled_idx ON job_device"
+            "  ((CASE WHEN state IN ('done','capped','unknown','failed') THEN updated_at_ms END));"},
     };
     return kMigrations;
 }
@@ -688,6 +715,83 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
     RecordResult none;
     none.failed = !missed;
     return none;
+}
+
+int FileSearchJobStore::run_retention_prune() {
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return -1;
+    }
+    // The retention shape is the shared clock-guarded prune (docs/clock-guarded-retention.md), part
+    // by part:
+    //  - Target: `job_device`, a settled device row, aged from the time it settled
+    //    (`kSettledAtExpr`, past-dated, so the forward bound is 1 day). `job_match` follows by its
+    //    foreign key's cascade, at most kMaxMatchRows rows per device (the seq CHECK). The job row
+    //    leaves through the job statement, in both optional slots: after the device delete in the
+    //    same transaction and cutoff (the routine path), and on every pass that holds the lock and
+    //    is not declined, with or without a device delete (it removes a terminal job row left
+    //    without device rows, which an idle store would otherwise keep).
+    //  - Step floor 1 day at an hourly cadence; Decline when the anchor is missing, because a stored
+    //    search result cannot be regenerated.
+    //  - Cap: the cap counts device rows. One pass is at most 265,000 logical rows (5,000 device,
+    //    250,000 match, 5,000 from each job statement), TOAST chunks not counted. One device row
+    //    can carry about 9.4 MiB of match text (kMaxMatchRows x kMaxMatchRowBytes), so a full pass
+    //    over such rows is about 45.8 GiB and cannot finish inside the pool's 30 s statement
+    //    timeout. The cap is a ceiling: a failed pass lowers the next to kPruneCapFloor device rows
+    //    (about 94 MiB at the largest rows) and each completed pass doubles it back up to
+    //    kPruneCapPerPass, so a batch that cannot be deleted in one statement is never retried at
+    //    the same size. At most 60,000 device rows an hour through the 12-pass drain. The cap and
+    //    floor are reasoned; the PR records two timed sizes.
+    //  - Clock: the column is stamped by the runner's wall clock and the cutoff is the database
+    //    clock, read in SQL by the guard. Skew moves an expiry by the skew and no more, against a
+    //    90-day window; the same split clock domain the software change ledger prune accepts.
+    //  - Reach: only settled device rows and terminal job rows are ever deleted, and no path
+    //    writes `jobs.status`. A pending or in-flight device is never deleted, so an active job
+    //    keeps its row. A settled device row older than the window is deleted even when its job is
+    //    still active: that needs the leader tick not to have turned the job for 89 days.
+    //  - The every-pass slot runs on a pass whose guard verdicts (step, wipe, no anchor) are not
+    //    computed, because the pass found no expired device row. That is safe: the statement can
+    //    only remove a terminal job row that has no device row, `create_job` refuses an empty
+    //    device list and inserts a job with its device rows in one transaction, so every result of
+    //    such a job was already deleted by guarded passes. In normal running it changes nothing
+    //    (the after-delete slot removed the row in the pass that deleted its last device row);
+    //    when it does change a row the guard logs its WARN.
+    // ponytail: the job statement scans `jobs` (one row per job, once or twice a pass); add an
+    //   index on its terminal rows when the table is large.
+    // ponytail: the cap forgets the size that failed (one failed statement an hour while the
+    //   largest rows last); remember the failing size if a real store sits there.
+    const int cap = prune_cap_.load(std::memory_order_relaxed);
+    const pg::ClockGuardedPruneSpec spec{
+        .store_label = kStoreName,
+        .target_table = "file_search_job_store.job_device",
+        .ts_column = kSettledAtExpr,
+        .now_expr = "(EXTRACT(EPOCH FROM now())*1000)::bigint",
+        .meta_table = "file_search_job_store.retention_meta",
+        .anchor_key = "prune_anchor",
+        .settled_key = "prune_settled",
+        .facts_key = "prune_facts",
+        .advisory_lock_key = "hashtext('file_search_job_store:prune')",
+        .retention_window = kRetentionWindowMs,
+        .big_step_floor = 86'400'000,
+        .implausibility_bound = 86'400'000,
+        .min_plausible_reading = 946'684'800'000,
+        .cap_per_pass = cap,
+        .missing_anchor = pg::MissingAnchorPolicy::Decline,
+        .after_delete_sql = kJobPruneAfterDeleteSql,
+        .every_pass_sql = kJobPruneEveryPassSql,
+    };
+    const auto r = pg::run_clock_guarded_prune(pool_, spec, kWriteTimeout);
+    if (r.error) {
+        // The guard does not tell a lease timeout from a statement failure: both are counted as a
+        // query error. The next pass is the smallest.
+        prune_cap_.store(kPruneCapFloor, std::memory_order_relaxed);
+        note_degrade(Dir::write, kReasonQueryError);
+        return -1;
+    }
+    // A decline or a lock skip leaves the cap as it is; any other completed pass raises it.
+    if (!r.skipped_lock && !r.declined)
+        prune_cap_.store(std::min(kPruneCapPerPass, cap * 2), std::memory_order_relaxed);
+    return r.deleted;
 }
 
 } // namespace yuzu::server

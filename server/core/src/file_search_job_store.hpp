@@ -9,6 +9,9 @@
 /// `std::expected`), and every read or write that could not answer is counted by
 /// reason (`set_metrics`).
 ///
+/// Retention: `run_retention_prune` deletes a settled device row, and its match rows, 90 days after
+/// the device settled, and a terminal job row once no device row is left.
+///
 /// Tables: `jobs`, `job_device` (PK job_id, agent_id) and `job_match` (PK job_id,
 /// agent_id, seq). A match row can be larger than a btree entry may be, so no
 /// index or key includes it; a match row is compared whole.
@@ -33,7 +36,8 @@
 /// its injected wall clock and not the database's: a deadline and an answer wait have to mean the
 /// same thing after a process restart and on the next leader, which a monotonic reading cannot.
 /// A clock that is wrong moves a device toward `unknown` (a wait that ends early or late), never
-/// toward `done`.
+/// toward `done`. The retention prune is the one exception: its cutoff is the database clock, read
+/// in SQL by the shared guard, against a 90-day window.
 
 #include <atomic>
 #include <cstddef>
@@ -64,6 +68,17 @@ public:
     static constexpr int kMaxMatchRows = 50;
     /// Active jobs `list_active` returns in one page.
     static constexpr int kActivePageRows = 200;
+    /// Retention: a settled device row, with its match rows, is deleted this long after it
+    /// settled. Fixed; `--file-search-job-retention-disable` turns the prune off.
+    static constexpr std::int64_t kRetentionWindowMs = 90LL * 86'400'000;
+    /// The most device rows one prune pass deletes (the ceiling of its adapting cap).
+    static constexpr int kPruneCapPerPass = 5'000;
+    /// The cap of the pass after a failed one. Each completed pass doubles it back.
+    static constexpr int kPruneCapFloor = 10;
+    /// The settle time of a settled device row, NULL for a pending or in-flight one: the prune's
+    /// timestamp and the text of the `job_device_settled_idx` expression (migration 5).
+    static constexpr std::string_view kSettledAtExpr =
+        "(CASE WHEN state IN ('done','capped','unknown','failed') THEN updated_at_ms END)";
 
     struct JobRow {
         std::string job_id;
@@ -232,6 +247,19 @@ public:
     bool finish_job(const std::string& job_id, const std::string& expected_from,
                     const std::string& to, const std::string& reason, std::int64_t now_ms);
 
+    /// One clock-guarded retention pass (the shared guard, docs/clock-guarded-retention.md): deletes
+    /// settled device rows older than `kRetentionWindowMs`, at most the adapting cap of them, their
+    /// match rows with them by cascade, and removes a terminal job row that has no device row left.
+    /// Returns the device rows deleted: 0 for a declined, lock-skipped or empty pass, including a
+    /// pass that removed only job rows; -1 when the store is not open or the pass failed (counted as
+    /// a write degrade). The whole pass is one transaction, so a crash or a failed job statement
+    /// undoes the device delete, the cascade and the job delete together; a replay is idempotent; a
+    /// second replica skips on the advisory lock; a pass that reaches its cap leaves the rest for the
+    /// next pass. A job row whose device rows are only partly deleted stays until its last device
+    /// row goes, and a job row left without device rows is removed by the next pass that holds the
+    /// lock and is not declined, whether or not that pass deletes a device row. Call from one thread.
+    [[nodiscard]] int run_retention_prune();
+
     /// One slice's answer, in ONE transaction, only while the device is
     /// `in_flight` on `expected_execution_id`; the device is stamped `now_ms`. Stores, in answer
     /// order, each row not already held (whole-text comparison) up to `kMaxMatchRows`. The device
@@ -267,6 +295,8 @@ private:
     yuzu::MetricsRegistry* metrics_{nullptr};
     /// Steady-clock ms of the last non-query degrade warning, -1 before the first.
     mutable std::atomic<std::int64_t> last_warn_ms_{-1};
+    /// The device-row cap of the next prune pass; in memory, per replica.
+    std::atomic<int> prune_cap_{kPruneCapPerPass};
     bool open_{false};
 };
 

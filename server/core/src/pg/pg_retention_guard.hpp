@@ -77,7 +77,8 @@
 /// cutoff. It exists so a store can record a fact that must be true exactly when
 /// (and only when) that delete committed, from the SAME cutoff the delete used: a
 /// claim raised in a separate statement can run ahead of or behind the delete it
-/// describes. It is never run on a pass that is skipped on the lock, declined, finds
+/// describes. A second use: a store that removes a parent row once the capped
+/// delete took its last child rows (file_search_job_store). It is never run on a pass that is skipped on the lock, declined, finds
 /// nothing expired or fails before the delete, and a failure of the hook fails the
 /// whole pass (the delete rolls back, `error=true`). The statement MUST reference
 /// `$1`: it is sent with exactly one parameter, so a hook that does not bind it
@@ -91,8 +92,12 @@
 /// never runs on a lock-skipped pass or on a declined pass (a clock-anomaly pass repairs
 /// nothing). `$1` = the pass's `now_unit`. It exists so a store can restore an invariant
 /// of its own bookkeeping row that a hand edit or a lost write could have damaged, without
-/// waiting for a pass that deletes. It must be a command (INSERT/UPDATE) returning
-/// PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the whole pass (everything
+/// waiting for a pass that deletes. A second use: a store that removes a parent row left
+/// without child rows (file_search_job_store), which the pass that deleted the last child
+/// already removes in `after_delete_sql`; the guard's step, wipe and no-anchor verdicts are
+/// not computed on a pass that finds nothing expired, so such a statement must be able to
+/// remove only rows that hold no data of their own. It must be a command (INSERT, UPDATE or
+/// DELETE) returning PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the whole pass (everything
 /// rolls back, `error=true`). Order inside a pass: this statement, then the capped delete,
 /// then `after_delete_sql`. A pass whose statement changed at least one row logs a WARN and
 /// reports the count in `ClockGuardedPruneOutcome::every_pass_changed`.
@@ -150,14 +155,17 @@ struct ClockGuardedPruneSpec {
     /// delete succeeded, with `$1` bound to the delete's cutoff (a decimal bigint in
     /// the column's unit, after any `cutoff_align`). Default empty = none. Compile-time
     /// constant text only (see the TRUSTED-CONSTANTS CONTRACT). It must be a command
-    /// (INSERT/UPDATE), not a query; any failure rolls back the delete too.
+    /// (INSERT, UPDATE or DELETE), not a query; any failure rolls back the delete too. Used to
+    /// raise a claim (device_inventory_store) and to remove a parent row whose child rows the
+    /// delete just took (file_search_job_store).
     std::string_view after_delete_sql = {};
     /// Optional statement run INSIDE the prune transaction on every pass that holds the lock
     /// and was not declined, after the anomaly decision and before the nothing-expired early
     /// return, with `$1` bound to the pass's `now_unit` (decimal bigint, the column's unit).
-    /// Default empty = none (every other adopter). Compile-time constant text only (see the
-    /// TRUSTED-CONSTANTS CONTRACT). A command, not a query; any failure rolls the whole pass
-    /// back.
+    /// Default empty = none (most adopters). Compile-time constant text only (see the
+    /// TRUSTED-CONSTANTS CONTRACT). A command (INSERT, UPDATE or DELETE), not a query; any
+    /// failure rolls the whole pass back. Used to repair a bookkeeping row (device_inventory_store)
+    /// and to remove a parent row left without child rows (file_search_job_store).
     std::string_view every_pass_sql = {};
     /// Optional lock wait bound in milliseconds, default 0 = none (every other adopter keeps
     /// whatever lock_timeout its connection has: the pool's own 10 s unless the DSN's `options`

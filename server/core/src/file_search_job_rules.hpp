@@ -43,8 +43,8 @@ inline constexpr std::size_t kConfirmAbove = 100;
 ///    of that grows with the device count of a job. It grows with the number of active jobs and
 ///    the slices in flight, on the thread that also evaluates schedules and delivers the command
 ///    outbox.
-///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job, and nothing prunes
-///    them yet.
+///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job. The store's
+///    retention prune deletes a device's rows 90 days after it settled.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
 /// Store calls that did not answer, in one tick (an unreadable device or response read, a record
