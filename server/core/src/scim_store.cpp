@@ -1185,6 +1185,45 @@ ScimStore::saml_linked_resource_active(const std::string& entity_id,
     return state;
 }
 
+std::optional<LinkedResourceState>
+ScimStore::linked_resource_active_for_principal(const std::string& principal_id) const {
+    if (!open_)
+        return std::nullopt; // store unusable - the gate reports unavailable, never "no link"
+
+    // The two prefixes are the ones oidc_principal_id / saml_principal_id build. The SQL
+    // concatenates the same literals, so the comparison is byte-for-byte the builder's output.
+    const char* sql = nullptr;
+    if (principal_id.starts_with("oidc:")) {
+        sql = "SELECT il.scim_id, sr.active FROM scim_store.identity_links il "
+              "LEFT JOIN scim_store.scim_resources sr ON sr.scim_id = il.scim_id "
+              "WHERE 'oidc:' || il.iss || '#' || il.sub = $1 "
+              "ORDER BY (sr.active IS TRUE) ASC LIMIT 1";
+    } else if (principal_id.starts_with("saml:")) {
+        sql = "SELECT sl.scim_id, sr.active FROM scim_store.saml_identity_links sl "
+              "LEFT JOIN scim_store.scim_resources sr ON sr.scim_id = sl.scim_id "
+              "WHERE 'saml:' || sl.entity_id || '#' || sl.name_id = $1 "
+              "ORDER BY (sr.active IS TRUE) ASC LIMIT 1";
+    } else {
+        return LinkedResourceState{}; // not an SSO principal: definitively unlinked
+    }
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::nullopt; // lease timeout - store error, not "no link"
+
+    pg::PgResult res = pg::exec_params(lease.get(), sql, std::vector<std::string>{principal_id});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt; // query failed - store error, not "no link"
+    if (PQntuples(res.get()) == 0)
+        return LinkedResourceState{}; // no link row
+
+    LinkedResourceState state;
+    state.scim_id = col(res.get(), 0, 0);
+    if (!PQgetisnull(res.get(), 0, 1))
+        state.active = to_bool(PQgetvalue(res.get(), 0, 1));
+    return state;
+}
+
 // ── OIDC login observations (ADR-2001 D2 detector) ──────────────────────
 
 bool ScimStore::record_login_observation(const std::string& iss, const std::string& sub,

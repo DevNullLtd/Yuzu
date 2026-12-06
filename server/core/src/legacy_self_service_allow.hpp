@@ -33,9 +33,11 @@
 ///       admin/service-account override, on every call path that can reach
 ///       it;
 ///   (c) admitting a non-admin caller here grants no new AUTHORITY beyond
-///       what they already hold over their own resource (rotation, for
-///       example, can never mint a credential broader than the one being
-///       rotated — see api_token_store.cpp's authority-inheritance guard);
+///       what they already hold over their own resource (rotation keeps the
+///       predecessor's own tier and scope, per api_token_store.cpp's
+///       authority-inheritance guard, and a token caller may rotate only
+///       itself or an equal-or-longer-lived plain sibling, so a rotation does
+///       not lengthen a lineage the caller could not already reach);
 ///       and
 ///   (d) the operation carries no separate, non-authority IMPACT that would
 ///       justify gating it regardless — irreversibility, availability loss

@@ -5763,17 +5763,20 @@ this section does not restate them.
   reference; REST and MCP now have full parity on this surface.
 - **The authority-inheritance guard closes the escalation direction, but is
   not equivalent to gating `Rotate` the way `Delete` is gated (governance
-  Gate 8 follow-up).** Equality between the caller's own current
-  `mcp_tier`/`scope_service` and the predecessor's guarantees no privilege
-  GAIN — a rotation can never mint more authority than the caller already
-  holds. It does not, on its own, make `rotate`/`confirm` net-neutral with
+  Gate 8 follow-up).** The caller's own current
+  `mcp_tier`/`scope_service` must equal the predecessor's (a plain cookie
+  session holding neither is the one exception), and the successor keeps the
+  predecessor's tier and scope. That does not bound
+  the lineage lifetime: for a token caller the bearer lifetime rule (see
+  "Token issuance hardening" below) does. The tier check does not, on its own, make `rotate`/`confirm` net-neutral with
   `revoke`/`delete`: `mcp_policy.hpp`'s `requires_approval()` has no
   `ApiToken` rule at all, so at `supervised` tier a `Delete` call goes
   through the approval workflow and a `Rotate`/`confirm` pair does not. A
   caller can therefore rotate-then-confirm a same-principal sibling token of
   equal tier and scope — destroying its predecessor and revealing a fresh
   successor secret to themselves — with neither `ApiToken:Delete` nor a
-  supervised-tier approval. No privilege gain, but a real residual:
+  supervised-tier approval. The successor keeps the sibling's own tier, scope and
+  lineage lifetime, and a real residual remains:
   availability (the sibling's predecessor is destroyed) plus cross-consumer
   credential capture, within one principal's own tokens. **#2963 widens this
   residual's reach, not its shape** (governance Gate 4 UP-3): a full-authority
@@ -6679,6 +6682,27 @@ The canonical full statement of these catastrophic-if-violated invariants. The a
 Authentication, RBAC, headers, tokens, self-target principal-destruction guard (#397/#403). Every new list/fan-out read of per-agent data MUST use the admit-then-filter `authorize_list_read` chokepoint (World A, ADR-0017) — never a bare global `require_permission` (inert for confined operators; `require_permission`/`require_scoped_permission` fail **closed** on any `rbac_store` degrade: Postgres denies on acquire timeout/query error/store-not-open, deny-on-degrade ADR-0041, `yuzu_server_rbac_read_degrade_total` — but a bare gate still discloses the whole fleet to any global-permission holder). **Engine principals** (ADR-1005 class; ADR-0031) are default-deny: they resolve authority RBAC-only in `require_permission`/`require_scoped_permission` (never pre-RBAC legacy or service-scoped fallback; 403 no-grant or fresh RBAC-off, 503 store-unavailable; the gates but `require_scoped_permission` decide through `engine_grant_checked`, which refuses a degraded view; that one keeps raw `is_rbac_enabled()`, deny-only; the visibility resolvers keep `rbac_enforcement_in_effect`), cannot hold a system role (`assign_role`'s `is_system` bar; a hand-made namesake role is not barred); a wildcard custom role is permitted, detected afterwards by the fail-closed `audit/no-admin` auditor (ruling 2026-10-23, #2485). Grants: `/api/v1/engine-principals/{id}/roles` + MCP twins; boot-time `engine:` collision scan fails **closed** (degraded `rbac_store` refuses boot). **CATASTROPHIC-IF-VIOLATED (#3623/#3952): `rbac_meta.backfill_complete`/`backfill_source_fingerprint` must be POISONED, never DELETEd.** `rbac_store.cpp`'s `migrations()` v4 step forces `backfill_source_fingerprint` to `"sourceless"` (`kSourcelessFingerprint`), never removing the rows — a bare `DELETE` reproduces "marker absent," read by the retired idempotency check as "never migrated," bypassing its fingerprint check into an UNCONDITIONAL overwrite of live `rbac_enabled` from any legacy `rbac.db` a rolled-back binary finds (`up-1`, #3952). The other 5 retired stores are safe with a bare `DROP TABLE` (42P01); only live `rbac_meta` must poison.
 
 **The scoped gate has ONE body (#2532).** `AuthRoutes::require_scoped_permission_outcome` holds every check, status, response body, audit row and metric of the per-device scoped gate and returns a `ScopedGateOutcome`; `require_scoped_permission` is `return require_scoped_permission_outcome(...) == ScopedGateOutcome::Admitted;` and nothing else. Never add a second body (a typed twin that re-implements the checks is how the two drift), and never add a second admitting value: a caller admits ONLY on `== Admitted`. The zero value of the enum is `Denied`, so a value-initialised or out-of-range outcome refuses, and `enum class` has no bool conversion, so a stray `return true` in the body is a compile error. The class never changes what the gate answers: a degraded RBAC or management-group read is still the ADR-0041 fail-closed 403, and the class only tells a caller why. `tests/test_echo_security_wiring_lexical.py` pins the wrapper's exact form and the order of the typed lambda's two wirings in `server.cpp` (the REST setter must precede `register_routes`).
+
+## Token issuance hardening
+
+Applies to the human API-token issuance paths: `POST /api/v1/tokens`, the dashboard token-create form, MCP `create_api_token`, and the rotate routes and tools (`POST /api/v1/tokens/{id}/rotate`, MCP `rotate_api_token`). Engine credential mint and rotate are deliberately not covered (see Not covered).
+
+**One caller-aware entry point.** `ApiTokenStore::create_token_for` and `rotate_token_for` take an `IssuanceCaller` (`token_issuance_caller.hpp`) built by `IssuanceCaller::from_session_fields(session.auth_source, session.api_token_id)`. `api_token`, `mcp_token` and `engine_token` sessions are bearers (the id comes from `auth::Session::api_token_id`, set in `synthesize_token_session`); `local`, `oidc` and `saml` are interactive; any other `auth_source` is refused. A bearer with an empty id is refused. `tests/test_token_issuance_tripwire.py` pins every production route to the `_for` forms and `from_session_fields`; the unchecked `create_token` and `rotate_token` remain as thin interactive delegates for the engine arm and for tests.
+
+**Order of checks.** (1) The pre-transaction principal-state gate (`IssuanceGateFn`, `token_issuance_gate.cpp`): an `oidc:` or `saml:` principal linked to a deactivated, hard-deleted (orphaned) or unreadable SCIM resource is refused or answered as unavailable; non-SSO principals, a missing SCIM store and an unlinked identity are admitted. It holds no pool lease across another store (ADR-2001 section 3) and runs before any secret is generated. (2) Inside the issuance transaction, the first statement is `pg_advisory_xact_lock(hashtext(principal_id))`, the same lock `revoke_for_principal`, `rotate_token`, `confirm` and the sweep take. (3) For a bearer, its own token row is re-read under that lock (live, not revoked, not expired, owned by the issuing principal, human kind). Under READ COMMITTED the read after taking the lock sees every committed revoke, and a later revoke queues behind the issuance, so a token revoked on another replica cannot mint or rotate from this replica's 60 s validate cache. (4) For a rotation, the bearer lifetime rule. (5) The INSERT.
+
+**Lineage lifetime.** Schema v5 adds `lifetime_origin_at`: the instant the lineage was first granted. A rotation successor inherits the predecessor's `lifetime_origin()`, so `expires_at - lifetime_origin_at` is stable across rotate, confirm and the sweep (`token_lifetime_policy.hpp`, pure code, a corrupt row compares as incomparable and refuses). The bearer lifetime rule: a bearer may rotate itself, or a plain-class sibling (no `mcp_tier`, no `scope_service`) whose lineage lifetime is at least its own. A refusal answers `no such token to rotate` (400), the same answer as an unknown or foreign id. Tiered and scoped siblings keep the authority-inheritance guard instead. The re-serve arm is covered by the same rule.
+
+**Errors.** A refusal reads `token issuance refused` and classifies as `EngineStoreErrorClass::IssuanceRefused` (REST 403, MCP permission denied; the REST create audits `api_token.create` with outcome `denied` and `reason=issuance_refused`). A gate, lock or caller-row read failure is a retryable 503 (`unavailable`). An unwired gate admits (the store is usable without a SCIM store in tests), so the gate wiring is pinned by the tripwire and `server.cpp` refuses to boot if `issuance_gate_wired()` is false after wiring.
+
+**Not covered, stated plainly.**
+- A cookie, OIDC or SAML session is not rechecked under the lock: there is no token row to read, and the session store is a different store, so a lease across both is forbidden. A browser session that another replica has just ended can still mint for the milliseconds until that replica's session cache observes the end. The exact fix is a durable per-principal revoked-at fence read under the same lock; it is tracked as a follow-up.
+- Engine credential mint and rotate (`create_token` with principal kind `engine`, `rotate_engine_credential`) are not hardened here; they are marked in code.
+- An IdP offboarding without a SCIM deprovision is invisible to the gate.
+- The lineage origin of a successor whose predecessor row has been deleted is not recoverable: it reads its own `created_at`. Schema v5 backfills a still-linked successor from its predecessor's `created_at`.
+- A bearer that is not eligible for SSO-admin authority creating a fresh token with `POST /api/v1/tokens` is a separate rule owned by the token-authority change.
+
+Counters: `yuzu_server_token_issuance_caller_invalid_total`, `..._gate_refused_total`, `..._gate_unavailable_total`, `..._bearer_lifetime_refused_total`.
 
 ## Periodic access review invariants (full statement)
 

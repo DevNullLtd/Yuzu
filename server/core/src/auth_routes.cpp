@@ -482,6 +482,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
         synth.auth_source = api_token.mcp_tier.empty() ? "api_token" : "mcp_token";
         synth.token_scope_service = api_token.scope_service;
         synth.mcp_tier = api_token.mcp_tier;
+        synth.api_token_id = api_token.token_id;
         synth.principal_kind = "human";
 
         if (!api_token.scope_service.empty()) {
@@ -538,6 +539,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
     synth.auth_source = "engine_token"; // sixth auth_source value, see auth.hpp
     synth.token_scope_service = api_token.scope_service;
     synth.mcp_tier = api_token.mcp_tier;
+    synth.api_token_id = api_token.token_id;
     synth.principal_kind = "engine";
     // Legacy Role enum is pinned to the floor — real authority comes from
     // RBAC assignments resolved elsewhere (§4), never from this field for an

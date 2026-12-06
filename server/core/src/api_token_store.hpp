@@ -65,6 +65,7 @@
 
 // STL -> third-party -> project (docs/cpp-conventions.md) — this project
 // header sits last, below the libpq-fe.h third-party include above.
+#include "token_issuance_caller.hpp" // IssuanceCaller, IssuanceVerdict, IssuanceGateFn
 #include <yuzu/audit_retention_rules.hpp> // Facts/Anomaly/classify — this store's rotation sweep
                                      // REUSES the shared pure decision function rather than
                                      // forking a second copy, the same way
@@ -208,6 +209,20 @@ struct ApiToken {
     // "a resolved row does not keep it for the row's remaining life" was too
     // strong a claim and is withdrawn.
     std::string rotation_initiator;
+
+    // Schema v5. The instant this token's LINEAGE was first granted, carried
+    // unchanged across every rotation (the successor row is inserted with the
+    // predecessor's `lifetime_origin()`, never `now`). `created_at` is NOT that
+    // instant for a successor: it is the successor's own mint time, and the
+    // re-serve arm reads it as such. 0 = never stamped (a row written before v5
+    // whose lineage could not be reconstructed, an engine-arm row, or a raw-SQL
+    // fixture); read through `lifetime_origin()`, which falls back to `created_at`.
+    // Consumed by `token_lifetime_policy.hpp` (`lineage_lifetime`).
+    int64_t lifetime_origin_at{0};
+
+    [[nodiscard]] int64_t lifetime_origin() const noexcept {
+        return lifetime_origin_at > 0 ? lifetime_origin_at : created_at;
+    }
 };
 
 class ApiTokenStore {
@@ -238,6 +253,57 @@ public:
     create_token(const std::string& name, const std::string& principal_id, int64_t expires_at = 0,
                  const std::string& scope_service = {}, const std::string& mcp_tier = {},
                  std::string principal_kind = "human");
+
+    /// The hardened issuance entry point (token issuance hardening). Same contract as
+    /// `create_token` for a human mint, plus two checks `create_token` alone does not make:
+    ///   1. BEFORE the transaction opens, the installed issuance gate (`set_issuance_gate`) must
+    ///      admit `principal_id` (a deprovisioned or orphaned SSO principal is refused). A gate
+    ///      that throws, or answers `kUnavailable`, refuses with a retryable error: never admit.
+    ///   2. The INSERT runs inside ONE `pg::PgPool::with_txn_for` transaction opened with
+    ///      `pg_advisory_xact_lock(hashtext(principal_id))` - the lock `revoke_for_principal`,
+    ///      `rotate_token` and the rotation sweep take. For a BEARER `caller`, the caller's own
+    ///      token row is then read under that lock and the mint is refused unless the row is
+    ///      live (not revoked, not expired), owned by `principal_id` and human-kind. A token
+    ///      this replica still holds in its 60 s validate cache but that another replica has
+    ///      revoked therefore cannot mint: under READ COMMITTED the post-lock read sees the
+    ///      committed revoke, and a revoke that arrives after the lock waits for this
+    ///      transaction and revokes the token it minted.
+    /// An interactive (cookie) `caller` has no token row to recheck; only the gate applies (the
+    /// residual is documented in docs/auth-architecture.md "Token issuance hardening").
+    ///
+    /// Errors: `token issuance refused` (gate refused, caller recheck failed, unrecognised
+    /// caller; REST 403 / MCP kPermissionDenied), `... unavailable - try again` (gate, lock,
+    /// pool or caller-row read failure; retryable), plus every `create_token` validation string.
+    [[nodiscard]] std::expected<std::string, std::string>
+    create_token_for(const IssuanceCaller& caller, const std::string& name,
+                     const std::string& principal_id, int64_t expires_at = 0,
+                     const std::string& scope_service = {}, const std::string& mcp_tier = {});
+
+    /// Installs the pre-lock principal-state gate (`token_issuance_gate.hpp`). Unset = every
+    /// principal is admitted (the unit-test default), which is why `issuance_gate_wired()`
+    /// exists: `server.cpp` asserts it at boot and
+    /// `tests/test_token_issuance_tripwire.py` pins the wiring, because a silently unwired gate
+    /// is indistinguishable from a working one at the HTTP surface. Call once before the server
+    /// serves requests, never during.
+    void set_issuance_gate(IssuanceGateFn fn);
+    [[nodiscard]] bool issuance_gate_wired() const noexcept { return static_cast<bool>(issuance_gate_); }
+
+    /// Issuance-hardening counters, published by the server's gauge loop. `caller_invalid`:
+    /// an unrecognised caller, an empty bearer id, or a bearer whose row failed the under-lock
+    /// recheck. `gate_refused` / `gate_unavailable`: the pre-lock gate's verdicts.
+    /// `bearer_lifetime_refused`: a bearer rotation refused by the lifetime rule.
+    uint64_t issuance_caller_invalid() const noexcept {
+        return issuance_caller_invalid_.load(std::memory_order_relaxed);
+    }
+    uint64_t issuance_gate_refused() const noexcept {
+        return issuance_gate_refused_.load(std::memory_order_relaxed);
+    }
+    uint64_t issuance_gate_unavailable() const noexcept {
+        return issuance_gate_unavailable_.load(std::memory_order_relaxed);
+    }
+    uint64_t issuance_bearer_lifetime_refused() const noexcept {
+        return issuance_bearer_lifetime_refused_.load(std::memory_order_relaxed);
+    }
 
     /// Validate a raw Bearer token. Returns the ApiToken if valid and not expired/revoked.
     std::optional<ApiToken> validate_token(const std::string& raw_token);
@@ -581,6 +647,15 @@ public:
     /// through `validate_human_mint`, the same policy gate `create_token`
     /// uses for a fresh human mint.
     ///
+    /// LINEAGE LIFETIME: the successor also inherits the predecessor's
+    /// `lifetime_origin()` (schema v5), so `expires_at - lifetime_origin()`
+    /// is the lineage's authorised lifetime and does not shrink across a
+    /// rotation. A BEARER caller (`rotate_token_for`) may rotate only itself
+    /// or a plain-class sibling whose lineage is at least as long as its own
+    /// (token_lifetime_policy.hpp); the refusal answers "no such token to
+    /// rotate". That is a lifetime rule only: tier and scope stay governed
+    /// by the guard below.
+    ///
     /// AUTHORITY-INHERITANCE GUARD (governance Gate 7 CRITICAL fix): the
     /// predecessor is caller-chosen (any of a human's own tokens, resolved
     /// only by `predecessor_token_id`) and `mcp_tier`/`scope_service` are
@@ -633,6 +708,30 @@ public:
                 const std::string& requesting_user, const std::string& caller_mcp_tier,
                 const std::string& caller_scope_service,
                 std::optional<int64_t> successor_expires_at = std::nullopt);
+
+    /// The hardened rotation entry point (token issuance hardening): `rotate_token`'s whole
+    /// contract plus the same pre-lock gate and under-lock BEARER recheck as `create_token_for`
+    /// (checked first, ahead of the predecessor read), and the BEARER LIFETIME RULE:
+    ///
+    ///   A bearer `caller` may rotate only ITSELF or a PLAIN-class sibling (no `mcp_tier`, no
+    ///   `scope_service`) that is equal-or-longer-lived than the caller: the caller's lineage
+    ///   lifetime must be no longer than the successor's (`lifetime_not_longer(caller,
+    ///   successor)`, token_lifetime_policy.hpp). A perpetual or long-lived token therefore
+    ///   cannot rotate a shorter-lived sibling into a fresh credential that looks short-lived
+    ///   and would clear a lifetime ceiling the caller itself does not. Rotating itself, an
+    ///   equal-or-longer-lived sibling, a tiered or service-scoped sibling (its authority is
+    ///   capped by the tier) and every interactive caller are unaffected. The successor's
+    ///   lineage origin is the predecessor's `lifetime_origin()`, so a rotation never resets
+    ///   the lineage clock. A refusal is folded into `no such token to rotate` (no oracle).
+    ///   Applies to every account, not only SSO ones.
+    ///
+    /// Lifetime is measured on the LINEAGE (`lifetime_origin_at` .. `expires_at`), not
+    /// `expires_at - created_at`, which a rotation resets.
+    [[nodiscard]] std::expected<std::string, std::string>
+    rotate_token_for(const IssuanceCaller& caller, const std::string& predecessor_token_id,
+                     int64_t overlap_secs, int64_t now, const std::string& requesting_user,
+                     const std::string& caller_mcp_tier, const std::string& caller_scope_service,
+                     std::optional<int64_t> successor_expires_at = std::nullopt);
 
     /// Operator-confirmed cutover for a human token-keyed rotation — same
     /// contract as `confirm_rotation` (immediate predecessor revoke +
@@ -1132,6 +1231,10 @@ public:
     // Test-only seams (#2179) for the revoke/validate TOCTOU regression test.
     // Null in production (zero overhead). Let a test deterministically
     // interleave a concurrent revoke at the exact cache-poisoning point.
+    /// Fired by `create_token_for` / `rotate_token_for` right after the principal advisory lock is
+    /// held and BEFORE the caller recheck. Lets a test park an issuance transaction on the lock,
+    /// start a revoke on another connection, and observe it queue behind the lock in `pg_locks`.
+    std::function<void()> test_hook_after_issuance_lock_;
     std::function<void()> test_hook_after_first_revoke_bump_;   // fired in revoke_token, right after the FIRST generation bump, before the lease/UPDATE
     std::function<void()> test_hook_after_validate_select_;     // fired in validate_token, right after the SELECT (+last_used update), before the generation re-check block
 
@@ -1275,6 +1378,42 @@ private:
     // it post-construction — `create_token` treats null as fail-closed
     // (never mints an engine token without this check available).
     std::function<EngineLookupStatus(const std::string&)> engine_referent_check_;
+
+    // Token issuance hardening. `issuance_gate_` is written once by server.cpp before serving
+    // (set_issuance_gate) and read-only thereafter. Null = admit (see set_issuance_gate).
+    IssuanceGateFn issuance_gate_;
+    mutable std::atomic<uint64_t> issuance_caller_invalid_{0};
+    mutable std::atomic<uint64_t> issuance_gate_refused_{0};
+    mutable std::atomic<uint64_t> issuance_gate_unavailable_{0};
+    mutable std::atomic<uint64_t> issuance_bearer_lifetime_refused_{0};
+
+    /// Pre-lock gate call shared by create_token_for / rotate_token_for. Returns an engaged
+    /// error string to refuse, `nullopt` to proceed. Counts each outcome.
+    [[nodiscard]] std::optional<std::string> run_issuance_gate(const std::string& principal_id);
+
+    /// Shared body of `create_token` (any `principal_kind`, interactive caller) and
+    /// `create_token_for` (human, caller supplied).
+    [[nodiscard]] std::expected<std::string, std::string>
+    create_token_impl(const IssuanceCaller& caller, const std::string& name,
+                      const std::string& principal_id, int64_t expires_at,
+                      const std::string& scope_service, const std::string& mcp_tier,
+                      std::string principal_kind);
+
+    /// Shared body of `rotate_token` (interactive caller) and `rotate_token_for`.
+    [[nodiscard]] std::expected<std::string, std::string>
+    rotate_token_impl(const IssuanceCaller& caller, const std::string& predecessor_token_id,
+                      int64_t overlap_secs, int64_t now, const std::string& requesting_user,
+                      const std::string& caller_mcp_tier, const std::string& caller_scope_service,
+                      std::optional<int64_t> successor_expires_at);
+
+    /// Under-lock bearer recheck shared by both issuance paths: reads the caller's own token row
+    /// on `conn` (the transaction's connection, lock already held). Returns an engaged error
+    /// string to refuse, `nullopt` to proceed; fills `caller_row` when the caller is a live
+    /// bearer so the rotation lifetime rule can use it.
+    [[nodiscard]] std::optional<std::string>
+    recheck_bearer_caller(PGconn* conn, const IssuanceCaller& caller,
+                          const std::string& principal_id, int64_t now,
+                          std::optional<ApiToken>& caller_row);
 
     // ── Overlap-pair rotation (design doc §7) ───────────────────────────
     //

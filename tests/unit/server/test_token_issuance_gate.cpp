@@ -1,0 +1,224 @@
+/**
+ * test_token_issuance_gate.cpp - the pre-lock principal-state gate for API-token issuance and the
+ * IssuanceCaller mapping.
+ *
+ * Pure cases (no database): IssuanceCaller::from_session_fields, verdict_for_link_state.
+ * [pg][scim] cases: ScimStore::linked_resource_active_for_principal against the real link tables
+ * (the SQL concatenation is pinned against the oidc_principal_id / saml_principal_id builders),
+ * decide_issuance's verdict table, and the gate wired into a real ApiTokenStore.
+ */
+
+#include "api_token_store.hpp"
+#include "oidc_principal.hpp"
+#include "saml_principal.hpp"
+#include "token_issuance_caller.hpp"
+#include "token_issuance_gate.hpp"
+
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+#include "../test_helpers.hpp"
+#include "test_token_issuance_pg_helper.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
+
+#include <chrono>
+#include <string>
+
+using namespace yuzu::server;
+using yuzu::server::pg::PgPool;
+using yuzu::server::pg::PgResult;
+
+// ── IssuanceCaller ────────────────────────────────────────────────────────
+
+TEST_CASE("IssuanceCaller::from_session_fields maps every auth_source", "[token][issuance][caller]") {
+    for (const char* src : {"api_token", "mcp_token", "engine_token"}) {
+        auto c = IssuanceCaller::from_session_fields(src, "tok-1");
+        CHECK(c.kind() == IssuanceCaller::Kind::kBearer);
+        CHECK(c.token_id() == "tok-1");
+    }
+    for (const char* src : {"local", "oidc", "saml"}) {
+        auto c = IssuanceCaller::from_session_fields(src, "ignored");
+        CHECK(c.kind() == IssuanceCaller::Kind::kInteractive);
+        CHECK(c.token_id().empty()); // a cookie session never carries a token id
+    }
+    for (const char* src : {"", "none", "other", "scim", "Local", "api_token "}) {
+        CHECK(IssuanceCaller::from_session_fields(src, "tok-1").kind() ==
+              IssuanceCaller::Kind::kUnrecognised);
+    }
+    // A token source with a lost id is still a bearer (the store refuses the empty id).
+    auto lost = IssuanceCaller::from_session_fields("api_token", "");
+    CHECK(lost.kind() == IssuanceCaller::Kind::kBearer);
+    CHECK(lost.token_id().empty());
+}
+
+// ── verdict_for_link_state ────────────────────────────────────────────────
+
+TEST_CASE("verdict_for_link_state: the full table", "[token][issuance][gate]") {
+    using S = std::optional<LinkedResourceState>;
+    CHECK(verdict_for_link_state(std::nullopt) == IssuanceVerdict::kUnavailable);
+    CHECK(verdict_for_link_state(S{LinkedResourceState{}}) == IssuanceVerdict::kAdmit); // no link
+    CHECK(verdict_for_link_state(S{LinkedResourceState{"s1", true}}) == IssuanceVerdict::kAdmit);
+    CHECK(verdict_for_link_state(S{LinkedResourceState{"s1", false}}) == IssuanceVerdict::kRefused);
+    CHECK(verdict_for_link_state(S{LinkedResourceState{"s1", std::nullopt}}) ==
+          IssuanceVerdict::kRefused); // orphaned link
+}
+
+TEST_CASE("decide_issuance: a non-SSO principal and an absent SCIM store admit without a read",
+          "[token][issuance][gate]") {
+    CHECK(decide_issuance(nullptr, "alice") == IssuanceVerdict::kAdmit);
+    CHECK(decide_issuance(nullptr, "oidc:https://idp#sub") == IssuanceVerdict::kAdmit);
+    CHECK(decide_issuance(nullptr, "saml:https://idp#name") == IssuanceVerdict::kAdmit);
+    CHECK(decide_issuance(nullptr, "engine:svc") == IssuanceVerdict::kAdmit);
+    CHECK(decide_issuance(nullptr, "") == IssuanceVerdict::kAdmit);
+}
+
+// ── Against the real link tables ──────────────────────────────────────────
+
+TEST_CASE("linked_resource_active_for_principal + decide_issuance: OIDC verdict table",
+          "[pg][scim][token][issuance][gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ScimStore scim{pool};
+    REQUIRE(scim.is_open());
+
+    const std::string iss = "https://idp.example.com/";
+    // The principal is built by the SAME function the login site uses: the SQL concatenation is
+    // pinned against it, so a format drift on either side fails here.
+    auto principal = [&](const std::string& sub) { return oidc::oidc_principal_id(iss, sub); };
+
+    SECTION("active link admits") {
+        auto r = scim.create_resource("u-active", "ext-a");
+        REQUIRE(r);
+        REQUIRE(scim.upsert_link(iss, "sub-a", r->scim_id));
+        auto st = scim.linked_resource_active_for_principal(principal("sub-a"));
+        REQUIRE(st.has_value());
+        CHECK(st->scim_id == r->scim_id);
+        CHECK(st->active == true);
+        CHECK(decide_issuance(&scim, principal("sub-a")) == IssuanceVerdict::kAdmit);
+    }
+    SECTION("deactivated resource refuses") {
+        auto r = scim.create_resource("u-off", "ext-o");
+        REQUIRE(r);
+        REQUIRE(scim.upsert_link(iss, "sub-o", r->scim_id));
+        REQUIRE(scim.set_active(r->scim_id, false));
+        CHECK(decide_issuance(&scim, principal("sub-o")) == IssuanceVerdict::kRefused);
+        // reactivation admits again
+        REQUIRE(scim.set_active(r->scim_id, true));
+        CHECK(decide_issuance(&scim, principal("sub-o")) == IssuanceVerdict::kAdmit);
+    }
+    SECTION("orphaned link (resource hard-deleted) refuses") {
+        auto r = scim.create_resource("u-gone", "ext-g");
+        REQUIRE(r);
+        REQUIRE(scim.upsert_link(iss, "sub-g", r->scim_id));
+        REQUIRE(scim.delete_by_scim_id(r->scim_id).value_or(false));
+        auto st = scim.linked_resource_active_for_principal(principal("sub-g"));
+        REQUIRE(st.has_value());
+        CHECK(st->scim_id.has_value());
+        CHECK_FALSE(st->active.has_value());
+        CHECK(decide_issuance(&scim, principal("sub-g")) == IssuanceVerdict::kRefused);
+    }
+    SECTION("no link admits") {
+        CHECK(decide_issuance(&scim, principal("never-linked")) == IssuanceVerdict::kAdmit);
+    }
+    SECTION("an issuer containing '#' still resolves (the match is on the concatenation)") {
+        const std::string odd_iss = "https://idp.example.com/tenant#1";
+        auto r = scim.create_resource("u-odd", "ext-odd");
+        REQUIRE(r);
+        REQUIRE(scim.upsert_link(odd_iss, "sub-odd", r->scim_id));
+        REQUIRE(scim.set_active(r->scim_id, false));
+        CHECK(decide_issuance(&scim, oidc::oidc_principal_id(odd_iss, "sub-odd")) ==
+              IssuanceVerdict::kRefused);
+    }
+    SECTION("two pairs that concatenate identically: the refusing one wins") {
+        auto good = scim.create_resource("u-good", "ext-good");
+        auto bad = scim.create_resource("u-bad", "ext-bad");
+        REQUIRE(good);
+        REQUIRE(bad);
+        // iss "a#b" + sub "c"  and  iss "a" + sub "b#c" both build "oidc:a#b#c".
+        REQUIRE(scim.upsert_link("a#b", "c", good->scim_id));
+        REQUIRE(scim.upsert_link("a", "b#c", bad->scim_id));
+        REQUIRE(scim.set_active(bad->scim_id, false));
+        CHECK(decide_issuance(&scim, "oidc:a#b#c") == IssuanceVerdict::kRefused);
+    }
+    SECTION("the D1 carve-out: a SCIM slug principal is not an SSO principal and is admitted") {
+        // ADR-2001 D1: a SCIM-provisioned local-style account elevated outside SCIM. Even with a
+        // deactivated SCIM resource of that username, the gate never reads it.
+        auto r = scim.create_resource("d1-slug", "ext-d1");
+        REQUIRE(r);
+        REQUIRE(scim.set_active(r->scim_id, false));
+        CHECK(decide_issuance(&scim, "d1-slug") == IssuanceVerdict::kAdmit);
+    }
+    SECTION("an unreadable link table is unavailable, never admit") {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        PgResult drop{PQexec(lease.get(), "DROP TABLE scim_store.identity_links")};
+        REQUIRE(drop.ok());
+        auto st = scim.linked_resource_active_for_principal(principal("sub-x"));
+        CHECK_FALSE(st.has_value());
+        CHECK(decide_issuance(&scim, principal("sub-x")) == IssuanceVerdict::kUnavailable);
+    }
+}
+
+TEST_CASE("linked_resource_active_for_principal + decide_issuance: SAML verdict table",
+          "[pg][scim][token][issuance][gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ScimStore scim{pool};
+    REQUIRE(scim.is_open());
+
+    const std::string entity = "https://sp.example.com/saml";
+    auto principal = [&](const std::string& name) { return saml::saml_principal_id(entity, name); };
+
+    auto r = scim.create_resource("s-user", "ext-s");
+    REQUIRE(r);
+    REQUIRE(scim.upsert_saml_link(entity, "n1", r->scim_id));
+    CHECK(decide_issuance(&scim, principal("n1")) == IssuanceVerdict::kAdmit);
+    REQUIRE(scim.set_active(r->scim_id, false));
+    CHECK(decide_issuance(&scim, principal("n1")) == IssuanceVerdict::kRefused);
+    REQUIRE(scim.delete_by_scim_id(r->scim_id).value_or(false));
+    CHECK(decide_issuance(&scim, principal("n1")) == IssuanceVerdict::kRefused); // orphan
+    CHECK(decide_issuance(&scim, principal("unlinked")) == IssuanceVerdict::kAdmit);
+}
+
+// ── Wired into a real ApiTokenStore ───────────────────────────────────────
+
+TEST_CASE("the production gate refuses issuance for a deprovisioned SSO principal and admits again "
+          "after reactivation",
+          "[pg][scim][token][issuance][gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ScimStore scim{pool};
+    ApiTokenStore tokens{pool};
+    REQUIRE(scim.is_open());
+    REQUIRE(tokens.is_open());
+    tokens.set_issuance_gate(
+        [&](const std::string& p) { return decide_issuance(&scim, p); });
+
+    const std::string iss = "https://idp.example.com/";
+    const std::string principal = oidc::oidc_principal_id(iss, "sub-wired");
+    auto r = scim.create_resource("wired-user", "ext-w");
+    REQUIRE(r);
+    REQUIRE(scim.upsert_link(iss, "sub-wired", r->scim_id));
+
+    const int64_t exp = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count() +
+                        86400;
+    CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t", principal, exp).has_value());
+
+    REQUIRE(scim.set_active(r->scim_id, false));
+    auto refused = tokens.create_token_for(IssuanceCaller::interactive(), "t2", principal, exp);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == "token issuance refused");
+    CHECK(tokens.issuance_gate_refused() == 1);
+    // A local account is unaffected by the SSO gate.
+    CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t3", "local-user", exp).has_value());
+
+    REQUIRE(scim.set_active(r->scim_id, true));
+    CHECK(tokens.create_token_for(IssuanceCaller::interactive(), "t4", principal, exp).has_value());
+}

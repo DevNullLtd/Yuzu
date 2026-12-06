@@ -1055,6 +1055,17 @@ response (e.g. a hostile termination) with that window in mind, and
 consider pairing it with a device-level action (Guardian/EDR) for anything
 requiring sub-minute containment.
 
+**Issuing a new token inside the window is refused.** `POST /api/v1/tokens`,
+the dashboard create form, MCP `create_api_token` and the rotate routes and
+tools re-check the issuing token under the principal's lock, so a token revoked
+by a deprovision on one replica cannot mint or rotate a successor from another
+replica's cache. An `oidc:` or `saml:` account whose linked SCIM resource is
+deactivated, or whose link points at a resource that no longer exists, cannot
+issue a token either (`403 token issuance refused`, until the identity logs in
+again against a live resource). A browser session that another replica has
+just ended can still issue for the short interval until that replica's session
+cache observes the end.
+
 ### D1 — a deprovision refused because the account was elevated outside SCIM
 
 `deprovision_role_ok` (see [Deprovisioning order matters for group-granted

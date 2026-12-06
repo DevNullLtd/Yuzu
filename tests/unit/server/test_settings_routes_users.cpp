@@ -54,6 +54,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <httplib.h>
+
+#include <ctime>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -325,6 +327,12 @@ struct SettingsAdr2001Harness {
     bool attempt_audit_ok{true};
     bool outcome_audit_ok{true}; // the post-change success row (bool hook)
     std::string session_source{"api_token"};
+    // Token issuance hardening: a token-authenticated session carries the calling token's own id,
+    // and the store re-reads that row before it mints. `use_live_bearer()` mints a real bearer for
+    // the session principal and points the session at it; `bearer_rows` is how many rows that adds
+    // to the store (so a count assertion states "the minted ones" as size() - bearer_rows).
+    std::string session_api_token_id;
+    std::size_t bearer_rows{0};
     // The MFA step-up gate: records every action label it is asked about and, while
     // `step_up_refuse` is set, refuses like a session without fresh MFA proof.
     bool step_up_refuse{false};
@@ -338,6 +346,18 @@ struct SettingsAdr2001Harness {
     }
     SettingsAdr2001Harness(const SettingsAdr2001Harness&) = delete;
     SettingsAdr2001Harness& operator=(const SettingsAdr2001Harness&) = delete;
+
+    void use_live_bearer() {
+        const auto exp = static_cast<int64_t>(std::time(nullptr)) + 3600;
+        REQUIRE(token_store->create_token("session-bearer", session_user, exp).has_value());
+        const auto rows = token_store->list_tokens(session_user);
+        REQUIRE(rows.has_value());
+        for (const auto& t : *rows)
+            if (t.name == "session-bearer")
+                session_api_token_id = t.token_id;
+        REQUIRE_FALSE(session_api_token_id.empty());
+        bearer_rows = 1;
+    }
 
     void use_session_store() {
         session_store = std::make_unique<yuzu::server::SessionStore>(auth_db.pool());
@@ -367,6 +387,7 @@ struct SettingsAdr2001Harness {
             s.username = session_user;
             s.role = session_role;
             s.auth_source = session_source;
+            s.api_token_id = session_api_token_id;
             return s;
         };
         auto admin_fn = [this](const httplib::Request&, httplib::Response& res) {
@@ -1352,13 +1373,14 @@ TEST_CASE("SettingsRoutes POST api-tokens: an empty or literal-zero ttl_hours st
     for (const char* body : {"name=t1", "name=t1&ttl_hours=", "name=t1&ttl_hours=0",
                              "name=t1&ttl_hours=-0", "name=t1&ttl_hours=24"}) {
         SettingsAdr2001Harness h;
+        h.use_live_bearer();
         INFO(body);
         auto res = h.sink.Post("/api/settings/api-tokens", body, kFormCt);
         REQUIRE(res);
         CHECK(res->body.find("Invalid TTL value") == std::string::npos);
         const auto listed = h.token_store->list_tokens();
         REQUIRE(listed.has_value());
-        CHECK(listed->size() == 1);
+        CHECK(listed->size() == 1 + h.bearer_rows);
     }
 }
 
@@ -1885,6 +1907,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
           "[pg][settings][api_tokens][step_up]") {
     constexpr const char* kFormCt = "application/x-www-form-urlencoded";
     SettingsAdr2001Harness h;
+    h.use_live_bearer();
     h.step_up_refuse = true;
 
     auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
@@ -1896,7 +1919,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
     CHECK(h.step_up_labels[0] == "POST /api/settings/api-tokens");
     const auto listed = h.token_store->list_tokens();
     REQUIRE(listed.has_value());
-    CHECK(listed->empty());
+    CHECK(listed->size() == h.bearer_rows); // only the session's own bearer: nothing minted
 
     h.step_up_refuse = false;
     auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
@@ -1904,7 +1927,7 @@ TEST_CASE("SettingsRoutes POST api-tokens: a refused MFA step-up mints nothing",
     CHECK(ok->status == 200);
     const auto after = h.token_store->list_tokens();
     REQUIRE(after.has_value());
-    CHECK(after->size() == 1);
+    CHECK(after->size() == 1 + h.bearer_rows);
 }
 
 TEST_CASE("SettingsRoutes DELETE api-tokens: a refused MFA step-up revokes nothing",
@@ -2006,13 +2029,14 @@ TEST_CASE("SettingsRoutes POST api-tokens: an MCP tier without a usable TTL is a
         CHECK(listed->empty());
     }
     SettingsAdr2001Harness h;
+    h.use_live_bearer();
     auto ok = h.sink.Post("/api/settings/api-tokens", "name=t1&mcp_tier=operator&ttl_hours=2160",
                           kFormCt);
     REQUIRE(ok);
     CHECK(ok->status == 200);
     const auto listed = h.token_store->list_tokens();
     REQUIRE(listed.has_value());
-    CHECK(listed->size() == 1);
+    CHECK(listed->size() == 1 + h.bearer_rows);
 }
 
 // With no token store behind the routes, both token mutations answer 503 with an A4 envelope and an
@@ -2335,12 +2359,13 @@ TEST_CASE("SettingsRoutes users and API tokens: the PG-backed re-renders are no-
         check_private_no_store(*res);
     }
     SECTION("POST /api/settings/api-tokens: the response carries the raw token once") {
+        h.use_live_bearer();
         auto res = h.sink.Post("/api/settings/api-tokens", "name=t1&ttl_hours=24", kFormCt);
         REQUIRE(res);
         REQUIRE(res->status == 200);
         const auto listed = h.token_store->list_tokens();
         REQUIRE(listed.has_value());
-        REQUIRE(listed->size() == 1); // it minted, so the body is the reveal, not a refusal
+        REQUIRE(listed->size() == 1 + h.bearer_rows); // it minted: the body is the reveal
         check_private_no_store(*res);
     }
     SECTION("DELETE /api/settings/api-tokens/{id}: revoked") {

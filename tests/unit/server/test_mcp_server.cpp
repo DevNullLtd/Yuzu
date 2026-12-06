@@ -1627,6 +1627,9 @@ struct McpTestServer {
     /// `deny_if_engine_session()` in mcp_server.cpp trips on EITHER key alone.
     std::string mock_principal_kind{"human"};
     std::string mock_auth_source{"local"};
+    /// Token issuance hardening: the calling token's own id on a token-authenticated session
+    /// (auth::Session::api_token_id). Empty for the default cookie-style session.
+    std::string mock_api_token_id;
 
     yuzu::server::mcp::McpServer mcp;
     yuzu::server::mcp::McpServer::HandlerFn handler;
@@ -1712,6 +1715,7 @@ private:
             s.mcp_tier = mock_tier;
             s.principal_kind = mock_principal_kind;
             s.auth_source = mock_auth_source;
+            s.api_token_id = mock_api_token_id;
             s.token_scope_service = mock_token_scope_service;
             return s;
         };
@@ -5176,6 +5180,73 @@ TEST_CASE("MCP rotate_api_token: successor lookup is scoped to the predecessor b
     auto token_a_after = store.get_token(token_a).value();
     REQUIRE(token_a_after.has_value());
     CHECK_FALSE(token_a_after->revoked); // A's predecessor must still be LIVE
+}
+
+TEST_CASE("MCP rotate_api_token: token issuance hardening - a revoked or id-less bearer is "
+          "refused; a live bearer rotates a same-tier sibling of any lifetime",
+          "[mcp][pg][token][rotation][issuance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    // An MCP-tiered session rotates only like-tiered tokens (the authority-inheritance guard), so
+    // both tokens carry the session's own tier. A tiered successor is exempt from the bearer
+    // lifetime rule (the guard governs it), so the longer-lived bearer below is admitted.
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    REQUIRE(store.create_token("short", "alice", now + 30 * 86400, "", "operator").has_value());
+    REQUIRE(store.create_token("long", "alice", now + 89 * 86400, "", "operator").has_value());
+    std::string long_id, short_id;
+    for (const auto& t : store.list_tokens("alice").value()) {
+        if (t.name == "long")
+            long_id = t.token_id;
+        if (t.name == "short")
+            short_id = t.token_id;
+    }
+    REQUIRE_FALSE(long_id.empty());
+    REQUIRE_FALSE(short_id.empty());
+
+    McpTestServer ts;
+    ts.engine_credential_store_for_test = &store;
+    ts.mock_username = "alice";
+    ts.mock_auth_source = "mcp_token";
+    auto rotate = [&](const std::string& id) {
+        return ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":961,)"
+                       R"("params":{"name":"rotate_api_token","arguments":{"token_id":")" +
+                       id + R"("}}})");
+    };
+
+    SECTION("a revoked bearer is refused with permission denied, nothing minted") {
+        ts.mock_api_token_id = short_id;
+        REQUIRE(store.revoke_token(short_id).has_value());
+        ts.start("operator");
+        auto res = rotate(long_id);
+        REQUIRE(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(body["error"]["message"].get<std::string>().find("token issuance refused") !=
+              std::string::npos);
+        CHECK(store.get_token(long_id).value()->rotation_group.empty());
+    }
+    SECTION("a token session with no token id fails closed") {
+        ts.mock_api_token_id = "";
+        ts.start("operator");
+        auto res = rotate(long_id);
+        REQUIRE(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    }
+    SECTION("a live bearer rotates a same-tier sibling") {
+        ts.mock_api_token_id = long_id;
+        ts.start("operator");
+        auto res = rotate(short_id);
+        REQUIRE(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        CHECK(body.contains("result"));
+    }
 }
 
 TEST_CASE("MCP rotate_api_token: non-owner denied — self-service only, no admin bypass, no "

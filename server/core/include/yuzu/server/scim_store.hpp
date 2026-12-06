@@ -534,6 +534,26 @@ public:
     std::optional<LinkedResourceState>
     saml_linked_resource_active(const std::string& entity_id, const std::string& name_id) const;
 
+    /// The token-issuance gate's sole store read (ADR-2001 §3 / "Token issuance hardening"):
+    /// resolves a stable SSO RBAC principal string (`oidc:<iss>#<sub>` or
+    /// `saml:<entity_id>#<name_id>`, the exact strings `oidc_principal_id` /
+    /// `saml_principal_id` build) to the same tri-state `linked_resource_active` /
+    /// `saml_linked_resource_active` return, in one LEFT-JOIN query. The match is on the
+    /// concatenation `'oidc:' || iss || '#' || sub` compared to the principal, NOT on a parsed
+    /// split: the stable string is the RBAC key, and a parse that guessed where `iss` ends would
+    /// miss a link (read as "no link", fail open) if an issuer ever contained `#`. If two
+    /// distinct `(iss, sub)` pairs concatenate to the same principal, the row that would REFUSE
+    /// (inactive or orphaned) is returned first. A principal with neither prefix is
+    /// definitively unlinked (an engaged, empty `LinkedResourceState`, no query). The scan is
+    /// unindexed on the concatenation; the link tables hold one row per SSO identity and this
+    /// runs once per token issuance, never per request.
+    ///
+    /// OUTER `nullopt`: the store could not answer (closed, lease timeout, failed statement) -
+    /// the caller MUST NOT read it as "no link". ENGAGED `scim_id == nullopt`: no link. ENGAGED
+    /// `scim_id` set, `active == nullopt`: orphaned link. Otherwise the linked row's `active`.
+    std::optional<LinkedResourceState>
+    linked_resource_active_for_principal(const std::string& principal_id) const;
+
     // ── OIDC login observations (ADR-2001 D2 detector) ───────────────────
     //
     // Records every OIDC login's attempted CANDIDATE claim value(s) —

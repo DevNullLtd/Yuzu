@@ -7,6 +7,7 @@
 #include "pg/pg_raii.hpp"
 #include "pg/pg_session_advisory_lock.hpp"
 #include "rotation_confirm_state.hpp"
+#include "token_lifetime_policy.hpp"
 #include "secure_random.hpp"
 
 #include <yuzu/log_token.hpp> // log_key_token: principal ids derived from IdP/SCIM values in log lines
@@ -367,6 +368,24 @@ const std::vector<pg::PgMigration>& migrations() {
          "CREATE TABLE rotation_retention_meta ("
          "  key   TEXT PRIMARY KEY,"
          "  value TEXT NOT NULL);"},
+        // v5 (token issuance hardening): `lifetime_origin_at`, the instant a token LINEAGE was
+        // first granted, carried across rotations (a successor's `created_at` is its own mint
+        // time, so `expires_at - created_at` shrinks with every rotation; the lineage
+        // lifetime is `expires_at - lifetime_origin_at`). Additive; 0 = never stamped, read as
+        // `created_at` (`ApiToken::lifetime_origin()`).
+        //
+        // BACKFILL, best effort and stated as such: a rotation successor still linked to its
+        // predecessor (`supersedes_token_id` set, i.e. the pair is unconfirmed) takes the
+        // predecessor row's `created_at`; every other row takes its own `created_at`. A
+        // lineage that already passed through a confirm or sweep (`supersedes_token_id`
+        // cleared) or through a deleted row cannot be reconstructed, so its origin is that
+        // row's own mint time: such a token's lineage reads as SHORTER than it was granted.
+        {5,
+         "ALTER TABLE api_tokens ADD COLUMN lifetime_origin_at BIGINT NOT NULL DEFAULT 0;"
+         "UPDATE api_tokens s SET lifetime_origin_at = p.created_at "
+         "  FROM api_tokens p "
+         "  WHERE s.supersedes_token_id <> '' AND p.token_id = s.supersedes_token_id;"
+         "UPDATE api_tokens SET lifetime_origin_at = created_at WHERE lifetime_origin_at = 0;"},
     };
     return kMigrations;
 }
@@ -419,6 +438,7 @@ ApiToken read_token(PGresult* res, int row) {
     t.overlap_expires_at = to_i64(col(res, row, c++));
     t.confirmed_at = to_i64(col(res, row, c++));
     t.rotation_initiator = col(res, row, c++);
+    t.lifetime_origin_at = to_i64(col(res, row, c++));
     return t;
 }
 
@@ -429,7 +449,7 @@ ApiToken read_token(PGresult* res, int row) {
 constexpr const char* kTokenColsTail =
     "name, principal_id, scope_service, created_at, expires_at, last_used_at, revoked, "
     "mcp_tier, principal_kind, rotation_group, supersedes_token_id, overlap_expires_at, "
-    "confirmed_at, rotation_initiator";
+    "confirmed_at, rotation_initiator, lifetime_origin_at";
 
 // Same query `list_active_for_principal` runs, but against a caller-supplied
 // `conn` (no lease acquisition) and a caller-supplied `now` — used by
@@ -735,12 +755,95 @@ std::string ApiTokenStore::sha256_hex(const std::string& input) const {
 
 // ── CRUD ─────────────────────────────────────────────────────────────────────
 
+// `create_token` keeps its original signature and meaning (engine mint, tests and tools): it is
+// the interactive-caller form of `create_token_impl`, so it takes the principal lock and the
+// pre-lock gate but cannot recheck a bearer. A production route that has an authenticated
+// session MUST call `create_token_for` (tripwire: tests/test_token_issuance_tripwire.py).
 std::expected<std::string, std::string>
 ApiTokenStore::create_token(const std::string& name, const std::string& principal_id,
                             int64_t expires_at, const std::string& scope_service,
                             const std::string& mcp_tier, std::string principal_kind) {
+    return create_token_impl(IssuanceCaller::interactive(), name, principal_id, expires_at,
+                             scope_service, mcp_tier, std::move(principal_kind));
+}
+
+std::expected<std::string, std::string>
+ApiTokenStore::create_token_for(const IssuanceCaller& caller, const std::string& name,
+                                const std::string& principal_id, int64_t expires_at,
+                                const std::string& scope_service, const std::string& mcp_tier) {
+    return create_token_impl(caller, name, principal_id, expires_at, scope_service, mcp_tier,
+                             "human");
+}
+
+void ApiTokenStore::set_issuance_gate(IssuanceGateFn fn) {
+    issuance_gate_ = std::move(fn);
+}
+
+std::optional<std::string> ApiTokenStore::run_issuance_gate(const std::string& principal_id) {
+    if (!issuance_gate_)
+        return std::nullopt; // unwired = admit; server.cpp asserts the wiring at boot
+    IssuanceVerdict verdict = IssuanceVerdict::kUnavailable;
+    try {
+        verdict = issuance_gate_(principal_id);
+    } catch (const std::exception& ex) {
+        spdlog::error("[{}] issuance gate threw ({}) - refusing issuance as unavailable",
+                      kStoreName, ex.what());
+    } catch (...) {
+        spdlog::error("[{}] issuance gate threw - refusing issuance as unavailable", kStoreName);
+    }
+    switch (verdict) {
+    case IssuanceVerdict::kAdmit:
+        return std::nullopt;
+    case IssuanceVerdict::kRefused:
+        issuance_gate_refused_.fetch_add(1, std::memory_order_relaxed);
+        spdlog::warn("[{}] token issuance refused by the principal-state gate (principal {})",
+                     kStoreName, ::yuzu::log_key_token(principal_id));
+        return std::string(kIssuanceRefusedMsg);
+    case IssuanceVerdict::kUnavailable:
+        break;
+    }
+    issuance_gate_unavailable_.fetch_add(1, std::memory_order_relaxed);
+    return std::string(kIssuanceGateUnavailableMsg);
+}
+
+std::optional<std::string>
+ApiTokenStore::recheck_bearer_caller(PGconn* conn, const IssuanceCaller& caller,
+                                     const std::string& principal_id, int64_t now,
+                                     std::optional<ApiToken>& caller_row) {
+    caller_row.reset();
+    if (caller.kind() != IssuanceCaller::Kind::kBearer)
+        return std::nullopt; // interactive: nothing to recheck (documented residual)
+    // The caller's own row, read on the transaction's connection with the principal lock
+    // already held: under READ COMMITTED this statement sees every revoke committed before it,
+    // and a revoke_for_principal that starts later queues on the lock behind this transaction.
+    auto lookup = read_token_by_id_on_conn(conn, caller.token_id());
+    if (!lookup.ok)
+        return std::string(kIssuanceGateUnavailableMsg); // read failure: retryable, never admit
+    const auto& row = lookup.token;
+    if (!row || row->revoked || (row->expires_at != 0 && now > row->expires_at) ||
+        row->principal_id != principal_id || row->principal_kind != "human") {
+        issuance_caller_invalid_.fetch_add(1, std::memory_order_relaxed);
+        return std::string(kIssuanceRefusedMsg);
+    }
+    caller_row = std::move(lookup.token);
+    return std::nullopt;
+}
+
+std::expected<std::string, std::string>
+ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string& name,
+                                 const std::string& principal_id, int64_t expires_at,
+                                 const std::string& scope_service, const std::string& mcp_tier,
+                                 std::string principal_kind) {
     if (!open_)
         return std::unexpected("database not open");
+
+    // An unrecognised caller, or a bearer whose session lost its token id, is refused before
+    // anything else: the store cannot recheck what it cannot name.
+    if (caller.kind() == IssuanceCaller::Kind::kUnrecognised ||
+        (caller.kind() == IssuanceCaller::Kind::kBearer && caller.token_id().empty())) {
+        issuance_caller_invalid_.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected(std::string(kIssuanceRefusedMsg));
+    }
 
     // Common human-mint checks (name/scope/tier/TTL), unconditional for both
     // principal_kind values — factored out so rotate_token's candidate-
@@ -779,6 +882,11 @@ ApiTokenStore::create_token(const std::string& name, const std::string& principa
             return std::unexpected(validation.error());
     }
 
+    // Pre-lock principal-state gate: runs BEFORE the transaction and before any secret is generated (and so holds no pool lease
+    // while it reads another store, ADR-2001 §3).
+    if (auto refusal = run_issuance_gate(principal_id))
+        return std::unexpected(*refusal);
+
     auto raw_result = generate_raw_token();
     if (!raw_result.has_value())
         return std::unexpected(raw_result.error());
@@ -787,25 +895,47 @@ ApiTokenStore::create_token(const std::string& name, const std::string& principa
     auto token_id = hash.substr(0, 24); // Display ID — 24 hex chars (96 bits, collision-resistant)
     auto now = now_epoch();
 
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected("database unavailable — try again");
-
     // principal_kind is bound as a parameter ($7): "human" by default, or
     // "engine" once the engine block above has validated the mint (design doc
     // §§6-8). The DB CHECK (principal_kind IN ('human','engine')) is the
     // schema-level backstop behind the C++-side allowlist checked earlier.
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "INSERT INTO api_token_store.api_tokens "
-        "(token_id, token_hash, name, principal_id, scope_service, mcp_tier, principal_kind, "
-        " created_at, expires_at) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8::bigint,$9::bigint) RETURNING token_id",
-        std::vector<std::string>{token_id, hash, name, principal_id, scope_service, mcp_tier,
-                                 principal_kind, std::to_string(now), std::to_string(expires_at)});
-    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
-        return std::unexpected(std::string("failed to create token: ") +
-                               PQerrorMessage(lease.get()));
+    // lifetime_origin_at reuses $8 (created_at): a fresh mint starts its own lineage.
+    std::string error_msg;
+    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        // The SAME principal-scoped advisory lock revoke_for_principal, rotate_token, confirm
+        // and the rotation sweep take, so a mint and a revoke for one principal serialize.
+        pg::PgResult lock_res =
+            pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
+                            std::vector<std::string>{principal_id});
+        if (lock_res.status() != PGRES_TUPLES_OK) {
+            error_msg = kIssuanceLockUnavailableMsg;
+            return false;
+        }
+        if (test_hook_after_issuance_lock_)
+            test_hook_after_issuance_lock_();
+        std::optional<ApiToken> caller_row;
+        if (auto refusal = recheck_bearer_caller(conn, caller, principal_id, now, caller_row)) {
+            error_msg = *refusal;
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "INSERT INTO api_token_store.api_tokens "
+            "(token_id, token_hash, name, principal_id, scope_service, mcp_tier, principal_kind, "
+            " created_at, expires_at, lifetime_origin_at) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8::bigint,$9::bigint,$8::bigint) RETURNING token_id",
+            std::vector<std::string>{token_id, hash, name, principal_id, scope_service, mcp_tier,
+                                     principal_kind, std::to_string(now),
+                                     std::to_string(expires_at)});
+        if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
+            error_msg = std::string("failed to create token: ") + PQerrorMessage(conn);
+            return false;
+        }
+        return true;
+    });
+    if (!ok)
+        return std::unexpected(error_msg.empty() ? std::string("database unavailable — try again")
+                                                  : error_msg);
     return raw; // Return the raw token (shown once to user)
 }
 
@@ -1964,14 +2094,46 @@ ApiTokenStore::confirm_rotation(const std::string& principal_id, const std::stri
 // the engine arm and the sweep use — so all rotation activity for a shared
 // principal still serializes, even across the human/engine seam.
 
+// `rotate_token` keeps its signature and meaning (tests, tools): the interactive-caller form of
+// `rotate_token_impl`, so it takes the pre-lock gate but cannot recheck a bearer or apply the
+// bearer lifetime rule. A production route that has an authenticated session MUST call
+// `rotate_token_for` (tripwire: tests/test_token_issuance_tripwire.py).
 std::expected<std::string, std::string>
 ApiTokenStore::rotate_token(const std::string& predecessor_token_id, int64_t overlap_secs,
                             int64_t now, const std::string& requesting_user,
                             const std::string& caller_mcp_tier,
                             const std::string& caller_scope_service,
                             std::optional<int64_t> successor_expires_at) {
+    return rotate_token_impl(IssuanceCaller::interactive(), predecessor_token_id, overlap_secs, now,
+                             requesting_user, caller_mcp_tier, caller_scope_service,
+                             successor_expires_at);
+}
+
+std::expected<std::string, std::string>
+ApiTokenStore::rotate_token_for(const IssuanceCaller& caller, const std::string& predecessor_token_id,
+                                int64_t overlap_secs, int64_t now,
+                                const std::string& requesting_user,
+                                const std::string& caller_mcp_tier,
+                                const std::string& caller_scope_service,
+                                std::optional<int64_t> successor_expires_at) {
+    return rotate_token_impl(caller, predecessor_token_id, overlap_secs, now, requesting_user,
+                             caller_mcp_tier, caller_scope_service, successor_expires_at);
+}
+
+std::expected<std::string, std::string>
+ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
+                                 const std::string& predecessor_token_id, int64_t overlap_secs,
+                                 int64_t now, const std::string& requesting_user,
+                                 const std::string& caller_mcp_tier,
+                                 const std::string& caller_scope_service,
+                                 std::optional<int64_t> successor_expires_at) {
     if (!open_)
         return std::unexpected("database not open");
+    if (caller.kind() == IssuanceCaller::Kind::kUnrecognised ||
+        (caller.kind() == IssuanceCaller::Kind::kBearer && caller.token_id().empty())) {
+        issuance_caller_invalid_.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected(std::string(kIssuanceRefusedMsg));
+    }
     if (predecessor_token_id.empty())
         return std::unexpected("token_id required");
     if (requesting_user.empty())
@@ -2028,6 +2190,11 @@ ApiTokenStore::rotate_token(const std::string& predecessor_token_id, int64_t ove
         predecessor_mcp_tier = lookup.token->mcp_tier;
         predecessor_expires_at = lookup.token->expires_at;
     }
+
+    // Pre-lock principal-state gate, after the ownership check above so a refusal is never an
+    // oracle for a token the caller does not own, and before any secret is generated.
+    if (auto refusal = run_issuance_gate(principal_id))
+        return std::unexpected(*refusal);
 
     // Every local plaintext-secret slot the scrub guard below reaches is
     // declared HERE, empty, and the guard is ARMED before any of them is
@@ -2126,6 +2293,16 @@ ApiTokenStore::rotate_token(const std::string& predecessor_token_id, int64_t ove
             error_msg = "failed to acquire rotation lock";
             return false;
         }
+        if (test_hook_after_issuance_lock_)
+            test_hook_after_issuance_lock_();
+        // Bearer recheck, FIRST under the lock: a token this replica still caches but another
+        // replica has revoked must not mint a successor. Covers the re-serve arm too (a revoked
+        // bearer must not be handed the cached raw secret of an in-flight successor).
+        std::optional<ApiToken> caller_row;
+        if (auto refusal = recheck_bearer_caller(conn, caller, principal_id, now, caller_row)) {
+            error_msg = *refusal;
+            return false;
+        }
 
         // Fresh re-read of the pinned predecessor row, under the lock —
         // never the pre-txn snapshot above.
@@ -2176,6 +2353,26 @@ ApiTokenStore::rotate_token(const std::string& predecessor_token_id, int64_t ove
             return false;
         }
 
+        // Bearer lifetime rule (token issuance hardening): a bearer may rotate itself, or a
+        // plain-class sibling that is equal-or-longer-lived than the caller's own lineage. The
+        // successor inherits the predecessor's expiry verbatim and is inserted with a fresh
+        // created_at, so rotating a SHORTER-lived sibling would hand a long-lived or perpetual
+        // bearer a credential that reads as short-lived. Tiered / service-scoped successors are
+        // exempt (their authority is capped by the tier). Placed ahead of the arm split so the
+        // re-serve arm is covered. Folded into the no-such-token wording (no oracle).
+        if (caller_row && caller_row->token_id != predecessor.token_id &&
+            predecessor.mcp_tier.empty() && predecessor.scope_service.empty()) {
+            const auto caller_life = token_lifetime::lineage_lifetime(caller_row->lifetime_origin(),
+                                                                       caller_row->expires_at);
+            const auto successor_life = token_lifetime::lineage_lifetime(
+                predecessor.lifetime_origin(), candidate_expires_at);
+            if (!token_lifetime::lifetime_not_longer(caller_life, successor_life)) {
+                issuance_bearer_lifetime_refused_.fetch_add(1, std::memory_order_relaxed);
+                error_msg = "no such token to rotate";
+                return false;
+            }
+        }
+
         if (predecessor.rotation_group.empty()) {
             // ── Mint arm: no rotation in flight for THIS token yet ────────
             const int64_t window_end = now + overlap_secs;
@@ -2197,14 +2394,16 @@ ApiTokenStore::rotate_token(const std::string& predecessor_token_id, int64_t ove
                 "INSERT INTO api_token_store.api_tokens "
                 "(token_id, token_hash, name, principal_id, scope_service, mcp_tier, "
                 " principal_kind, created_at, expires_at, rotation_group, supersedes_token_id, "
-                " rotation_initiator) "
-                "VALUES ($1,$2,$3,$4,$5,$6,'human',$7::bigint,$8::bigint,$9,$10,$11) "
+                " rotation_initiator, lifetime_origin_at) "
+                "VALUES ($1,$2,$3,$4,$5,$6,'human',$7::bigint,$8::bigint,$9,$10,$11,$12::bigint) "
                 "RETURNING token_id",
+                // $12: the lineage origin is carried from the predecessor, never reset to now.
                 std::vector<std::string>{candidate_token_id, candidate_hash, predecessor.name,
                                          principal_id, predecessor.scope_service,
                                          predecessor.mcp_tier, std::to_string(now),
                                          std::to_string(candidate_expires_at), candidate_token_id,
-                                         predecessor.token_id, requesting_user});
+                                         predecessor.token_id, requesting_user,
+                                         std::to_string(predecessor.lifetime_origin())});
             if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) == 0) {
                 error_msg = "failed to mint successor credential";
                 return false;

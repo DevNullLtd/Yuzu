@@ -1925,6 +1925,9 @@ if build_server
       'unit/server/test_route_sink_harness.cpp',
       'unit/server/test_rest_echo_purge.cpp',
       'unit/server/test_api_token_store.cpp',
+      'unit/server/test_token_issuance_hardening.cpp', # token issuance hardening: cross-replica recheck under the principal lock, lineage lifetime, degraded paths, v5 migration
+      'unit/server/test_token_issuance_gate.cpp', # pre-lock principal-state gate + IssuanceCaller (pure + [pg][scim])
+      'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
       'unit/server/test_engine_principal_store.cpp',
@@ -6180,6 +6183,23 @@ test('execution owner key tripwire selftest',
   suite: 'docs',
   # One scan of the tree plus about a hundred mutations, each re-scanning only the file it changed.
   timeout: 300,
+)
+
+# Token issuance hardening: production API-token issuance goes through create_token_for /
+# rotate_token_for with IssuanceCaller::from_session_fields, the pre-lock gate is wired in
+# server.cpp, the recheck runs under the principal advisory lock. Best-effort lexical tripwire with
+# an in-memory mutation selftest (--selftest); both also run in .github/workflows/docs-lint.yml.
+test('token issuance tripwire',
+  _python3_test,
+  args: [files('test_token_issuance_tripwire.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('token issuance tripwire selftest',
+  _python3_test,
+  args: [files('test_token_issuance_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # yuzu_fleet_plugin_init_failed label catalogue: the one production set_known_plugins(...) line must

@@ -8053,6 +8053,9 @@ int mcp_error_for_store_msg(const std::string& msg) {
         // the closest existing JSON-RPC vocabulary entry for "you don't get
         // to do this", the same code the RBAC/tier denial sites use.
         return kPermissionDenied;
+    case yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused:
+        // Token issuance hardening: refused by the principal-state gate or the caller recheck.
+        return kPermissionDenied;
     }
     return kInternalError; // unreachable — all enum cases return above
 }
@@ -33965,6 +33968,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 // §7/§8: mcp_tier="readonly" hard-lock + 90-day ceiling + engine
                 // referential check are ALL enforced inside create_token itself —
                 // this handler does not duplicate that validation.
+                // Token issuance hardening: engine mint/rotate is deliberately NOT covered (the
+                // admin names a principal; no bearer-caller recheck or lifetime rule applies here).
+                // Follow-up tracked separately; do not move this onto create_token_for by accident.
                 auto minted = engine_credential_store_->create_token(
                     cred_name, principal_id, expires_at, /*scope_service=*/{},
                     /*mcp_tier=*/"readonly", /*principal_kind=*/"engine");
@@ -34511,7 +34517,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 // that would mint authority the caller does not already
                 // hold (governance Gate 7 CRITICAL fix; REST twin is
                 // rest_api_v1.cpp's POST /api/v1/tokens/{id}/rotate).
-                auto result = engine_credential_store_->rotate_token(
+                auto result = engine_credential_store_->rotate_token_for(
+                    IssuanceCaller::from_session_fields(session->auth_source,
+                                                        session->api_token_id),
                     token_id, overlap_secs, now_epoch(), session->username, session->mcp_tier,
                     session->token_scope_service);
                 if (!result) {
@@ -35031,11 +35039,34 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                 }
 
-                auto result = engine_credential_store_->create_token(name, session->username,
-                                                                      expires_at, scope_service,
-                                                                      mcp_tier_arg);
+                // Token issuance hardening: the caller is derived from the authenticated session (a
+                // bearer is rechecked under the principal lock), never from a username.
+                auto result = engine_credential_store_->create_token_for(
+                    IssuanceCaller::from_session_fields(session->auth_source,
+                                                        session->api_token_id),
+                    name, session->username, expires_at, scope_service, mcp_tier_arg);
+                if (!result && result.error().find("CSPRNG") == std::string::npos) {
+                    // Not an entropy failure: a store refusal (principal-state gate, bearer
+                    // recheck) or a retryable store fault, classified by the shared classifier
+                    // so MCP and the REST twin agree. Never reported as a CSPRNG failure.
+                    const int code = mcp_error_for_store_msg(result.error());
+                    const bool retryable = code == kInternalError;
+                    const bool refused = code == kPermissionDenied;
+                    const bool audit_ok = audit_fn(
+                        req, "api_token.create", refused ? "denied" : "failure", "ApiToken", name,
+                        refused ? std::string("issuance_refused")
+                                : "store_unavailable: " + result.error());
+                    res.set_content(
+                        a4_error(code, refused ? std::string("token issuance refused") : result.error(),
+                                 retryable ? "retry the request" : std::string_view{},
+                                 /*retry_after_ms=*/retryable ? mcp::kMcpStoreFaultRetryMs : -1, {},
+                                 audit_ok),
+                        "application/json");
+                    mcp_audit(refused ? "denied" : "failure", result.error());
+                    return;
+                }
                 if (!result) {
-                    // create_token's only documented failure mode is CSPRNG entropy
+                    // The remaining failure mode is CSPRNG entropy
                     // exhaustion (transient) — same 503 + retry posture as the REST
                     // twin's Retry-After:5.
                     if (metrics) {

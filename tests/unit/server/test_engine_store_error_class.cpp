@@ -297,3 +297,19 @@ TEST_CASE("confirm_result_label maps every class to a pre-seeded metric label",
     // pre-seed loops.
     CHECK(std::string_view(confirm_result_label(E::SecretMismatch)) == "secret_mismatch");
 }
+
+TEST_CASE("classify_engine_store_error: token issuance hardening strings", "[engine_store_error]") {
+    using E = EngineStoreErrorClass;
+
+    // A refusal is a definitive, terminal answer (REST 403 / MCP permission denied), never the
+    // retryable default.
+    CHECK(classify_engine_store_error("token issuance refused") == E::IssuanceRefused);
+    CHECK(confirm_result_label(E::IssuanceRefused) == std::string_view{"client_error"});
+
+    // The undecidable states carry "unavailable" and must stay retryable: a gate or lock that
+    // could not answer is never read as a refusal, and a refusal is never read as retryable.
+    CHECK(classify_engine_store_error("token issuance check unavailable, try again") ==
+          E::Transient);
+    CHECK(classify_engine_store_error("token issuance lock unavailable, try again") ==
+          E::Transient);
+}

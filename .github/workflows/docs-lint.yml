@@ -290,6 +290,13 @@ jobs:
       - name: Execution owner key tripwire (#5557)
         run: python3 -I tests/test_execution_owner_key_tripwire.py
 
+      # Token issuance hardening: production API-token issuance uses the checked, caller-aware
+      # entry points, the pre-lock gate is wired and boot-asserted, and the bearer recheck runs
+      # under the principal advisory lock. Best-effort lexical; --selftest mutates the sources in
+      # memory and requires every mutation to be caught.
+      - name: Token issuance tripwire
+        run: python3 -I tests/test_token_issuance_tripwire.py && python3 -I tests/test_token_issuance_tripwire.py --selftest
+
       # WP13 (agent privilege and trust): installer file capabilities (none set, any found are
       # stripped, --check status), plugin-allowlist refusal wiring, no brew as root, no task port
       # (process_introspect), /proc refusal status.

@@ -110,6 +110,10 @@ struct RestTokensHarness {
     // session reflecting the current values.
     std::string session_user;
     auth::Role session_role{auth::Role::user};
+    // Token issuance hardening: a token-authenticated session carries its auth_source and the
+    // calling token's own id (auth::Session::api_token_id). Default is a cookie session.
+    std::string session_auth_source{"local"};
+    std::string session_api_token_id;
 
     std::vector<AuditRecord> audit_log;
     // UP-H1 fault injection knobs. The default audit_fn returns
@@ -173,6 +177,8 @@ struct RestTokensHarness {
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
+            s.auth_source = session_auth_source;
+            s.api_token_id = session_api_token_id;
             return s;
         };
 
@@ -245,6 +251,54 @@ struct RestTokensHarness {
 };
 
 } // namespace
+
+TEST_CASE("REST POST /api/v1/tokens: issuance is checked against the calling token",
+          "[pg][rest][token][issuance]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+    h.session_role = auth::Role::user;
+    auto bearer_raw = h.token_store()->create_token("bearer", "alice",
+                                                    static_cast<int64_t>(std::time(nullptr)) + 3600);
+    REQUIRE(bearer_raw.has_value());
+    auto bearer = h.token_store()->validate_token(*bearer_raw);
+    REQUIRE(bearer.has_value());
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = bearer->token_id;
+
+    SECTION("a live bearer mints (201)") {
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    }
+    SECTION("a revoked bearer is refused: 403, denied audit, nothing minted") {
+        REQUIRE(h.token_store()->revoke_token(bearer->token_id).has_value());
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("token issuance refused") != std::string::npos);
+        bool denied = false;
+        for (const auto& a : h.audit_log)
+            if (a.action == "api_token.create" && a.result == "denied" &&
+                a.detail.find("issuance_refused") != std::string::npos)
+                denied = true;
+        CHECK(denied);
+        auto rows = h.token_store()->list_tokens("alice");
+        REQUIRE(rows.has_value());
+        CHECK(rows->size() == 1); // only the bearer itself
+    }
+    SECTION("a token session with no token id fails closed (403)") {
+        h.session_api_token_id = "";
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    SECTION("an unrecognised session type fails closed (403)") {
+        h.session_auth_source = "scim";
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+}
 
 TEST_CASE("REST DELETE /api/v1/tokens: owner can revoke own token", "[pg][rest][token][owner]") {
     RestTokensHarness h;

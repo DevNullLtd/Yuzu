@@ -79,6 +79,9 @@ struct RestTokenRotationHarness {
     auth::Role session_role{auth::Role::user};
     std::string session_principal_kind; // "" (human) by default
     std::string session_auth_source{"local"};
+    // Token issuance hardening: the calling token's own id on a token-authenticated session
+    // (auth::Session::api_token_id, set by synthesize_token_session). Empty for a cookie session.
+    std::string session_api_token_id;
     // Authority-inheritance guard threading (governance Gate 7): the
     // session's OWN mcp_tier/token_scope_service, mirroring the real
     // server-synthesized session (auth_routes.cpp's
@@ -108,6 +111,7 @@ struct RestTokenRotationHarness {
             s.role = session_role;
             s.principal_kind = session_principal_kind;
             s.auth_source = session_auth_source;
+            s.api_token_id = session_api_token_id;
             s.mcp_tier = session_mcp_tier;
             s.token_scope_service = session_scope_service;
             return s;
@@ -270,6 +274,74 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: 401 without step-up",
     auto res = h.rotate(token_id);
     REQUIRE(res);
     CHECK(res->status == 401);
+}
+
+// ── Token issuance hardening: the caller identity reaches the store ──────
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a revoked bearer cannot rotate a sibling (403)",
+          "[pg][rest][token][rotation][issuance]") {
+    RestTokenRotationHarness h;
+    auto bearer_id = h.create_token_for("alice", "alice-bearer", now_epoch() + 30 * 86400);
+    auto sibling_id = h.create_token_for("alice", "alice-sibling", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = bearer_id;
+    REQUIRE(h.token_store->revoke_token(bearer_id).has_value());
+
+    auto res = h.rotate(sibling_id);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("token issuance refused") != std::string::npos);
+    // Nothing was minted: the sibling still has no rotation linkage.
+    auto sib = h.token_store->get_token(sibling_id).value();
+    REQUIRE(sib.has_value());
+    CHECK(sib->rotation_group.empty());
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a token-authenticated session with no token id "
+          "fails closed (403)",
+          "[pg][rest][token][rotation][issuance]") {
+    RestTokenRotationHarness h;
+    auto sibling_id = h.create_token_for("alice", "alice-sibling", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = "";
+
+    auto res = h.rotate(sibling_id);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+}
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: bearer lifetime rule over REST",
+          "[pg][rest][token][rotation][issuance][lifetime]") {
+    RestTokenRotationHarness h;
+    auto perpetual_id = h.create_token_for("alice", "alice-perpetual", 0);
+    auto short_id = h.create_token_for("alice", "alice-short", now_epoch() + 30 * 86400);
+    h.session_auth_source = "api_token";
+
+    SECTION("a perpetual bearer cannot rotate a 30-day sibling: 400, folded wording") {
+        h.session_api_token_id = perpetual_id;
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("no such token to rotate") != std::string::npos);
+    }
+    SECTION("a 30-day bearer rotates itself") {
+        h.session_api_token_id = short_id;
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    SECTION("a 30-day bearer rotates a perpetual sibling") {
+        h.session_api_token_id = short_id;
+        auto res = h.rotate(perpetual_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    SECTION("a cookie session is not subject to the rule") {
+        h.session_auth_source = "local";
+        auto res = h.rotate(short_id);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
 }
 
 TEST_CASE("REST POST /api/v1/tokens/{id}/confirm: gate belt mirrors rotate — "

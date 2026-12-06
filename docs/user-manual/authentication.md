@@ -1229,13 +1229,28 @@ predecessor's expiry exactly — a non-expiring token stays non-expiring, a
 30-day token stays a 30-day token from its *original* grant. There is no
 request field to extend it; rotating a credential is a lateral swap, never
 a way to renew a grant. If you need a longer-lived replacement, create a
-new token instead.
+new token instead. The server records the instant a lineage was first
+granted (`lifetime_origin_at`) and every successor carries it forward, so a
+365-day token rotated on day 300 is still a 365-day lineage, not a 65-day
+one.
+
+**A token presenting itself can rotate only itself or an equal-or-longer-lived
+sibling.** When the caller is an API or MCP token (not a cookie session), a
+rotation of a plain sibling token (no `mcp_tier`, no `scope_service`) is
+admitted only if the caller's own lineage lifetime is no longer than the
+sibling's; otherwise the request fails with `no such token to rotate`, the
+same answer as for an unknown or foreign token id. A perpetual token therefore
+cannot be used to rotate a 30-day sibling, and a 30-day token can rotate
+itself, or a longer-lived or perpetual sibling. Dashboard and cookie sessions
+are not subject to this rule.
 
 **Rotate is not approval-gated the way Delete is.** The caller's own
-`mcp_tier`/`scope_service` must equal the predecessor's own values (the
-authority-inheritance guard above), so rotation can never mint a token with
-*more* authority than the caller already holds. That equality closes the
-privilege-escalation direction, but it does not make `rotate`/`confirm`
+`mcp_tier`/`scope_service` must equal the predecessor's own values, except
+that a plain cookie session holding neither may rotate any of its own tokens
+(the authority-inheritance guard above), and the successor keeps the
+predecessor's tier and scope. That closes the tier and scope direction, but
+the lineage lifetime is a separate axis, bounded for a token caller by the rule
+above, and rotation does not make `rotate`/`confirm`
 approval-equivalent to `revoke`/`delete` — MCP's approval policy has no
 `ApiToken` rule for `Rotate`, so at the `supervised` tier a `Delete` call
 requires the approval workflow and a `Rotate`/`confirm` pair does not. A
@@ -1243,8 +1258,8 @@ same-principal, equal-tier sibling token — for example two MCP agents both
 minted at `operator` for one human — can therefore be rotated and confirmed
 (destroying the sibling's predecessor and revealing a fresh successor
 secret to the caller) with neither an `ApiToken:Delete` grant nor a
-supervised-tier approval. There is no privilege gain here — the caller
-never exceeds their own authority — but the residual is availability (the
+supervised-tier approval. The successor keeps the sibling's own tier, scope
+and lineage lifetime, and the residual is availability (the
 sibling's predecessor is destroyed) plus cross-consumer credential capture
 (the caller sees the sibling's new raw secret) within one principal's own
 tokens.

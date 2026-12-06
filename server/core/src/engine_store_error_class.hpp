@@ -48,6 +48,13 @@ enum class EngineStoreErrorClass {
     // guarantee rather than just documentation. REST 403, MCP
     // kPermissionDenied.
     SecretMismatch,
+    // Token issuance hardening: the store refused to issue (the principal-state gate refused,
+    // the bearer caller's own token failed the under-lock recheck, or the caller was not
+    // recognised). A permission outcome, not input validation and not a conflict: retrying the
+    // same call cannot succeed until the principal's state changes. REST 403, MCP
+    // kPermissionDenied. Distinct from SecretMismatch (a confirm-only outcome) so the two keep
+    // their own metric labels and meanings.
+    IssuanceRefused,
 };
 
 [[nodiscard]] inline EngineStoreErrorClass classify_engine_store_error(const std::string& msg) {
@@ -83,6 +90,14 @@ enum class EngineStoreErrorClass {
     //     independent, but grouped with the other confirm-outcome entries).
     if (has("rotation secret mismatch"))
         return EngineStoreErrorClass::SecretMismatch;
+
+    // 1d. Token issuance refused (`kIssuanceRefusedMsg`, token_issuance_caller.hpp). No
+    //     substring overlap with any key below ("token issuance refused" contains neither
+    //     "unavailable" nor "rotation lock"); the retryable counterparts
+    //     ("token issuance check unavailable, try again", "token issuance lock unavailable,
+    //     try again") deliberately fall to the broad "unavailable" Transient at step 5.
+    if (has("token issuance refused"))
+        return EngineStoreErrorClass::IssuanceRefused;
 
     // 2. Conflict strings that ALSO contain a broad transient substring —
     //    must win before the broad "unavailable" check below.
@@ -249,6 +264,8 @@ enum class EngineStoreErrorClass {
         return "transient";
     case EngineStoreErrorClass::SecretMismatch:
         return "secret_mismatch";
+    case EngineStoreErrorClass::IssuanceRefused:
+        return "client_error"; // issuance is not a confirm outcome; the closed label set is unchanged
     }
     return "transient"; // unreachable — all enum cases return above
 }
