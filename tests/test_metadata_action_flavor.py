@@ -114,8 +114,8 @@ What it pins in those files:
   TAGS in the script must be a plain read, `$TAGS`, `${TAGS}`, or `${TAGS`
   followed by `:-`, `-`, `:?`, `?`, `:+` or `+`. Any other mention, an echo or
   a comment included, is refused, as is a longer name ending in TAGS after a
-  letter (`XTAGS`). A tag list typed by hand into TAGS would skip the flavor
-  pin.
+  letter (`XTAGS`) or after a positional parameter (`$1TAGS`, which bash reads
+  as TAGS). A tag list typed by hand into TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs;
 - any job in any workflow whose step runs `image-publish.sh tag` is one of
@@ -142,9 +142,9 @@ one; a reference whose `@` comes from an expression placed straight after the
 name (`docker/metadata-action${{ env.AT_REF }}`); a wrapper given the
 owner and the repository as separate inputs; a Tag step whose script reads
 `$TAGS` but also, or instead, passes a hand-typed tag, or writes TAGS in a
-form that does not spell the name (`eval`, a computed nameref, a quoting split
-such as `T''AGS`, a sourced script, a `BASH_ENV` or a `shell:` override on the
-step)
+form that does not spell the name (`eval`, a name built by expansion such as
+`declare ${T}GS=...` or a computed nameref, a quoting split such as `T''AGS`,
+a sourced script, a `BASH_ENV` or a `shell:` override on the step)
 (image-publish.sh's distinct-tags check refuses a second `:latest` on a stable
 release only; on a prerelease a hand-typed `:latest` is the only one, and it
 is accepted: #9638); a tag mover not spelled `image-publish.sh tag`, in a new
@@ -237,8 +237,10 @@ TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
 # variable, tags_write() admits only reads: every mention of the name must be `$TAGS`, `${TAGS}`
 # or `${TAGS` followed by one of TAGS_READ_AFTER (see the module docstring). One linear scan.
 # A letter may precede the name (an option cluster such as `printf -vTAGS` or `read -raTAGS`), so only
-# `_` and digits end the match on the left; a longer name such as XTAGS is refused too (fails closed).
-TAGS_NAME_RE = re.compile(r"(?<![0-9_])TAGS(?![A-Za-z0-9_])")
+# `_` and a digit stop a match on the left, so a name such as MY_TAGS is not a mention; a longer name
+# such as XTAGS is refused (fails closed). A digit right after `$` does not stop it: in `$1TAGS` bash
+# expands the empty positional parameter and is left with TAGS.
+TAGS_NAME_RE = re.compile(r"(?:(?<=\$[0-9])|(?<![0-9_]))TAGS(?![A-Za-z0-9_])")
 TAGS_READ_AFTER = ("}", ":-", "-", ":?", "?", ":+", "+")
 
 
@@ -565,7 +567,8 @@ def tag_step_problems(job, job_steps, meta_steps):
         found.append(f"{where}: the Tag step's run does not read $TAGS")
     w = tags_write(step["run"])
     if w:
-        found.append(f"{where}: the Tag step's run writes TAGS itself ({w!r}); it must use the env value")
+        found.append(f"{where}: the Tag step's run mentions TAGS other than as a plain read ({w!r}); it must "
+                     f"only read the env value")
     return found
 
 
@@ -894,9 +897,11 @@ class SelfTest(unittest.TestCase):
                             "TAGS defaulted by expansion": ': "${TAGS:=x:latest}"',
                             "TAGS as a nameref target": "declare -n T=TAGS",
                             "TAGS as a loop variable": "for TAGS in x:latest; do :; done",
-                            "TAGS named in a comment": "# TAGS is set below"}.items():
+                            "TAGS named in a comment": "# TAGS is set below",
+                            "TAGS declared after an empty positional parameter": "declare -g $1TAGS=x:latest",
+                            "TAGS read after an empty positional parameter": "read -r $9TAGS <<< x:latest"}.items():
             cases[label] = (r.replace("        run: |\n          mapfile", f"        run: |\n          {line}\n          mapfile", 1),
-                            "job docker-publish: the Tag step's run writes TAGS itself")
+                            "job docker-publish: the Tag step's run mentions TAGS other than as a plain read")
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
@@ -951,7 +956,7 @@ class SelfTest(unittest.TestCase):
     def test_tags_write_reads_only(self):
         """Only plain reads of TAGS pass, whatever separates the words; a long script is scanned linearly."""
         for read in ('"$TAGS"', "${TAGS}", "${TAGS:-x}", "${TAGS-x}", "${TAGS:?x}", "${TAGS?x}", "${TAGS:+x}",
-                     "${TAGS+x}", "$TAGS_COUNT", "MY_TAGS=1", "X1_TAGS=1", "tags=1"):
+                     "${TAGS+x}", "$TAGS_COUNT", "MY_TAGS=1", "X1_TAGS=1", "$1_TAGS", "tags=1"):
             self.assertIsNone(tags_write(f"echo {read}\n"), read)
         # bash ends a line only at \n, so no other line break may hide a write.
         for sep in ("\f", "\v", "\r", "\x1c", "\x85", "\u2028"):
