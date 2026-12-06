@@ -1268,8 +1268,7 @@ TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across sli
     CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
 }
 
-TEST_CASE("fs_walk_win: the volume root opens as a checked directory handle, and a letter that names no mounted "
-          "drive is refused",
+TEST_CASE("fs_walk_win: the volume root opens as a checked directory handle and a non-letter is refused",
           "[fs_walk][fs_win]") {
     WinTree t;
     const auto drive = drive_of_walk_path(walk_of(t.root));
@@ -1297,20 +1296,20 @@ TEST_CASE("fs_walk_win: the volume root opens as a checked directory handle, and
         CHECK(root.status == yuzu::win::NoReparseOpen::refused);
         CHECK(root.file.get() == INVALID_HANDLE_VALUE);
     }
+}
 
-    // A letter that names no mounted drive: refused with no handle.
+TEST_CASE("fs_walk_win: a drive letter that names no mounted drive is refused with no handle",
+          "[fs_walk][fs_win]") {
     const DWORD mounted = GetLogicalDrives();
     wchar_t unmounted = L'\0';
     for (wchar_t c = L'A'; c <= L'Z' && unmounted == L'\0'; ++c)
         if ((mounted & (DWORD{1} << (c - L'A'))) == 0)
             unmounted = c;
-    if (unmounted == L'\0') {
-        WARN("all 26 drive letters are mounted: the unmounted-letter control did not run");
-    } else {
-        const auto root = yuzu::win::open_drive_root_no_reparse(unmounted);
-        CHECK(root.status == yuzu::win::NoReparseOpen::refused);
-        CHECK(root.file.get() == INVALID_HANDLE_VALUE);
-    }
+    if (unmounted == L'\0')
+        SKIP("all 26 drive letters are mounted: there is no unmounted letter to refuse");
+    const auto root = yuzu::win::open_drive_root_no_reparse(unmounted);
+    CHECK(root.status == yuzu::win::NoReparseOpen::refused);
+    CHECK(root.file.get() == INVALID_HANDLE_VALUE);
 }
 
 namespace {
