@@ -29,6 +29,8 @@ constexpr std::chrono::milliseconds kReadTimeout{2000};
 
 static_assert(FileSearchJobStore::kMaxMatchRows == 50,
               "migration 1 spells this number in the job_match.seq CHECK");
+static_assert(file_search_job::kMaxMatchRowBytes == 196'608,
+              "migration 3 spells this number in the job_match_row_bytes CHECK");
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the
@@ -92,6 +94,11 @@ const std::vector<pg::PgMigration>& migrations() {
             "  ON job_device (job_id, updated_at_ms, canary DESC, agent_id)"
             "  WHERE state = 'pending';"
             "CREATE INDEX job_device_canary_idx ON job_device (job_id) WHERE canary;"},
+        // Migration 3: one stored match row is at most kMaxMatchRowBytes bytes (the CHECK spells
+        // the number; a static_assert above pins it).
+        {3, "ALTER TABLE job_match DROP CONSTRAINT IF EXISTS job_match_row_bytes;"
+            "ALTER TABLE job_match ADD CONSTRAINT job_match_row_bytes"
+            "  CHECK (octet_length(\"row\") <= 196608);"},
     };
     return kMigrations;
 }
@@ -597,9 +604,12 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
     }
     if (next != "pending" && next != "done" && next != "unknown" && next != "failed")
         return {};
-    // to_text_array DROPS a NUL byte: refuse rather than store an altered row.
-    if (std::ranges::any_of(match_rows,
-                            [](const std::string& r) { return r.find('\0') != std::string::npos; }))
+    // to_text_array DROPS a NUL byte: refuse rather than store an altered row. A row longer than
+    // the column's CHECK is refused here too, never truncated: it is not applied and not a degrade.
+    if (std::ranges::any_of(match_rows, [](const std::string& r) {
+            return r.find('\0') != std::string::npos ||
+                   r.size() > file_search_job::kMaxMatchRowBytes;
+        }))
         return {};
     const std::vector<std::string_view> rows(match_rows.begin(), match_rows.end());
     const std::string incoming = pg::to_text_array(rows);

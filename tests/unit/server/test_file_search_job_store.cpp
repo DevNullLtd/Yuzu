@@ -8,6 +8,7 @@
 // that schema too and each fixture mints a real epoch on a live elector
 // (test_command_outbox_store.cpp's shape).
 
+#include "file_search_job_rules.hpp"
 #include "file_search_job_store.hpp"
 #include "leader_elector.hpp"
 
@@ -34,6 +35,7 @@
 #include <vector>
 
 using yuzu::server::FileSearchJobStore;
+using yuzu::server::file_search_job::kMaxMatchRowBytes;
 using yuzu::server::LeaderElector;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
@@ -329,12 +331,20 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
     JobPg fx;
     create(fx, "j1", {"a"});
     CHECK(fx.scalar("SELECT version FROM public.schema_meta "
-                    "WHERE store = 'file_search_job_store'") == "2");
+                    "WHERE store = 'file_search_job_store'") == "3");
     CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
                     "WHERE job_id = 'j1'") == "0");
     CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
                     "WHERE table_schema = 'file_search_job_store' AND table_name = 'jobs' "
                     "AND column_name = 'canary_deadline_ms'") == "YES");
+}
+
+TEST_CASE("FileSearchJobStore migration 3 bounds a stored match row in the column",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    CHECK(fx.scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'job_match_row_bytes'")
+              .find(std::to_string(kMaxMatchRowBytes)) != std::string::npos);
 }
 
 TEST_CASE("FileSearchJobStore list_active pages the jobs and resumes after a cursor",
@@ -776,6 +786,38 @@ TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",
     REQUIRE(again.applied);
     CHECK(again.matches == 2);
     CHECK(again.state == "done");
+}
+
+TEST_CASE("FileSearchJobStore refuses a match row over the byte bound and stores one at it",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    create(fx, "j1", {"a"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+
+    const std::string at_bound = "match|" + std::string(kMaxMatchRowBytes - 6, 'x');
+    const std::string over = at_bound + "x";
+    REQUIRE(at_bound.size() == kMaxMatchRowBytes);
+
+    // Refused whole: not applied, not a store failure, nothing stored, the device still waiting.
+    const auto refused =
+        fx.store().record_answer("j1", "a", "x1", answer("done"), {"match|small", over}, 1900);
+    CHECK_FALSE(refused.applied);
+    CHECK_FALSE(refused.failed);
+    CHECK(match_count(fx, "j1", "a") == "0");
+    CHECK(device(fx, "j1", "a").state == "in_flight");
+    for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+        CHECK(metrics
+                  .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                           {{"reason", reason}})
+                  .value() == 0.0);
+
+    const auto kept = fx.store().record_answer("j1", "a", "x1", answer("done"), {at_bound}, 1900);
+    REQUIRE(kept.applied);
+    CHECK(kept.matches == 1);
+    CHECK(fx.scalar("SELECT octet_length(\"row\") FROM file_search_job_store.job_match") ==
+          std::to_string(kMaxMatchRowBytes));
 }
 
 TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",

@@ -318,6 +318,50 @@ TEST_CASE("the 120th busy answer in a row ends the device, and any other answer 
     CHECK(last->stalls == 0);
 }
 
+TEST_CASE("a match row over the byte bound makes the answer unknown, nothing read",
+          "[file_search_job]") {
+    // The bound and the token are the literals the column CHECK and the reader contract spell.
+    CHECK(kMaxMatchRowBytes == 196'608u);
+    CHECK(kReasonMatchRowTooLarge == "match_row_too_large");
+
+    const std::string prefix = "match|";
+    const auto row_of = [&](std::size_t bytes) {
+        return prefix + std::string(bytes - prefix.size(), 'x');
+    };
+    const std::string over = row_of(kMaxMatchRowBytes + 1);
+    const std::string exact = row_of(kMaxMatchRowBytes);
+
+    // No match and no cursor is read out of an answer that holds one.
+    check_unknown(judge({kMatch, over, "cursor|c", trailer("ok")}), "match_row_too_large");
+    const SliceAnswer kept = judge({exact, "cursor|c", trailer("ok")});
+    CHECK(kept.outcome == SliceOutcome::ok);
+    CHECK(kept.matches == std::vector<std::string>{exact});
+    CHECK(kept.cursor == "c");
+
+    // Only a match row is judged: a long row of another kind changes nothing.
+    const std::string gap = "gap|" + std::string(kMaxMatchRowBytes + 1, 'x');
+    CHECK(judge({gap, trailer("ok")}).outcome == SliceOutcome::ok);
+
+    // The server's cut and a missing trailer are judged first.
+    check_unknown(judge({over, std::string(kServerTruncationMarker)}), "answer_too_large");
+    check_unknown(judge({over, trailer("ok")}, true, true), "answer_too_large");
+    check_unknown(judge({over}), "no_search_row");
+
+    // The device counts a stall; the third ends it `unknown` with this reason.
+    const SliceAnswer too_large = judge({over, trailer("ok")});
+    DeviceView view = in_flight("c");
+    for (int stall = 1; stall <= kMaxDeviceStalls; ++stall) {
+        const auto step = next_device_step(view, too_large);
+        REQUIRE(step);
+        CHECK(step->stalls == stall);
+        CHECK(step->next_state ==
+              (stall < kMaxDeviceStalls ? DeviceState::pending : DeviceState::unknown));
+        view = stored(*step);
+        view.state = DeviceState::in_flight;
+    }
+    CHECK(view.reason == "match_row_too_large");
+}
+
 TEST_CASE("an ok answer that returns the cursor it was sent is a stall, not progress",
           "[file_search_job]") {
     const SliceAnswer same = answer_of(SliceOutcome::ok, "none", "c");
