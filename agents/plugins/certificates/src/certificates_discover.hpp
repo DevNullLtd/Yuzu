@@ -531,12 +531,13 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 //
 // The unit of one read is ONE FILE: the walk resumes from `position`, stops at the first file that yields an
 // object, and the chunk is that file's objects. The position the driver stores is `<fs1 walker token>|<blocks
-// already delivered>|<file stamp>`: a resume inside a file re-reads it, drops the delivered blocks, and
+// already delivered>|<file stamp>|<tries>`: a resume inside a file re-reads it, drops the delivered blocks, and
 // restarts from block 0 (restarted) when the file's stamp moved. A directory is listed whole, at most the
 // walker's default (WalkLimits::max_dir_entries): one over it is skipped whole and reported `partial` with
-// `walk_budget`, and its entries are not read. Paged listing (fs_walk.hpp, PAGED DIRECTORIES) is not used until
-// #9314 lands. Between two slices the walk resumes above the last file it delivered, by name: an entry created
-// below that resume point between two slices is not visited and nothing reports a gap (fs_walk.hpp, NOT DETECTED).
+// `walk_budget`, and its entries are not read. A root whose FileRoot::paged_dirs is set lists such a directory in
+// pages instead (fs_walk.hpp, PAGED DIRECTORIES); only the disk walk's root sets it (certificates_walk.hpp).
+// Between two slices the walk resumes above the last file it delivered, by name: an entry created below that
+// resume point between two slices is not visited and nothing reports a gap (fs_walk.hpp, NOT DETECTED).
 
 namespace fsw = ::yuzu::shared::fs_walk;
 namespace fsr = ::yuzu::shared::file_search;
@@ -547,6 +548,9 @@ inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 /// The time one file's sniff or whole read may take before the read itself stops.
 inline constexpr std::chrono::seconds kFileReadDeadline{30};
 inline constexpr std::size_t kWalkDepth = 2;
+/// The time the walker may spend on the listings of one read. A POSIX page is one full pass of its directory, so this
+/// is at least the time of a healthy pass over the largest directory a root reaches.
+inline constexpr std::chrono::seconds kListDeadline{20};
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
 /// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
@@ -644,6 +648,9 @@ struct FileRoot {
     /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
     /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
     bool verify_multi_chunk = false;
+    /// A directory over the walker's entry cap is read in pages instead of skipped whole (fs_walk.hpp, PAGED
+    /// DIRECTORIES). Off: such a directory is `partial` with `walk_budget`.
+    bool paged_dirs = false;
 };
 
 namespace detail {
@@ -787,7 +794,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
         fsw::WalkLimits limits;
-        limits.max_depth = root.depth; // a directory is listed whole: paged_dirs waits for #9314
+        limits.max_depth = root.depth;
+        limits.paged_dirs = root.paged_dirs;
         const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
             rd::ReadBudget b;
             b.max_bytes = max_bytes;
@@ -919,7 +927,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             return emit_gap(path, {"partial", "unreadable_file"});
         };
-        const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + std::chrono::seconds(20),
+        const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + kListDeadline,
                                            visit, fsw::kMaxOrderedRetainedBytes,
                                            [&] {
                                                if (found.has_value() || retry)

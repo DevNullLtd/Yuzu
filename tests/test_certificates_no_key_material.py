@@ -37,7 +37,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      PKCS5_PBKDF2_HMAC, EVP_PBE_*) are never allowed. No provider is ever loaded (no OSSL_PROVIDER_*, no
      ossl_*provider*): the reader works in a private context with what the default provider carries. The default
      keystore password literal appears once, in the one constant, and that constant is named in one file. No
-     certificates source sets `paged_dirs` (#9314). SQLite is opened only on `:memory:` and only
+     certificates source but the walk sets `paged_dirs`: certificates_discover.hpp declares it and copies it into the
+     walker's limits, and no other file spells it. SQLite is opened only on `:memory:` and only
      certificates_keystore_nss.hpp deserializes an image: it never opens a path, and no NSS key table is named.
      The extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
@@ -97,6 +98,7 @@ DERIVATIONS = ("PKCS12_verify_mac", "PKCS12_pbe_crypt_ex", "PKCS12_key_gen_utf8_
 # Never loaded, anywhere: the reader works in a private context on the default provider only (ruling 2026-12-04).
 PROVIDER_LOWER = re.compile(r"\bossl_\w*provider\w*\b")
 PAGED_DIRS = re.compile(r"\bpaged_dirs\b")
+PAGED_DIRS_FILES = {"certificates_discover.hpp"}  # the member and its copy into the walker's limits
 SQLITE_OPEN = re.compile(r"\bsqlite3_open\w*\b")
 SQLITE_OPEN_MEMORY = re.compile(r'sqlite3_open_v2\s*\(\s*":memory:"')
 SQLITE_DESERIALIZE = re.compile(r"\bsqlite3_deserialize\b")
@@ -326,7 +328,9 @@ def findings(name: str, src: str) -> list[str]:
         out.extend(derivation_findings(name, ident))
         out.extend(asn1_item_findings(name, ident))
     for m in PAGED_DIRS.finditer(ident):
-        out.append(f"{name}: names paged_dirs (#9314: an over-cap directory is partial, never paged)")
+        if name not in PAGED_DIRS_FILES:
+            out.append(f"{name}: names paged_dirs (only {', '.join(sorted(PAGED_DIRS_FILES))} spell it: an over-cap "
+                       "directory is partial unless the root is the walk's disk root)")
     for m in SQLITE_OPEN.finditer(code):
         if not (name == NSS_FILE and SQLITE_OPEN_MEMORY.match(code, m.start())):
             out.append(f"{name}: names {m.group(0)} (SQLite is opened on :memory: only, in {NSS_FILE}: it never opens a path)")
@@ -635,9 +639,13 @@ def self_check() -> list[str]:
                           ("certificates_plugin.cpp", f'log("tried {DEFAULT_PASSWORD}");\n')):
         if not findings(bad_file, bad):
             errs.append(f"self-check: did not flag {bad!r} in {bad_file}")
-    # no paging (#9314), and SQLite only on :memory: in the NSS reader
+    # paging is spelled in the file source only, and SQLite only on :memory: in the NSS reader
     if not findings("certificates_scan.hpp", "root.paged_dirs = true;\n"):
         errs.append("self-check: did not flag paged_dirs")
+    if not findings("certificates_discover_linux.cpp", "root.paged_dirs = true;\n"):
+        errs.append("self-check: did not flag paged_dirs in a discover shell")
+    if findings("certificates_discover.hpp", "limits.paged_dirs = root.paged_dirs;\n"):
+        errs.append("self-check: flagged paged_dirs in the file source, the one file that spells it")
     sqlite_good = 'sqlite3_open_v2(":memory:", &raw, F, nullptr);\nsqlite3_deserialize(db, "main", p, n, n, f);\n'
     if findings(NSS_FILE, sqlite_good):
         errs.append(f"self-check: flagged the good SQLite shape: {findings(NSS_FILE, sqlite_good)}")

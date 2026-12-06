@@ -37,6 +37,7 @@
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
+#include "fs_walk_fixture_tree.hpp"
 
 
 #include <openssl/pkcs7.h>
@@ -1664,4 +1665,86 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(chunk.failure.state == "not_attempted");
     CHECK(chunk.failure.reason == "user_dir_unmeasured");
     CHECK(cd::known_reason(chunk.failure.reason));
+}
+
+// ---- paging: off for every root but the disk walk's (#9609) ----
+
+namespace {
+
+constexpr std::size_t kOverCap = 50'001; // one entry over WalkLimits::max_dir_entries
+
+/// A directory of 50,000 plain files and one certificate that sorts last, so a whole listing is over the cap and the
+/// certificate is on the second page. Built straight into the tree: adding the entries one by one is quadratic.
+struct BigDir {
+    yuzu::shared::fs_walk::fixture::MemTree mem;
+    FakeTree tree;
+    BigDir() {
+        auto& entries = mem.dirs["/r/d"];
+        for (std::size_t i = 0; i + 1 < kOverCap; ++i) {
+            char name[24];
+            std::snprintf(name, sizeof name, "f%05zu.dat", i);
+            entries.push_back({name, cd::fsw::DirEntry::Type::file});
+        }
+        entries.push_back({"zzz.pem", cd::fsw::DirEntry::Type::file});
+        mem.dirs["/r"] = {{"d", cd::fsw::DirEntry::Type::dir}};
+        tree.files["/r/d/zzz.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    }
+    /// `with_identity`: the pages report their directory's device and file id, which paging needs to resume.
+    [[nodiscard]] cd::FileLeg leg(bool with_identity) {
+        cd::FileLeg l = tree.leg();
+        l.fs = mem.ops();
+        if (with_identity) {
+            const auto inner = l.fs.list_page;
+            l.fs.list_page = [inner](const std::string& d, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                     const std::function<bool()>& stop) {
+                auto r = inner(d, floor, cap, stop);
+                r.dev = 1;
+                r.file_id = 2;
+                return r;
+            };
+        }
+        return l;
+    }
+};
+
+cd::FileRoot pem_only_root(bool paged) {
+    cd::FileRoot r = root_over("/r", [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; });
+    r.depth = 2;
+    r.paged_dirs = paged;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("scan paging: a scan root over a 50,001-entry directory is walk_budget and never pages (#9609)",
+          "[certificates_scan][paging]") {
+    BigDir big;
+    const Walked walked = walk_all(cd::file_reader(scan_root("/r"), big.leg(true))); // list_page is offered
+    CHECK(walked.items.empty());
+    REQUIRE_FALSE(walked.gaps.empty());
+    CHECK(walked.gaps[0].state == "partial");
+    CHECK(walked.gaps[0].reason == "walk_budget");
+    CHECK(big.mem.page_calls.empty()); // the root does not set paged_dirs, so no page is read
+    // the same walk through the scan source of the plugin
+    BigDir again;
+    const Walked scanned = walk_all(scan::scan_source({"/r", 3}, again.leg(true)).read);
+    CHECK(scanned.items.empty());
+    CHECK(again.mem.page_calls.empty());
+}
+
+TEST_CASE("scan paging: with FileRoot.paged_dirs the certificate at the far end of an over-cap directory is found",
+          "[certificates_scan][paging]") {
+    BigDir big;
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), big.leg(true)));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/d/zzz.pem");
+    CHECK(walked.gaps.empty());
+    CHECK(big.mem.page_calls.size() >= 2); // the directory was read in pages
+
+    // pages that report no file id cannot be resumed: the directory is walk_budget, never paged
+    BigDir no_id;
+    const Walked blind = walk_all(cd::file_reader(pem_only_root(true), no_id.leg(false)));
+    CHECK(blind.items.empty());
+    REQUIRE_FALSE(blind.gaps.empty());
+    CHECK(blind.gaps[0].reason == "walk_budget");
 }
