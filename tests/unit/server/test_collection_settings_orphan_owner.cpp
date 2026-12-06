@@ -14,7 +14,10 @@
  *  - `SKIP LOCKED` (a held orphan row is skipped, not waited on, and its history is kept);
  *  - the targeted statement (live group, root, orphan, history-only, no root, lock wait bound);
  *  - the would-wipe guard (boot, first pass only: declines over the threshold, not below it, not
- *    on the request path, so a 250-group subtree delete still reaps);
+ *    on the request path, so a 250-group subtree delete still reaps; never evaluated for a
+ *    deployment holding only the root, which is the guard's own `guard_declined`);
+ *  - the two WARN lines (a would-wipe decline, a pass reaping 50 or more groups) say to restore
+ *    the whole database, asserted on a captured log; the `failed` and info lines are source-only;
  *  - failure (a table renamed aside, an unacknowledged COMMIT, an exception thrown inside the
  *    transaction): `failed`, counts not published; the transaction-local timeouts do not reach
  *    the next lease; two sweeps racing on two threads reap every group once;
@@ -38,6 +41,7 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <libpq-fe.h>
@@ -581,11 +585,89 @@ TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and 
         CHECK(pass.groups == 60);
         CHECK(r.counter("group_delete", "would_wipe") == 0.0);
     }
+    SECTION("the WARN tells the operator to restore the whole database and not to delete groups") {
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        const auto again = r.owner.sweep_at_boot();
+        cap.stop();
+        CHECK(again.outcome == Outcome::kWouldWipe);
+        const std::string text = cap.text();
+        CHECK(text.find("DECLINED (would wipe)") != std::string::npos);
+        CHECK(text.find("restore the whole database from one dump with the server stopped") !=
+              std::string::npos);
+        CHECK(text.find("do not delete groups or restart repeatedly") != std::string::npos);
+    }
     SECTION("a no-root database is the guard's decline, never a would-wipe verdict") {
         r.exec("DELETE FROM management_group_store.management_groups"); // the root and, by cascade, all
         const auto again = r.owner.sweep_at_boot();
         CHECK(again.outcome == Outcome::kGuardDeclined);
         CHECK(r.counter("boot", "would_wipe") == 1.0); // still the one from above
+    }
+}
+
+TEST_CASE("orphan owner: a deployment holding only the root group is the guard's decline, never a "
+          "would-wipe verdict, however many orphans it holds (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root(); // no non-root group
+    // 60 orphans among 60 groups holding rows: over the floor and over half, the numbers that
+    // decline a deployment which HAS a non-root group (see the case above).
+    r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+           "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), 1 FROM generate_series(1, 60) g");
+
+    const auto boot = r.owner.sweep_at_boot();
+    CHECK(boot.outcome == Outcome::kGuardDeclined);
+    CHECK(boot.groups == 0);
+    CHECK(r.counter("boot", "guard_declined") == 1.0);
+    CHECK(r.counter("boot", "would_wipe") == 0.0);
+    CHECK(r.counter("boot", "failed") == 0.0);
+    CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 60);
+
+    SECTION("a non-root group appearing turns the same rows into a would-wipe verdict") {
+        r.make_group(kLive, kRoot);
+        const auto again = r.owner.sweep_at_boot();
+        CHECK(again.outcome == Outcome::kWouldWipe);
+        CHECK(again.wipe_orphans == 60);
+        CHECK(r.counter("boot", "would_wipe") == 1.0);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 60);
+    }
+}
+
+TEST_CASE("orphan owner: a pass that reaps 50 or more groups logs the restore WARN, fewer does not "
+          "(#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    const auto insert_orphans = [&](int n) {
+        r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, "
+               "'{}', repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
+               {std::to_string(n)});
+    };
+
+    SECTION("50 groups: WARN with the restore advice and the group ids") {
+        insert_orphans(50);
+        yuzu::test::LogCapture cap(spdlog::level::info);
+        const auto res = r.owner.sweep_after_group_delete();
+        cap.stop();
+        CHECK(res.groups == 50);
+        const std::string text = cap.text();
+        CHECK(text.find("pass reaped 50 groups") != std::string::npos);
+        CHECK(text.find("restore the whole database from one backup dump") != std::string::npos);
+        CHECK(text.find("group_ids=[") != std::string::npos);
+    }
+    SECTION("49 groups: an info line, no restore advice") {
+        insert_orphans(49);
+        yuzu::test::LogCapture cap(spdlog::level::info);
+        const auto res = r.owner.sweep_after_group_delete();
+        cap.stop();
+        CHECK(res.groups == 49);
+        const std::string text = cap.text();
+        CHECK(text.find("pass reaped groups=49") != std::string::npos);
+        CHECK(text.find("restore") == std::string::npos);
     }
 }
 

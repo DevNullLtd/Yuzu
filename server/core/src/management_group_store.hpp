@@ -173,7 +173,8 @@ public:
     /// this long, so a zombie backend cannot hold `FOR KEY SHARE` on the agent's groups and block
     /// a group delete indefinitely. A lock WAIT is not idle time. A lower non-zero value already
     /// in force (an operator's DSN or role setting) is KEPT, never raised. The server terminates
-    /// the connection when it fires; the store reports reason `other`.
+    /// the connection when it fires; the store usually reports reason `other` (a cut first met at
+    /// the COMMIT reads as `commit_unconfirmed`).
     static constexpr std::chrono::milliseconds kMemberIdleInTxnTimeout{15000};
 
     /// The closed `reason` set of `yuzu_server_mgmt_group_member_write_fault_total` (pre-seeded
@@ -189,7 +190,7 @@ public:
     static constexpr std::array<std::string_view, 2> kMemberWriteMethods = {"delete_agent",
                                                                             "remove_member"};
 
-    /// TEST-ONLY: replace the two bounds above on this instance (atomics, so a call racing a
+    /// TEST-ONLY: replace the three bounds above on this instance (atomics, so a call racing a
     /// request is defined). No production code calls it.
     void set_member_timeouts_for_test(
         std::chrono::milliseconds lock, std::chrono::milliseconds statement,

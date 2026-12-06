@@ -34,7 +34,8 @@
 /// same group takes the settings row first and inserts or trims history after it; because the
 /// targeted statement's two DELETEs are unordered, a deadlock with that put is possible in
 /// principle. It would be detected and aborted by Postgres, the cleanup would log and count
-/// `failed`, and the next restart sweeps what is left. That interleaving was not provoked.
+/// `failed`, and a restart sweeps what is left once a non-root group exists (the strong guard).
+/// That interleaving was not provoked.
 ///
 /// GUARD (the root-presence check; the sweep has NO wall-clock cutoff, so the retention clock
 /// guard does not apply, see docs/clock-guarded-retention.md "Recorded dispositions"). Every pass
@@ -64,12 +65,14 @@
 /// own predicate: a group id in the settings or history table and absent from the groups table)
 /// and the distinct groups in those two tables. It DECLINES (deletes nothing, counts result
 /// `would_wipe`, logs a WARN with both counts) when the orphans exceed
-/// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`: a restore of the groups table from
-/// an old backup, or a partial loss, looks exactly like that, and a genuine mass delete of that
-/// size is then reaped by later request-path passes (200 groups per delete) rather than lost. It
-/// is not evaluated on later boot passes (the orphan count shrinks as the sweep drains it) and
-/// not on request-path passes: a partial mitigation only, the 200-groups-per-delete amplification
-/// on the request path is unchanged.
+/// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`, and only when the strong guard
+/// would NOT decline (the root exists and a non-root group exists): a deployment holding only the
+/// root gets the sweep's own `guard_declined` however many orphans it holds, never `would_wipe`.
+/// A restore of the groups table from an old backup, or a partial loss, looks exactly like that,
+/// and a genuine mass delete of that size is then reaped by later request-path passes (200
+/// groups per delete) rather than lost. It is not evaluated on later boot passes (the orphan
+/// count shrinks as the sweep drains it) and not on request-path passes: a partial mitigation
+/// only, the 200-groups-per-delete amplification on the request path is unchanged.
 ///
 /// ONE CAP, ONE ORDERED CANDIDATE LIST: the cap counts GROUPS (200 per pass). Candidates are the
 /// distinct group ids of the settings table plus, when the history arm is on, of the history
@@ -99,8 +102,8 @@
 ///     COMMIT). Its snapshot is taken after the put's COMMIT, so when the group is absent in it
 ///     the write is reaped, and when the group is present the later delete's own pass runs after
 ///     the row is visible. Not closed: the cleanup itself failing or timing out, a crash between
-///     the put's COMMIT and the cleanup, and a delete that ends unconfirmed; boot is the backstop
-///     for all three.
+///     the put's COMMIT and the cleanup; boot is the backstop for both once a non-root group
+///     exists. (A group delete that ends unconfirmed is trigger 4's case, below.)
 ///  4. `reap_group(id, kDeleteRetry)`: from both group-delete handlers on their pre-read 404,
 ///     their race 404 and their unconfirmed (`outcome_unknown`) arm, so a delete retried after a
 ///     lost reply, which finds the group already gone, still reaps that one group's settings and
@@ -173,7 +176,7 @@ public:
     static constexpr std::array<std::string_view, 5> kResults{"ok", "capped", "guard_declined",
                                                               "failed", "would_wipe"};
 
-    /// The would-wipe check a pass runs first (see the banner).
+    /// The root-presence guard a pass applies (see the banner "GUARD").
     enum class Guard { kRootExists, kRootAndNonRoot };
 
     struct PassResult {
@@ -192,7 +195,7 @@ public:
     /// overflow an int.
     static constexpr int kMaxCapGroups = 10000;
     /// A pass that reaps at least this many groups logs at WARN (an operator who did not delete
-    /// that many should restore from backup).
+    /// that many should restore the whole database from one dump).
     static constexpr std::int64_t kReapWarnGroups = 50;
     /// Would-wipe guard (boot, first pass only): decline when the orphan groups exceed
     /// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`.

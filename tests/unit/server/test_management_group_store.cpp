@@ -3186,15 +3186,18 @@ TEST_CASE("ManagementGroupStore: a delete_agent transaction left idle past the b
     store.set_metrics(&metrics);
     const auto f = seed_delete_agent(store);
     const auto all_a1 = sorted_ids({f.root, f.s1, f.s2, f.dyn});
-    store.set_member_timeouts_for_test(5000ms, 5000ms, 500ms); // idle bound lowered for the test
+    // Idle bound lowered for the test, but kept 2.5 s wide: the transaction is idle between its
+    // statements too, and a stall of more than the bound there on a loaded runner would cut it
+    // before the hook runs. The margin over a normal gap is at least 2 s.
+    store.set_member_timeouts_for_test(5000ms, 5000ms, 2500ms);
 
     // The hook stands in for a client that vanished after taking the group locks: it holds the
-    // transaction idle for 2.5 s, which is five idle bounds. Then, from another connection, it
+    // transaction idle for 4.5 s (the bound plus 2 s). Then, from another connection, it
     // asks whether a group delete's lock (FOR UPDATE on a group the agent belongs to) is free.
     bool group_lock_free = false;
     std::string probe_state;
     store.set_member_mid_txn_hook_for_test([&] {
-        std::this_thread::sleep_for(2500ms);
+        std::this_thread::sleep_for(4500ms);
         auto lease = lock_pool.try_acquire_for(2s);
         if (!lease)
             return;
@@ -3230,7 +3233,8 @@ TEST_CASE("ManagementGroupStore: a stricter operator-set idle-in-transaction tim
           "[pg][management_group][members][member_bounds][idle_in_txn]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
     {
-        // An operator's per-database setting: 2 s, stricter than the store's 15 s default.
+        // An operator's per-database setting: 2 s, stricter than the store's 15 s default (a 2 s
+        // margin over a normal gap between statements, as in the first case, with a 4 s hold).
         PgPool admin{{.conninfo = db.dsn(), .size = 1}};
         REQUIRE(admin.valid());
         auto lease = admin.acquire();
@@ -3250,9 +3254,9 @@ TEST_CASE("ManagementGroupStore: a stricter operator-set idle-in-transaction tim
     store.set_metrics(&metrics);
     const auto f = seed_delete_agent(store);
     REQUIRE(show_setting(pool, "idle_in_transaction_session_timeout") == "2s");
-    // The store's own bound is the 15 s default here; the idle hold is 3.5 s. A raised bound
+    // The store's own bound is the 15 s default here; the idle hold is 4 s. A raised bound
     // would let the hold pass and the delete succeed; the kept 2 s cuts it.
-    store.set_member_mid_txn_hook_for_test([] { std::this_thread::sleep_for(3500ms); });
+    store.set_member_mid_txn_hook_for_test([] { std::this_thread::sleep_for(4000ms); });
     CHECK_FALSE(store.delete_agent("a1"));
     store.set_member_mid_txn_hook_for_test({});
     CHECK(member_fault_count(metrics, "delete_agent", "other") == 1.0);

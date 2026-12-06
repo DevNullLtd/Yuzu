@@ -2760,8 +2760,9 @@ public:
         metrics_.describe("yuzu_server_collection_settings_orphan_sweep_total",
                           "Passes that reap the collection settings and history of a deleted "
                           "management group, by trigger (boot, group_delete, put_recheck, "
-                          "delete_retry) and result (ok; capped: more groups remain than the "
-                          "per-pass cap; guard_declined: the root group was not found, or at boot "
+                          "delete_retry; a delete of an unknown group id runs one, so its "
+                          "ok includes nothing to do) and result (ok; capped: more groups remain "
+                          "than the per-pass cap; guard_declined: the root group was not found, or at boot "
                           "no non-root group exists, so nothing was reaped; failed: the pass did "
                           "not complete; would_wipe: the first boot pass declined to reap a "
                           "suspiciously large set of orphans, nothing was reaped)",

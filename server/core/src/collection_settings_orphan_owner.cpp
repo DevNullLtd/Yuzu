@@ -72,16 +72,21 @@ constexpr const char* kSweepSql =
     " (SELECT string_agg(f.group_id, chr(31) ORDER BY f.group_id) FROM"
     "  (SELECT group_id FROM final ORDER BY group_id LIMIT 51) f) AS reaped_ids";
 
-// Would-wipe count (boot only, first pass only; read-only). Parameter: $1 root group id. The
-// orphan predicate is the boot sweep's own (history arm on): a group id present in the settings
-// or the history table and absent from the groups table. `total` counts the distinct group ids
-// of the same two tables. Run in the same transaction as the sweep, before it.
+// Would-wipe count (boot only, first pass only; read-only). Parameters: $1 root group id, $2 strong
+// guard (boolean text, the same value the sweep statement receives as its $2). `guard_ok` is the
+// sweep's own guard (the root exists and, under the strong guard, a non-root group exists), so a
+// pass the guard would decline is never given a would-wipe verdict. The orphan predicate is the
+// boot sweep's own (history arm on): a group id present in the settings or the history table and
+// absent from the groups table. `total` counts the distinct group ids of the same two tables.
+// Run in the same transaction as the sweep, before it.
 constexpr const char* kWouldWipeCountSql =
     "WITH grp AS MATERIALIZED ("
     " SELECT group_id FROM software_collection_settings_store.settings"
     " UNION SELECT group_id FROM software_collection_settings_store.settings_history) "
-    "SELECT EXISTS (SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1)"
-    " AS root_ok,"
+    "SELECT EXISTS (SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1"
+    "  AND (NOT $2::boolean OR EXISTS ("
+    "   SELECT 1 FROM management_group_store.management_groups n WHERE n.id <> $1)))"
+    " AS guard_ok,"
     " (SELECT count(*) FROM grp WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
     "   .management_groups g WHERE g.id = grp.group_id)) AS orphan_groups,"
     " (SELECT count(*) FROM grp) AS total_groups";
@@ -130,6 +135,12 @@ static_assert(CollectionSettingsOrphanOwner::kResults[static_cast<std::size_t>(
                   CollectionSettingsOrphanOwner::Outcome::kWouldWipe)] == "would_wipe");
 static_assert(CollectionSettingsOrphanOwner::kTriggers[static_cast<std::size_t>(
                   CollectionSettingsOrphanOwner::Trigger::kDeleteRetry)] == "delete_retry");
+
+// The label arrays have exactly one entry per enumerator (the last enumerator is the largest).
+static_assert(CollectionSettingsOrphanOwner::kResults.size() ==
+              static_cast<std::size_t>(CollectionSettingsOrphanOwner::Outcome::kWouldWipe) + 1);
+static_assert(CollectionSettingsOrphanOwner::kTriggers.size() ==
+              static_cast<std::size_t>(CollectionSettingsOrphanOwner::Trigger::kDeleteRetry) + 1);
 
 // Group ids named in a reap log line: the first kLoggedIds, then "and N more".
 constexpr std::size_t kLoggedIds = 50;
@@ -228,19 +239,24 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             }
             if (would_wipe_check) {
                 // Read-only, same transaction, before any delete (boot's first pass only).
+                // params[1] is the sweep statement's strong-guard flag; the count applies the
+                // same guard, so root-only deployments fall through to the sweep's own decline.
                 pg::PgResult cnt = pg::exec_params(
                     c, kWouldWipeCountSql,
-                    std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId)});
+                    std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
+                                             params.size() > 1 ? params[1] : "true"});
                 if (cnt.status() != PGRES_TUPLES_OK || PQntuples(cnt.get()) != 1) {
                     sqlstate = sqlstate_token(cnt.get());
                     error_text = PQerrorMessage(c);
                     return false;
                 }
-                const bool root_ok = cell_true(cnt, 0);
+                const bool guard_ok = cell_true(cnt, 0);
                 const std::int64_t orphans = cell_i64(cnt, 1);
                 const std::int64_t total = cell_i64(cnt, 2);
-                // No root row is the guard's case (`guard_declined`), never a would-wipe verdict.
-                if (root_ok && would_wipe(orphans, total)) {
+                // A pass the guard declines (no root row, or at boot only the root) is the
+                // guard's case (`guard_declined`), never a would-wipe verdict: a root-only
+                // deployment holding many orphans stays the normal, unalerted decline.
+                if (guard_ok && would_wipe(orphans, total)) {
                     staged.outcome = Outcome::kWouldWipe;
                     staged.wipe_orphans = orphans;
                     staged.wipe_total = total;
@@ -318,8 +334,9 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
                          "groups holding collection settings or history are absent from the "
                          "groups table (threshold: more than {} and more than {}% of them); "
-                         "nothing was reaped. If you did not delete this many groups, restore "
-                         "from backup; do not restart repeatedly",
+                         "nothing was reaped. If you did not delete this many groups, restore the "
+                         "whole database from one dump with the server stopped; do not delete "
+                         "groups or restart repeatedly until the groups are verified",
                          trigger_label(trigger), out.wipe_orphans, out.wipe_total,
                          kWouldWipeMinOrphans,
                          static_cast<int>(kWouldWipeMaxFraction * 100.0));
@@ -339,7 +356,7 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             if (out.groups >= kReapWarnGroups) {
                 spdlog::warn("CollectionSettingsOrphanOwner: {} pass reaped {} groups (settings_rows={} "
                              "history_rows={} skipped_locked={}){}{}. If you did not delete this "
-                             "many groups, restore from backup",
+                             "many groups, restore the whole database from one backup dump",
                              trigger_label(trigger), out.groups, out.settings_rows,
                              out.history_rows, out.skipped_locked,
                              out.outcome == Outcome::kCapped ? " (capped)" : "", ids);

@@ -13010,10 +13010,10 @@ tests:
   #
   # The boot rule reads the RAW counter on purpose: the boot pass runs before the listener opens,
   # so the first scrape already reads the series at 1 and an increase() never sees a step. The
-  # runtime rule is increase() >= 3 over 1d per (instance, trigger). Not mutation-run: the
-  # mutations `increase` for the raw value in the boot rule (reddens SWEEP CASE 1, whose first
-  # sample is already 1), `> 0` for `>= 3` (reddens case 4) and a `[1d]` window of 1d plus or minus
-  # a minute (reddens case 4's window edge) were reasoned to redden at least one case.
+  # runtime rule is increase() >= 3 over 1d per (instance, trigger). Mutation-checked with
+  # promtool 3.2.1 and 3.13.1: four mutants each turned at least one case red: the boot rule
+  # as increase(...[1h]) in place of the raw value, `> 0` in place of `>= 3` in the runtime rule,
+  # and a `[1d]` window of [1441m] and of [1439m] in the runtime rule.
   # There is NO rule for yuzu_server_mgmt_group_member_write_fault_total: its reasons flip
   # within one incident and the substrate alerts cover Postgres (docs/observability-conventions.md).
 

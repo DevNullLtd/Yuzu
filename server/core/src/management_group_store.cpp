@@ -319,7 +319,8 @@ std::string text_array_literal(const std::vector<std::string>& v) {
 // which blocks the group delete's subtree `FOR UPDATE` until the backend dies. A lock WAIT is not
 // idle time (the backend is executing a statement), so a waiter is unaffected. The server then
 // terminates the connection ("terminating connection due to idle-in-transaction timeout"), which
-// a live client sees as a failed statement with no SQLSTATE: reason `other`, never a hang. Unlike
+// a live client sees as a failed statement with no SQLSTATE: usually reason `other` (a cut first
+// met at the COMMIT reads as `commit_unconfirmed`), never a hang. Unlike
 // the precedent (`rbac_admin_authority_owner.cpp`, `ca_store.cpp`), this statement does NOT raise
 // a stricter operator-set value: a lower non-zero current setting is kept. Returns true only for an ACKNOWLEDGED
 // COMMIT; on false `t.fault` says why. `inject` is the test-only commit fault (see
@@ -1245,7 +1246,7 @@ bool ManagementGroupStore::delete_agent(std::string_view agent_id,
             {
                 std::function<void()> hook; // test-only: hold the transaction idle here
                 {
-                    std::lock_guard lk{commit_fault_mu_};
+                    std::lock_guard hook_lk{commit_fault_mu_};
                     hook = member_mid_txn_hook_;
                 }
                 if (hook)

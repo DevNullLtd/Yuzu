@@ -638,15 +638,20 @@ commit. It writes no audit row; the group ids of a pass are in the log (the firs
 
 A restart reaps what a crash left only once a non-root group exists: the boot pass uses the strong guard,
 which declines when the root is the only group. A delete retried after a lost reply is covered by the
-single-group reap on the 404 and `outcome_unknown` arms, so that case is not a residual; the remaining
-residual is a crash before any reap with only the root group left.
+single-group reap on the 404 and `outcome_unknown` arms. That reap covers only the named group, not its
+descendants, and not an operator who never retries, so those cases stay a residual (a later group delete's
+pass, or a restart once a non-root group exists, removes them); the other residual is a crash before any
+reap with only the root group left.
 
-Recorded residual (accepted, with the mitigation below): a PARTIAL loss, or an older per-schema restore, of
+Recorded residual (not yet accepted by the owner; mitigation below, risk-register entry proposed in the
+SOC 2 document): a PARTIAL loss, or an older per-schema restore, of
 `management_groups` that keeps the root row makes a later pass reap the settings AND the actor-bearing
 history of every group the table no longer lists. The cap is 200 groups per pass, up to 2000 per boot per
 replica, and is not a bound across restarts or replicas; the targeted per-group statement has no cap. A
 would-wipe guard on the FIRST boot pass declines (result `would_wipe`, a WARN with both counts) when the
-orphan groups exceed `max(50, half of the distinct groups holding settings or history)`. It is a partial
+orphan groups exceed `max(50, half of the distinct groups holding settings or history)` and the strong guard would not decline
+(the root and a non-root group exist; a root-only deployment is the guard's own decline, not `would_wipe`).
+It is a partial
 mitigation only: the request-path passes are unguarded, so each group delete after such a loss reaps up
 to 200 groups. The reap is irreversible except from a backup, so the whole database is dumped and restored
 together.
