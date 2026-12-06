@@ -47,6 +47,7 @@
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
+#include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
 #include "guardian_schema_registry.hpp" // guardian_schema_catalog (Guardian discovery surface)
 #include "result_set_matcher.hpp"        // validate_matcher: admission check of a caller matcher (#4644)
@@ -2063,7 +2064,8 @@ static const ToolDef kTools[] = {
      "catalogue before authoring. Fleet-wide (a Guard has no single owning device/service); "
      "requires GuaranteedState:Write, denied outright to a service-scoped API token. REST's "
      "twin applies an MFA step-up check; MCP applies none. Requires a tiered bearer token (a "
-     "tierless credential is refused at /mcp/v1/ admission).",
+     "tierless credential is refused at /mcp/v1/ admission). "
+     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and one denied audit row, and nothing is stored. ",
      R"j({"type":"object","properties":{)j"
      R"j("rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique human-authored Guard name"},)j"
@@ -2102,7 +2104,8 @@ static const ToolDef kTools[] = {
      "do not assume a confirmation step exists. Fleet-wide; requires GuaranteedState:Write, "
      "denied outright to a service-scoped API token. REST's twin applies an MFA step-up "
      "check; MCP applies none. Requires a tiered bearer token (a tierless credential is "
-     "refused at /mcp/v1/ admission).",
+     "refused at /mcp/v1/ admission). "
+     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and one denied audit row, and nothing is stored. A rule_id that is not a JSON string is -32602 with no audit row.",
      R"j({"type":"object","properties":{)j"
      R"j("rule_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256},)j"
@@ -21145,6 +21148,25 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
+                // A present member of the wrong JSON type (`param_str` would read it as absent: a
+                // numeric scope_expr became "" and the rule was created, offered to EVERY agent of
+                // its OS target), an unused `scope`, or a value outside its set or bound is
+                // -32602 with one denied row, before any default is applied. Nothing is stored.
+                // The row's target is the caller's rule_id only when it is a string.
+                if (const auto refusal = ::yuzu::server::guardian::check_rule_body(
+                         args, ::yuzu::server::guardian::RuleBodyMode::Update)) {
+                    const auto rid_it = args.find("rule_id");
+                    (void)yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
+                        rid_it != args.end() && rid_it->is_string()
+                            ? audit_token(rid_it->get_ref<const std::string&>())
+                            : std::string{},
+                        refusal->audit_detail());
+                    // retry-hint-exempt: caller-input rejection, not a store fault.
+                    res.set_content(error_response(id, kInvalidParams, std::string(refusal->message)),
+                                    "application/json");
+                    return;
+                }
                 GuaranteedStateRuleRow row;
                 row.rule_id = param_str(args, "rule_id");
                 row.name = param_str(args, "name");
@@ -21340,7 +21362,16 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                const std::string rule_id = param_str(args, "rule_id");
+                // The target id is read strictly: a numeric rule_id used to answer "rule_id is
+                // required". No audit row: no usable target exists to name one.
+                const auto rule_id_arg = param_string_strict(args, "rule_id", "");
+                if (!rule_id_arg) {
+                    // retry-hint-exempt: caller-input rejection.
+                    res.set_content(error_response(id, kInvalidParams, "rule_id must be a JSON string"),
+                                    "application/json");
+                    return;
+                }
+                const std::string& rule_id = *rule_id_arg;
                 if (rule_id.empty()) {
                     res.set_content(error_response(id, kInvalidParams, "rule_id is required"),
                                     "application/json");
@@ -21375,6 +21406,19 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const GuaranteedStateRuleRow& existing_rule = **existing;
+                // The same refusal as create, targeted at the rule the call names; the existing
+                // stored values are untouched (a rule holding a legacy severity or os_target stays
+                // editable by a call that omits the field).
+                if (const auto refusal = ::yuzu::server::guardian::check_rule_body(
+                         args, ::yuzu::server::guardian::RuleBodyMode::Update)) {
+                    (void)yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
+                        rule_id, refusal->audit_detail());
+                    // retry-hint-exempt: caller-input rejection, not a store fault.
+                    res.set_content(error_response(id, kInvalidParams, std::string(refusal->message)),
+                                    "application/json");
+                    return;
+                }
                 auto updated = existing_rule;
                 updated.name = param_str(args, "name", existing_rule.name.c_str());
                 // A wrong-typed enabled made args.value() throw out of the handler (a bare empty-body HTTP
