@@ -399,20 +399,20 @@ std::optional<int> FileSearchJobStore::count_in_flight() {
     return to_int(PQgetvalue(res.get(), 0, 0));
 }
 
-std::optional<FileSearchJobStore::DeviceRow>
+std::expected<std::optional<FileSearchJobStore::DeviceRow>, FileSearchJobStore::StoreReadError>
 FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::string& agent_id,
                                        int expected_slices, const std::string& execution_id,
                                        std::int64_t now_ms, const Fence& fence) {
     if (!open_) {
         note_degrade(Dir::write, kReasonNotOpen);
-        return std::nullopt;
+        return std::unexpected(StoreReadError::store_not_open);
     }
     if (execution_id.empty())
-        return std::nullopt;
+        return std::optional<DeviceRow>{std::nullopt};
     auto lease = pool_.try_acquire_for(kWriteTimeout);
     if (!lease) {
         note_degrade(Dir::write, kReasonPoolTimeout);
-        return std::nullopt;
+        return std::unexpected(StoreReadError::pool_acquire_timeout);
     }
     // One autocommit statement: the row lock makes the claim execute-once, and the
     // epoch fence is part of the write (command_outbox_store.cpp's shape).
@@ -430,9 +430,11 @@ FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::str
         pg::exec_params(lease.get(), sql.c_str(),
                         std::vector<std::string>{job_id, agent_id, std::to_string(expected_slices),
                                                  execution_id, std::to_string(now_ms)});
-    if (!changed(Dir::write, "claim_for_dispatch", res))
-        return std::nullopt;
-    return read_device(res.get(), 0);
+    if (!checked(Dir::write, "claim_for_dispatch", res))
+        return std::unexpected(StoreReadError::query_error);
+    if (PQntuples(res.get()) == 0)
+        return std::optional<DeviceRow>{std::nullopt};
+    return std::optional<DeviceRow>{read_device(res.get(), 0)};
 }
 
 bool FileSearchJobStore::revert_claim(const std::string& job_id, const std::string& agent_id,

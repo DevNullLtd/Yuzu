@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <string_view>
 #include <utility>
 
@@ -31,6 +32,16 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
 }
 
 } // namespace
+
+/// What one tick carries from job to job.
+struct FileSearchJobRunner::Pass {
+    std::int64_t now{0};
+    int store_failures{0};
+    /// Set by the store-failure bound, and by a claim the store could not answer.
+    bool halted{false};
+    /// An authority that could not answer holds this job and every later one this tick.
+    bool authority_unavailable{false};
+};
 
 std::optional<ChunkRead>
 read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
@@ -81,6 +92,8 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.should_stop = [] { return false; };
     if (!d_.fence)
         d_.fence = [] { return FileSearchJobStore::Fence{}; };
+    if (!d_.on_job_error)
+        d_.on_job_error = [](const std::string&, const std::string&) {};
 }
 
 std::expected<std::string, std::string>
@@ -127,6 +140,25 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     return refuse("unavailable");
 }
 
+bool FileSearchJobRunner::spent(const Pass& pass) const {
+    return pass.halted || d_.should_stop();
+}
+
+void FileSearchJobRunner::store_failed(Pass& pass) const {
+    if (++pass.store_failures >= fsj::kMaxStoreFailuresPerTick)
+        pass.halted = true;
+}
+
+void FileSearchJobRunner::guarded(const std::string& job_id, const std::function<void()>& body) {
+    try {
+        body();
+    } catch (const std::exception& e) {
+        d_.on_job_error(job_id, e.what());
+    } catch (...) {
+        d_.on_job_error(job_id, "unknown exception");
+    }
+}
+
 void FileSearchJobRunner::tick() {
     if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
         !d_.admin_for || !d_.read_chunks || d_.should_stop())
@@ -139,93 +171,128 @@ void FileSearchJobRunner::tick() {
     std::vector<FileSearchJobStore::JobRow> jobs = std::move(*active);
     if (jobs.empty())
         return;
-    const std::int64_t now = d_.now_ms();
-
-    std::vector<Admissible> admissible;
-    bool authority_unavailable = false;
+    Pass pass;
+    pass.now = d_.now_ms();
     for (FileSearchJobStore::JobRow& job : jobs) {
-        if (d_.should_stop())
+        if (spent(pass) || !turn(job, pass))
             return;
-        // Engaged only for a job that is not held and whose devices could be read.
-        std::optional<std::vector<FileSearchJobStore::DeviceRow>> devices;
-        if (!authority_unavailable) {
-            const ForensicsVisibility visible = d_.forensics_for(job.created_by);
-            if (!visible) {
-                // This job and every later one is held: an authority that could
-                // not answer is not asked again this tick.
-                authority_unavailable = true;
-            } else if (visible->has_value()) {
-                d_.store->finish_job(job.job_id, job.status, "failed", "forensics_read_denied",
-                                     now);
-                continue;
-            } else if (const auto admin = d_.admin_for(job.created_by); !admin) {
-                authority_unavailable = true;
-            } else if (!*admin) {
-                d_.store->finish_job(job.job_id, job.status, "failed", "creator_not_administrator",
-                                     now);
-                continue;
-            } else {
-                collect(job, *visible, now);
-                if (d_.should_stop())
-                    return; // a part-collected job gets no verdict
-                devices = d_.store->list_devices(job.job_id, "", job.total);
-            }
-        }
-        if (devices && settle(job, *devices, now))
-            continue;
-        // The window ends a held job too. What this tick collected is stored.
-        if (now >= job.deadline_at_ms) {
-            d_.store->finish_job(job.job_id, job.status, "failed", "job_window", now);
-            continue;
-        }
-        if (devices)
-            admissible.push_back({std::move(job), std::move(*devices)});
     }
-    // After every job's collection, so all the capacity freed this tick is usable.
-    admit(admissible);
 }
 
-void FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
-                                  const authz::VisibleSet& visible, std::int64_t now) {
+bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
+    bool ended = false;
+    bool cut = false;
+    // Engaged only for a job that is not held and whose devices could be read.
+    std::optional<std::vector<FileSearchJobStore::DeviceRow>> rows;
+    guarded(job.job_id, [&] {
+        if (pass.authority_unavailable)
+            return; // held: an authority that could not answer is not asked again this tick
+        const ForensicsVisibility visible = d_.forensics_for(job.created_by);
+        if (!visible) {
+            pass.authority_unavailable = true;
+            return;
+        }
+        if (visible->has_value()) {
+            d_.store->finish_job(job.job_id, job.status, "failed", "forensics_read_denied",
+                                 pass.now);
+            ended = true;
+            return;
+        }
+        const auto admin = d_.admin_for(job.created_by);
+        if (!admin) {
+            pass.authority_unavailable = true;
+            return;
+        }
+        if (!*admin) {
+            d_.store->finish_job(job.job_id, job.status, "failed", "creator_not_administrator",
+                                 pass.now);
+            ended = true;
+            return;
+        }
+        if (!collect(job, *visible, pass) || spent(pass)) {
+            cut = true; // a part-collected job gets no verdict
+            return;
+        }
+        auto devices = d_.store->list_devices(job.job_id, "", job.total);
+        if (!devices) {
+            store_failed(pass); // held: the job is not judged on rows it could not read
+            return;
+        }
+        if (settle(job, *devices, pass)) {
+            ended = true;
+            return;
+        }
+        rows = std::move(devices);
+    });
+    if (cut)
+        return false;
+    if (ended)
+        return true;
+    // The window ends a held job too, and a job whose work throws on every tick: it applies
+    // outside the guarded work above. What this tick collected is stored.
+    if (pass.now >= job.deadline_at_ms) {
+        guarded(job.job_id, [&] {
+            d_.store->finish_job(job.job_id, job.status, "failed", "job_window", pass.now);
+        });
+        return true;
+    }
+    if (!rows)
+        return true;
+    bool whole = true; // a throw in admission ends this job's turn, which then counts as whole
+    guarded(job.job_id, [&] { whole = admit(job, *rows, pass); });
+    return whole;
+}
+
+bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
+                                  const authz::VisibleSet& visible, Pass& pass) {
     const auto in_flight = d_.store->list_devices(
         job.job_id, fsj::to_token(fsj::DeviceState::in_flight), job.total);
-    if (!in_flight)
-        return;
+    if (!in_flight) {
+        store_failed(pass);
+        return true; // nothing was read; the caller sees a halt through `spent`
+    }
     for (const FileSearchJobStore::DeviceRow& device : *in_flight) {
-        if (d_.should_stop())
-            return;
+        if (spent(pass))
+            return false;
         const std::optional<ChunkRead> read =
             d_.read_chunks(device.execution_id, device.agent_id, visible);
-        if (!read)
-            continue; // unreadable: no stall, asked again next tick
+        if (!read) {
+            store_failed(pass); // unreadable: no stall, asked again next tick
+            continue;
+        }
         std::vector<fsj::StoredChunk> chunks;
         chunks.reserve(read->chunks.size());
         for (const SliceChunk& c : read->chunks)
             chunks.push_back({.id = c.id, .status = c.status, .output = c.output});
         const fsj::SliceAnswer answer = fsj::read_slice_answer(
             fsj::assemble_answer(chunks, read->terminal, read->saturated),
-            now - device.dispatched_at_ms);
+            pass.now - device.dispatched_at_ms);
         const std::optional<fsj::DeviceStep> step =
             fsj::next_device_step(view_of(device), answer);
         if (!step)
             continue; // still pending
         // Every match row goes to the store, which de-duplicates and caps them. A
         // record that is not applied changes nothing and is judged again.
-        (void)d_.store->record_answer(job.job_id, device.agent_id, device.execution_id,
-                                      {.next_state = std::string(fsj::to_token(step->next_state)),
-                                       .cursor = step->cursor,
-                                       .stalls = step->stalls,
-                                       .restarts = step->restarts,
-                                       .coverage = step->coverage,
-                                       .reason = step->reason,
-                                       .busy = step->busy},
-                                      answer.matches, now);
+        const FileSearchJobStore::RecordResult recorded = d_.store->record_answer(
+            job.job_id, device.agent_id, device.execution_id,
+            {.next_state = std::string(fsj::to_token(step->next_state)),
+             .cursor = step->cursor,
+             .stalls = step->stalls,
+             .restarts = step->restarts,
+             .coverage = step->coverage,
+             .reason = step->reason,
+             .busy = step->busy},
+            answer.matches, pass.now);
+        if (!recorded.applied)
+            store_failed(pass);
     }
+    return true;
 }
 
 bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
                                  const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                                 std::int64_t now) {
+                                 Pass& pass) {
+    const std::int64_t now = pass.now;
     std::vector<fsj::DeviceView> views;
     std::vector<fsj::DeviceView> trial;
     views.reserve(devices.size());
@@ -262,85 +329,96 @@ bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
     return true;
 }
 
-void FileSearchJobRunner::admit(std::vector<Admissible>& jobs) {
-    if (jobs.empty())
-        return;
+bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
+                                const std::vector<FileSearchJobStore::DeviceRow>& devices,
+                                Pass& pass) {
+    // ponytail: one count per admitting job per tick, so the slots the jobs before it used are
+    // seen; keep it in the pass if the count ever shows in a tick.
     const std::optional<int> counted = d_.store->count_in_flight();
-    if (!counted)
-        return; // the budget is unknown: admit nothing
-    auto in_flight = static_cast<std::size_t>(*counted);
-    for (auto& [job, devices] : jobs) {
-        const bool trial_only = job.status == fsj::to_token(fsj::JobStatus::canary);
-        std::vector<const FileSearchJobStore::DeviceRow*> ready;
-        for (const FileSearchJobStore::DeviceRow& d : devices) {
-            if (d.state == fsj::to_token(fsj::DeviceState::pending) && (d.canary || !trial_only))
-                ready.push_back(&d);
-        }
-        // Least recently touched first. Reverting an unsent claim touches the
-        // device, so unreachable devices move to the back and cannot starve the
-        // rest of their job.
-        std::ranges::stable_sort(ready, {}, [](const FileSearchJobStore::DeviceRow* d) {
-            return d->updated_at_ms;
-        });
-        // ponytail: a job tries at most the free slots per tick, so unreachable
-        // devices cost a claim and a dispatch each time their turn comes round;
-        // filter on presence if that load ever shows.
-        ready.resize(fsj::slices_to_admit(in_flight, ready.size(), fsj::kMaxInFlightSlices));
-        for (const FileSearchJobStore::DeviceRow* device : ready) {
-            if (d_.should_stop())
-                return;
-            // Claim first: nothing is sent that is not durably in flight.
-            const std::int64_t claim_time = d_.now_ms();
-            const auto claim = d_.store->claim_for_dispatch(
-                job.job_id, device->agent_id, device->slices,
-                fsj::slice_execution_id(job.job_id, device->agent_id, device->slices + 1),
-                claim_time, d_.fence());
-            if (!claim)
-                continue; // fenced out, already taken or a store error
-            const std::unordered_map<std::string, std::string> parameters{
-                {"root", job.root},
-                {"pattern", job.pattern},
-                {"kinds", job.kinds},
-                {"cursor", claim->cursor}};
-            // One slice, one named device, as the creator.
-            ConfinedDispatchOutcome outcome;
-            try {
-                outcome = d_.dispatch(std::string(kSliceCapability.plugin),
-                                      std::string(kSliceCapability.action), {claim->agent_id},
-                                      parameters, claim->execution_id,
-                                      d_.caller_for(job.created_by));
-            } catch (...) {
-                // Free the claim before the error leaves, so the device is tried again next tick
-                // and does not wait out its answer timeout. If the slice was in fact sent, its
-                // late answer is dropped: the read and the record are keyed on the execution id,
-                // and the next claim mints a new one.
-                d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id,
-                                       d_.now_ms());
-                throw;
-            }
-            // The trial window opens at the first dispatch the chokepoint did not refuse, sent or
-            // not: a held or refused job has no window running. A write that did not land leaves it
-            // unset, and the next dispatch that is not refused tries again (`settle` covers the
-            // case where none will come). A lost write is not a counted store failure.
-            if (!outcome.denied && job.status == fsj::to_token(fsj::JobStatus::canary) &&
-                !job.canary_deadline_ms) {
-                const std::int64_t deadline = claim_time + fsj::kCanaryWindowMs;
-                if (d_.store->start_trial(job.job_id, deadline))
-                    job.canary_deadline_ms = deadline;
-            }
-            if (!outcome.denied && outcome.sent > 0 &&
-                std::ranges::find(outcome.not_sent, claim->agent_id) == outcome.not_sent.end()) {
-                ++in_flight;
-                continue;
-            }
-            d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id, d_.now_ms());
-            // A refusal sends nothing and never ends the job: the chokepoint fails
-            // closed, so a store it could not read looks like a refusal. The job waits
-            // for its next tick.
-            if (outcome.denied)
-                break;
-        }
+    if (!counted) {
+        store_failed(pass);
+        return true; // the budget is unknown: admit nothing
     }
+    const bool trial_only = job.status == fsj::to_token(fsj::JobStatus::canary);
+    std::vector<const FileSearchJobStore::DeviceRow*> ready;
+    for (const FileSearchJobStore::DeviceRow& d : devices) {
+        if (d.state == fsj::to_token(fsj::DeviceState::pending) && (d.canary || !trial_only))
+            ready.push_back(&d);
+    }
+    // Least recently touched first. Reverting an unsent claim touches the
+    // device, so unreachable devices move to the back and cannot starve the
+    // rest of their job.
+    std::ranges::stable_sort(ready, {}, [](const FileSearchJobStore::DeviceRow* d) {
+        return d->updated_at_ms;
+    });
+    // ponytail: a job tries at most the free slots per tick, so unreachable
+    // devices cost a claim and a dispatch each time their turn comes round;
+    // filter on presence if that load ever shows.
+    ready.resize(fsj::slices_to_admit(static_cast<std::size_t>(*counted), ready.size(),
+                                      fsj::kMaxInFlightSlices));
+    for (const FileSearchJobStore::DeviceRow* device : ready) {
+        if (spent(pass))
+            return false;
+        // Claim first: nothing is sent that is not durably in flight.
+        const std::int64_t claim_time = d_.now_ms();
+        const auto claim = d_.store->claim_for_dispatch(
+            job.job_id, device->agent_id, device->slices,
+            fsj::slice_execution_id(job.job_id, device->agent_id, device->slices + 1), claim_time,
+            d_.fence());
+        if (!claim) {
+            // The store could not say whether the claim was made. Nothing is sent, and nothing is
+            // reverted: the execution id is the same for every attempt at a slice
+            // (slice_execution_id) and `revert_claim` is guarded only on it, so a revert after a
+            // claim this runner cannot prove it made could free one that another leader made and
+            // dispatched. A claim that did apply and lost its reply waits out the answer timeout
+            // and costs the device one stall (ledger UP-8, not fixed here). The store is not
+            // answering, so the tick ends.
+            pass.halted = true;
+            return false;
+        }
+        const std::optional<FileSearchJobStore::DeviceRow>& claimed = *claim;
+        if (!claimed)
+            continue; // fenced out or already taken
+        const std::unordered_map<std::string, std::string> parameters{{"root", job.root},
+                                                                      {"pattern", job.pattern},
+                                                                      {"kinds", job.kinds},
+                                                                      {"cursor", claimed->cursor}};
+        // One slice, one named device, as the creator.
+        ConfinedDispatchOutcome outcome;
+        try {
+            outcome = d_.dispatch(std::string(kSliceCapability.plugin),
+                                  std::string(kSliceCapability.action), {claimed->agent_id},
+                                  parameters, claimed->execution_id, d_.caller_for(job.created_by));
+        } catch (...) {
+            // Free the claim before the error leaves, so the device is tried again next tick
+            // and does not wait out its answer timeout. If the slice was in fact sent, its
+            // late answer is dropped: the read and the record are keyed on the execution id,
+            // and the next claim mints a new one.
+            d_.store->revert_claim(job.job_id, claimed->agent_id, claimed->execution_id,
+                                   d_.now_ms());
+            throw;
+        }
+        // The trial window opens at the first dispatch the chokepoint did not refuse, sent or
+        // not: a held or refused job has no window running. A write that did not land leaves it
+        // unset, and the next dispatch that is not refused tries again (`settle` covers the
+        // case where none will come). A lost write is not a counted store failure.
+        if (!outcome.denied && job.status == fsj::to_token(fsj::JobStatus::canary) &&
+            !job.canary_deadline_ms) {
+            const std::int64_t deadline = claim_time + fsj::kCanaryWindowMs;
+            if (d_.store->start_trial(job.job_id, deadline))
+                job.canary_deadline_ms = deadline;
+        }
+        if (!outcome.denied && outcome.sent > 0 &&
+            std::ranges::find(outcome.not_sent, claimed->agent_id) == outcome.not_sent.end())
+            continue;
+        d_.store->revert_claim(job.job_id, claimed->agent_id, claimed->execution_id, d_.now_ms());
+        // A refusal sends nothing and never ends the job: the chokepoint fails
+        // closed, so a store it could not read looks like a refusal. The job waits
+        // for its next tick.
+        if (outcome.denied)
+            return true;
+    }
+    return true;
 }
 
 } // namespace yuzu::server

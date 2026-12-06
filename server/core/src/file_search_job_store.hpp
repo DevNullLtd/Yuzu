@@ -130,10 +130,10 @@ public:
 
     enum class CreateJobResult { created, confirmation_required, error };
 
-    /// Why an authoritative read could not answer. It is a distinct type from "no
-    /// rows" so a caller that skips on an empty result cannot skip on a failure
-    /// (ADR-0036, playbook "Decisions before code" item 4). The enumerators are the
-    /// `reason` labels of `yuzu_server_file_search_job_store_read_degrade_total`.
+    /// Why an authoritative read, or a claim, could not answer. It is a distinct type from "no
+    /// rows" so a caller that skips on an empty result cannot skip on a failure (ADR-0036,
+    /// playbook "Decisions before code" item 4). The enumerators are the `reason` labels of
+    /// `yuzu_server_file_search_job_store_{read,write}_degrade_total`.
     enum class StoreReadError { store_not_open, pool_acquire_timeout, query_error };
 
     explicit FileSearchJobStore(pg::PgPool& pool);
@@ -175,8 +175,10 @@ public:
 
     /// pending -> in_flight, once: only at `expected_slices`, while the job is
     /// active and the fence holds. Adds one to `slices` and returns the claimed
-    /// row; nullopt = not claimed, so do not dispatch.
-    [[nodiscard]] std::optional<DeviceRow>
+    /// row. An engaged empty optional is a guarded miss (not claimed, so do not
+    /// dispatch); `std::unexpected` is a store failure that could not say whether
+    /// the claim was made, and its caller must not treat it as a miss.
+    [[nodiscard]] std::expected<std::optional<DeviceRow>, StoreReadError>
     claim_for_dispatch(const std::string& job_id, const std::string& agent_id, int expected_slices,
                        const std::string& execution_id, std::int64_t now_ms, const Fence& fence);
 

@@ -30,7 +30,8 @@ inline constexpr std::size_t kConfirmAbove = 100;
 /// Slices in flight across ALL jobs, one device per slice: the throughput lever. Scale, reasoned
 /// from the constants here and not measured (#8472 owns the number):
 ///  - The count is fleet-wide and admission starts from it. A slice is seen finished only at a tick
-///    (one per schedule-thread pass, about 30 s), and what a tick frees is admitted in that tick,
+///    (one per schedule-thread pass, about 30 s). The slots a job's answers free are offered to
+///    that job and to the jobs after it in the same tick, and to the jobs before it at the next,
 ///    so at most kMaxInFlightSlices slices start per tick: about 288,000 per kJobWindowMs (24 h).
 ///  - A job for 2,000,000 devices therefore cannot finish in its window, even at one slice per
 ///    device (about 20,000 ticks, 6.9 days). At the window it ends `failed` with reason
@@ -43,6 +44,12 @@ inline constexpr std::size_t kConfirmAbove = 100;
 ///    them yet.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
+/// Store calls that did not answer, in one tick (an unreadable device or response read, a record
+/// that did not apply), before the tick ends and the next one tries again. A store that is not
+/// answering makes every later call wait the pool's own timeout, so the tick stops and does not
+/// spend it job by job. The same number, for the same reason, as kMaxArmingUnavailablePerTick
+/// (schedule_arming_check.hpp). A claim that could not answer ends the tick at the first.
+inline constexpr int kMaxStoreFailuresPerTick = 3;
 /// Busy answers in a row that end a device `unknown` with reason `busy_limit`. A device answers
 /// `busy` while it runs another slice, and two jobs on one device make the later one read `busy`
 /// for as many slices as the earlier one needs (one slice a tick, so 120 is about an hour of

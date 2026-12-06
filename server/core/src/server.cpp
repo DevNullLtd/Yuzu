@@ -20827,8 +20827,8 @@ private:
         // FileSearchJobRunner: fleet file-search jobs. Ticks on the schedule thread below
         // (30s pass), leader only; joined with it before the stores in stop().
         metrics_.describe("yuzu_file_search_job_tick_errors_total",
-                          "File search job runner tick() exceptions caught (alertable on "
-                          "sustained rate)",
+                          "File search job runner exceptions caught: one per job turn that "
+                          "threw, plus a tick() that threw (alertable on sustained rate)",
                           "counter");
         metrics_.counter("yuzu_file_search_job_tick_errors_total");
         metrics_.describe("yuzu_file_search_job_creator_unavailable_total",
@@ -20909,6 +20909,14 @@ private:
                     }
                     return {};
                 },
+                // One job's turn threw: the runner ended that turn and goes on to the next job.
+                .on_job_error =
+                    [this](const std::string& job_id, const std::string& what) {
+                        metrics_.counter("yuzu_file_search_job_tick_errors_total").increment();
+                        spdlog::error("file_search_job_runner: a turn for job {} threw ({}) — the "
+                                      "pass continues",
+                                      ::yuzu::log_token(job_id), ::yuzu::log_token(what));
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");

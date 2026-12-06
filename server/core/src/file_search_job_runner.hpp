@@ -7,6 +7,14 @@
 /// (leader only) and joins it before the stores. The rules are in
 /// file_search_job_rules.hpp and the state is in FileSearchJobStore.
 ///
+/// A tick gives each active job ONE TURN, oldest first: its authority, the collection of its
+/// answers, its verdict, its window and its admission, in that order. An error in one job's turn
+/// (a throw) is caught, reported through `Deps::on_job_error` and ends that job's turn only, and
+/// the pass goes on to the next job. The job's window is applied outside that guarded work, so a
+/// job that throws on every tick is still ended by its window and gives its slots back. A tick
+/// stops, to try again at the next, at the first claim the store could not answer, and after
+/// `kMaxStoreFailuresPerTick` other store calls that did not.
+///
 /// Authority, asked again on every tick. Both answers are three-state:
 ///   - stored rows are read only while the job's creator holds global
 ///     Forensics:Read, and the job runs only while its creator is an
@@ -116,6 +124,9 @@ public:
         /// The leader epoch each claim is fenced on, read at claim time. Unset
         /// fences every claim out.
         std::function<FileSearchJobStore::Fence()> fence;
+        /// One job's turn threw: its job id and the exception text. The turn ends there and the
+        /// pass goes on. Unset = ignored.
+        std::function<void(const std::string& job_id, const std::string& what)> on_job_error;
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -133,21 +144,29 @@ public:
     void tick();
 
 private:
-    /// A job still active after its collection, with its devices as stored then.
-    struct Admissible {
-        FileSearchJobStore::JobRow job;
-        std::vector<FileSearchJobStore::DeviceRow> devices;
-    };
+    /// What one tick carries from job to job; defined in the .cpp.
+    struct Pass;
 
-    /// Reads and records the answers of the job's in-flight devices.
-    void collect(const FileSearchJobStore::JobRow& job, const authz::VisibleSet& visible,
-                 std::int64_t now);
+    /// True when the pass starts nothing more: a store failure ended it, or shutdown began.
+    [[nodiscard]] bool spent(const Pass& pass) const;
+    /// One store call that did not answer. The `kMaxStoreFailuresPerTick`-th ends the pass.
+    void store_failed(Pass& pass) const;
+    /// Runs `body`. A throw ends only this job's work, and goes to `Deps::on_job_error`.
+    void guarded(const std::string& job_id, const std::function<void()>& body);
+    /// One job's turn. False when the turn was cut (the pass is spent) and the pass must stop.
+    [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
+    /// Reads and records the answers of the job's in-flight devices. False when it was cut.
+    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
+                               const authz::VisibleSet& visible, Pass& pass);
     /// The trial verdict, then completion. True when the job is to end.
     [[nodiscard]] bool settle(FileSearchJobStore::JobRow& job,
                               const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                              std::int64_t now);
-    /// Claims and dispatches the next slices within the in-flight budget.
-    void admit(std::vector<Admissible>& jobs);
+                              Pass& pass);
+    /// Claims and dispatches the job's next slices within the in-flight budget. False when it
+    /// was cut.
+    [[nodiscard]] bool admit(FileSearchJobStore::JobRow& job,
+                             const std::vector<FileSearchJobStore::DeviceRow>& devices,
+                             Pass& pass);
 
     Deps d_;
 };

@@ -214,6 +214,8 @@ public:
     int callers{0};
     int clock_reads{0};
     int fence_reads{0};
+    std::vector<std::pair<std::string, std::string>> errors; ///< on_job_error: job id, text
+    std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
 
     FileSearchJobRunner make_runner() {
         return FileSearchJobRunner{FileSearchJobRunner::Deps{
@@ -248,6 +250,8 @@ public:
                 [this](const std::string& execution_id, const std::string& agent_id,
                        const authz::VisibleSet& visible) -> std::optional<ChunkRead> {
                 ++reads;
+                if (on_read)
+                    on_read(execution_id);
                 if (real_reads)
                     return read_slice_chunks(*responses, &forensics_plugin_set(), execution_id,
                                              agent_id, visible, max_chunks);
@@ -267,6 +271,10 @@ public:
                     ++fence_reads;
                     return FileSearchJobStore::Fence{yuzu::server::kServerBackgroundLeaderLock,
                                                      epoch};
+                },
+            .on_job_error =
+                [this](const std::string& job_id, const std::string& what) {
+                    errors.emplace_back(job_id, what);
                 },
         }};
     }
@@ -580,20 +588,30 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     CHECK(fx.job(first).status == "running");
 }
 
-TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and lets the error out",
+TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and is counted, not thrown",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto ids = agents(3);
     const auto job = fx.create(runner, ids);
+    fx.now += 1;
+    const auto next = fx.create(runner, agents(2, "b-"), "bob");
 
-    fx.on_dispatch = [](const Sent&) -> ConfinedDispatchOutcome {
-        throw std::runtime_error("dispatch failed");
+    fx.on_dispatch = [](const Sent& slice) -> ConfinedDispatchOutcome {
+        if (slice.agent_ids.front().starts_with("agent-"))
+            throw std::runtime_error("dispatch failed");
+        return delivered();
     };
-    CHECK_THROWS_AS(runner.tick(), std::runtime_error);
-    CHECK(fx.sent.size() == 1); // the error ended the tick at the first slice
-    CHECK(fx.count_state(job, "pending") == 3); // its claim is freed, not left in flight
-    CHECK(fx.in_flight() == 0);
+    CHECK_NOTHROW(runner.tick());
+    REQUIRE(fx.errors.size() == 1); // reported once, with the job it came from
+    CHECK(fx.errors.front().first == job);
+    CHECK(fx.errors.front().second == "dispatch failed");
+    // The error ended that job's turn at its first slice, and its claim is freed, not left in
+    // flight. The job behind it still had its turn.
+    CHECK(fx.count_state(job, "pending") == 3);
+    CHECK(fx.count_state(next, "in_flight") == 2);
+    CHECK(fx.in_flight() == 2);
+    CHECK(fx.sent.size() == 3);
 
     // The devices are tried again, the first under a new execution id.
     fx.on_dispatch = nullptr;
@@ -601,11 +619,134 @@ TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and lets 
     fx.now += 1000;
     runner.tick();
     REQUIRE(fx.sent.size() == 3);
-    CHECK(fx.in_flight() == 3);
+    CHECK(fx.errors.size() == 1);
+    CHECK(fx.in_flight() == 5);
     const auto again = std::ranges::find_if(
         fx.sent, [&](const Sent& slice) { return slice.agent_ids.front() == ids[0]; });
     REQUIRE(again != fx.sent.end());
     CHECK(again->execution_id == fsj::slice_execution_id(job, ids[0], 2));
+}
+
+TEST_CASE("FileSearchJobRunner: a job whose stored-answer read throws is counted every tick, "
+          "holds nobody, and still meets its window",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(2, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(2, "b-"), "bob");
+    runner.tick();
+    REQUIRE(fx.in_flight() == 4);
+
+    fx.on_read = [&](const std::string& execution_id) {
+        if (execution_id.find(first) != std::string::npos)
+            throw std::runtime_error("read failed");
+    };
+    fx.answer(fsj::slice_execution_id(second, "b-1000", 1), ok_answer(match_rows(0, 1)));
+    for (std::size_t tick = 1; tick <= 3; ++tick) {
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.errors.size() == tick); // once a tick, from the job whose read throws
+        CHECK(fx.errors.back().first == first);
+    }
+    // The job behind it was collected in every one of those ticks.
+    CHECK(fx.device(second, "b-1000").state == "done");
+    CHECK(fx.count_state(first, "in_flight") == 2); // held, not ended
+
+    // Its work throws on every tick, so only the window can end it, and that must still work and
+    // give its slots back.
+    fx.now = fx.job(first).deadline_at_ms;
+    runner.tick();
+    CHECK(fx.errors.size() == 4);
+    CHECK(fx.job(first).status == "failed");
+    CHECK(fx.job(first).reason == "job_window");
+    CHECK(fx.count_state(first, "in_flight") == 0);
+    CHECK(fx.count_state(first, "unknown") == 2);
+}
+
+TEST_CASE("FileSearchJobRunner: a claim the store cannot make sends nothing and ends the tick",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(3, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(3, "b-"), "bob");
+
+    // Fails every write that changes a device's state, which is what a claim does.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.fence_reads = 0;
+    runner.tick();
+    CHECK(fx.sent.empty());
+    CHECK(fx.fence_reads == 1); // the first claim, and the tick ended there
+    CHECK(fx.errors.empty());   // a store failure, not a thrown error
+    CHECK(fx.count_state(first, "pending") == 3); // nothing reverted, nothing left in flight
+    CHECK(fx.count_state(second, "pending") == 3);
+
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.sent.size() == 6);
+    CHECK(fx.in_flight() == 6);
+}
+
+TEST_CASE("FileSearchJobRunner: records the store cannot apply stop collection after three",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick); // the fourth device was never read
+    CHECK(fx.count_state(job, "in_flight") == 5);     // and nothing changed
+    for (const auto& d : fx.devices(job))
+        CHECK(d.matches == 0);
+
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.count_state(job, "done") == 5);
+    CHECK(fx.job(job).status == "complete");
+}
+
+TEST_CASE("FileSearchJobRunner: response reads the store cannot answer stop collection after three",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(5));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 5);
+
+    fx.reads_fail = true;
+    fx.reads = 0;
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.reads == fsj::kMaxStoreFailuresPerTick);
+    for (const auto& d : fx.devices(job)) {
+        CHECK(d.state == "in_flight");
+        CHECK(d.stalls == 0);
+    }
+
+    fx.reads_fail = false;
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.count_state(job, "done") == 5);
 }
 
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {

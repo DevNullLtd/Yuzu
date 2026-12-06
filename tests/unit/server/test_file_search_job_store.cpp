@@ -136,7 +136,11 @@ void create(JobPg& fx, const std::string& job_id, const std::vector<std::string>
 std::optional<FileSearchJobStore::DeviceRow> claim(JobPg& fx, const std::string& job_id,
                                                    const std::string& agent, int slices,
                                                    const std::string& execution_id) {
-    return fx.store().claim_for_dispatch(job_id, agent, slices, execution_id, 1500, fx.fence());
+    auto claimed =
+        fx.store().claim_for_dispatch(job_id, agent, slices, execution_id, 1500, fx.fence());
+    if (!claimed)
+        return std::nullopt; // a store failure: the tests that tell it from a miss ask for it
+    return std::move(*claimed);
 }
 
 FileSearchJobStore::DeviceRow device(JobPg& fx, const std::string& job_id,
@@ -172,6 +176,9 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
     CHECK_FALSE(store.list_devices("j", "", 10).has_value());
     CHECK_FALSE(store.count_in_flight().has_value());
+    const auto claimed = store.claim_for_dispatch("j", "a", 0, "e", 1, {});
+    REQUIRE_FALSE(claimed.has_value()); // a fault, never "not claimed"
+    CHECK(claimed.error() == FileSearchJobStore::StoreReadError::store_not_open);
 }
 
 TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason",
@@ -427,11 +434,19 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     JobPg fx;
     create(fx, "j1", {"a", "b"});
 
-    CHECK_FALSE(claim(fx, "j1", "a", 1, "x0").has_value()); // wrong expected_slices
+    // A wrong slice count, a stale fence and a fence of no leader are guarded misses: the store
+    // answered, and nothing was claimed. Each is told from a failure by an engaged result.
+    const auto wrong_slices = fx.store().claim_for_dispatch("j1", "a", 1, "x0", 1500, fx.fence());
+    REQUIRE(wrong_slices.has_value());
+    CHECK_FALSE(wrong_slices->has_value());
     auto stale = fx.fence();
     --stale.epoch;
-    CHECK_FALSE(fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, stale).has_value());
-    CHECK_FALSE(fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, {}).has_value());
+    const auto stale_fence = fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, stale);
+    REQUIRE(stale_fence.has_value());
+    CHECK_FALSE(stale_fence->has_value());
+    const auto no_fence = fx.store().claim_for_dispatch("j1", "a", 0, "x0", 1500, {});
+    REQUIRE(no_fence.has_value());
+    CHECK_FALSE(no_fence->has_value());
 
     // Two claims of one device: exactly one wins, whatever the interleaving.
     std::optional<FileSearchJobStore::DeviceRow> first, second;
@@ -458,6 +473,13 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     fx.scalar("UPDATE file_search_job_store.job_device SET state = 'pending' "
               "WHERE job_id = 'j1' AND agent_id = 'b'");
     CHECK_FALSE(claim(fx, "j1", "b", 0, "x5").has_value());
+
+    // A statement that cannot run is an error, not a miss.
+    fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    const auto broken = fx.store().claim_for_dispatch("j1", "b", 0, "x6", 1500, fx.fence());
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
+    fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
 }
 
 TEST_CASE("FileSearchJobStore start_trial opens the trial window once",
