@@ -170,6 +170,23 @@ public:
     [[nodiscard]] std::optional<std::vector<DeviceRow>>
     list_devices(const std::string& job_id, std::string_view state, int limit);
 
+    /// The job's `pending` devices, least recently touched first, then canary before the rest,
+    /// then by agent id (the order `job_device_pending_idx` holds), at most `limit`. nullopt = the
+    /// store could not be read, which is NOT "nothing is ready".
+    [[nodiscard]] std::optional<std::vector<DeviceRow>> list_ready(const std::string& job_id,
+                                                                   int limit);
+
+    /// The job's trial devices (`canary`), by agent id: at most `file_search_job::kCanaryDevices`
+    /// rows, in whatever state. nullopt = the store could not be read.
+    [[nodiscard]] std::optional<std::vector<DeviceRow>>
+    list_trial_devices(const std::string& job_id);
+
+    /// True when the job has devices and none is `pending` or `in_flight`: every device is
+    /// settled (`done`, `capped`, `failed` or `unknown`), which is not that every device
+    /// answered, so the job's `complete` status says the same and a reader must gate on the device
+    /// states. A job with no devices is not terminal. nullopt = the store could not be read.
+    [[nodiscard]] std::optional<bool> all_devices_terminal(const std::string& job_id);
+
     /// Devices in `in_flight` across all jobs; nullopt = the store could not be read.
     [[nodiscard]] std::optional<int> count_in_flight();
 
@@ -224,6 +241,10 @@ private:
     /// a body that returned false is a guarded miss or a statement failure it
     /// already counted itself.
     bool run_txn(const std::function<bool(pg_conn*)>& body);
+    /// One device read: the open check, a bounded lease, the statement, the row mapping. nullopt =
+    /// the store could not answer, and the degrade is counted.
+    [[nodiscard]] std::optional<std::vector<DeviceRow>>
+    read_devices(const char* op, const std::string& sql, const std::vector<std::string>& params);
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};

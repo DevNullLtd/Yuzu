@@ -158,15 +158,17 @@ private:
     /// Reads and records the answers of the job's in-flight devices. False when it was cut.
     [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
                                const authz::VisibleSet& visible, Pass& pass);
-    /// The trial verdict, then completion. True when the job is to end.
-    [[nodiscard]] bool settle(FileSearchJobStore::JobRow& job,
-                              const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                              Pass& pass);
-    /// Claims and dispatches the job's next slices within the in-flight budget. False when it
-    /// was cut.
+    /// The trial verdict, then completion. True when the job is to end; nullopt when a read
+    /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
+    /// it is on trial; completion is one existence probe, made only once it runs.
+    [[nodiscard]] std::optional<bool>
+    settle(FileSearchJobStore::JobRow& job,
+           const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
+    /// Claims and dispatches the job's next slices within the in-flight budget: a job still on
+    /// trial takes its ready rows from the trial rows it was handed, a running job reads at most
+    /// the free slots of its pending rows. False when it was cut.
     [[nodiscard]] bool admit(FileSearchJobStore::JobRow& job,
-                             const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                             Pass& pass);
+                             const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
 
     Deps d_;
 };

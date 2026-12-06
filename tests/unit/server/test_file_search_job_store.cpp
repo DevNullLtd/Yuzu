@@ -175,6 +175,9 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     REQUIRE_FALSE(active.has_value()); // a fault, never "no jobs"
     CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
     CHECK_FALSE(store.list_devices("j", "", 10).has_value());
+    CHECK_FALSE(store.list_ready("j", 10).has_value());
+    CHECK_FALSE(store.list_trial_devices("j").has_value());
+    CHECK_FALSE(store.all_devices_terminal("j").has_value()); // a fault, never "not terminal"
     CHECK_FALSE(store.count_in_flight().has_value());
     const auto claimed = store.claim_for_dispatch("j", "a", 0, "e", 1, {});
     REQUIRE_FALSE(claimed.has_value()); // a fault, never "not claimed"
@@ -200,9 +203,12 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
 
     (void)store.list_active();
     (void)store.list_devices("j", "", 10);
+    (void)store.list_ready("j", 10);
+    (void)store.list_trial_devices("j");
+    (void)store.all_devices_terminal("j");
     (void)store.count_in_flight();
     (void)store.get_job_checked("j", "alice");
-    CHECK(reads("store_not_open") == 4.0);
+    CHECK(reads("store_not_open") == 7.0);
 
     (void)store.create_job(make_job("j"), {"a"}, {});
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
@@ -480,6 +486,103 @@ TEST_CASE("FileSearchJobStore claim is execute-once, guarded and fenced",
     REQUIRE_FALSE(broken.has_value());
     CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
     fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
+}
+
+TEST_CASE("FileSearchJobStore list_ready returns pending devices in the order a tick admits them",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    // a2 is a trial device. Every device starts with one updated_at_ms (the job's creation time).
+    REQUIRE(fx.store().create_job(make_job("j1"), {"a1", "a2", "a3", "a4", "a5"}, {"a2"}) ==
+            CreateResult::created);
+    const auto ids = [&](int limit) {
+        const auto ready = fx.store().list_ready("j1", limit);
+        REQUIRE(ready.has_value());
+        std::vector<std::string> out;
+        for (const auto& d : *ready) {
+            CHECK(d.state == "pending");
+            out.push_back(d.agent_id);
+        }
+        return out;
+    };
+
+    // A tie on the touch time: the trial device first, then by agent id.
+    CHECK(ids(10) == std::vector<std::string>{"a2", "a1", "a3", "a4", "a5"});
+    CHECK(ids(2) == std::vector<std::string>{"a2", "a1"}); // the limit is honoured
+    CHECK(ids(0).empty());
+
+    // A reverted claim is touched later and moves behind the untouched; a claimed device is not
+    // pending at all.
+    REQUIRE(claim(fx, "j1", "a1", 0, "x1").has_value());
+    REQUIRE(fx.store().revert_claim("j1", "a1", "x1", 1700));
+    REQUIRE(claim(fx, "j1", "a3", 0, "x3").has_value());
+    CHECK(ids(10) == std::vector<std::string>{"a2", "a4", "a5", "a1"});
+}
+
+TEST_CASE("FileSearchJobStore list_trial_devices returns only the trial rows, in any state",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    REQUIRE(fx.store().create_job(make_job("j1"), {"a1", "a2", "a3", "a4"}, {"a3", "a2"}) ==
+            CreateResult::created);
+    REQUIRE(claim(fx, "j1", "a3", 0, "x3").has_value());
+    const auto trial = fx.store().list_trial_devices("j1");
+    REQUIRE(trial.has_value());
+    REQUIRE(trial->size() == 2);
+    CHECK((*trial)[0].agent_id == "a2");
+    CHECK((*trial)[0].state == "pending");
+    CHECK((*trial)[1].agent_id == "a3");
+    CHECK((*trial)[1].state == "in_flight");
+    const auto none = fx.store().list_trial_devices("nope");
+    REQUIRE(none.has_value());
+    CHECK(none->empty()); // a job with no rows is a result, not a fault
+}
+
+TEST_CASE("FileSearchJobStore all_devices_terminal is true only when every device is settled",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    create(fx, "j1", {"a", "b"});
+    const auto terminal = [&](const std::string& id) {
+        const auto t = fx.store().all_devices_terminal(id);
+        REQUIRE(t.has_value());
+        return *t;
+    };
+
+    CHECK_FALSE(terminal("j1")); // both pending
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+    CHECK_FALSE(terminal("j1")); // one in flight, one pending
+    REQUIRE(fx.store().record_answer("j1", "a", "x1", answer("done"), {}, 1900).applied);
+    CHECK_FALSE(terminal("j1")); // one done, one pending
+    REQUIRE(claim(fx, "j1", "b", 0, "x2").has_value());
+    CHECK_FALSE(terminal("j1")); // one done, one in flight
+    REQUIRE(fx.store().record_answer("j1", "b", "x2", answer("unknown"), {}, 1900).applied);
+    CHECK(terminal("j1")); // done and unknown: settled, though not every device answered
+    CHECK_FALSE(terminal("nope")); // no devices is not terminal
+
+    fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+    CHECK_FALSE(fx.store().all_devices_terminal("j1").has_value());
+    CHECK(metrics
+              .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                       {{"reason", "query_error"}})
+              .value() == 1.0);
+    fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
+}
+
+TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    // Every device of a new job shares one updated_at_ms, so only an index that carries the whole
+    // order spares the read a sort of the whole job.
+    create(fx, "j1", numbered("a", 40));
+    // The statement must match `list_ready`'s. The planner switches are off so the plan shows
+    // which index the statement can use, whatever the planner would choose on a 40-row table.
+    const std::string plan = fx.scalar(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; "
+        "EXPLAIN (FORMAT JSON) SELECT agent_id FROM file_search_job_store.job_device "
+        "WHERE job_id = 'j1' AND state = 'pending' "
+        "ORDER BY updated_at_ms, canary DESC, agent_id LIMIT 10");
+    CHECK(plan.find("job_device_pending_idx") != std::string::npos);
+    CHECK(plan.find("Sort") == std::string::npos);
 }
 
 TEST_CASE("FileSearchJobStore start_trial opens the trial window once",

@@ -353,7 +353,8 @@ FileSearchJobStore::list_active() {
 }
 
 std::optional<std::vector<FileSearchJobStore::DeviceRow>>
-FileSearchJobStore::list_devices(const std::string& job_id, std::string_view state, int limit) {
+FileSearchJobStore::read_devices(const char* op, const std::string& sql,
+                                 const std::vector<std::string>& params) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
         return std::nullopt;
@@ -363,14 +364,8 @@ FileSearchJobStore::list_devices(const std::string& job_id, std::string_view sta
         note_degrade(Dir::read, kReasonPoolTimeout);
         return std::nullopt;
     }
-    const std::string sql = std::string("SELECT ") + kDeviceCols +
-                            " FROM file_search_job_store.job_device "
-                            "WHERE job_id = $1 AND ($2::text = '' OR state = $2::text) "
-                            "ORDER BY canary DESC, agent_id LIMIT $3::bigint";
-    pg::PgResult res = pg::exec_params(
-        lease.get(), sql.c_str(),
-        std::vector<std::string>{job_id, std::string(state), std::to_string(std::max(limit, 0))});
-    if (!checked(Dir::read, "list_devices", res))
+    pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
+    if (!checked(Dir::read, op, res))
         return std::nullopt;
     const int rows = PQntuples(res.get());
     std::vector<DeviceRow> out;
@@ -378,6 +373,61 @@ FileSearchJobStore::list_devices(const std::string& job_id, std::string_view sta
     for (int i = 0; i < rows; ++i)
         out.push_back(read_device(res.get(), i));
     return out;
+}
+
+std::optional<std::vector<FileSearchJobStore::DeviceRow>>
+FileSearchJobStore::list_devices(const std::string& job_id, std::string_view state, int limit) {
+    const std::string sql = std::string("SELECT ") + kDeviceCols +
+                            " FROM file_search_job_store.job_device "
+                            "WHERE job_id = $1 AND ($2::text = '' OR state = $2::text) "
+                            "ORDER BY canary DESC, agent_id LIMIT $3::bigint";
+    return read_devices(
+        "list_devices", sql,
+        {job_id, std::string(state), std::to_string(std::max(limit, 0))});
+}
+
+std::optional<std::vector<FileSearchJobStore::DeviceRow>>
+FileSearchJobStore::list_ready(const std::string& job_id, int limit) {
+    // `state = 'pending'` is a literal, so the partial index applies whatever the plan, and the
+    // ORDER BY is the index's own order (job_device_pending_idx, migration 2): no sort.
+    const std::string sql = std::string("SELECT ") + kDeviceCols +
+                            " FROM file_search_job_store.job_device "
+                            "WHERE job_id = $1 AND state = 'pending' "
+                            "ORDER BY updated_at_ms, canary DESC, agent_id LIMIT $2::int";
+    return read_devices("list_ready", sql, {job_id, std::to_string(std::max(limit, 0))});
+}
+
+std::optional<std::vector<FileSearchJobStore::DeviceRow>>
+FileSearchJobStore::list_trial_devices(const std::string& job_id) {
+    const std::string sql = std::string("SELECT ") + kDeviceCols +
+                            " FROM file_search_job_store.job_device "
+                            "WHERE job_id = $1 AND canary ORDER BY agent_id";
+    return read_devices("list_trial_devices", sql, {job_id});
+}
+
+std::optional<bool> FileSearchJobStore::all_devices_terminal(const std::string& job_id) {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::nullopt;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::nullopt;
+    }
+    // One probe, not a count by state: it reads the primary key and the two partial indexes, and
+    // stops at the first row, where a count would scan every device of a large job.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT EXISTS (SELECT 1 FROM file_search_job_store.job_device WHERE job_id = $1) "
+        "AND NOT EXISTS (SELECT 1 FROM file_search_job_store.job_device "
+        "                WHERE job_id = $1 AND state = 'pending') "
+        "AND NOT EXISTS (SELECT 1 FROM file_search_job_store.job_device "
+        "                WHERE job_id = $1 AND state = 'in_flight')",
+        std::vector<std::string>{job_id});
+    if (!changed(Dir::read, "all_devices_terminal", res))
+        return std::nullopt;
+    return to_bool(PQgetvalue(res.get(), 0, 0));
 }
 
 std::optional<int> FileSearchJobStore::count_in_flight() {

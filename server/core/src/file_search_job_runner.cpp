@@ -233,16 +233,25 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
             cut = true; // a part-collected job gets no verdict
             return;
         }
-        auto devices = d_.store->list_devices(job.job_id, "", job.total);
-        if (!devices) {
-            store_failed(pass); // held: the job is not judged on rows it could not read
-            return;
+        // The rows the verdict and the admission need: a job on trial reads its few trial rows,
+        // a running job none. The count of devices a job has never decides how much is read.
+        std::vector<FileSearchJobStore::DeviceRow> trial;
+        if (job.status == fsj::to_token(fsj::JobStatus::canary)) {
+            auto read = d_.store->list_trial_devices(job.job_id);
+            if (!read) {
+                store_failed(pass); // held: the job is not judged on rows it could not read
+                return;
+            }
+            trial = std::move(*read);
         }
-        if (settle(job, *devices, pass)) {
+        const std::optional<bool> done = settle(job, trial, pass);
+        if (!done)
+            return; // held: a read failed, and was counted
+        if (*done) {
             ended = true;
             return;
         }
-        rows = std::move(devices);
+        rows = std::move(trial);
     });
     if (cut)
         return false;
@@ -265,8 +274,9 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
 
 bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
                                   const authz::VisibleSet& visible, Pass& pass) {
-    const auto in_flight = d_.store->list_devices(
-        job.job_id, fsj::to_token(fsj::DeviceState::in_flight), job.total);
+    const auto in_flight =
+        d_.store->list_devices(job.job_id, fsj::to_token(fsj::DeviceState::in_flight),
+                               static_cast<int>(fsj::kMaxInFlightSlices));
     if (!in_flight) {
         store_failed(pass);
         return true; // nothing was read; the caller sees a halt through `spent`
@@ -309,26 +319,23 @@ bool FileSearchJobRunner::collect(const FileSearchJobStore::JobRow& job,
     return true;
 }
 
-bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
-                                 const std::vector<FileSearchJobStore::DeviceRow>& devices,
-                                 Pass& pass) {
+std::optional<bool>
+FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
+                            const std::vector<FileSearchJobStore::DeviceRow>& trial_rows,
+                            Pass& pass) {
     const std::int64_t now = pass.now;
-    std::vector<fsj::DeviceView> views;
-    std::vector<fsj::DeviceView> trial;
-    views.reserve(devices.size());
-    for (const FileSearchJobStore::DeviceRow& d : devices) {
-        views.push_back(view_of(d));
-        if (d.canary)
-            trial.push_back(views.back());
-    }
     if (job.status == fsj::to_token(fsj::JobStatus::canary)) {
+        std::vector<fsj::DeviceView> trial;
+        trial.reserve(trial_rows.size());
+        for (const FileSearchJobStore::DeviceRow& d : trial_rows)
+            trial.push_back(view_of(d));
         // The window opens in `admit`, at the first trial dispatch. When every trial slice has been
         // sent or settled and no window is recorded, nothing later will open it: the write after a
         // dispatch failed, or the process stopped between the two. It opens now, late and never
         // early, and is never moved (`start_trial` sets it once).
-        if (!job.canary_deadline_ms && !trial.empty() &&
-            std::ranges::none_of(devices, [](const FileSearchJobStore::DeviceRow& d) {
-                return d.canary && d.state == fsj::to_token(fsj::DeviceState::pending);
+        if (!job.canary_deadline_ms && !trial_rows.empty() &&
+            std::ranges::none_of(trial_rows, [](const FileSearchJobStore::DeviceRow& d) {
+                return d.state == fsj::to_token(fsj::DeviceState::pending);
             })) {
             const std::int64_t deadline = now + fsj::kCanaryWindowMs;
             if (d_.store->start_trial(job.job_id, deadline))
@@ -343,14 +350,21 @@ bool FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
         if (verdict.action == fsj::CanaryAction::running && d_.store->advance_job(job.job_id, now))
             job.status = fsj::to_token(fsj::JobStatus::running);
     }
-    if (job.status != fsj::to_token(fsj::JobStatus::running) || !fsj::job_done(views))
+    if (job.status != fsj::to_token(fsj::JobStatus::running))
+        return false;
+    const std::optional<bool> terminal = d_.store->all_devices_terminal(job.job_id);
+    if (!terminal) {
+        store_failed(pass);
+        return std::nullopt;
+    }
+    if (!*terminal)
         return false;
     d_.store->finish_job(job.job_id, job.status, "complete", "", now);
     return true;
 }
 
 bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
-                                const std::vector<FileSearchJobStore::DeviceRow>& devices,
+                                const std::vector<FileSearchJobStore::DeviceRow>& trial,
                                 Pass& pass) {
     // ponytail: one count per admitting job per tick, so the slots the jobs before it used are
     // seen; keep it in the pass if the count ever shows in a tick.
@@ -359,31 +373,42 @@ bool FileSearchJobRunner::admit(FileSearchJobStore::JobRow& job,
         store_failed(pass);
         return true; // the budget is unknown: admit nothing
     }
-    const bool trial_only = job.status == fsj::to_token(fsj::JobStatus::canary);
-    std::vector<const FileSearchJobStore::DeviceRow*> ready;
-    for (const FileSearchJobStore::DeviceRow& d : devices) {
-        if (d.state == fsj::to_token(fsj::DeviceState::pending) && (d.canary || !trial_only))
-            ready.push_back(&d);
+    // The free slots: the most the budget could admit. Nothing more is read when none is free.
+    const std::size_t free_slots = fsj::slices_to_admit(
+        static_cast<std::size_t>(*counted), fsj::kMaxInFlightSlices, fsj::kMaxInFlightSlices);
+    if (free_slots == 0)
+        return true;
+    std::vector<FileSearchJobStore::DeviceRow> ready;
+    if (job.status == fsj::to_token(fsj::JobStatus::canary)) {
+        for (const FileSearchJobStore::DeviceRow& d : trial) {
+            if (d.state == fsj::to_token(fsj::DeviceState::pending))
+                ready.push_back(d);
+        }
+        // Least recently touched first. Reverting an unsent claim touches the device, so
+        // unreachable devices move to the back and cannot starve the rest of their job. A running
+        // job's rows come from the store in this order already.
+        std::ranges::stable_sort(ready, {}, &FileSearchJobStore::DeviceRow::updated_at_ms);
+        if (ready.size() > free_slots)
+            ready.erase(ready.begin() + static_cast<std::ptrdiff_t>(free_slots), ready.end());
+    } else {
+        auto rows = d_.store->list_ready(job.job_id, static_cast<int>(free_slots));
+        if (!rows) {
+            store_failed(pass);
+            return true;
+        }
+        ready = std::move(*rows);
     }
-    // Least recently touched first. Reverting an unsent claim touches the
-    // device, so unreachable devices move to the back and cannot starve the
-    // rest of their job.
-    std::ranges::stable_sort(ready, {}, [](const FileSearchJobStore::DeviceRow* d) {
-        return d->updated_at_ms;
-    });
     // ponytail: a job tries at most the free slots per tick, so unreachable
     // devices cost a claim and a dispatch each time their turn comes round;
     // filter on presence if that load ever shows.
-    ready.resize(fsj::slices_to_admit(static_cast<std::size_t>(*counted), ready.size(),
-                                      fsj::kMaxInFlightSlices));
-    for (const FileSearchJobStore::DeviceRow* device : ready) {
+    for (const FileSearchJobStore::DeviceRow& device : ready) {
         if (spent(pass))
             return false;
         // Claim first: nothing is sent that is not durably in flight.
         const std::int64_t claim_time = d_.now_ms();
         const auto claim = d_.store->claim_for_dispatch(
-            job.job_id, device->agent_id, device->slices,
-            fsj::slice_execution_id(job.job_id, device->agent_id, device->slices + 1), claim_time,
+            job.job_id, device.agent_id, device.slices,
+            fsj::slice_execution_id(job.job_id, device.agent_id, device.slices + 1), claim_time,
             d_.fence());
         if (!claim) {
             // The store could not say whether the claim was made. Nothing is sent, and nothing is

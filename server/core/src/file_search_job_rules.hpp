@@ -36,10 +36,13 @@ inline constexpr std::size_t kConfirmAbove = 100;
 ///  - A job for 2,000,000 devices therefore cannot finish in its window, even at one slice per
 ///    device (about 20,000 ticks, 6.9 days). At the window it ends `failed` with reason
 ///    `job_window`, and every device it had not answered is `unknown`, never `done`.
-///  - Each tick, for each active job, the runner reads every device row of the job, and one bounded
-///    stored-answer read (kMaxAnswerChunks, kMaxAnswerBytes) per in-flight device. Tick work and
-///    memory grow with the device count of the active jobs, on the thread that also evaluates
-///    schedules and delivers the command outbox.
+///  - Each tick, for each active job, the runner reads its in-flight devices (at most
+///    kMaxInFlightSlices rows) and one bounded stored-answer read (kMaxAnswerChunks,
+///    kMaxAnswerBytes) per in-flight device, then its verdict (the trial's five rows while it is on
+///    trial, one existence probe once it runs) and at most the free slots of its pending rows. None
+///    of that grows with the device count of a job. It grows with the number of active jobs and
+///    the slices in flight, on the thread that also evaluates schedules and delivers the command
+///    outbox.
 ///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job, and nothing prunes
 ///    them yet.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
@@ -468,14 +471,6 @@ struct CanaryVerdict {
     if (window_passed)
         return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};
     return {};
-}
-
-/// True when every device of the job is terminal (`done`, `capped`, `failed` or `unknown`). The job
-/// then ends `complete`, which says every device is settled and not that every device answered: a
-/// reader must gate on the device states. No views is not done.
-[[nodiscard]] inline bool job_done(std::span<const DeviceView> views) noexcept {
-    return !views.empty() &&
-           std::ranges::all_of(views, [](const DeviceView& v) { return is_terminal(v.state); });
 }
 
 } // namespace yuzu::server::file_search_job

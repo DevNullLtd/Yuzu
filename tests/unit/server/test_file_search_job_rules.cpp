@@ -510,16 +510,3 @@ TEST_CASE("an answered device is told from the stored columns and never forgotte
     capped.state = DeviceState::capped; // the store's decision, from rows the device returned
     CHECK(has_answered(capped));
 }
-
-TEST_CASE("a job is done when every device is terminal", "[file_search_job]") {
-    std::vector<DeviceView> views;
-    CHECK_FALSE(job_done(views));
-    for (const DeviceState s :
-         {DeviceState::done, DeviceState::capped, DeviceState::unknown, DeviceState::failed})
-        views.push_back({s, "", 0, 0, ""});
-    CHECK(job_done(views));
-    views.push_back({DeviceState::pending, "", 0, 0, ""});
-    CHECK_FALSE(job_done(views));
-    views.back().state = DeviceState::in_flight;
-    CHECK_FALSE(job_done(views));
-}
