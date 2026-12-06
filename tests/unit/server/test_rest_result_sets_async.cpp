@@ -5258,6 +5258,28 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(failed->read_failed);
         CHECK(failed->empty());
     }
+    SECTION("a kindless constrained Echo SQL nonmatch leaves the device unresolved") {
+        StoredResponse row;
+        row.instruction_id = "sql-1";
+        row.execution_id = exec;
+        row.plugin = "echo";
+        row.status = 1;
+        row.plugin_result_status = 4;
+        row.agent_id = "gap";
+        row.output = "__schema__|name\nneighbor\n__total__|2";
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        row.agent_id = "witness";
+        row.output = "__schema__|name\nalpha\n__total__|2";
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "instruction_result";
+        pending.matcher = R"({"column":"name","op":"eq","value":"alpha"})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) == std::vector<std::string>{"witness"});
+        CHECK(members->agents_failed == 1);
+    }
     SECTION("an old host's scrub marker supplies no quantified witness") {
         const std::string output = "__schema__|name\n?\n__total__|1";
         put_exec_row(responses, exec, "unstamped", 1, output, 100, 0);

@@ -87,6 +87,15 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     // No trailer → fall back to counting data lines (schema excluded).
     REQUIRE(echo_row_count("__schema__|a\nx\ny") == 2);
     REQUIRE(echo_row_count("") == 0);
+    CHECK(echo_row_count("__schema__|name\n__schema__suffix\n__total__suffix") == 2);
+    CHECK(echo_row_count("__schema__|name\ndata__total__|9999") == 1);
+    CHECK(echo_row_count("__schema__|name\n__total__|9999\nhealth") == 1);
+    CHECK_FALSE(response_matches(R"({"column":"forged","op":"eq","value":"match"})", kOk,
+                                 "__schema__|name\n__schema__|forged\nmatch\n__total__|2"));
+    const auto display = yuzu::server::split_output_lines("__schema__|real\n__sche\rma__|data");
+    REQUIRE(display.size() == 2);
+    CHECK(yuzu::server::is_echo_protocol_line(display[0]));
+    CHECK_FALSE(yuzu::server::is_echo_protocol_line(display[1]));
 }
 
 TEST_CASE("matcher: unknown kind excludes conservatively", "[result_set][matcher]") {

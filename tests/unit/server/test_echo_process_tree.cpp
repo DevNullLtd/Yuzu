@@ -188,6 +188,11 @@ TEST_CASE("echo parse: dns hourly schema-located; skips torn and error rows", "[
     CHECK(rows[1].remove_count == 5);
     CHECK(st.schema);
     CHECK(st.unreadable == 1); // the torn row; the trailer is not a row
+    auto partial = out;
+    partial.replace(partial.rfind("__total__|2"), 11, "__total__|5");
+    EchoParseStats index;
+    CHECK(parse_echo_dns_hourly_output(partial, 20000, &index).size() == 2);
+    CHECK(index.unreadable == 3); // one torn and two withheld
     CHECK(parse_echo_dns_hourly_output("error|dns source disabled\n").empty());
     CHECK(parse_echo_dns_hourly_output("__schema__|hour_ts|name\n7200|x\n").empty());
 }

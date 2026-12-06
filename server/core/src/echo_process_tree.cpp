@@ -4,6 +4,7 @@
 /// See echo_process_tree.hpp for the data-source constraints that shape this model.
 
 #include "echo_process_tree.hpp"
+#include "result_parsing.hpp"
 
 #include "web_utils.hpp" // html_escape, format_iso_utc
 
@@ -135,6 +136,7 @@ void walk_schema_rows(const std::string& output, std::size_t max_rows,
     std::size_t width = 0; // data columns the schema declares
     bool have_schema = false;
     std::size_t accepted = 0;
+    std::size_t observed = 0;
     std::size_t pos = 0;
     const auto drop = [&] {
         if (stats)
@@ -167,6 +169,15 @@ void walk_schema_rows(const std::string& output, std::size_t max_rows,
                 stats->schema = true;
             continue;
         }
+        if (line.starts_with("__total__|") && pos == output.size()) {
+            if (stats) {
+                const auto count = echo_trailer_total(line);
+                if (count && static_cast<std::size_t>(*count) > observed)
+                    stats->unreadable += static_cast<std::size_t>(*count) - observed;
+            }
+            break;
+        }
+        ++observed;
         const auto cells = echo_split_pipe(line, width + 1);
         if (cells.size() != width) {
             // The trailer is `__total__|N`; anything else with the wrong width is unreadable.

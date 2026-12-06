@@ -14,6 +14,8 @@
 
 ## How it works
 
+Echo SQL omits rows whose values collide with the pipe-delimited row format, preserves their neighbors, and reports `CONSTRAINED/PARTIAL` with `echo:sql_row_unrepresentable`. The trailer counts all observed rows. An ambiguous schema fails before output. Use a different alias or project `hex(value)` for binary and delimiter-bearing text.
+
 Echo is the agent's local telemetry warehouse. Each capture source has a collector that reads current
 OS state on a timer, compares it with the baseline saved at the previous tick and folds only the
 differences, as change events, into hourly, daily and monthly roll-up tiers in a SQLite database
@@ -658,7 +660,7 @@ guard that every action shares — ever calls the setter, so the agent records t
 | `CONSTRAINED` | `PARTIAL` | `echo:purge_wal_pending` | `purge_source` only, when the dictionary is clean but the final `TRUNCATE` checkpoint found the write-ahead log pinned by a reader, or was skipped because the agent was stopping: the rows are deleted, `wal_checkpoint_pending` is `true` in the JSON line, and the purged pages stay in the log until a later checkpoint truncates it (a rerun of the purge does). |
 | `CONSTRAINED` | `PARTIAL` | `echo:configure_partial_commit` | `configure` only, when a write failed after at least one earlier setting in the same call persisted: the reply carries `partial\|applied\|<keys>` before the `error\|` line and exits 1; nothing persisted is the `error\|` line alone with the default status. |
 | `OK` | `FULL` | *(empty)* | `sql` reached the end of its result, including an exact 10,000-row answer. Historical undeclared status cannot establish complete coverage for quantified membership. |
-| `CONSTRAINED` | `PARTIAL` | `echo:sql_row_limit` | `sql` observed a row beyond its 10,000-row limit. It returns the first 10,000 rows. A query ending at exactly 10,000 rows completes without this status. Both replies carry `__total__\|10000`, which counts returned rows. |
+| `CONSTRAINED` | `PARTIAL` | `echo:sql_row_limit` | `sql` observed a row beyond its 10,000-row limit. It returns the first 10,000 rows. A query ending at exactly 10,000 rows completes without this status. Both replies carry `__total__\|10000`, which counts all observed rows including any withheld from display. |
 | `UNDECLARED` (default) | `UNKNOWN` | *(empty)* | Every other action and every early-return path, including the `db_`-not-open guard. |
 | *(not a `set_result_status` call)* | *(n/a)* | `linux:netlink:remove:` | Not an action-level result status — the literal prefix of the per-row `evidence` column the Linux `removable` cursor-source writes on a normal `detached` device event (udev netlink), followed by the device name; the event itself is a successful capture, not a degraded read (`echo_removable_collector.cpp`). |
 | *(not a `set_result_status` call)* | *(n/a)* | `macos:diskarbitration:` | Same, on macOS: the literal prefix of `evidence` the DiskArbitration `removable` cursor-source writes on a normal `attached`/`detached` device event, followed by the BSD device name (`echo_removable_collector.cpp`). |

@@ -1760,7 +1760,7 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     REQUIRE(rejected.rc == 1);
     REQUIRE(rows_of(rejected.captured) == std::vector<std::string>{"error|SQL projection cannot be represented in Echo row output"});
     for (const char* cell : {"CAST(X'610062' AS TEXT)", "'a|b'",
-                             "CAST(X'610a62' AS TEXT)", "'__schema__x'", "'__total__'", "'error'"}) {
+                             "CAST(X'610a62' AS TEXT)", "CAST(X'0d5f5f736368656d615f5f' AS TEXT)", "'__schema__x'", "'__total__'", "'error'"}) {
         const auto sql = std::format("SELECT 'neighbor' AS name, 1 AS n UNION ALL SELECT {}, 2", cell);
         const YuzuParam params[] = {{"sql", sql.c_str()}};
         const auto reply = d.run(desc, "sql", params);

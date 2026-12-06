@@ -89,7 +89,7 @@ bool cell_satisfies(std::string_view cell, const std::string& op, const nlohmann
 // plain-row shape), and false when the header names the column, even over zero data rows.
 bool echo_schema_lacks_column(std::string_view output, const std::string& column) {
     for (const auto& line : split_lines(output)) {
-        if (!line.starts_with("__schema__"))
+        if (!line.starts_with("__schema__|"))
             continue;
         auto cells = split_cells(line);
         for (size_t i = 1; i < cells.size(); ++i)
@@ -106,8 +106,11 @@ bool echo_column_match(std::string_view output, const std::string& column, const
                       const nlohmann::json& matcher, const ValueSet& in_set) {
     auto lines = split_lines(output);
     int col_idx = -1;
+    bool saw_header = false;
     for (const auto& line : lines) {
-        if (line.starts_with("__schema__")) {
+        if (line.starts_with("__schema__|")) {
+            if (saw_header) return false; // a second header cannot rebind this answer
+            saw_header = true;
             // The schema line carries a leading `__schema__` marker cell;
             // data rows do NOT. So a column at schema cell `i` (i≥1) lands at
             // data-row index `i-1`.
@@ -119,7 +122,7 @@ bool echo_column_match(std::string_view output, const std::string& column, const
                 }
             continue;
         }
-        if (line.starts_with("__total__") || line.empty())
+        if (line.starts_with("__total__|") || line.empty())
             continue;
         if (col_idx < 0)
             continue; // no schema seen yet → can't resolve the column
@@ -394,19 +397,12 @@ int echo_row_count(std::string_view output) {
     if (output.starts_with("error|"))
         return 0;
     // Prefer the authoritative trailer the plugin emits.
-    if (auto pos = output.rfind("__total__|"); pos != std::string_view::npos) {
-        auto tail = output.substr(pos + std::string_view("__total__|").size());
-        if (auto nl = tail.find('\n'); nl != std::string_view::npos)
-            tail = tail.substr(0, nl);
-        int n = 0;
-        auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), n);
-        if (ec == std::errc{})
-            return n;
-    }
+    if (const auto total = echo_trailer_total(output))
+        return *total;
     // Fallback: count data lines (exclude schema/total/blank).
     int n = 0;
     for (const auto& line : split_lines(output)) {
-        if (line.empty() || line.starts_with("__schema__") || line.starts_with("__total__"))
+        if (line.empty() || line.starts_with("__schema__|") || line.starts_with("__total__|"))
             continue;
         ++n;
     }

@@ -1,4 +1,6 @@
 #include "dex_routes.hpp"
+#include "echo_process_tree.hpp"
+#include "result_parsing.hpp"
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "app_shell.hpp"
@@ -34,6 +36,23 @@
 extern const char* const kGuardianDetailPageHtml;
 
 namespace yuzu::server {
+namespace {
+std::string dex_echo_omission_note(const std::vector<DexAgentResponse>& frames,
+                                   const std::string& agent_id, std::size_t displayed) {
+    std::size_t observed = 0;
+    for (const auto& frame : frames) {
+        if (frame.agent_id == agent_id) {
+            if (const auto total = echo_trailer_total(frame.output))
+                observed = std::max(observed, static_cast<std::size_t>(*total));
+        }
+    }
+    if (observed <= displayed) return {};
+    EchoReadNotes notes;
+    notes.unreadable = observed - displayed;
+    return render_echo_read_notes(notes);
+}
+} // namespace
+
 
 namespace {
 
@@ -3260,7 +3279,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             (void)detail::emit_behavioral_audit(
                 audit_fn_, req, res, "dex.device.perf.query", "rendered", "Agent", id,
                 "poll result rendered for command_id=" + command_id);
-            res.set_content(render_dex_perf_panel(parse_dex_perf_output(with_output->output)),
+            const auto points = parse_dex_perf_output(with_output->output);
+            res.set_content(dex_echo_omission_note(rows, id, points.size()) + render_dex_perf_panel(points),
                             "text/html; charset=utf-8");
             return;
         }
@@ -3401,8 +3421,9 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      (void)detail::emit_behavioral_audit(
                          audit_fn_, req, res, "dex.device.procperf.query", "rendered", "Agent", id,
                          "poll result rendered for command_id=" + command_id);
-                     res.set_content(render_dex_procperf_panel(
-                                         parse_dex_procperf_output(with_output->output), w),
+                     const auto processes = parse_dex_procperf_output(with_output->output);
+                     res.set_content(dex_echo_omission_note(rows, id, processes.size()) +
+                                         render_dex_procperf_panel(processes, w),
                                      "text/html; charset=utf-8");
                      return;
                  }

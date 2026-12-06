@@ -5233,17 +5233,15 @@ private:
         // The plugin ABI carries C strings and Echo SQL has no escaping for pipes or LF.
         // Never let a display delimiter or a reserved control prefix fabricate a row or column.
         const auto ambiguous_cell = [](const std::string& cell) {
-            return cell.find_first_of("|\n\0", 0, 3) != std::string::npos;
+            return cell.find_first_of("|\r\n\0", 0, 4) != std::string::npos;
         };
         const auto ambiguous_row = [&](const auto& row) {
             return std::ranges::any_of(row, ambiguous_cell) ||
-                   (!row.empty() && row.back().ends_with('\r')) ||
                    (!row.empty() && (row.front().starts_with("__schema__") ||
                                      row.front().starts_with("__total__"))) ||
                    (row.size() > 1 && row.front() == "error");
         };
-        if ((!result.columns.empty() && result.columns.back().ends_with('\r')) ||
-            std::ranges::any_of(result.columns, ambiguous_cell)) {
+        if (std::ranges::any_of(result.columns, ambiguous_cell)) {
             ctx.write_output("error|SQL projection cannot be represented in Echo row output");
             return 1;
         }
