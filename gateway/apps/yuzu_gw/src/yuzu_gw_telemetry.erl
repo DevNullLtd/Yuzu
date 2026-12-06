@@ -1075,9 +1075,10 @@ metric_specs() ->
             {name, yuzu_gw_registration_replay_triggered_total},
             {labels, [trigger]},
             {help, "Registration replays started, by trigger (heartbeat = the server's "
-                   "heartbeat verdict listed sessions it does not know, replaying only "
-                   "those; server_lost_state = a verdict listed at least half of its "
-                   "batch as unknown, so every agent this node holds is replayed; "
+                   "heartbeat verdict listed sessions to replay (ones it does not know, "
+                   "or knows but cannot deliver to), replaying only those; server_lost_state = the verdict's directory-unknown session "
+                   "count was at least half of its batch, so every agent this node "
+                   "holds is replayed; "
                    "notify_loss = a held CONNECTED notification was lost, replaying "
                    "every agent so each re-sends it; manual = a full replay asked for "
                    "by hand; breaker = no longer emitted: a breaker recovery replays "

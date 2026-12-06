@@ -83,7 +83,7 @@ message BatchHeartbeatResponse {
   repeated string unknown_session_ids = 2;
   bool unknown_session_ids_truncated = 3;
   // How many of the listed ids the server did not find in the durable route
-  // directory (a session it has lost, as after a state loss), as opposed to ids
+  // directory (a session the durable directory has lost, as after a database wipe), as opposed to ids
   // it lists only so the gateway replays ProxyRegister for a session the
   // directory knows (this replica has no local entry or no delivery path for
   // it, which is routine with more than one upstream server). Only this count is

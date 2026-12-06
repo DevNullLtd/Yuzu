@@ -2367,6 +2367,7 @@ TEST_CASE("BatchHeartbeat verdict: the listed unknown set is capped, truncation 
         CHECK(resp.unknown_session_ids_size() == kTestUnknownCap);
         CHECK_FALSE(resp.unknown_session_ids_truncated());
         CHECK(f.desync("renew_leases", "unknown_session") == kTestUnknownCap);
+        CHECK(resp.directory_unknown_session_count() == static_cast<std::uint32_t>(kTestUnknownCap));
     }
     SECTION("cap + 1: cap listed (distinct), truncated, desync counts the full set") {
         const auto input = make_ids(kTestUnknownCap + 1);
@@ -2381,6 +2382,9 @@ TEST_CASE("BatchHeartbeat verdict: the listed unknown set is capped, truncation 
         std::sort(listed.begin(), listed.end());
         CHECK(std::adjacent_find(listed.begin(), listed.end()) == listed.end());
         CHECK(f.desync("renew_leases", "unknown_session") == kTestUnknownCap + 1);
+        // The count is taken before the listing cap: it exceeds the listed ids.
+        CHECK(resp.directory_unknown_session_count() ==
+              static_cast<std::uint32_t>(kTestUnknownCap + 1));
     }
 }
 

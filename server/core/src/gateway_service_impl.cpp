@@ -3,6 +3,7 @@
 #include "agent_reregistration_apply.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <array>
 #include <atomic>
 #include <chrono>

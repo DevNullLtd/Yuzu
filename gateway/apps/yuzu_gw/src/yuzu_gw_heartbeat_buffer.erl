@@ -69,7 +69,8 @@
 %%% after a server restart. Each successful chunk hands that list to
 %%% yuzu_gw_upstream:replay_sessions/2, which re-proxies exactly those
 %%% sessions, with the chunk's size and the truncated flag: when the server
-%%% does not know most of a chunk, the upstream replays every agent (#5695). The buffer only validates the ids and counts what it drops as
+%%% does not know most of a chunk (its directory-unknown count), the upstream replays
+%%% every agent (#5695). The buffer only validates the ids and counts what it drops as
 %%% malformed; every other decision (which are local, which are already
 %%% queued, the breaker, the queue cap) belongs to the upstream. Flush results
 %%% never feed the circuit breaker, and the only coupling to the upstream is

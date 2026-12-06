@@ -352,9 +352,10 @@
 %%%   dropped and counted (a later heartbeat lists the sessions again); one
 %%%   that arrives half_open is queued, and its first replay RPC is the probe.
 %%%   After a server restart every agent is listed within one heartbeat
-%%%   interval (each agent's next heartbeat), and the first verdict already
-%%%   shows the evidence that starts a full replay, so everyone is replayed
-%%%   within about a second of the first flush that reaches the new server.
+%%%   interval (each agent's next heartbeat). A full replay starts only when
+%%%   the server's route directory has lost the sessions (the verdict's
+%%%   directory-unknown count); with the directory intact the listed sessions
+%%%   are replayed one by one, up to 4096 per verdict.
 %%%
 %%% Configuration (sys.config / application env):
 %%%   circuit_breaker_failure_threshold   - consecutive failures to trip
@@ -3495,8 +3496,9 @@ verdict_facts(_) ->
     #{batch => undefined, truncated => false, unknown => undefined}.
 
 %% @doc Start a full replay when the verdict is evidence that the server lost
-%% its state (see the module doc): the server truncated its list, or it listed
-%% at least half of the batch and at least verdict_floor/1 sessions; and no full
+%% its state (see the module doc): the server counted at least one
+%% directory-unknown session and truncated its list, or it counted at least half
+%% of the batch and at least verdict_floor/1 sessions; and no full
 %% replay ended within ?FULL_REPLAY_COOLDOWN_MS. In a large fleet one unknown
 %% session says that agent is unknown, not that the server forgot everyone, so
 %% the evidence needed grows with the fleet; in a small one a full replay costs

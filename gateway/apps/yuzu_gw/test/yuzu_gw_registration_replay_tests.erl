@@ -119,6 +119,8 @@ verdict_replay_test_() ->
         fun majority_verdict_replays_every_agent/0),
       t("#9214 a flush whose listed ids are all replay-only replays only the named sessions",
         fun flush_replay_only_verdict_replays_only_the_named/0),
+      t("a truncated verdict made only of replay-only ids replays only the named",
+        fun truncated_replay_only_verdict_replays_only_the_named/0),
       t("#9214 a verdict whose ids are all replay-only (no directory-unknown) replays only the named sessions",
         fun replay_only_verdict_replays_only_the_named/0),
       t("a verdict naming less than half its batch replays only the named sessions",
@@ -1907,6 +1909,27 @@ flush_replay_only_verdict_replays_only_the_named() ->
     try
         [A1, A2, _A3] = [bind_agent(S) || S <- [<<"fr1">>, <<"fr2">>, <<"fr3">>]],
         mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)],
+                     directory_unknown_session_count => 0}),
+        ok = flush_sessions([A1, A2]),
+        await(fun() -> length(replay_hdrs()) >= 2 end),
+        sync(),
+        timer:sleep(50),
+        await_idle(),
+        ?assertEqual(lists:sort([sid(A1), sid(A2)]), lists:sort(replay_hdrs())),
+        ?assertEqual([], triggers(server_lost_state))
+    after
+        stop_buffer(Buf)
+    end.
+
+%% The listing overflowed the cap with replay-only ids and the server counts no
+%% directory-unknown session: truncation alone is not lost-state evidence.
+truncated_replay_only_verdict_replays_only_the_named() ->
+    watch(),
+    Buf = start_buffer(),
+    try
+        [A1, A2, _A3] = [bind_agent(S) || S <- [<<"tr1">>, <<"tr2">>, <<"tr3">>]],
+        mock_batch(#{acknowledged_count => 2, unknown_session_ids => [sid(A1), sid(A2)],
+                     unknown_session_ids_truncated => true,
                      directory_unknown_session_count => 0}),
         ok = flush_sessions([A1, A2]),
         await(fun() -> length(replay_hdrs()) >= 2 end),
