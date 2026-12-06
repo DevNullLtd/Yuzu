@@ -189,6 +189,8 @@ inline constexpr std::string_view kReasonAnswerTooLarge = "answer_too_large";
 inline constexpr std::string_view kReasonNoSearchRow = "no_search_row";
 inline constexpr std::string_view kReasonBadCursor = "bad_cursor";
 inline constexpr std::string_view kReasonCanaryNoAnswer = "canary_no_answer";
+/// The plugin's own spelling (file_search_request.hpp): a root that does not exist on the device.
+inline constexpr std::string_view kReasonRootNotFound = "root_not_found";
 inline constexpr std::string_view kReasonBusyLimit = "busy_limit";
 inline constexpr std::string_view kReasonCursorNotAdvancing = "cursor_not_advancing";
 
@@ -415,32 +417,44 @@ struct CanaryVerdict {
 }
 
 /// The trial's verdict, from the stored views of the CANARY devices only. `window_passed` is the
-/// caller's `now >= the job's trial deadline`. In this order:
-///   1. a device refused with `invalid` (bad_cursor aside) fails the job with that device's reason,
-///      the first in span order, whatever the window and the other devices say;
+/// caller's `now >= the job's trial deadline`, and is false while that deadline is not yet set. In
+/// this order:
+///   1. a device refused with `invalid` (bad_cursor and root_not_found aside) fails the job with
+///      that device's reason, the first in span order, whatever the window and the other devices
+///      say;
 ///   2. no views holds, whatever the window: nothing was read, and no job fails on an empty read;
-///   3. every device has answered (has_answered): running;
-///   4. the window has passed and at least one device has answered: running;
-///   5. the window has passed and none has: fail, canary_no_answer;
+///   3. every device has root_not_found and none has answered: fail, root_not_found;
+///   4. some device has answered, and every device has answered or has root_not_found, or the
+///      window has passed: running;
+///   5. the window has passed and none has answered: fail, canary_no_answer;
 ///   6. otherwise hold.
 ///
-/// On `invalid` the plugin refused the request before it searched anything. That includes a refusal
-/// that is a fact of one device (root_not_found, root_is_link, root_not_a_directory); the trial
-/// stops on it rather than guess. It is read back as `failed` with stalls below the limit, since a
-/// device failed by stalls has reached it.
+/// Owner ruling 2026-12-06 (#9235): `root_not_found` is a fact of one device, since a mixed fleet
+/// has a path on some devices and not on others. It fails that device only, and the trial goes on
+/// with the devices that answered; the job fails with `root_not_found` only when every trial device
+/// has it. Every other `invalid` answer still fails the job at once, since the ruling names only
+/// this one: the plugin refused the request before it searched anything. A device that failed this
+/// way is read back as `failed` with stalls below the limit, since a device failed by stalls has
+/// reached it.
 [[nodiscard]] inline CanaryVerdict canary_verdict(std::span<const DeviceView> canary,
                                                   bool window_passed) {
     std::size_t answered = 0;
+    std::size_t not_found = 0;
     for (const DeviceView& v : canary) {
-        if (v.state == DeviceState::failed && v.stalls < kMaxDeviceStalls &&
-            v.reason != kReasonBadCursor)
+        const bool refused = v.state == DeviceState::failed && v.stalls < kMaxDeviceStalls &&
+                             v.reason != kReasonBadCursor;
+        if (refused && v.reason != kReasonRootNotFound)
             return {CanaryAction::fail, v.reason};
         if (has_answered(v))
             ++answered;
+        else if (refused)
+            ++not_found;
     }
     if (canary.empty())
         return {};
-    if (answered == canary.size() || (window_passed && answered > 0))
+    if (not_found == canary.size())
+        return {CanaryAction::fail, std::string(kReasonRootNotFound)};
+    if (answered > 0 && (answered + not_found == canary.size() || window_passed))
         return {CanaryAction::running, {}};
     if (window_passed)
         return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};

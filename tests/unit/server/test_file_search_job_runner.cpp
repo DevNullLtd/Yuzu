@@ -1192,6 +1192,48 @@ TEST_CASE("FileSearchJobRunner: a trial with no usable answer fails and never le
     CHECK(only_trial(fx.sent, ids));
 }
 
+TEST_CASE("FileSearchJobRunner: a missing root fails its trial device, and the job only when "
+          "every trial device lacks it",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(8);
+    const auto job = fx.create(runner, ids);
+    runner.tick();
+    REQUIRE(fx.sent.size() == fsj::kCanaryDevices);
+    const std::string no_root = trailer("invalid", "root_not_found");
+
+    SECTION("one trial device of five") {
+        fx.answer(fsj::slice_execution_id(job, ids[0], 1), no_root);
+        for (std::size_t i = 1; i < fsj::kCanaryDevices; ++i)
+            fx.answer(fsj::slice_execution_id(job, ids[i], 1), ok_answer(""));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.device(job, ids[0]).state == "failed");
+        CHECK(fx.device(job, ids[0]).reason == "root_not_found");
+        CHECK_FALSE(only_trial(fx.sent, ids, fsj::kCanaryDevices)); // the rest of the job went out
+    }
+    SECTION("all five") {
+        for (std::size_t i = 0; i < fsj::kCanaryDevices; ++i)
+            fx.answer(fsj::slice_execution_id(job, ids[i], 1), no_root);
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "root_not_found");
+        CHECK(fx.count_state(job, "failed") == static_cast<int>(fsj::kCanaryDevices));
+        CHECK(fx.count_state(job, "unknown") == 3);
+        CHECK(fx.sent.size() == fsj::kCanaryDevices);
+    }
+    SECTION("another refusal still fails the job at once") {
+        fx.answer(fsj::slice_execution_id(job, ids[0], 1), trailer("invalid", "root_is_link"));
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "root_is_link");
+    }
+}
+
 TEST_CASE("FileSearchJobRunner: stored trial answers read back from the store start the job",
           "[pg][file_search_job]") {
     RunnerPg fx;

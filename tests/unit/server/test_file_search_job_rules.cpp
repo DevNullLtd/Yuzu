@@ -415,11 +415,15 @@ TEST_CASE("the trial passes, fails or waits", "[file_search_job]") {
     REQUIRE(stalled_out.state == DeviceState::unknown);
     const DeviceView refused = view_after({answer_of(SliceOutcome::invalid, "pattern_too_long")});
     REQUIRE(refused.state == DeviceState::failed);
+    const DeviceView no_root = view_after({answer_of(SliceOutcome::invalid, "root_not_found")});
+    REQUIRE(no_root.state == DeviceState::failed);
+    REQUIRE_FALSE(has_answered(no_root));
 
     const CanaryVerdict hold{CanaryAction::hold, {}};
     const CanaryVerdict running{CanaryAction::running, {}};
     const CanaryVerdict silent{CanaryAction::fail, "canary_no_answer"};
     const CanaryVerdict too_long{CanaryAction::fail, "pattern_too_long"};
+    const CanaryVerdict no_such_root{CanaryAction::fail, "root_not_found"};
     struct Row {
         std::vector<DeviceView> views;
         CanaryVerdict open;   ///< window not passed
@@ -431,6 +435,12 @@ TEST_CASE("the trial passes, fails or waits", "[file_search_job]") {
         {{busy_only, busy_only}, hold, silent},    {{busy_only, finished}, hold, running},
         {{stalled_out, waiting}, hold, silent},    {{stalled_out, finished}, hold, running},
         {{finished, refused}, too_long, too_long}, {{waiting, refused}, too_long, too_long},
+        // Owner ruling 2026-12-06 (#9235): a missing root fails its device, not the job, until
+        // every trial device has it.
+        {{finished, no_root}, running, running},   {{no_root, no_root}, no_such_root, no_such_root},
+        {{waiting, no_root}, hold, silent},        {{busy_only, no_root}, hold, silent},
+        {{paged, no_root, waiting}, hold, running},
+        {{no_root, refused}, too_long, too_long},
     };
     for (std::size_t i = 0; i < table.size(); ++i) {
         for (const bool window_passed : {false, true}) {
