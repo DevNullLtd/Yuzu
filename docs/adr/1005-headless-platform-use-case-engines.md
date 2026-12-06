@@ -2588,6 +2588,43 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        Rulings 1 to 8 are also posted on #2146 (issue comment 7316506606,
        2026-12-01).
        Defaults marked "owner may overrule" above remain the author's.
+   - **2026-12-05 - the per-Guard drilldown and the legacy per-policy compliance
+     read apply the caller's scope (#4041, #4333).** The 2026-11-02 entry above
+     left both open: `GET /fragments/guardian/guard/{id}/page` had no
+     confinement, and the legacy `GET /api/compliance/{id}` had no confinement
+     and no audit. The legacy route now gates on `fleet_read_fn_` alone, as
+     `GET /api/v1/compliance/{id}` and MCP `get_policy_agent_statuses` do, builds
+     its rows and summary from the confined set through the shared builders, and
+     writes a fail-closed `compliance.agent_statuses.view` row
+     (`surface=rest-legacy`). The guard page gates on the list-read closure that
+     `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and MCP
+     `get_guardian_rule_status` use; a confined caller gets a reduced page whose
+     device rows are those twins' rows, without the not-implemented rows (which
+     only a deployed Guard has). Each row also shows the device's hostname and
+     online or offline state from the server's device registry, which the twins
+     do not return; both cover in-scope devices only, and the page carries no
+     data about devices outside the caller's scope.
+     The 2026-11-02 entry is left as written; this entry supersedes its "still
+     open" sentence for these two surfaces.
+
+     What changed for a caller: an admission widening, not the closure of a
+     disclosure. A caller whose grant comes only through a management group was
+     refused 403 and now gets its own devices. Global grants and RBAC off read the
+     same body and page as before, except during an authorization-store outage,
+     which moves them from 403 (or, under RBAC off, a served read) to a retryable
+     503: on the compliance route when the RBAC or management-group store is
+     unavailable, on the guard page only when the RBAC store cannot be read. A
+     service-scoped token stays refused on both. Every other Guardian panel and
+     the compliance summary routes keep the global-only gate (#3238), and the
+     other MCP reads on a bare global gate listed on #4041 remain open, so this
+     entry does not establish that Guardian reads are scoped as a class.
+
+     The guard page stays a dashboard fragment with REST and MCP twins; the
+     legacy compliance route stays unversioned beside its v1 twin. Neither row of
+     `docs/presentation-core-split-delivery-matrix.md` changes status beyond
+     the gap note it carried. Wire reference:
+     `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`;
+     upgrade note: `docs/user-manual/upgrading.md`.
 
    - **2026-12-02 - policy fragment re-approve (`POST
      /api/policy-fragments/{id}/reapprove`) is a legacy route only; its v1 REST

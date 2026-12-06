@@ -3479,7 +3479,7 @@ An admin-only page under **Settings** in the sidebar reads the same data as the
 Settings panels and REST routes it sits over (no new write route):
 
 - **Plugins and updates** (`/settings/plugins`): stored plugin configuration
-  (read-only; no agent reads these values yet, and secrets cannot be listed), a
+  (read-only; secrets cannot be listed, and a stored secret reaches a plugin only with one command whose action names it, ADR-3011), a
   kill-switch lookup showing the all-OS layer and each OS layer and which row
   decided it (the server refuses to *send* commands to a switched-off plugin; it
   does not recall commands already sent or stop work an agent starts itself),
