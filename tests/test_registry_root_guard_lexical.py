@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Static lexical gate over the two hive pseudo-handle guards of the Registry mechanism
-(#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record).
+(#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record), the verification
+lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
+
+Numbering. The numbered paragraphs below (1 to 7) are this docstring's own. The chain's pins carry
+this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 4 holds pins
+1 to 5, 8 and 9 (the arm's body, its two OS calls, the loop start, the result fields it never writes, the
+notify flags, the native view and the ProbeJob initialiser count), paragraph 5 holds pin 10 (the install's
+order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called) and paragraph 7
+holds pin 11 (the ProbeLaunch initialiser count).
 
 On Windows a predefined root (HKEY_CURRENT_USER and its siblings) is ONE shared pseudo-handle for
 the whole process. Opening it with a null subkey signals every notification pending on it, and
@@ -35,6 +43,81 @@ agents/core/src/spark_registry.cpp:
      `std::make_unique<...>(`; any other occurrence is reported. The
      in-memory mutations of the self-test are the M34 family: the declaration order, the cap
      literal, and the place of the move.
+
+  4. The chain arm (#7877 R3 PR-A; lexical pins 1 to 5, 8 and 9 of this gate). The ancestor
+     event chain tries to hold a NAME-only notification on each configured ancestor of a watched key
+     that it can open and register.
+     Its arm, `void arm_chain(ProbeResult& r) noexcept`, is a body of its own (DEFINED ONCE and
+     inline, so `body_of` reads the definition: a forward declaration or a second definition is
+     reported), so that the `probe_once` pin above (exactly two opens) stays true. In that body:
+     pin 1, exactly ONE `RegOpenKeyExW(` and its subkey is neither null nor empty; pin 2, exactly
+     ONE `RegNotifyChangeKeyValue(` whose first argument ends in `.get()` (a node handle, never the
+     predefined root) and the token `is_predefined_hkey(` occurs BEFORE it; pin 3, the loop starts
+     at component one (`for (std::uint8_t k = 1;`), so the root is never a node; pin 4, the body
+     never writes `r.ok`, `r.err`, `r.stage` or `r.key` (a chain failure degrades the chain and
+     never fails the establishment that carries it; a READ of `r.key` is allowed); pin 5, the
+     notify is non-recursive (`FALSE`) and NAME-only (`REG_NOTIFY_CHANGE_NAME |
+     REG_NOTIFY_THREAD_AGNOSTIC`, no `LAST_SET`). Pin 8: the file names no `KEY_WOW64_32KEY` or
+     `KEY_WOW64_64KEY` (native view; one of the clause's two legs, the other being that the
+     agent's Windows build is x64). Pin 9: every `ProbeJob{` construction site has exactly 16
+     top-level initialisers (the 12 of the job plus `want_chain`, `create_chain_wait`,
+     `chain_budget`, `chain_hook`): an omitted trailing member value-initialises to `false`
+     SILENTLY, and there are exactly 3 sites (a fourth is a new construction site to review). The
+     value of `want_chain` at each site (the one predicate `want_chain_locked`) is not pinned
+     here: pin 9 counts
+     initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
+     template argument list with a comma would be miscounted (none occurs at the sites).
+
+  5. The chain install (#7877 R3 PR-A; lexical pin 10 of this gate). The one function that
+     touches a watch's installed chain, `bool install_chain_locked(RegWatch& w, ProbeResult& res,
+     SweepWork& work)`, is DEFINED ONCE and inline (a forward declaration makes the body lookup
+     read the wrong body, so the header must occur exactly once and not be followed by `;`).
+     Closing a key signals the event it was registered on, and a closed event must never be the
+     target of a live wait, so the wait is repointed (or disarmed) BEFORE the superseded chain is
+     retired, in BOTH branches of the two-branch body. In that body: exactly TWO
+     `SetThreadpoolWait(` tokens (the repoint and the disarm), exactly ONE
+     `old_chains.push_back(std::move(w.chain_keys))` and exactly ONE
+     `old_events.push_back(std::move(w.chain_event))` (the WATCH-side retire), and the LAST
+     `SetThreadpoolWait(` precedes the FIRST of the two retire tokens. A first-occurrence compare
+     alone would stay green when one branch is reordered, because the other branch's earlier
+     `SetThreadpoolWait(` would still lead; the counts refuse a second retire statement planted
+     ahead of the disarm branch and last-before-first refuses a retire ahead of either branch.
+     The RESULT-side disposal (`old_chains.push_back(std::move(res.chain_keys))`, reached by the
+     keep branch and by a degraded entry before any `SetThreadpoolWait(`) is deliberately not
+     constrained. The two watch-side statements are spelled exactly so (whitespace collapses but
+     identifiers stay): a different spelling makes the token absent and the pin fails loudly.
+     Runtime proof of the same order is the recorded `repoint`/`disarm`/`retire` stages of the
+     chain test hook (W34); this pin is the second net.
+
+  6. The chain consumer (#7877 R3 PR-A; lexical pins 6a and 6b of this gate). Owed chain
+     debt is turned into one event verification by the sweeper, and the sweeper is woken for it,
+     by TWO named helpers that are DEFINED ONCE and inline (a forward declaration makes the body
+     lookup read the wrong body): `bool chain_due_locked(...)` (the due test, the best-effort room
+     check, the restamps and the staging) and `void chain_wake_locked(...)` (the wake clause).
+     Pin 6a: neither body names the path-verification interval (`path_verify_interval`,
+     `verify_interval`, `path_verify_ms_`) or the enablement predicate (`chain_enabled(`). The
+     chain's due test and wake are functions of the debt and the floor alone: debt exists only
+     where a chain was armed, so an interval of zero (the one-switch OFF) must neither stage it
+     nor stop the sweeper waking for it, and an enablement test here would leave owed debt that
+     can never be staged and a wake that never advances. Pin 6b: the call of each helper PRECEDES
+     the periodic guard in its Idle case, so it cannot sit inside the `interval > 0` test (the
+     sweep's `chain_due_locked(` before the first `path_verify_interval().count() > 0`, the wake's
+     `chain_wake_locked(` before the first `verify_interval.count() > 0`). Moving either call into
+     or after the guard makes the chain a function of the interval, the one coupling D2 rules out
+     (M11). The bodies are read from the first Idle case of `sweep_locked` up to its first `break;`
+     and of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
+
+  7. The probe launch (#7877 R3 PR-A; lexical pin 11 of this gate, the pin-9 shape for the
+     other positional initialiser). `ProbeLaunch` is brace-initialised at exactly ONE site,
+     `work.probe_launches.push_back({...})` in sweep_locked's Deferred case, with its seven
+     members positionally: `key`, `gen`, `job`, `status`, `call`, `verify` and `event`. `event` is
+     the LAST member and has a default member initialiser, so an omitted trailing initialiser
+     value-initialises to `false` SILENTLY, and the consequence is an event verification counted
+     as a periodic one (`launched()` never called, the floor anchor never moved, the debt's floor
+     never held). The pin counts `probe_launches.push_back({` sites (exactly 1: a second is a new
+     construction site to review) and the top-level initialisers of each (exactly 7). The value
+     of `event` is not pinned (the runtime net is W3: `verify_launched == 0` with
+     `chain_verify_launched >= 1`).
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -75,6 +158,37 @@ DRAIN_LANE = "SparkDetachedLane drain_lane_;"
 VERIFY_CAP = "kRegVerifyLaneCap"
 MOVE_F3 = "std::move(f3_counter)"
 DRAIN_INIT = "drain_lane_("
+# Chain pins 1 to 5, 8 and 9 (A-4).
+CHAIN_HEADER = "void arm_chain(ProbeResult& r) noexcept"
+CHAIN_NOTIFY = "RegNotifyChangeKeyValue("
+CHAIN_LOOP = "for (std::uint8_t k = 1;"
+CHAIN_FILTER = "REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC"
+_CHAIN_RESULT_WRITES = (
+    re.compile(r"\br\.(?:ok|err|stage)\b"),
+    re.compile(r"\br\.key\s*=(?!=)"),
+    re.compile(r"\br\.key\.reset\("),
+)
+# Pin 10 (A-5): the chain install's header and the two watch-side retire statements.
+INSTALL_HEADER = "bool install_chain_locked(RegWatch& w, ProbeResult& res, SweepWork& work)"
+SET_WAIT = "SetThreadpoolWait("
+RETIRE_KEYS = "old_chains.push_back(std::move(w.chain_keys))"
+RETIRE_EVENT = "old_events.push_back(std::move(w.chain_event))"
+# Chain pins 6a and 6b (A-6b): the two consumer helpers, the two Idle cases that call them.
+CHAIN_DUE_HEADER = "bool chain_due_locked("
+CHAIN_WAKE_HEADER = "void chain_wake_locked("
+SWEEP_HEADER = "void sweep_locked(SweepWork& work)"
+NEXT_WAKE_HEADER = "Clock::time_point next_wake_locked(Clock::time_point now) const"
+IDLE_CASE = "case ProbeState::Idle:"
+SWEEP_PERIODIC_GUARD = "path_verify_interval().count() > 0"
+WAKE_PERIODIC_GUARD = "verify_interval.count() > 0"
+_INTERVAL_NAMES = re.compile(r"verify_interval|path_verify_ms_|chain_enabled\(")
+_WOW64 = re.compile(r"KEY_WOW64_(?:32|64)KEY")
+_PROBE_JOB_SITE = re.compile(r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob ?\{")
+PROBE_JOB_SITES = 3
+PROBE_JOB_INITIALISERS = 16  # the 12 of the job, then want_chain, create_chain_wait, chain_budget, chain_hook
+_PROBE_LAUNCH_SITE = re.compile(r"probe_launches\.push_back\(\s*\{")
+PROBE_LAUNCH_SITES = 1
+PROBE_LAUNCH_INITIALISERS = 7  # key, gen, job, status, call, verify, event
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -118,11 +232,8 @@ def body_of(text, header):
     return None if end < 0 else text[brace:end]
 
 
-def call_args(text, call_start):
-    """The top-level comma-separated arguments of the call whose '(' ends `call_start`'s token."""
-    paren = text.index("(", call_start)
-    end = matching(text, paren, "(", ")")
-    inner = text[paren + 1:end - 1]
+def _split_top(inner):
+    """Split `inner` at its top-level commas (depth counted over ()[]{} only)."""
     args, depth, cur = [], 0, []
     for ch in inner:
         if ch in "([{":
@@ -136,6 +247,35 @@ def call_args(text, call_start):
             cur.append(ch)
     args.append("".join(cur).strip())
     return args
+
+
+def call_args(text, call_start):
+    """The top-level comma-separated arguments of the call whose '(' ends `call_start`'s token."""
+    paren = text.index("(", call_start)
+    end = matching(text, paren, "(", ")")
+    return _split_top(text[paren + 1:end - 1])
+
+
+def brace_args(text, brace):
+    """The top-level comma-separated initialisers of the aggregate whose '{' is text[brace]
+    (a trailing comma does not add one); None when the braces are unbalanced."""
+    end = matching(text, brace, "{", "}")
+    if end < 0:
+        return None
+    args = _split_top(text[brace + 1:end - 1])
+    return args[:-1] if len(args) > 1 and args[-1] == "" else args
+
+
+def slice_between(text, start_token, end_token):
+    """The text between the first `start_token` and the first `end_token` after it (the start
+    token included), or None when either is missing (a missing token fails loudly)."""
+    if text is None:
+        return None
+    at = text.find(start_token)
+    if at < 0:
+        return None
+    end = text.find(end_token, at + len(start_token))
+    return None if end < 0 else text[at:end]
 
 
 _NULLISH = re.compile(r'\bnullptr\b|\bNULL\b|(?<![A-Za-z0-9_])L?""|^0$')
@@ -248,6 +388,204 @@ def problems(src):
     elif total != len(lane_moves) + forwards:
         out.append(f"{SOURCE}: `{MOVE_F3}` appears {total} times, expected the drain lane's one"
                    f" plus the factory's {forwards} forward into make_unique (pin 7)")
+
+    out.extend(chain_problems(t))
+    out.extend(install_problems(t))
+    out.extend(consumer_problems(t))
+    return out
+
+
+def chain_problems(t):
+    """Chain pins 1 to 5 (the body of `arm_chain`), 8 (no WOW64 view flag) and 9 (the
+    `ProbeJob{` initialiser count), over normalised text `t`."""
+    out = []
+    headers = t.count(CHAIN_HEADER)
+    if headers != 1:
+        out.append(f"{SOURCE}: expected exactly 1 occurrence of `{CHAIN_HEADER}`, found {headers}:"
+                   f" define it once, inline (a forward declaration or a second definition makes"
+                   f" the body lookup read the wrong body) (chain pin 1)")
+    elif re.search(re.escape(CHAIN_HEADER) + r" ?;", t):
+        out.append(f"{SOURCE}: `{CHAIN_HEADER}` is only declared here, not defined (chain pin 1)")
+    chain = body_of(t, CHAIN_HEADER)
+    if chain is None:
+        out.append(f"{SOURCE}: cannot find the body of `{CHAIN_HEADER}` (chain pins 1 to 5)")
+    else:
+        opens = [m.start() for m in re.finditer(re.escape(OPEN), chain)]
+        if len(opens) != 1:
+            out.append(f"{SOURCE}: arm_chain must make exactly 1 {OPEN} call (the node open),"
+                       f" found {len(opens)} (chain pin 1)")
+        for s in opens:
+            args = call_args(chain, s)
+            if len(args) < 2 or _NULLISH.search(args[1]):
+                out.append(f"{SOURCE}: arm_chain {OPEN} passes a null or empty subkey"
+                           f" ({args[1] if len(args) > 1 else '<no subkey argument>'!r}): a node is"
+                           f" opened by its configured prefix, never the root (chain pin 1)")
+        notifies = [m.start() for m in re.finditer(re.escape(CHAIN_NOTIFY), chain)]
+        if len(notifies) != 1:
+            out.append(f"{SOURCE}: arm_chain must make exactly 1 {CHAIN_NOTIFY} call, found"
+                       f" {len(notifies)} (chain pin 2)")
+        else:
+            nargs = call_args(chain, notifies[0])
+            if not nargs or not nargs[0].endswith(".get()"):
+                out.append(f"{SOURCE}: arm_chain's {CHAIN_NOTIFY} must arm an owned node handle"
+                           f" (first argument ending in `.get()`), found"
+                           f" `{nargs[0] if nargs else '<none>'}`: arming the predefined root"
+                           f" queues a registration that any root open or close completes"
+                           f" (chain pin 2)")
+            guard = chain.find(PREDEFINED)
+            if guard < 0 or guard > notifies[0]:
+                out.append(f"{SOURCE}: arm_chain must test {PREDEFINED} BEFORE it calls"
+                           f" {CHAIN_NOTIFY} (chain pin 2)")
+            if len(nargs) < 3 or nargs[1] != "FALSE":
+                out.append(f"{SOURCE}: arm_chain's {CHAIN_NOTIFY} must pass FALSE (non-recursive)"
+                           f" as its second argument, found"
+                           f" `{nargs[1] if len(nargs) > 1 else '<none>'}` (chain pin 5)")
+            if len(nargs) < 3 or nargs[2] != CHAIN_FILTER:
+                out.append(f"{SOURCE}: arm_chain's {CHAIN_NOTIFY} must pass exactly `{CHAIN_FILTER}`"
+                           f" as its filter, found `{nargs[2] if len(nargs) > 2 else '<none>'}`"
+                           f" (chain pin 5)")
+        if "LAST_SET" in chain:
+            out.append(f"{SOURCE}: arm_chain must not name LAST_SET: the chain is NAME-only (a"
+                       f" value write on an ancestor is not a rename) (chain pin 5)")
+        if CHAIN_LOOP not in chain:
+            out.append(f"{SOURCE}: arm_chain's node loop must start at component one,"
+                       f" `{CHAIN_LOOP}`: the hive root is never a node (chain pin 3)")
+        for rx in _CHAIN_RESULT_WRITES:
+            m = rx.search(chain)
+            if m:
+                out.append(f"{SOURCE}: arm_chain must not write the probe's own result"
+                           f" (`{m.group(0)}`): a chain failure degrades the chain and never fails"
+                           f" the establishment that carries it (chain pin 4)")
+
+    wow = _WOW64.search(t)
+    if wow:
+        out.append(f"{SOURCE}: the file names `{wow.group(0)}`: every open is the native view,"
+                   f" WOW6432Node is a literal path component (chain pin 8)")
+
+    sites = [m.end() - 1 for m in _PROBE_JOB_SITE.finditer(t)]
+    if len(sites) != PROBE_JOB_SITES:
+        out.append(f"{SOURCE}: expected exactly {PROBE_JOB_SITES} `ProbeJob{{` construction sites,"
+                   f" found {len(sites)}: a new site is one to review, then update this pin"
+                   f" (chain pin 9)")
+    for i, brace in enumerate(sites, 1):
+        args = brace_args(t, brace)
+        if args is None or len(args) != PROBE_JOB_INITIALISERS:
+            out.append(f"{SOURCE}: `ProbeJob{{` site {i} has"
+                       f" {'unbalanced braces' if args is None else len(args)} initialisers,"
+                       f" expected {PROBE_JOB_INITIALISERS}: an omitted trailing member"
+                       f" (want_chain) value-initialises to false SILENTLY (chain pin 9)")
+
+    launch_sites = [m.end() - 1 for m in _PROBE_LAUNCH_SITE.finditer(t)]
+    if len(launch_sites) != PROBE_LAUNCH_SITES:
+        out.append(f"{SOURCE}: expected exactly {PROBE_LAUNCH_SITES} `probe_launches.push_back({{`"
+                   f" construction site of ProbeLaunch, found {len(launch_sites)}: a new site is one"
+                   f" to review, then update this pin (chain pin 11)")
+    for i, brace in enumerate(launch_sites, 1):
+        args = brace_args(t, brace)
+        if args is None or len(args) != PROBE_LAUNCH_INITIALISERS:
+            out.append(f"{SOURCE}: the ProbeLaunch site {i} has"
+                       f" {'unbalanced braces' if args is None else len(args)} initialisers,"
+                       f" expected {PROBE_LAUNCH_INITIALISERS}: an omitted trailing member (event)"
+                       f" value-initialises to false SILENTLY and an event verification would be"
+                       f" counted as a periodic one (chain pin 11)")
+    return out
+
+
+def install_problems(t):
+    """Chain pin 10: the order of the repoint/disarm and the watch-side retire in the one chain
+    install, over normalised text `t`."""
+    out = []
+    headers = t.count(INSTALL_HEADER)
+    if headers != 1:
+        out.append(f"{SOURCE}: expected exactly 1 occurrence of `{INSTALL_HEADER}`, found {headers}:"
+                   f" define it once, inline (a forward declaration or a second definition makes"
+                   f" the body lookup read the wrong body) (chain pin 10)")
+    elif re.search(re.escape(INSTALL_HEADER) + r" ?;", t):
+        out.append(f"{SOURCE}: `{INSTALL_HEADER}` is only declared here, not defined (chain pin 10)")
+    body = body_of(t, INSTALL_HEADER)
+    if body is None:
+        out.append(f"{SOURCE}: cannot find the body of `{INSTALL_HEADER}` (chain pin 10)")
+        return out
+    sets = body.count(SET_WAIT)
+    if sets != 2:
+        out.append(f"{SOURCE}: the chain install must hold exactly 2 {SET_WAIT} tokens (the repoint"
+                   f" and the disarm), found {sets} (chain pin 10)")
+    keys, events = body.count(RETIRE_KEYS), body.count(RETIRE_EVENT)
+    if keys != 1:
+        out.append(f"{SOURCE}: the chain install must hold exactly 1 `{RETIRE_KEYS}` (the"
+                   f" watch-side retire), found {keys} (chain pin 10)")
+    if events != 1:
+        out.append(f"{SOURCE}: the chain install must hold exactly 1 `{RETIRE_EVENT}` (the"
+                   f" watch-side retire), found {events} (chain pin 10)")
+    retires = [i for i in (body.find(RETIRE_KEYS), body.find(RETIRE_EVENT)) if i >= 0]
+    if sets >= 1 and retires and body.rfind(SET_WAIT) > min(retires):
+        out.append(f"{SOURCE}: in the chain install the superseded chain is retired before the wait"
+                   f" is repointed or disarmed in at least one branch: the LAST {SET_WAIT} must"
+                   f" precede the first retire statement (closing a key signals the event it was"
+                   f" registered on, and a closed event must never be a live wait's target)"
+                   f" (chain pin 10)")
+    return out
+
+
+def _defined_once(t, header, pin):
+    """The problems of a helper header that is not DEFINED exactly once and inline: `body_of`
+    reads the first occurrence, so a forward declaration or a second definition would make a pin
+    read the wrong body silently."""
+    out = []
+    count = t.count(header)
+    if count != 1:
+        out.append(f"{SOURCE}: expected exactly 1 occurrence of `{header}`, found {count}: define"
+                   f" it once, inline (a forward declaration or a second definition makes the body"
+                   f" lookup read the wrong body) ({pin})")
+        return out
+    at = t.index(header)
+    brace = t.find("{", at)
+    semi = t.find(";", at)
+    if brace < 0 or (0 <= semi < brace):
+        out.append(f"{SOURCE}: `{header}` is only declared here, not defined ({pin})")
+    return out
+
+
+def consumer_problems(t):
+    """Chain pins 6a (the two helper bodies name no interval and no enablement test) and 6b (each
+    helper's call precedes the periodic guard in its Idle case), over normalised text `t`."""
+    out = []
+    for header in (CHAIN_DUE_HEADER, CHAIN_WAKE_HEADER):
+        found = _defined_once(t, header, "chain pin 6a")
+        out.extend(found)
+        if found:
+            continue
+        body = body_of(t, header)
+        if body is None:
+            out.append(f"{SOURCE}: cannot find the body of `{header}` (chain pin 6a)")
+            continue
+        named = _INTERVAL_NAMES.search(body)
+        if named:
+            out.append(f"{SOURCE}: the body of `{header}` names `{named.group(0)}`: the chain's due"
+                       f" test and wake are functions of the debt and the floor alone, never of the"
+                       f" path-verification interval or of the enablement predicate (an interval of"
+                       f" zero must neither stage owed debt nor stop the sweeper waking for it)"
+                       f" (chain pin 6a)")
+    for what, header, call, guard, end in (
+        ("sweep_locked", SWEEP_HEADER, "chain_due_locked(", SWEEP_PERIODIC_GUARD, "break;"),
+        ("next_wake_locked", NEXT_WAKE_HEADER, "chain_wake_locked(", WAKE_PERIODIC_GUARD, "continue;"),
+    ):
+        body = body_of(t, header)
+        idle = slice_between(body, IDLE_CASE, end)
+        if idle is None:
+            out.append(f"{SOURCE}: cannot find the Idle case (`{IDLE_CASE}` up to `{end}`) of"
+                       f" `{header}` (chain pin 6b)")
+            continue
+        at, periodic = idle.find(call), idle.find(guard)
+        if at < 0:
+            out.append(f"{SOURCE}: the Idle case of {what} must call `{call}...)` (chain pin 6b)")
+        elif periodic < 0:
+            out.append(f"{SOURCE}: cannot find the periodic guard `{guard}` in the Idle case of"
+                       f" {what} (chain pin 6b)")
+        elif at > periodic:
+            out.append(f"{SOURCE}: in the Idle case of {what} the call `{call}...)` must PRECEDE the"
+                       f" periodic guard `{guard}`: a call inside or after it makes the chain a"
+                       f" function of the interval (chain pin 6b)")
     return out
 
 
@@ -270,6 +608,15 @@ def mutate(src, old, new, which="first"):
         return src.replace(old, new)
     i = src.index(old) if which == "first" else src.rindex(old)
     return src[:i] + new + src[i + len(old):]
+
+
+def move_before(src, stmt, before):
+    """`stmt` removed from where it first is and re-inserted just before the first `before` that
+    follows the removal (both must be present: a stale pattern fails loudly)."""
+    assert stmt in src and before in src, f"stale move pattern: {stmt!r} / {before!r}"
+    removed = src.replace(stmt, "", 1)
+    at = removed.index(before)
+    return removed[:at] + stmt + "\n        " + removed[at:]
 
 
 # A small stand-in with the shape the guards give the real file; the self-test shows it clean,
@@ -297,6 +644,34 @@ struct ProbeJob {
         }
     }
     bool confirm(HKEY k) { return ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &k) == 0; }
+    // The chain arm: its own body, defined once and inline (chain pins 1 to 5).
+    void arm_chain(ProbeResult& r) noexcept {
+        r.chain_result = ChainResult::Attempted;
+        if (r.held_components == 0) {
+            r.chain_cause = ChainCause::root; // r.key is read, never written
+            return;
+        }
+        try {
+            std::wstring path = subkey_w;
+            for (std::uint8_t k = 1; k <= last; ++k) {
+                HKEY h = nullptr;
+                const LONG orc = ::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);
+                RegKeyHandle node;
+                if (orc == ERROR_SUCCESS)
+                    node.reset(h);
+                if (is_predefined_hkey(node.get()))
+                    continue;
+                const LONG nrc = ::RegNotifyChangeKeyValue(
+                    node.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+                    r.chain_event.get(), TRUE /*async*/);
+                if (nrc == ERROR_SUCCESS && r.key)
+                    r.chain_keys.push_back(std::move(node));
+                r.chain_err = static_cast<DWORD>(nrc); // not r.err: a chain failure never fails the result
+            }
+        } catch (...) {
+            r.chain_cause = ChainCause::exhausted;
+        }
+    }
 };
 constexpr std::size_t kRegVerifyLaneCap = 4;
 class Mechanism {
@@ -306,6 +681,128 @@ public:
         : probe_lane_(f3_counter, kProbeLaneCap),
           verify_lane_(f3_counter, kRegVerifyLaneCap),
           drain_lane_(std::move(f3_counter), kDrainLaneCap) {}
+    // The three ProbeJob construction sites (chain pin 9): 16 initialisers each.
+    void watch() {
+        job.emplace(ProbeJob{root, std::move(subkey_w), rp->key, core_, w, /*create_wait=*/true,
+                             probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
+                             /*confirm_commit=*/path_verify_interval().count() > 0,
+                             /*is_verification=*/false, /*want_chain=*/chain_wanted,
+                             /*create_chain_wait=*/chain_wanted, chain_traversal_budget(), chain_hook_});
+    }
+    void on_fire(RegWatch& w) {
+        job.emplace(ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
+                             /*create_wait=*/w.wait == nullptr, probe_hook_, traversal_budget(),
+                             name_hook_, RegKeyHandle{},
+                             /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
+                             /*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,
+                             /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_});
+    }
+    void sweep(RegWatch& w) {
+        work.probe_launches.push_back(
+            {w.spark_key, gen_ + 1,
+             ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w, /*create_wait=*/w.wait == nullptr,
+                      probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
+                      /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
+                      /*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,
+                      /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_},
+             DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
+             /*event=*/w.verify_probe && w.chain.snap != 0});
+    }
+    // The chain install (chain pin 10): defined once, inline. The wait is repointed or disarmed
+    // BEFORE the superseded chain is retired, in both branches; the result-side disposal of the
+    // keep branch and of a degraded entry (rule 0) is not constrained.
+    bool install_chain_locked(RegWatch& w, ProbeResult& res, SweepWork& work) {
+        try {
+            chain_stage(RegistryChainStage::install);
+        } catch (...) {
+            work.old_chains.push_back(std::move(res.chain_keys));
+            if (res.chain_event)
+                work.old_events.push_back(std::move(res.chain_event));
+            return false;
+        }
+        if (res.chain_result == ChainResult::NotAttempted) {
+            work.old_chains.push_back(std::move(res.chain_keys));
+            return true;
+        }
+        if (!w.chain_wait && res.chain_wait)
+            w.chain_wait = res.chain_wait.release();
+        if (res.chain_nodes > 0 && w.chain_wait) {
+            ::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);
+            chain_record(RegistryChainStage::repoint);
+        } else if (w.chain_wait) {
+            ::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);
+            chain_record(RegistryChainStage::disarm);
+        }
+        chain_record(RegistryChainStage::retire);
+        work.old_chains.push_back(std::move(w.chain_keys));
+        if (w.chain_event)
+            work.old_events.push_back(std::move(w.chain_event));
+        w.chain_keys = std::move(res.chain_keys);
+        w.chain_event = std::move(res.chain_event);
+        return true;
+    }
+    // The chain consumer (chain pins 6a and 6b): two helpers, each defined once and inline, neither
+    // naming an interval or the enablement predicate; each CALLED before the periodic guard of its
+    // Idle case, so neither can sit inside the `interval > 0` test.
+    bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
+        if (!w.chain.owed() || !w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle ||
+            now < w.chain.due_at)
+            return false;
+        if (verify_lane_.active_workers() >= kRegVerifyLaneCap) {
+            w.chain.due_at = now + sweep_cadence();
+            return false;
+        }
+        registry_chain::stage(w.chain, now, admission_seed());
+        w.verify_probe = true;
+        w.probe = ProbeState::Deferred;
+        return true;
+    }
+    void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {
+        if (w.armed && w.chain.owed() && w.chain.snap == 0)
+            wake = std::min(wake, w.chain.due_at);
+    }
+    Clock::time_point next_wake_locked(Clock::time_point now) const {
+        auto wake = now + std::chrono::hours(1);
+        const auto verify_interval = path_verify_interval();
+        for (const auto& [k, w] : watches_) {
+            switch (w->probe) {
+            case ProbeState::Pending:
+                wake = std::min(wake, now + cadence);
+                break;
+            case ProbeState::Idle:
+                if (w->armed && w->needs_resync)
+                    wake = std::min(wake, w->resync_retry_at);
+                chain_wake_locked(*w, wake);
+                if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)
+                    wake = std::min(wake, w->last_verify_at + verify_interval);
+                continue;
+            }
+        }
+        return wake;
+    }
+    void sweep_locked(SweepWork& work) {
+        for (auto& [k, wp] : watches_) {
+            RegWatch& w = *wp;
+            switch (w.probe) {
+            case ProbeState::Pending:
+                break;
+            case ProbeState::Idle: {
+                if (w.armed && w.needs_resync && now >= w.resync_retry_at)
+                    w.needs_resync = false;
+                const bool chain_staged = chain_due_locked(w, work, now);
+                if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&
+                    now - w.last_verify_at >= path_verify_interval()) {
+                    w.last_verify_at = now;
+                    if (!chain_staged) {
+                        w.verify_probe = true;
+                        w.probe = ProbeState::Deferred;
+                    }
+                }
+                break;
+            }
+            }
+        }
+    }
 private:
     // The three lanes, in the order the real file declares them (pin 7).
     SparkDetachedLane probe_lane_;
@@ -436,6 +933,435 @@ class RegistryRootGuardPin(unittest.TestCase):
             with self.subTest(mutation=name):
                 self.assertNotEqual(problems(mutated), [], f"mutation not caught: {name}")
 
+    def test_chain_mutations_are_caught(self):
+        # Chain pins 1 to 5, 8 and 9 (A-4): each violation planted in the stand-in, which is
+        # first shown clean (test_stand_in_is_clean). The mutation numbers (M..) are this gate's own labels.
+        open_chain = "::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);"
+        guard = "if (is_predefined_hkey(node.get()))\n                    continue;"
+        notify = "::RegNotifyChangeKeyValue(\n                    node.get(), FALSE,"
+        filt = "REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC"
+        site1_tail = "chain_traversal_budget(), chain_hook_});\n    }\n    void on_fire"
+        site3_tail = "chain_traversal_budget(), chain_hook_},\n             DetachedLaunch"
+        cases = {
+            # pin 2, M20: the predefined-handle guard
+            "the predefined guard removed from arm_chain (M20)": mutate(GOOD, guard, ""),
+            "the predefined guard only in a comment":
+                mutate(GOOD, guard, "// " + guard.split("\n")[0] + "\n                    ;"),
+            "the predefined guard after the notify":
+                mutate(mutate(GOOD, guard, ""), "r.chain_err = static_cast<DWORD>(nrc);",
+                       "if (is_predefined_hkey(node.get())) continue;\n"
+                       "                r.chain_err = static_cast<DWORD>(nrc);"),
+            # pin 1, M21: the node open
+            "the node open with nullptr (M21)":
+                mutate(GOOD, "RegOpenKeyExW(root, path.c_str()", "RegOpenKeyExW(root, nullptr"),
+            "the node open through the ternary (M21)":
+                mutate(GOOD, "RegOpenKeyExW(root, path.c_str()",
+                       "RegOpenKeyExW(root, p.empty() ? nullptr : path.c_str()"),
+            "the node open with an empty literal":
+                mutate(GOOD, "RegOpenKeyExW(root, path.c_str()", 'RegOpenKeyExW(root, L""'),
+            "a second open in arm_chain": mutate(GOOD, open_chain, open_chain + "\n " + open_chain),
+            "the node open removed": mutate(GOOD, open_chain, "const LONG orc2 = 0;"),
+            # pin 2, M22: what the notify is armed on
+            "the notify armed on the root (M22)":
+                mutate(GOOD, notify, "::RegNotifyChangeKeyValue(\n                    root, FALSE,"),
+            "the notify armed on a bare handle": mutate(GOOD, notify,
+                "::RegNotifyChangeKeyValue(\n                    h, FALSE,"),
+            "a second notify in arm_chain":
+                mutate(GOOD, "r.chain_err = static_cast<DWORD>(nrc);",
+                       "::RegNotifyChangeKeyValue(node.get(), FALSE, " + filt + ", e, TRUE);"),
+            "the notify removed":
+                mutate(GOOD, "::RegNotifyChangeKeyValue(", "::RegNotifyChangeKeyValue2("),
+            # pin 5, M23: non-recursive and NAME-only
+            "LAST_SET added to the filter (M23)":
+                mutate(GOOD, filt, "REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET"
+                                   " | REG_NOTIFY_THREAD_AGNOSTIC"),
+            "the subtree flag TRUE (M23)":
+                mutate(GOOD, "node.get(), FALSE,", "node.get(), TRUE,"),
+            "THREAD_AGNOSTIC dropped from the filter":
+                mutate(GOOD, filt, "REG_NOTIFY_CHANGE_NAME"),
+            "LAST_SET named only in the body (not in the filter)":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;",
+                       "r.chain_result = ChainResult::Attempted; auto f = REG_NOTIFY_CHANGE_LAST_SET;"),
+            # pin 3: the loop never starts at the root
+            "the node loop starting at zero": mutate(GOOD, "for (std::uint8_t k = 1;",
+                                                     "for (std::uint8_t k = 0;"),
+            "the node loop removed": mutate(GOOD, "for (std::uint8_t k = 1;", "for (;"),
+            # pin 4, M31: the probe's own result is never written by the chain
+            "arm_chain writes r.ok (M31)":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;", "r.ok = false;"),
+            "arm_chain writes r.err":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;", "r.err = ERROR_ACCESS_DENIED;"),
+            "arm_chain writes r.stage":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;", 'r.stage = "chain";'),
+            "arm_chain assigns r.key":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;", "r.key = RegKeyHandle{};"),
+            "arm_chain resets r.key":
+                mutate(GOOD, "r.chain_result = ChainResult::Attempted;", "r.key.reset();"),
+            # pin 8, M41: the native view
+            "a WOW64_32 flag on the node open (M41)":
+                mutate(GOOD, "path.c_str(), 0, KEY_NOTIFY", "path.c_str(), 0, KEY_NOTIFY | KEY_WOW64_32KEY"),
+            "a WOW64_64 flag on the node open (M41)":
+                mutate(GOOD, "path.c_str(), 0, KEY_NOTIFY", "path.c_str(), 0, KEY_NOTIFY | KEY_WOW64_64KEY"),
+            "a WOW64 flag on the confirming open":
+                mutate(GOOD, "subkey_w.c_str(), 0, KEY_NOTIFY, &k", "subkey_w.c_str(), 0, KEY_NOTIFY | KEY_WOW64_64KEY, &k"),
+            # pin 9, M42: the ProbeJob initialiser count
+            "the first ProbeJob site with 15 initialisers (M42)":
+                mutate(GOOD, site1_tail, "chain_traversal_budget()});\n    }\n    void on_fire"),
+            "the last ProbeJob site with 15 initialisers (M42)":
+                mutate(GOOD, site3_tail, "chain_traversal_budget()},\n             DetachedLaunch"),
+            "a ProbeJob site omitting want_chain and create_chain_wait":
+                mutate(GOOD, "/*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,\n"
+                             "                             /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, ",
+                       "/*is_verification=*/w.verify_probe, "),
+            "a ProbeJob site with 17 initialisers":
+                mutate(GOOD, site1_tail, "chain_traversal_budget(), chain_hook_, 0});\n    }\n    void on_fire"),
+            "a fourth ProbeJob site":
+                GOOD + "\nvoid x() { ProbeJob{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
+            "a fourth ProbeJob site spelled with a space":
+                GOOD + "\nvoid x() { ProbeJob {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
+            "a ProbeJob site removed":
+                mutate(GOOD, "job.emplace(ProbeJob{root, std::move(subkey_w)", "job.emplace(ProbeJobX{root, std::move(subkey_w)"),
+            # pin 11: the ProbeLaunch initialiser count
+            "the ProbeLaunch site with 6 initialisers (the event dropped)":
+                mutate(GOOD, "/*event=*/w.verify_probe && w.chain.snap != 0}", "}"),
+            "the ProbeLaunch site with 8 initialisers":
+                mutate(GOOD, "/*event=*/w.verify_probe && w.chain.snap != 0}", "/*event=*/w.verify_probe && w.chain.snap != 0, 0}"),
+            "a second ProbeLaunch site":
+                GOOD + "\nvoid x() { work.probe_launches.push_back({1,2,3,4,5,6,7}); }\n",
+            "the ProbeLaunch site removed":
+                mutate(GOOD, "work.probe_launches.push_back(", "work.probe_launches.emplace_back("),
+            # the body lookup itself
+            "arm_chain renamed away": mutate(GOOD, CHAIN_HEADER, "void arm_it(ProbeResult& r) noexcept"),
+            "arm_chain forward-declared before its definition":
+                mutate(GOOD, "struct ProbeJob {", "struct ProbeJob {\n    " + CHAIN_HEADER + ";"),
+            "arm_chain defined twice": mutate(GOOD, "struct ProbeJob {", "struct ProbeJob {\n    "
+                                              + CHAIN_HEADER + " {}"),
+            "arm_chain declared without noexcept": mutate(GOOD, CHAIN_HEADER, "void arm_chain(ProbeResult& r)"),
+        }
+        # Each mutation must be caught by the pin it targets, not merely by some pin.
+        expected = {
+            'the predefined guard removed from arm_chain (M20)':
+                'chain pin 2',
+            'the predefined guard only in a comment':
+                'chain pin 2',
+            'the predefined guard after the notify':
+                'chain pin 2',
+            'the node open with nullptr (M21)':
+                'chain pin 1',
+            'the node open through the ternary (M21)':
+                'chain pin 1',
+            'the node open with an empty literal':
+                'chain pin 1',
+            'a second open in arm_chain':
+                'chain pin 1',
+            'the node open removed':
+                'chain pin 1',
+            'the notify armed on the root (M22)':
+                'chain pin 2',
+            'the notify armed on a bare handle':
+                'chain pin 2',
+            'a second notify in arm_chain':
+                'chain pin 2',
+            'the notify removed':
+                'chain pin 2',
+            'LAST_SET added to the filter (M23)':
+                'chain pin 5',
+            'the subtree flag TRUE (M23)':
+                'chain pin 5',
+            'THREAD_AGNOSTIC dropped from the filter':
+                'chain pin 5',
+            'LAST_SET named only in the body (not in the filter)':
+                'chain pin 5',
+            'the node loop starting at zero':
+                'chain pin 3',
+            'the node loop removed':
+                'chain pin 3',
+            'arm_chain writes r.ok (M31)':
+                'chain pin 4',
+            'arm_chain writes r.err':
+                'chain pin 4',
+            'arm_chain writes r.stage':
+                'chain pin 4',
+            'arm_chain assigns r.key':
+                'chain pin 4',
+            'arm_chain resets r.key':
+                'chain pin 4',
+            'a WOW64_32 flag on the node open (M41)':
+                'chain pin 8',
+            'a WOW64_64 flag on the node open (M41)':
+                'chain pin 8',
+            'a WOW64 flag on the confirming open':
+                'chain pin 8',
+            'the first ProbeJob site with 15 initialisers (M42)':
+                'chain pin 9',
+            'the last ProbeJob site with 15 initialisers (M42)':
+                'chain pin 9',
+            'a ProbeJob site omitting want_chain and create_chain_wait':
+                'chain pin 9',
+            'a ProbeJob site with 17 initialisers':
+                'chain pin 9',
+            'a fourth ProbeJob site':
+                'chain pin 9',
+            'a fourth ProbeJob site spelled with a space':
+                'chain pin 9',
+            'a ProbeJob site removed':
+                'chain pin 9',
+            'the ProbeLaunch site with 6 initialisers (the event dropped)':
+                'chain pin 11',
+            'the ProbeLaunch site with 8 initialisers':
+                'chain pin 11',
+            'a second ProbeLaunch site':
+                'chain pin 11',
+            'the ProbeLaunch site removed':
+                'chain pin 11',
+            'arm_chain renamed away':
+                'chain pin 1',
+            'arm_chain forward-declared before its definition':
+                'chain pin 1',
+            'arm_chain defined twice':
+                'chain pin 1',
+            'arm_chain declared without noexcept':
+                'chain pin 1',
+        }
+        self.assertEqual(set(cases), set(expected), "every chain mutation names its pin")
+        for name, mutated in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                self.assertIn(expected[name], " ".join(found), f"caught by the wrong pin: {name}")
+
+    def test_install_mutations_are_caught(self):
+        # Chain pin 10 (A-5), M35: the order of the repoint/disarm and the watch-side retire in
+        # the chain install, each violation planted in the stand-in (first shown clean by
+        # test_stand_in_is_clean). The expected text names the part of the pin that must catch it.
+        retire_keys = "work.old_chains.push_back(std::move(w.chain_keys));"
+        retire_event = "if (w.chain_event)\n            work.old_events.push_back(std::move(w.chain_event));"
+        retire_block = ("chain_record(RegistryChainStage::retire);\n        " + retire_keys + "\n        "
+                        + retire_event + "\n")
+        first_branch = "if (res.chain_nodes > 0 && w.chain_wait) {"
+        disarm_call = "::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);"
+        repoint_call = "::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);"
+        keep_branch = "if (!w.chain_wait && res.chain_wait)"
+
+        moved = move_before
+
+        cases = {
+            # M35: the retire ahead of the repoint/disarm (both statements, either branch)
+            "both retire statements moved ahead of both branches (M35)":
+                (moved(GOOD, retire_block, first_branch), "precede the first retire statement"),
+            "the keys retire moved ahead of both branches (M35)":
+                (moved(GOOD, retire_keys, first_branch), "precede the first retire statement"),
+            "the event retire moved ahead of both branches (M35)":
+                (moved(GOOD, retire_event, first_branch), "precede the first retire statement"),
+            "the keys retire moved into the disarm branch, ahead of its wait call (M35)":
+                (moved(GOOD, retire_keys, disarm_call), "precede the first retire statement"),
+            "the event retire moved ahead of the keep branch":
+                (moved(GOOD, retire_event, keep_branch), "precede the first retire statement"),
+            # M35: a second retire statement planted ahead of the disarm branch
+            "a second keys retire planted ahead of the disarm call (M35)":
+                (mutate(GOOD, disarm_call, retire_keys + "\n            " + disarm_call),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "a second keys retire planted ahead of the repoint call (M35)":
+                (mutate(GOOD, repoint_call, retire_keys + "\n            " + repoint_call),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "a second event retire planted ahead of the disarm call (M35)":
+                (mutate(GOOD, disarm_call, retire_event + "\n            " + disarm_call),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            "the keys retire duplicated after the first":
+                (mutate(GOOD, retire_keys, retire_keys + "\n        " + retire_keys),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            # the counts of the wait calls
+            "a third SetThreadpoolWait in the install":
+                (mutate(GOOD, disarm_call, disarm_call + "\n            " + disarm_call),
+                 "exactly 2 SetThreadpoolWait("),
+            "the disarm call removed":
+                (mutate(GOOD, disarm_call, "(void)0;"), "exactly 2 SetThreadpoolWait("),
+            "the repoint call removed":
+                (mutate(GOOD, repoint_call, "(void)0;"), "exactly 2 SetThreadpoolWait("),
+            "the repoint call only in a comment":
+                (mutate(GOOD, repoint_call, "// " + repoint_call + "\n            ;"),
+                 "exactly 2 SetThreadpoolWait("),
+            # the exact spelling of the two watch-side statements
+            "the keys retire spelled with emplace_back":
+                (mutate(GOOD, retire_keys, "work.old_chains.emplace_back(std::move(w.chain_keys));"),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "the event retire spelled with spaces inside the move":
+                (mutate(GOOD, "std::move(w.chain_event));", "std::move( w.chain_event ));"),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            "the keys retire only in a comment":
+                (mutate(GOOD, retire_keys, "// " + retire_keys + "\n        ;"),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "the event retire through a helper":
+                (mutate(GOOD, retire_event, "retire_event(w, work);"),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            # the body lookup itself
+            "the install renamed away":
+                (mutate(GOOD, INSTALL_HEADER, "bool install_it(RegWatch& w, ProbeResult& res, SweepWork& work)"),
+                 "chain pin 10"),
+            "the install forward-declared before its definition":
+                (mutate(GOOD, "struct ProbeJob {", INSTALL_HEADER + ";\nstruct ProbeJob {"),
+                 "expected exactly 1 occurrence"),
+            "the install defined twice":
+                (mutate(GOOD, "struct ProbeJob {", INSTALL_HEADER + " { return true; }\nstruct ProbeJob {"),
+                 "expected exactly 1 occurrence"),
+            "the install declared with another parameter list":
+                (mutate(GOOD, INSTALL_HEADER, "bool install_chain_locked(RegWatch& w, ProbeResult& res)"),
+                 "chain pin 10"),
+        }
+        for name, (mutated, text) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                joined = " ".join(found)
+                self.assertIn("chain pin 10", joined, f"not caught by pin 10: {name}")
+                self.assertIn(text, joined, f"caught by the wrong part of pin 10: {name}")
+
+    def test_install_allowed_shapes_stay_clean(self):
+        # What pin 10 must NOT flag: the result-side disposal (rule 0) anywhere in the body, ahead
+        # of any wait call, and the names of the calls in literals and comments.
+        disposal = "work.old_chains.push_back(std::move(res.chain_keys));"
+        ahead = mutate(GOOD, "if (res.chain_nodes > 0 && w.chain_wait) {",
+                       disposal + "\n        if (res.chain_event)\n"
+                       "            work.old_events.push_back(std::move(res.chain_event));\n"
+                       "        if (res.chain_nodes > 0 && w.chain_wait) {")
+        self.assertEqual(problems(ahead), [])
+        noisy = mutate(GOOD, "chain_record(RegistryChainStage::retire);",
+                       '// ::SetThreadpoolWait(w.chain_wait, nullptr, nullptr); old_chains.push_back(std::move(w.chain_keys))\n'
+                       '        const char* s = "SetThreadpoolWait( old_events.push_back(std::move(w.chain_event))";\n'
+                       "        chain_record(RegistryChainStage::retire);")
+        self.assertEqual(problems(noisy), [])
+
+    def test_consumer_mutations_are_caught(self):
+        # Chain pins 6a and 6b (A-6b), M11 and its family, each violation planted in the stand-in
+        # (first shown clean by test_stand_in_is_clean). The expected text names the pin and the
+        # part of it that must catch the mutation.
+        due_call = "const bool chain_staged = chain_due_locked(w, work, now);"
+        wake_call = "chain_wake_locked(*w, wake);"
+        sweep_guard = ("if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&\n"
+                       "                    now - w.last_verify_at >= path_verify_interval()) {")
+        wake_guard = "if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)"
+        due_def = "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {"
+        wake_def = "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
+        due_test = "if (!w.chain.owed() || !w.armed"
+        wake_test = "if (w.armed && w.chain.owed() && w.chain.snap == 0)"
+        no_stage = "const bool chain_staged = false;"
+        cases = {
+            # 6b, M11: the sweep's call inside the periodic guard, or after it, or gone
+            "the due call moved inside the periodic guard (M11)":
+                (mutate(mutate(GOOD, due_call, no_stage), "w.last_verify_at = now;",
+                        "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call moved after the periodic guard (M11)":
+                (mutate(mutate(GOOD, due_call, no_stage), "                break;\n            }\n            }\n        }\n    }\nprivate:",
+                        "                chain_due_locked(w, work, now);\n                break;\n            }\n            }\n        }\n    }\nprivate:"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call gated by the interval (M11)":
+                (mutate(GOOD, due_call,
+                        "const bool chain_staged = path_verify_interval().count() > 0 && chain_due_locked(w, work, now);"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call removed":
+                (mutate(GOOD, due_call, no_stage), "must call `chain_due_locked(...)`"),
+            "the due call only in a comment":
+                (mutate(GOOD, due_call, "const bool chain_staged = false; // chain_due_locked(w, work, now);"),
+                 "must call `chain_due_locked(...)`"),
+            # 6b, M11: the wake clause
+            "the wake call moved inside the periodic guard (M11)":
+                (mutate(mutate(GOOD, wake_call, ""), "wake = std::min(wake, w->last_verify_at + verify_interval);",
+                        "{ chain_wake_locked(*w, wake); wake = std::min(wake, w->last_verify_at + verify_interval); }"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call moved after the periodic guard (M11)":
+                (mutate(mutate(GOOD, wake_call, ""), "w->last_verify_at + verify_interval);\n                continue;\n",
+                        "w->last_verify_at + verify_interval);\n                chain_wake_locked(*w, wake);\n                continue;\n"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call gated by the interval (M11)":
+                (mutate(GOOD, wake_call, "if (verify_interval.count() > 0) chain_wake_locked(*w, wake);"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call removed":
+                (mutate(GOOD, wake_call, ""), "must call `chain_wake_locked(...)`"),
+            "the wake call only in a comment":
+                (mutate(GOOD, wake_call, "// chain_wake_locked(*w, wake);"), "must call `chain_wake_locked(...)`"),
+            "the Idle case of sweep_locked renamed away":
+                (mutate(GOOD, "case ProbeState::Idle: {", "case ProbeState::Quiet: {"), "cannot find the Idle case"),
+            "the Idle case of next_wake_locked without its exit":
+                (mutate(GOOD, "w->last_verify_at + verify_interval);\n                continue;\n",
+                        "w->last_verify_at + verify_interval);\n                (void)0;\n"), "cannot find the Idle case"),
+            "the periodic guard of the sweep renamed (a stale pin)":
+                (mutate(GOOD, sweep_guard, "if (w.armed && interval_on(w)) {"), "cannot find the periodic guard"),
+            # 6a, M11: the helper bodies name an interval or the enablement predicate
+            "the due test reading path_verify_interval (6a)":
+                (mutate(GOOD, due_test, "if (path_verify_interval().count() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `verify_interval`"),
+            "the due test reading verify_interval (6a)":
+                (mutate(GOOD, due_test, "if (verify_interval.count() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `verify_interval`"),
+            "the due test reading path_verify_ms_ (6a)":
+                (mutate(GOOD, due_test, "if (path_verify_ms_.load() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `path_verify_ms_`"),
+            "the due test consulting chain_enabled (6a)":
+                (mutate(GOOD, due_test, "if (!chain_enabled(w) || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `chain_enabled(`"),
+            "the wake reading verify_interval (6a)":
+                (mutate(GOOD, wake_test, "if (verify_interval_ms() > 0 && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `verify_interval`"),
+            "the wake reading path_verify_interval (6a)":
+                (mutate(GOOD, wake_test, "if (path_verify_interval().count() > 0 && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `verify_interval`"),
+            "the wake consulting chain_enabled (6a)":
+                (mutate(GOOD, wake_test, "if (chain_enabled(w) && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `chain_enabled(`"),
+            # 6a: the body lookup itself
+            "the due helper renamed away":
+                (mutate(GOOD, due_def, "bool chain_due_now(RegWatch& w, SweepWork& work, Clock::time_point now) {"),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the wake helper renamed away":
+                (mutate(GOOD, wake_def, "void chain_wake_now(const RegWatch& w, Clock::time_point& wake) const {"),
+                 "expected exactly 1 occurrence of `void chain_wake_locked(`"),
+            "the due helper forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    bool chain_due_locked(RegWatch&, SweepWork&, Clock::time_point);"),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the wake helper forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    void chain_wake_locked(const RegWatch&, Clock::time_point&) const;"),
+                 "expected exactly 1 occurrence of `void chain_wake_locked(`"),
+            "the due helper defined twice":
+                (mutate(GOOD, due_def, "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) { return false; }\n    " + due_def),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the due helper only declared (the definition elsewhere under another name)":
+                (mutate(GOOD, due_def, "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now);\n    bool other(RegWatch& w) {"),
+                 "is only declared here, not defined"),
+        }
+        for name, (mutated, text) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                joined = " ".join(found)
+                self.assertTrue("chain pin 6a" in joined or "chain pin 6b" in joined,
+                                f"not caught by pin 6a or 6b: {name}")
+                self.assertIn(text, joined, f"caught by the wrong part of pins 6a/6b: {name}")
+
+    def test_consumer_allowed_shapes_stay_clean(self):
+        # What pins 6a and 6b must NOT flag: the names in comments and literals, an interval used
+        # OUTSIDE the two helper bodies (the periodic guard itself), a helper call in a nested
+        # branch that still precedes the periodic guard, and the stage call spelled across lines.
+        noisy = mutate(GOOD, "registry_chain::stage(w.chain, now, admission_seed());",
+                       "// path_verify_interval() is not read here; chain_enabled( neither\n"
+                       '        const char* s = "verify_interval path_verify_ms_ chain_enabled(";\n'
+                       "        registry_chain::stage(w.chain, now,\n                              admission_seed());")
+        self.assertEqual(problems(noisy), [])
+        nested = mutate(GOOD, "const bool chain_staged = chain_due_locked(w, work, now);",
+                        "bool chain_staged = false;\n                if (w.armed) {\n"
+                        "                    chain_staged = chain_due_locked(w, work, now);\n                }")
+        self.assertEqual(problems(nested), [])
+
+    def test_chain_allowed_shapes_stay_clean(self):
+        # Things the chain pins must NOT flag: a READ of r.key, `r.key == x`, a name that only
+        # begins like a result field, chain_err/chain_* fields, literals and comments.
+        reads = mutate(GOOD, "r.chain_result = ChainResult::Attempted;",
+                       "r.chain_result = ChainResult::Attempted; if (r.key == nullptr) {} "
+                       "const bool had = bool(r.key); r.chain_nodes = 0; r.chain_cause = X; "
+                       'const char* s = "r.ok = false; KEY_WOW64_32KEY RegOpenKeyExW(root, nullptr"; '
+                       "// r.err = 1; LAST_SET\n")
+        self.assertEqual(problems(reads), [])
+
     def test_real_source_guard_mutations_are_caught(self):
         # The same polarity and vacuity mutations, planted in memory in the real file (the file
         # on disk is never touched). The unmutated file is shown clean first.
@@ -462,6 +1388,160 @@ class RegistryRootGuardPin(unittest.TestCase):
         for name, mutated in cases.items():
             with self.subTest(mutation=name):
                 self.assertNotEqual(problems(mutated), [], f"mutation not caught: {name}")
+
+    def test_real_source_chain_mutations_are_caught(self):
+        # The chain mutations planted in memory in the real file (the file on disk is never
+        # touched), each caught by the pin it targets. The unmutated file is shown clean first.
+        src = (ROOT / SOURCE).read_text(encoding="utf-8")
+        self.assertEqual(problems(src), [], HINT)
+        attempted = "r.chain_result = registry_chain::ChainResult::Attempted;"
+        open_node = "RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY,"
+        # Pin 10: the real install's own statements (raw text, spelled as the source spells them).
+        retire_keys = "work.old_chains.push_back(std::move(w.chain_keys));"
+        retire_event = ("if (w.chain_event)\n            "
+                        "work.old_events.push_back(std::move(w.chain_event));")
+        first_branch = "if (res.chain_nodes > 0 && w.chain_wait) {"
+        disarm_call = "::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);"
+        repoint_call = "::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);"
+        cases = {
+            "the predefined guard removed from arm_chain (M20)":
+                (mutate(src, "if (is_predefined_hkey(node.get())) {", "if (false) {"),
+                 "chain pin 2"),
+            "the node open with nullptr (M21)":
+                (mutate(src, "RegOpenKeyExW(root, path.c_str()", "RegOpenKeyExW(root, nullptr"),
+                 "chain pin 1"),
+            "a second node open (M21)":
+                (mutate(src, attempted, attempted + " ::" + open_node + " nullptr);"),
+                 "chain pin 1"),
+            "the notify armed on the root (M22)":
+                (mutate(src, "node.get(), FALSE, REG_NOTIFY_CHANGE_NAME",
+                        "root, FALSE, REG_NOTIFY_CHANGE_NAME"), "chain pin 2"),
+            "LAST_SET added to the filter (M23)":
+                (mutate(src, "node.get(), FALSE, REG_NOTIFY_CHANGE_NAME |",
+                        "node.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET |"),
+                 "chain pin 5"),
+            "the subtree flag TRUE (M23)":
+                (mutate(src, "node.get(), FALSE,", "node.get(), TRUE,"), "chain pin 5"),
+            "the node loop starting at zero":
+                (mutate(src, "for (std::uint8_t k = 1;", "for (std::uint8_t k = 0;"),
+                 "chain pin 3"),
+            "arm_chain writes r.ok (M31)": (mutate(src, attempted, attempted + " r.ok = false;"),
+                                            "chain pin 4"),
+            "arm_chain writes r.err": (mutate(src, attempted, attempted + " r.err = 5;"),
+                                       "chain pin 4"),
+            "arm_chain writes r.stage": (mutate(src, attempted, attempted + ' r.stage = "x";'),
+                                         "chain pin 4"),
+            "a WOW64_32 flag on the node open (M41)":
+                (mutate(src, open_node, "RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY |"
+                                        " KEY_WOW64_32KEY,"), "chain pin 8"),
+            "a WOW64_64 flag on the walk's open (M41)":
+                (mutate(src, "RegOpenKeyExW(root, wp.c_str(), 0, KEY_NOTIFY,",
+                        "RegOpenKeyExW(root, wp.c_str(), 0, KEY_NOTIFY | KEY_WOW64_64KEY,"),
+                 "chain pin 8"),
+            "the first ProbeJob site with 15 initialisers (M42)":
+                (mutate(src, "chain_traversal_budget(), chain_hook_});",
+                        "chain_traversal_budget()});"), "chain pin 9"),
+            "the second ProbeJob site with 15 initialisers (M42)":
+                (mutate(src, "chain_traversal_budget(), chain_hook_});",
+                        "chain_traversal_budget()});", "last"), "chain pin 9"),
+            "the third ProbeJob site with 15 initialisers (M42)":
+                (mutate(src, "chain_traversal_budget(), chain_hook_},",
+                        "chain_traversal_budget()},"), "chain pin 9"),
+            "arm_chain forward-declared before its definition":
+                (mutate(src, "struct ProbeJob {", "struct ProbeJob {\n    " + CHAIN_HEADER + ";"),
+                 "chain pin 1"),
+            "a fourth ProbeJob construction site":
+                (src + "\nvoid x() { ProbeJob{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
+                 "chain pin 9"),
+            # Pin 11 (A-6c), planted in memory in the real ProbeLaunch site.
+            "the ProbeLaunch site with 6 initialisers (the event dropped)":
+                (mutate(src, "/*event=*/w.verify_probe && w.chain.snap != 0}", "}"), "chain pin 11"),
+            "the ProbeLaunch site with 8 initialisers":
+                (mutate(src, "/*event=*/w.verify_probe && w.chain.snap != 0}", "/*event=*/w.verify_probe && w.chain.snap != 0, 0}"),
+                 "chain pin 11"),
+            "a second ProbeLaunch construction site":
+                (src + "\nvoid x() { work.probe_launches.push_back({1,2,3,4,5,6,7}); }\n",
+                 "chain pin 11"),
+            # Pin 10 (A-5), M35, planted in memory in the real install.
+            "the keys retire moved ahead of the repoint branch (M35)":
+                (move_before(src, retire_keys, first_branch), "chain pin 10"),
+            "the event retire moved ahead of the repoint branch (M35)":
+                (move_before(src, retire_event, first_branch), "chain pin 10"),
+            "both retire statements moved ahead of the repoint branch (M35)":
+                (move_before(move_before(src, retire_event, first_branch), retire_keys,
+                             first_branch), "chain pin 10"),
+            "the keys retire moved between the repoint and the disarm branch (M35)":
+                (move_before(src, retire_keys, "} else if (w.chain_wait) {"), "chain pin 10"),
+            "a second keys retire planted ahead of the disarm call (M35)":
+                (mutate(src, disarm_call, retire_keys + " " + disarm_call, "last"), "chain pin 10"),
+            "a second event retire planted ahead of the repoint call (M35)":
+                (mutate(src, repoint_call, retire_event + " " + repoint_call), "chain pin 10"),
+            "a third SetThreadpoolWait in the install":
+                (mutate(src, disarm_call, disarm_call + " " + disarm_call, "last"), "chain pin 10"),
+            "the install forward-declared before its definition":
+                (mutate(src, "class WindowsRegistryMechanism final : public ISparkMechanism {",
+                        INSTALL_HEADER + ";\nclass WindowsRegistryMechanism final : public ISparkMechanism {"),
+                 "chain pin 10"),
+        }
+        for name, (mutated, pin) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                self.assertIn(pin, " ".join(found), f"caught by the wrong pin: {name}")
+
+    def test_real_source_consumer_mutations_are_caught(self):
+        # Chain pins 6a and 6b (A-6b), M11 and its family, planted in memory in the real file (the
+        # file on disk is never touched), each caught by the pin it targets. The unmutated file is
+        # shown clean first.
+        src = (ROOT / SOURCE).read_text(encoding="utf-8")
+        self.assertEqual(problems(src), [], HINT)
+        due_call = "const bool chain_staged = chain_due_locked(w, work, now);"
+        wake_call = "chain_wake_locked(*w, wake);"
+        no_stage = "const bool chain_staged = false;"
+        sweep_stamp = "w.last_verify_at = now;\n                    if (!chain_staged) {"
+        wake_clause = "wake = std::min(wake, w->last_verify_at + verify_interval);"
+        due_def = "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {"
+        wake_def = "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
+        class_head = "class WindowsRegistryMechanism final : public ISparkMechanism {"
+        cases = {
+            "the due call moved inside the periodic guard (M11)":
+                (mutate(mutate(src, due_call, no_stage), sweep_stamp,
+                        "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);\n"
+                        "                    if (!chain_staged) {"), "chain pin 6b"),
+            "the due call gated by the interval (M11)":
+                (mutate(src, due_call, "const bool chain_staged = path_verify_interval().count() > 0 &&"
+                                       " chain_due_locked(w, work, now);"), "chain pin 6b"),
+            "the due call removed": (mutate(src, due_call, no_stage), "chain pin 6b"),
+            "the wake call moved inside the periodic guard (M11)":
+                (mutate(mutate(src, wake_call, ""), wake_clause,
+                        "{ chain_wake_locked(*w, wake); " + wake_clause + " }"), "chain pin 6b"),
+            "the wake call moved after the periodic guard (M11)":
+                (mutate(mutate(src, wake_call, ""), wake_clause + "\n                continue;",
+                        wake_clause + "\n                chain_wake_locked(*w, wake);\n                continue;"),
+                 "chain pin 6b"),
+            "the wake call removed": (mutate(src, wake_call, ""), "chain pin 6b"),
+            "the due helper reading the interval (6a)":
+                (mutate(src, due_def, due_def + " (void)path_verify_interval();"), "chain pin 6a"),
+            "the due helper reading path_verify_ms_ (6a)":
+                (mutate(src, due_def, due_def + " (void)path_verify_ms_;"), "chain pin 6a"),
+            "the due helper consulting chain_enabled (6a)":
+                (mutate(src, due_def, due_def + " (void)chain_enabled(w);"), "chain pin 6a"),
+            "the wake helper reading the interval (6a)":
+                (mutate(src, wake_def, wake_def + " (void)path_verify_interval();"), "chain pin 6a"),
+            "the wake helper consulting chain_enabled (6a)":
+                (mutate(src, wake_def, wake_def + " (void)chain_enabled(w);"), "chain pin 6a"),
+            "the due helper forward-declared before its definition":
+                (mutate(src, class_head, "bool chain_due_locked(RegWatch& w, SweepWork& work,"
+                                         " Clock::time_point now);\n" + class_head), "chain pin 6a"),
+            "the wake helper forward-declared before its definition":
+                (mutate(src, class_head, "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake)"
+                                         " const;\n" + class_head), "chain pin 6a"),
+        }
+        for name, (mutated, pin) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                self.assertIn(pin, " ".join(found), f"caught by the wrong pin: {name}")
 
     def test_literals_and_comments_do_not_count(self):
         noisy = GOOD + '\nconst char* s = "RegCloseKey( RegOpenKeyExW(root, nullptr";\n// RegCloseKey(\n'

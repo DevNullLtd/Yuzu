@@ -148,6 +148,15 @@ struct Config {
     // watch whose first name read succeeds also opens the key a second time to confirm its
     // name (derived: one more event, four with Handle Manipulation on). With it OFF there
     // is no second open: only one name read per establishment, on the handle already held.
+    // A positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR watches or
+    // root keys): a name-only change notification on each ancestor of the path that can be
+    // opened and registered (up to K-1 opens for a path of K components) at every establishment,
+    // re-arm, retry, event verification and fire of the watched key, and at the periodic check of
+    // an Ancestor-mode or partial-chain watch, up to one event verification per watch per 5 s
+    // whatever the interval. A rename away and back CAN be noticed through those ancestors; a
+    // partial chain and a spent wait are not covered (docs/user-manual/guaranteed-state.md). The
+    // Security-log cost of those opens on audited keys is not measured, and the chain has no
+    // switch of its own (0 turns it off together with the check).
     // Leave it at 0 where SACLs audit object access. Rollback: unset or 0 and restart the
     // agent, nothing persists. A value of 1..4 is raised to 5 s; the CLI refuses a negative
     // or a value above 86400. Windows only: accepted and ignored on Linux and macOS, where

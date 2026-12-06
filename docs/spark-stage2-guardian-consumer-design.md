@@ -220,6 +220,21 @@ history:
     covered, and not an owner ruling: a worker whose passes keep completing but starve an obligation (the
     pulse measures an interval, not progress), so a listed `file` is not proof the worker is serving. The
     Registry sweeper still has no hang detection (a later stage).
+  - 2026-12-05 - #7877 R3 PR-A and #8848 (Windows only; the Registry mechanism is not enabled in
+    production, `prefer_spark_` is false, and the factory path-verification interval is 0) - the
+    Registry mechanism can also hold a name-only change notification on each ancestor of a watched
+    key that it can open and register (the ancestor event chain), armed only by a positive
+    path-verification interval. A signal stages one event verification per watch per 5 s on the
+    verification lane, and a decided answer sends the watch's synthetic fire: that is how a parent
+    renamed away and back inside one interval is noticed, through an ancestor the chain holds. It
+    is not noticed through a level a partial chain does not watch, while the one-shot wait is spent
+    (up to about 15 s after a signal when the verification lane has room, and longer while launches are refused; derived), for a re-pointed registry link, for the ancestors of
+    an `HKCR` watch, or for a root-sheltered watch after a hive reload (no notification is promised to
+    recover that one, only the sampled check does; with the check off it stays deaf until the next change among the names under the HKU root, with it on the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, probe latency and back-off; a bounded post-reload recheck for root-sheltered watches is a recorded follow-up, filed at push time). The chain has no switch of its own, and no rate bound is enforced on commits or
+    confirming opens. The per-watch Registry warnings gain a one-hour hold-off per watch and kind.
+    The chain's cost (handles, threads, Security-log events) is not measured, and the ADR-0021
+    amendment is owed: the opt-in cost is no longer O(mechanisms) threads but grows with the
+    number of watches times the path depth. **#7877 is NOT closed by this change.**
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
