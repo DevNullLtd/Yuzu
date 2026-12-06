@@ -730,6 +730,19 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - `GET /events` needs unrestricted `Response:Read` and `Execution:Read`; a group- or service-scoped role gets `403` (audited as `events.stream.access_denied`). An engine principal is admitted only if it holds those two grants unrestricted through an explicit RBAC grant; otherwise `403`, and an unreadable RBAC store is `503`. The scope and the credential are checked once, at connect: a stream already open keeps delivering fleet-wide output after the grant is removed, the session is revoked or expires from inactivity, or the account is deprovisioned, until the client disconnects or the server restarts; the server never closes it for these reasons and there is no maximum lifetime (#7815). After removing a grant or deprovisioning an operator, restart the replica holding the stream to end streams already open. The dashboard console's live panel is unavailable to a scoped role.
 - With RBAC off, a schedule's creator must hold the legacy administrator role at fire time for a non-Read action (Read-class actions still fire). If the auth store cannot answer (including a failed permission read under enforced RBAC), the schedule is held and retried, not recorded as denied (`yuzu_schedule_arming_unavailable_total`); a creator account that no longer exists is a definitive denial; a tick asks at most 3 times while the store is failing, and a schedule answered unavailable is not asked again for 90 seconds, so the schedules behind it still run (`yuzu_schedule_due_held`, `YuzuScheduleDueHeld`).
 - The plugin catalogue (`discover_plugins`, dashboard help) lists only plugins and actions the server's capability catalogue recognises; agent-reported plugin descriptions are never served.
+
+## Behaviour change: parent membership in inventory-query result sets
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+The REST and MCP inventory-query producers read a materialized parent in pages. If a parented query returns
+`RESULT_SET_ORDERING_UNAVAILABLE`, check the reason in the server log. Allow any current
+concurrent index rebuild to finish, then retry. For version mismatch, a missing actual
+version, or an invalid index left after a failed rebuild, follow the
+[PostgreSQL collation repair procedure](server-admin.md#postgresql-collation-version). If PostgreSQL denies catalog access, both producers return
+`RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. An administrator must restore the
+Yuzu database role’s catalog privileges before retrying.
+
 ## ⚠️ Breaking: second-factor failure budget (auth schema v4), first-run password prompt needs a terminal on Linux and macOS
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
