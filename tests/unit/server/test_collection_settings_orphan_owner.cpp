@@ -16,8 +16,12 @@
  *  - the would-wipe guard (boot, first pass only: declines over the threshold, not below it, not
  *    on the request path, so a 250-group subtree delete still reaps; never evaluated for a
  *    deployment holding only the root, which is the guard's own `guard_declined`);
+ *  - the root-only boot decline is decided once on the count's snapshot: the sweep statement is
+ *    never issued (a test-only counter), and the guard_declined line carries the orphan count
+ *    (WARN above the would-wipe floor, with the restore advice);
  *  - the two WARN lines (a would-wipe decline, a pass reaping 50 or more groups) say to restore
- *    the whole database, asserted on a captured log; the `failed` and info lines are source-only;
+ *    the whole database from one dump with the server stopped, asserted on a captured log; the
+ *    `failed` and info lines are source-only;
  *  - failure (a table renamed aside, an unacknowledged COMMIT, an exception thrown inside the
  *    transaction): `failed`, counts not published; the transaction-local timeouts do not reach
  *    the next lease; two sweeps racing on two threads reap every group once;
@@ -569,6 +573,7 @@ TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and 
     CHECK(r.counter("boot", "would_wipe") == 1.0);
     CHECK(r.counter("boot", "ok") == 0.0);
     CHECK(r.reaped() == 0.0);
+    CHECK(r.owner.sweep_statements_run_for_test() == 0); // the verdict stops before the sweep
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 61);
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings_history") ==
           61);
@@ -623,6 +628,14 @@ TEST_CASE("orphan owner: a deployment holding only the root group is the guard's
     CHECK(r.counter("boot", "would_wipe") == 0.0);
     CHECK(r.counter("boot", "failed") == 0.0);
     CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 60);
+    // The decline is decided once, on the count statement's snapshot: the sweep statement is never
+    // issued (it would re-evaluate the guard on a second snapshot, so a non-root group committed
+    // in the gap would let it delete with no would-wipe check). The counter is a deterministic
+    // proof of that, with no timing race.
+    CHECK(r.owner.sweep_statements_run_for_test() == 0);
+    CHECK(boot.count_known);
+    CHECK(boot.count_orphans == 60);
+    CHECK(boot.count_total == 60);
 
     SECTION("a non-root group appearing turns the same rows into a would-wipe verdict") {
         r.make_group(kLive, kRoot);
@@ -631,6 +644,62 @@ TEST_CASE("orphan owner: a deployment holding only the root group is the guard's
         CHECK(again.wipe_orphans == 60);
         CHECK(r.counter("boot", "would_wipe") == 1.0);
         CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 60);
+    }
+}
+
+TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, and WARNs above "
+          "the would-wipe floor (#7274)",
+          "[pg][orphan_owner][7274]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root(); // only the root: the strong guard declines
+    const auto insert_orphans = [&](int n) {
+        r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
+               "plugins_json, version, updated_at) SELECT 'w' || lpad(g::text, 5, '0'), 86400, "
+               "'{}', repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
+               {std::to_string(n)});
+    };
+
+    SECTION("51 orphans: WARN with the count and the restore advice, no metric label added") {
+        insert_orphans(51);
+        yuzu::test::LogCapture cap(spdlog::level::info);
+        const auto boot = r.owner.sweep_at_boot();
+        cap.stop();
+        CHECK(boot.outcome == Outcome::kGuardDeclined);
+        CHECK(boot.count_orphans == 51);
+        const std::string text = cap.text();
+        CHECK(text.find("declined by the guard") != std::string::npos);
+        CHECK(text.find("orphans=51 of 51 settings groups") != std::string::npos);
+        CHECK(text.find("groups table has only the root group") != std::string::npos);
+        CHECK(text.find("51 groups' collection settings or history exist") != std::string::npos);
+        CHECK(text.find("restore the whole database from one dump with the server stopped") !=
+              std::string::npos);
+        CHECK(text.find("do not delete groups until the groups are verified") !=
+              std::string::npos);
+        CHECK(text.find("boot sweep finished") != std::string::npos);
+        CHECK(text.find("result=guard_declined orphans=51 of 51 settings groups") !=
+              std::string::npos);
+        CHECK(r.counter("boot", "guard_declined") == 1.0);
+        CHECK(r.counter("boot", "would_wipe") == 0.0);
+        CHECK(r.owner.sweep_statements_run_for_test() == 0);
+    }
+    SECTION("at the floor (50 orphans): the count is on the info line, no WARN") {
+        insert_orphans(50);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        const auto boot = r.owner.sweep_at_boot();
+        cap.stop();
+        CHECK(boot.outcome == Outcome::kGuardDeclined);
+        CHECK(boot.count_orphans == 50);
+        CHECK(cap.text().find("declined by the guard") == std::string::npos); // below warn level
+        CHECK(cap.text().find("groups table has only the root group") == std::string::npos);
+    }
+    SECTION("at the floor (50 orphans), info level: the count is printed") {
+        insert_orphans(50);
+        yuzu::test::LogCapture cap(spdlog::level::info);
+        (void)r.owner.sweep_at_boot();
+        cap.stop();
+        CHECK(cap.text().find("declined by the guard") != std::string::npos);
+        CHECK(cap.text().find("orphans=50 of 50 settings groups") != std::string::npos);
     }
 }
 
@@ -656,7 +725,10 @@ TEST_CASE("orphan owner: a pass that reaps 50 or more groups logs the restore WA
         CHECK(res.groups == 50);
         const std::string text = cap.text();
         CHECK(text.find("pass reaped 50 groups") != std::string::npos);
-        CHECK(text.find("restore the whole database from one backup dump") != std::string::npos);
+        CHECK(text.find("restore the whole database from one dump with the server stopped") !=
+              std::string::npos);
+        CHECK(text.find("do not delete groups until the groups are verified") !=
+              std::string::npos);
         CHECK(text.find("group_ids=[") != std::string::npos);
     }
     SECTION("49 groups: an info line, no restore advice") {

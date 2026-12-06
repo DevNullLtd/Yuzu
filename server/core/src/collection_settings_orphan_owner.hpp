@@ -67,7 +67,15 @@
 /// `would_wipe`, logs a WARN with both counts) when the orphans exceed
 /// `max(kWouldWipeMinOrphans, total * kWouldWipeMaxFraction)`, and only when the strong guard
 /// would NOT decline (the root exists and a non-root group exists): a deployment holding only the
-/// root gets the sweep's own `guard_declined` however many orphans it holds, never `would_wipe`.
+/// root gets `guard_declined` however many orphans it holds, never `would_wipe`. The verdict,
+/// including that decline, is decided ONCE, on the count statement's snapshot: when the count says
+/// the strong guard declines, the pass commits its empty transaction and does NOT run the sweep
+/// statement (which would re-evaluate the guard on a second READ COMMITTED snapshot, so a non-root
+/// group committed in the gap between the two statements would let the sweep delete with no
+/// would-wipe check, and the later boot passes have none either). The other direction (the count
+/// says the guard passes, the sweep's own snapshot says it declines) only makes the sweep decline,
+/// which is safe. That decline logs the orphan count at boot (WARN above `kWouldWipeMinOrphans`: a
+/// groups table that was lost or restored to the root alone with settings still present).
 /// A restore of the groups table from an old backup, or a partial loss, looks exactly like that,
 /// and a genuine mass delete of that size is then reaped by later request-path passes (200
 /// groups per delete) rather than lost. It is not evaluated on later boot passes (the orphan
@@ -85,7 +93,7 @@
 /// arm off at 4,000,000 history rows (warm cache, both figures include ~0.05 s of client
 /// start-up), too much for a request thread. The targeted statement removes the history row a
 /// late put leaves for the put that made it; a history-only row whose targeted cleanup failed
-/// waits for the next restart's boot pass.
+/// waits for the next restart's boot pass once a non-root group exists.
 ///
 /// TRIGGERS (four callers; no background thread, no `background_jobs.hpp` row):
 ///  1. `sweep_after_group_delete()`: one pass, root-only guard, history arm off, called by both
@@ -102,8 +110,9 @@
 ///     COMMIT). Its snapshot is taken after the put's COMMIT, so when the group is absent in it
 ///     the write is reaped, and when the group is present the later delete's own pass runs after
 ///     the row is visible. Not closed: the cleanup itself failing or timing out, a crash between
-///     the put's COMMIT and the cleanup; boot is the backstop for both once a non-root group
-///     exists. (A group delete that ends unconfirmed is trigger 4's case, below.)
+///     the put's COMMIT and the cleanup; a boot pass is the backstop for both once a non-root group
+///     exists and the would-wipe guard does not decline it (a restart reaps nothing while it
+///     declines). (A group delete that ends unconfirmed is trigger 4's case, below.)
 ///  4. `reap_group(id, kDeleteRetry)`: from both group-delete handlers on their pre-read 404,
 ///     their race 404 and their unconfirmed (`outcome_unknown`) arm, so a delete retried after a
 ///     lost reply, which finds the group already gone, still reaps that one group's settings and
@@ -187,6 +196,10 @@ public:
         std::int64_t skipped_locked{0}; ///< picked groups left because another transaction held the row
         std::int64_t wipe_orphans{0};   ///< `kWouldWipe` only: orphan groups counted
         std::int64_t wipe_total{0};     ///< `kWouldWipe` only: distinct groups counted
+        /// The would-wipe count ran (boot's first pass only) and succeeded, whatever the verdict.
+        bool count_known{false};
+        std::int64_t count_orphans{0}; ///< `count_known` only: orphan groups counted
+        std::int64_t count_total{0};   ///< `count_known` only: distinct groups counted
     };
 
     /// Groups per general pass (the single cap).
@@ -260,6 +273,13 @@ public:
     /// transaction rolls back while unwinding). Not for production use.
     void set_throw_in_transaction_for_test(bool on) noexcept { throw_in_txn_for_test_.store(on); }
 
+    /// Test seam: how many times the deleting statement (the general sweep statement or the
+    /// targeted one) has been issued by this owner. A pass the would-wipe count declined issues
+    /// none. Not for production use.
+    [[nodiscard]] std::int64_t sweep_statements_run_for_test() const noexcept {
+        return sweep_statements_run_.load();
+    }
+
 private:
     PassResult run(Trigger trigger, const char* sql, std::vector<std::string> params,
                    bool targeted, bool would_wipe_check) const noexcept;
@@ -271,6 +291,7 @@ private:
     std::atomic<std::int64_t> statement_timeout_ms_{kStatementTimeout.count()};
     std::atomic<bool> report_unconfirmed_for_test_{false};
     std::atomic<bool> throw_in_txn_for_test_{false};
+    mutable std::atomic<std::int64_t> sweep_statements_run_{0};
 };
 
 } // namespace yuzu::server

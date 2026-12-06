@@ -78,7 +78,9 @@ constexpr const char* kSweepSql =
 // pass the guard would decline is never given a would-wipe verdict. The orphan predicate is the
 // boot sweep's own (history arm on): a group id present in the settings or the history table and
 // absent from the groups table. `total` counts the distinct group ids of the same two tables.
-// Run in the same transaction as the sweep, before it.
+// Run in the same transaction as the sweep, before it. `run()` decides the verdict from THIS
+// snapshot alone: when `guard_ok` is false the sweep statement is not run (it would re-evaluate the
+// guard on a second snapshot).
 constexpr const char* kWouldWipeCountSql =
     "WITH grp AS MATERIALIZED ("
     " SELECT group_id FROM software_collection_settings_store.settings"
@@ -239,8 +241,12 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             }
             if (would_wipe_check) {
                 // Read-only, same transaction, before any delete (boot's first pass only).
-                // params[1] is the sweep statement's strong-guard flag; the count applies the
-                // same guard, so root-only deployments fall through to the sweep's own decline.
+                // params[1] is the sweep statement's strong-guard flag ONLY in the general
+                // statement, the one this check is passed for (sweep_pass); in the targeted
+                // statement params[1] is a GROUP ID and would_wipe_check is false there, so this
+                // block is never reached for a targeted pass. If a future caller reached it with a
+                // group id, the `$2::boolean` cast in the count statement fails the statement and
+                // the pass is `failed`, never a would-wipe verdict (fail closed).
                 pg::PgResult cnt = pg::exec_params(
                     c, kWouldWipeCountSql,
                     std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
@@ -253,10 +259,22 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 const bool guard_ok = cell_true(cnt, 0);
                 const std::int64_t orphans = cell_i64(cnt, 1);
                 const std::int64_t total = cell_i64(cnt, 2);
+                staged.count_known = true;
+                staged.count_orphans = orphans;
+                staged.count_total = total;
                 // A pass the guard declines (no root row, or at boot only the root) is the
                 // guard's case (`guard_declined`), never a would-wipe verdict: a root-only
-                // deployment holding many orphans stays the normal, unalerted decline.
-                if (guard_ok && would_wipe(orphans, total)) {
+                // deployment holding many orphans stays the normal, unalerted decline (the
+                // decline line carries the orphan count). The decision is made ONCE, here, on the
+                // count's snapshot: the sweep statement would re-evaluate the guard on a second
+                // snapshot, and a non-root group committed in the gap would let it delete with no
+                // would-wipe check. Nothing was deleted; the read-only transaction commits.
+                if (!guard_ok) {
+                    staged.outcome = Outcome::kGuardDeclined;
+                    body_done = true;
+                    return true;
+                }
+                if (would_wipe(orphans, total)) {
                     staged.outcome = Outcome::kWouldWipe;
                     staged.wipe_orphans = orphans;
                     staged.wipe_total = total;
@@ -264,6 +282,7 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                     return true;
                 }
             }
+            sweep_statements_run_.fetch_add(1);
             pg::PgResult res = pg::exec_params(c, sql, params);
             if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
                 sqlstate = sqlstate_token(res.get());
@@ -344,19 +363,36 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             // At boot the root group has just been ensured, so a decline there means only the
             // root exists (a fresh or small deployment): normal, info. On the request path a
             // missing root row is a real fault: warn.
-            const auto level = trigger == Trigger::kBoot ? spdlog::level::info : spdlog::level::warn;
+            // A boot pass that counted a large orphan set is a lost or restored groups table until
+            // proven otherwise: WARN with the count, never the quiet info line.
+            const bool boot_lost_table = trigger == Trigger::kBoot && out.count_known &&
+                                         out.count_orphans > kWouldWipeMinOrphans;
+            const auto level = (trigger == Trigger::kBoot && !boot_lost_table) ? spdlog::level::info
+                                                                               : spdlog::level::warn;
+            const std::string counts =
+                out.count_known ? " orphans=" + std::to_string(out.count_orphans) + " of " +
+                                      std::to_string(out.count_total) + " settings groups"
+                                : std::string();
             spdlog::log(level,
                         "CollectionSettingsOrphanOwner: {} pass declined by the guard (the root "
                         "group is missing or, at boot, no non-root group exists); nothing was "
-                        "reaped",
-                        trigger_label(trigger));
+                        "reaped{}",
+                        trigger_label(trigger), counts);
+            if (boot_lost_table)
+                spdlog::warn("CollectionSettingsOrphanOwner: the groups table has only the root "
+                             "group (or no root row) but {} groups' collection settings or history "
+                             "exist; if the groups table was lost or restored, restore the whole "
+                             "database from one dump with the server stopped; do not delete groups "
+                             "until the groups are verified",
+                             out.count_orphans);
         } else if (out.groups > 0 || out.skipped_locked > 0) {
             const std::string ids = reaped_ids.empty() ? std::string() : " group_ids=[" +
                                     render_reaped_ids(reaped_ids, out.groups) + "]";
             if (out.groups >= kReapWarnGroups) {
                 spdlog::warn("CollectionSettingsOrphanOwner: {} pass reaped {} groups (settings_rows={} "
                              "history_rows={} skipped_locked={}){}{}. If you did not delete this "
-                             "many groups, restore the whole database from one backup dump",
+                             "many groups, restore the whole database from one dump with the "
+                             "server stopped; do not delete groups until the groups are verified",
                              trigger_label(trigger), out.groups, out.settings_rows,
                              out.history_rows, out.skipped_locked,
                              out.outcome == Outcome::kCapped ? " (capped)" : "", ids);
@@ -413,13 +449,22 @@ CollectionSettingsOrphanOwner::sweep_at_boot() const noexcept {
         total.skipped_locked += r.skipped_locked;
         total.wipe_orphans = r.wipe_orphans;
         total.wipe_total = r.wipe_total;
+        if (r.count_known) { // only the first pass counts; a later pass must not clear it
+            total.count_known = true;
+            total.count_orphans = r.count_orphans;
+            total.count_total = r.count_total;
+        }
         if (r.outcome != Outcome::kCapped)
             break;
     }
     try {
         spdlog::info("CollectionSettingsOrphanOwner: boot sweep finished passes={} groups_reaped={} "
-                     "result={}",
-                     passes, total.groups, result_label(total.outcome));
+                     "result={}{}",
+                     passes, total.groups, result_label(total.outcome),
+                     total.count_known ? " orphans=" + std::to_string(total.count_orphans) +
+                                             " of " + std::to_string(total.count_total) +
+                                             " settings groups"
+                                       : std::string());
     } catch (...) {
     }
     return total;

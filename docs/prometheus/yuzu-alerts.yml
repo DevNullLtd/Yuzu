@@ -7309,8 +7309,9 @@ groups:
             history rows of deleted management groups stay until a later pass
             succeeds; nothing is lost. would_wipe means the pass REFUSED to reap a
             suspiciously large orphan set: confirm the management groups are intact
-            (GET /api/v1/management-groups) and do not restart repeatedly. Follow
-            the runbook before restarting or deleting any group.
+            (GET /api/v1/management-groups) and do not restart repeatedly, and do
+            not delete groups until the groups are verified. Follow the runbook
+            before restarting or deleting any group.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuCollectionSettingsSweepFailing
         # The request-path collection-settings orphan sweep (#7274) keeps failing: after a

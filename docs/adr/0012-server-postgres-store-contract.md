@@ -651,7 +651,9 @@ replica, and is not a bound across restarts or replicas; the targeted per-group 
 would-wipe guard on the FIRST boot pass declines (result `would_wipe`, a WARN with both counts) when the
 orphan groups exceed `max(50, half of the distinct groups holding settings or history)` and the strong guard would not decline
 (the root and a non-root group exist; a root-only deployment is the guard's own decline, not `would_wipe`).
-It is a partial
+The verdict, that decline included, is decided once on the count statement's snapshot (a count-declined pass
+never runs the sweep statement), and a root-only boot decline over more than 50 orphans logs a WARN with the
+count. It is a partial
 mitigation only: the request-path passes are unguarded, so each group delete after such a loss reaps up
 to 200 groups. The reap is irreversible except from a backup, so the whole database is dumped and restored
 together.
