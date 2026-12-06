@@ -141,6 +141,11 @@ holds key material, only metadata; see "Key custody + threat model" below. Table
   future migration backfilling a `ca_issued` column must skip revoked rows (or
   disable the trigger inside that migration's own transaction), and pruning
   expired revoked rows would need a deliberate change to the trigger.
+  **Retention (decided 2026-12-06, not yet built):** a pass clears `cert_pem` on a
+  non-revoked row 90 days after its `not_after` and keeps the row; it never touches a
+  revoked row and never deletes any row, and it follows `docs/clock-guarded-retention.md`.
+  ADR-0053's update of 2026-12-06 states it in full, with what the kept row must hold for
+  ADR-0074 D5's 13-month window.
 - One more index, WP01 (migration **v6**): the partial `idx_ca_issued_agent_subject` on
   `(subject, not_after) WHERE purpose = 'agent'`, behind `CaStore::agent_leaf_state`, the
   per-agent identity read every re-registration of an already-enrolled id makes (measured on
