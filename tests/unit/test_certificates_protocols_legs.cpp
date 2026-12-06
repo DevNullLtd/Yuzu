@@ -2285,6 +2285,16 @@ struct FakeWindowsLeg {
     }
 };
 
+/// The boundaries of `f` with the directory listing wired to `leg` the way protocols_win.cpp wires the real
+/// one: list_config_dir over the leg's ops, a Windows walk path, no mount table.
+[[nodiscard]] Boundaries windows_boundaries(Fake& f, FakeWindowsLeg& leg) {
+    Boundaries b = f.boundaries();
+    b.list_dir = [ops = leg.ops(), reader = leg.reader()](const std::string& dir, std::size_t max) {
+        return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
+    };
+    return b;
+}
+
 /// collect(), over boundaries the caller has already wired.
 Got collect_over(const SourceSpec& spec, const Boundaries& b) {
     Got g;
@@ -2325,12 +2335,7 @@ TEST_CASE("protocols legs: on Windows an include at a drive root lists the root 
         Fake f;
         f.files[kSshdRoot] = include;
         f.files["C:/a.conf"] = kCiphers;
-        Boundaries b = f.boundaries();
-        const auto ops = leg.ops();
-        const auto reader = leg.reader();
-        b.list_dir = [&](const std::string& dir, std::size_t max) {
-            return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
-        };
+        const Boundaries b = windows_boundaries(f, leg);
         const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
         CHECK(leg.listed == std::vector<std::string>{"C:/"});
         CHECK(leg.asked == std::vector<char>{'C'});
@@ -2347,12 +2352,7 @@ TEST_CASE("protocols legs: an include below a drive root is listed and read thro
     Fake f;
     f.files[kSshdRoot] = kIncludeBelowRoot;
     f.files["C:/ProgramData/ssh/conf.d/c.conf"] = kCiphers;
-    Boundaries b = f.boundaries();
-    const auto ops = leg.ops();
-    const auto reader = leg.reader();
-    b.list_dir = [&](const std::string& dir, std::size_t max) {
-        return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
-    };
+    const Boundaries b = windows_boundaries(f, leg);
     const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
     CHECK(leg.listed == std::vector<std::string>{"C:/ProgramData/ssh/conf.d"});
     CHECK(leg.asked == std::vector<char>{'C'});
@@ -2370,12 +2370,7 @@ TEST_CASE("protocols legs: an include at a drive root is not listed on a drive t
         Fake f;
         f.files[kSshdRoot] = kIncludeRootSlash;
         f.files["C:/a.conf"] = kCiphers;
-        Boundaries b = f.boundaries();
-        const auto ops = leg.ops();
-        const auto reader = leg.reader();
-        b.list_dir = [&](const std::string& dir, std::size_t max) {
-            return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
-        };
+        const Boundaries b = windows_boundaries(f, leg);
         const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
         CHECK(leg.listed.empty());
         CHECK(leg.asked == std::vector<char>{'C'});
@@ -2393,12 +2388,7 @@ TEST_CASE("protocols legs: the Windows client source reads an include at a drive
     Fake f;
     f.files[kSshRoot] = kIncludeRootSlash;
     f.files["C:/a.conf"] = kCiphers;
-    Boundaries b = f.boundaries();
-    const auto ops = leg.ops();
-    const auto reader = leg.reader();
-    b.list_dir = [&](const std::string& dir, std::size_t max) {
-        return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
-    };
+    const Boundaries b = windows_boundaries(f, leg);
     (void)collect_over(find(plan_windows(), "win.ssh"), b);
     CHECK(has_call(f, "read C:/a.conf"));
 }
