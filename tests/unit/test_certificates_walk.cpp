@@ -853,6 +853,15 @@ TEST_CASE("walk limits: one listing and one read fit the action budget, and the 
     CHECK(cw::kMaxWalkPathBytes + std::string_view("walk:").size() <= sc::kMaxIdentityFieldBytes);
 }
 
+TEST_CASE("walk limits: the governor's limits for a slice are valid, a slice is the action budget and the duty is half",
+          "[certificates_walk][limits]") {
+    const fsr::GovernorLimits limits = cw::walk_governor_limits();
+    CHECK(fsr::valid(limits));
+    CHECK(limits.slice == std::chrono::duration_cast<std::chrono::milliseconds>(cw::kWalkActionBudget));
+    CHECK(limits.duty_percent == 50);
+    CHECK(fsr::valid(limits.load)); // the file search's default device load check
+}
+
 // ---- the stages ----
 
 namespace {

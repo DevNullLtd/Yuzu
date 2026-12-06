@@ -15,8 +15,9 @@
 /// `list` and `details` read one store or keychain; `discover` reads every store, keychain and trust
 /// directory of the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
-/// named, so a dispatch needs an administrator or an approval; `delete` removes a certificate from a
-/// system/user store or keychain.
+/// named, so a dispatch needs an administrator or an approval; `walk` reads every local disk after those
+/// places (ADR-3010 D11), gated the same way and the one row here that declares a continuation parameter, so one
+/// approval covers the slices of one walk; `delete` removes a certificate from a system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -32,7 +33,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertificates{{
+inline constexpr std::array<CommandCapability, 6> kPluginActionCatalogueCertificates{{
     {
         .plugin = "certificates",
         .action = "list",
@@ -60,9 +61,9 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .action = "discover",
         // Reads the OS certificate stores of the device that runs it (and the trust directories and keychains
         // of that OS) and reports every certificate with every decoded data point. It writes nothing and
-        // opens no key. It declares NO continuation_param: its sealed `cursor` is agent-issued and checked by
-        // the agent, the server never retains the `cursor` request parameter, and the action is an ordinary
-        // read at `Security:Read`.
+        // opens no key. It declares NO continuation_param (only `walk` does here): its sealed `cursor` is
+        // agent-issued and checked by the agent, the server never retains the `cursor` request parameter, and
+        // the action is an ordinary read at `Security:Read`.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",
@@ -88,6 +89,26 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .risk_tier = authz::RiskTier::Medium,
         .execute_gate = ExecuteGate::AdminOrApproval,
         .stored_rows = StoredRowTier::ForensicsRead,
+    },
+    {
+        .plugin = "certificates",
+        .action = "walk",
+        // Reads `discover`'s stores and `scan`'s locations first, then every local disk, for certificate files and
+        // keystores (ADR-3010 D11), and reports the certificates in them. It writes nothing, never parses or
+        // returns a private key and fetches no secret. Gated AdminOrApproval like `scan`, at High risk: it opens
+        // files on every local disk nobody named. It declares `cursor` as its continuation parameter, like
+        // `file_search.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
+        // the walk's own label, bound to this walk's request and plan), the server never retains it
+        // (`kUnretainedInstructionParamKeys`), so one approval covers the slices of one walk for the cover
+        // window and no approval record holds a resume token.
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::High,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .stored_rows = StoredRowTier::ForensicsRead,
+        .continuation_param = "cursor",
     },
     {
         .plugin = "certificates",
@@ -124,6 +145,15 @@ all_rows_forensics_read(std::span<const CommandCapability> rows) noexcept {
 }
 static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),
               "every certificates row must carry .stored_rows = StoredRowTier::ForensicsRead");
+
+// The one approval that covers a whole multi-slice walk rides on this declaration (a security decision, pinned by
+// test_capability_catalogue.cpp); `discover` and `scan` declare none.
+static_assert(kPluginActionCatalogueCertificates[4].action == "walk" &&
+                  kPluginActionCatalogueCertificates[4].continuation_param == "cursor",
+              "the walk row must declare its resume parameter (.continuation_param = \"cursor\")");
+static_assert(kPluginActionCatalogueCertificates[2].continuation_param.empty() &&
+                  kPluginActionCatalogueCertificates[3].continuation_param.empty(),
+              "the discover and scan rows must declare no continuation parameter");
 
 } // namespace detail
 

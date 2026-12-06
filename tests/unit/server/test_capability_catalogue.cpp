@@ -790,16 +790,18 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
 /// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
 /// cursor is the agent's, never retained by the server). `scan` is a read at Medium risk gated
 /// AdminOrApproval (it opens files nobody named) and declares no continuation parameter either: a spent
-/// ticket covers one dispatch, a resumed slice is another.
+/// ticket covers one dispatch, a resumed slice is another. `walk` reads every local disk after those places, is
+/// gated AdminOrApproval at High risk, and is the one certificates row that declares `cursor` as its continuation
+/// parameter: one approval covers the slices of one walk.
 /// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
 /// row would only surface as a boot refusal.
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 5);
+    REQUIRE(rows.size() == 6);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
-                              ExecuteGate gate) {
+                              ExecuteGate gate, std::string_view continuation = {}) {
         INFO("action=" << action);
         CHECK(r.plugin == "certificates");
         CHECK(r.action == action);
@@ -810,14 +812,17 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
         CHECK(r.risk_tier == risk);
         CHECK(r.execute_gate == gate);
         CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
-        CHECK(r.continuation_param.empty());
+        CHECK(r.continuation_param == continuation);
         CHECK_FALSE(r.system_reserved);
     };
     auto registry = build_registry(all_labeled_sources());
     for (const auto& r : rows) {
         const auto classified = registry.classify(r.plugin, r.action);
         REQUIRE(classified.has_value());
-        if (r.action == "list" || r.action == "details" || r.action == "discover")
+        if (r.action == "walk")
+            check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
+                      authz::RiskTier::High, ExecuteGate::AdminOrApproval, "cursor");
+        else if (r.action == "list" || r.action == "details" || r.action == "discover")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
                       authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
         else if (r.action == "scan")
@@ -836,8 +841,8 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only file_search.search declares a continuation parameter, and every "
-          "declaring row is one the cover honours and the server never retains",
+TEST_CASE("capability catalogue: only file_search.search and certificates.walk declare a continuation parameter, "
+          "and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;
     for (const auto& source : all_labeled_sources()) {
@@ -847,15 +852,15 @@ TEST_CASE("capability catalogue: only file_search.search declares a continuation
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(row.plugin == "file_search");
-            CHECK(row.action == "search");
+            CHECK(((row.plugin == "file_search" && row.action == "search") ||
+                   (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));
             // Never a secret key: a resume token must not make a form mask its field.
             CHECK_FALSE(is_redacted_instruction_param_key(row.continuation_param));
         }
     }
-    CHECK(declaring == 1);
+    CHECK(declaring == 2);
 }
 
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "

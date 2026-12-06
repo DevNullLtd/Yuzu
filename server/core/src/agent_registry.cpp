@@ -1338,6 +1338,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords none, empty and changeit only; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; per-user profiles of Windows and macOS are not read; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},

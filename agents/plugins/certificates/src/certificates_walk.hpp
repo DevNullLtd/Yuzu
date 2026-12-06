@@ -23,6 +23,7 @@
 #include "certificates_scan.hpp"
 
 #include <file_search_cursor.hpp>
+#include <file_search_governor.hpp>
 #include <file_search_volume_plan.hpp>
 #include <user_profile_model.hpp>
 
@@ -70,6 +71,16 @@ inline constexpr std::chrono::seconds kWalkActionBudget{60};
 /// three-tries rule of the file source (certificates_discover.hpp, kMaxReadTries).
 static_assert(cd::kListDeadline + cd::kFileReadDeadline <= kWalkActionBudget,
               "one listing and one read must fit the walk's action budget");
+
+/// The slice governor's limits for one walk slice: the action budget as the slice, a half duty cycle, and the file
+/// search's defaults for the device load check. The governor paces and yields only; its listing back-off acts on
+/// what the leg tells it, and the walk's legs do not.
+[[nodiscard]] inline fsr::GovernorLimits walk_governor_limits() {
+    fsr::GovernorLimits limits;
+    limits.slice = std::chrono::duration_cast<std::chrono::milliseconds>(kWalkActionBudget);
+    limits.duty_percent = 50;
+    return limits;
+}
 
 /// A mount point, and so a source id `walk:<mount point>`, over this is not walked or named: one note says so.
 inline constexpr std::size_t kMaxWalkPathBytes = 240;

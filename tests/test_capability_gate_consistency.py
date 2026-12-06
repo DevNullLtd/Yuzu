@@ -269,7 +269,8 @@ FRAGMENT_FILES = [
 # certificates.discover: +1 (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead) on top of 260 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # file_search.package_files: +1 (ReadOnly/None, FileRetrieval:Read, gate AdminOrApproval) on top of 261 (certificates.discover) = 262, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # certificates.scan: +1 (ReadOnly/None, Security:Read, Medium, gate AdminOrApproval, ForensicsRead) on top of dev's 262 (certificates.discover + file_search.package_files) = 263, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 263
+# certificates.walk: +1 (ReadOnly/None, Security:Read, High, gate AdminOrApproval, ForensicsRead, continuation_param cursor) on top of 263 (certificates.scan) = 264, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+EXPECTED_TOTAL_ROWS = 264
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

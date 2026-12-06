@@ -23681,6 +23681,42 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     CHECK(consumed_rows == 1);
     CHECK(continuation_rows == 2);
     CHECK(success_rows == 3);
+
+    // 6. The same cover spans the slices of a certificates walk, the second row that declares `cursor` (and
+    // gated AdminOrApproval): one approval, the first slice spends it, a cursor slice rides it, and a call with no
+    // cursor or another target set is refused.
+    REQUIRE(registry.classify("certificates", "walk").has_value());
+    const auto walk_arguments = [](const std::string& cursor, const std::string& approval_id,
+                                   const std::string& agent = "dev-1") {
+        nlohmann::json a = {{"plugin", "certificates"},
+                            {"action", "walk"},
+                            {"agent_ids", nlohmann::json::array({agent})},
+                            {"params", {{"source_kinds", "disk"}}}};
+        if (!cursor.empty())
+            a["params"]["cursor"] = cursor;
+        if (!approval_id.empty())
+            a["approval_id"] = approval_id;
+        return a;
+    };
+    const std::size_t before_walk = dispatched.size();
+    const auto walk_minted = call(walk_arguments("", ""));
+    REQUIRE(refused_with(walk_minted, yuzu::server::mcp::kApprovalRequired));
+    const std::string walk_approval = walk_minted["error"]["data"]["approval_id"].get<std::string>();
+    REQUIRE(appr.approve(walk_approval, "reviewer-bob", "").has_value());
+    const auto walk_first = call(walk_arguments("", walk_approval));
+    INFO("first walk slice: " << walk_first.dump());
+    REQUIRE_FALSE(walk_first.contains("error"));
+    REQUIRE(dispatched.size() == before_walk + 1);
+    CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket);
+    const auto walk_slice = call(walk_arguments("tok-w1", walk_approval));
+    INFO("second walk slice: " << walk_slice.dump());
+    REQUIRE_FALSE(walk_slice.contains("error"));
+    REQUIRE(dispatched.size() == before_walk + 2);
+    CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket); // stamped ticketed
+    CHECK(dispatched.back().cursor == "tok-w1");
+    CHECK(refused_with(call(walk_arguments("", walk_approval)), yuzu::server::mcp::kPermissionDenied));
+    CHECK(refused_with(call(walk_arguments("tok-w2", walk_approval, "dev-2")), yuzu::server::mcp::kPermissionDenied));
+    CHECK(dispatched.size() == before_walk + 2); // nothing else was dispatched
 }
 
 // ── 25. Missing plugin ───────────────────────────────────────────────────
