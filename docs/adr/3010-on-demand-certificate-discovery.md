@@ -16,7 +16,7 @@ scope: >-
   its services presents
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
-related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
+related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
 context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
@@ -245,11 +245,30 @@ cert9; BKS has no magic and is read only under a keystore name (`.bks`, `.keysto
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
-**Passwords and keys (D10c).** No password parameter exists and no secret is fetched. A PKCS#12 is tried with no
-password, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default (a null password
-skips a Java store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead); the row says which
-opened it (`ks.opened_with`) and never says the password. Operator-supplied passwords are a later change on the
-secret plane. **No private key is parsed or returned:** key bags and key entries are skipped
+**Passwords and keys (D10c).** A scan takes at most one keystore password, and takes it by reference. The owner
+ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a key in the `certificates` plugin's
+namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
+the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
+call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. The candidates, in order, are the
+delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a JKS, JCEKS or
+BKS with the delivered secret, the empty password and Java's default (a null password skips a Java store's integrity
+check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only
+(a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret first there too, and
+each such try is a decrypt the budget is asked for first). The row says which opened it (`ks.opened_with`:
+`operator_password`, `no_password`, `empty_password`, `default_password` or `not_verified`) and never says the
+password. Because the delivered secret is tried first, a keystore it opens does not say whether another candidate
+would also have opened it. A password is tried on offline keystore files only, never on a keychain, token, smart card
+or HSM, and every attempt is charged to the file's budget (D10d), whose limits are the ones D10d states. The text of
+the password reaches no row, cursor, log line, audit row or stored parameter; the UTF-16 form a JKS or JCEKS digest
+needs, each digest and each derived key are wiped on every exit, a throw included. **Residuals.** Whoever can place a
+keystore file under a scanned root (Linux per-user profile directories are among them) and read the scan's rows learns,
+for each planted file, whether its password equals the configured secret. If the secret changes between two slices of
+one scan, a keystore whose certificates were part-delivered is read again from its start when the number of
+certificates it gives differs from the number its delivered block came from (the sealed position carries that number),
+so its certificates can be reported twice and its later rows can carry another `ks.opened_with` or a `keystore_locked`
+gap; no readable certificate is left out. ADR-3011's residuals apply, among them that a gateway-routed agent is sent
+no secret. **No private key is parsed or returned:** key bags and key entries are skipped
 by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
 reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
 each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
@@ -293,7 +312,7 @@ first read is not reported, as a link at listing is not); a certificate that doe
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
 safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
-build the secret-plane parameter.
+drop the `secret_param` declaration from the scan row and the `keystore_secret_ref` parameter.
 
 ### D11. The `protocols` action
 
