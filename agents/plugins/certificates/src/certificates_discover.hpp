@@ -758,14 +758,6 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     }
 }
 
-/// The walker's position once the innermost directory of `p` is passed: the walk resumes in its parent, above that
-/// directory's name. `p` names at least one directory.
-[[nodiscard]] inline fsr::Position skip_stalled(fsr::Position p) {
-    p.after = p.dirs.back().name;
-    p.dirs.pop_back();
-    return p;
-}
-
 inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
     if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
         v.push_back(std::move(s));
@@ -784,7 +776,13 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             return chunk;
         }
         if (position.empty()) { // the first read of this source: the root itself, once
-            switch (leg.root_state(root.root)) {
+            fsw::RootState root_state = fsw::RootState::other; // a check that throws could not tell what the root is
+            try {
+                root_state = leg.root_state(root.root);
+            } catch (...) { // fixed text: what() of a leg can carry a path
+                spdlog::warn("certificates: a root check threw");
+            }
+            switch (root_state) {
             case fsw::RootState::ok: break;
             case fsw::RootState::not_found: chunk.complete_reason = "absent"; return chunk;
             case fsw::RootState::is_link:
@@ -945,15 +943,25 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             return emit_gap(path, {"partial", "unreadable_file"});
         };
-        const auto res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + kListDeadline,
-                                           visit, fsw::kMaxOrderedRetainedBytes,
-                                           [&] {
-                                               if (found.has_value() || retry)
-                                                   return true;
-                                               if (leg.stop && leg.stop())
-                                                   stop_seen = true;
-                                               return stop_seen;
-                                           });
+        fsw::OrderedResult res;
+        try {
+            res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + kListDeadline, visit,
+                                    fsw::kMaxOrderedRetainedBytes, [&] {
+                                        if (found.has_value() || retry)
+                                            return true;
+                                        if (leg.stop && leg.stop())
+                                            stop_seen = true;
+                                        return stop_seen;
+                                    });
+        } catch (...) { // fixed text: what() of a listing can carry a path. A throw that repeats would hold the walk at this
+                        // position for good (the same cursor goes back every time), so it is a stall: a try at the position
+                        // this read started from, counted below, and what the walk had found is read again by the retry
+            spdlog::warn("certificates: a directory listing threw");
+            found.reset();
+            res = {};
+            res.stop = fsw::Stop::budget_time;
+            res.position = resume->pos;
+        }
         if (retry) { // nothing from this walk is kept: the next slice walks to the same file from the same position
             chunk.interrupted = true;
             chunk.finished = false;
@@ -977,7 +985,10 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 chunk.finished = true;
                 return chunk;
             }
-            chunk.end_position = detail::encode_file_pos({detail::skip_stalled(res.position), 0, std::nullopt, 0});
+            fsr::Position parent = res.position; // the walk resumes in the parent, above the directory it gives up
+            parent.after = parent.dirs.back().name;
+            parent.dirs.pop_back();
+            chunk.end_position = detail::encode_file_pos({std::move(parent), 0, std::nullopt, 0});
             return chunk;
         }
         for (const fsw::OrderedGap& g : res.gaps)

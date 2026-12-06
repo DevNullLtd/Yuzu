@@ -839,15 +839,22 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
             CHECK(log[i - 1] == "pace"); // each call is preceded by the pace hook
         }
 
-    // a hook that throws in a listing ends the slice as a failure, with the cursor it was given, never a clean answer
+    // a hook that throws in a listing is a stall of the unit, never a clean answer and never a failed slice with the
+    // cursor it was given: three tries end the root as partial|no_progress and the slice finishes
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
     ctx.pace = [] { throw std::runtime_error("pace"); };
     const auto req = request_of();
     const Answer listing = run(walk_env(req, stages_over(throwing, "/r", ctx)), req);
-    CHECK(listing.trailer().starts_with("discover|internal_error|slice_failed|"));
+    CHECK(listing.trailer().find("slice_failed") == std::string::npos);
+    CHECK(listing.cursor().empty());
     CHECK(listing.trailer().find("coverage=partial") != std::string::npos);
+    std::string unit_state;
+    for (const auto& row : listing.rows)
+        if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
+            unit_state = columns(row)[3] + "|" + columns(row)[4];
+    CHECK(unit_state == "partial|no_progress");
     // a hook that throws only in a read is that file's gap: the unit is partial, never complete
     Rig reads;
     reads.add("/r/a.pem", leaf_pem());

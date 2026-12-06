@@ -1763,6 +1763,7 @@ struct StallRig {
     yuzu::shared::fs_walk::fixture::MemTree mem;
     FakeTree tree;
     std::function<bool(const std::string& dir)> cut; ///< true: this page read is cut
+    std::function<bool(const std::string& dir)> throws; ///< true: this page read throws (what() holds a path and a subject)
     std::set<std::string> denied;                    ///< directories whose page read is refused
     bool fresh_ids = false;
     std::uint64_t ids = 10;
@@ -1775,6 +1776,8 @@ struct StallRig {
                                        const std::function<bool()>& stop) {
             if (cut && cut(d))
                 return cd::fsw::interrupted_page();
+            if (throws && throws(d))
+                throw std::runtime_error("/home/alice/secret-store CN=Alice Example");
             if (denied.contains(d)) {
                 cd::fsw::ListResult refused;
                 refused.error = true;
@@ -2047,4 +2050,84 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     CHECK(logged.find("a file's read or parse threw") != std::string::npos);
     CHECK(logged.find("a file's read or parse threw") == logged.rfind("a file's read or parse threw"));
     CHECK(any_row_has(slice, "b.pem"));
+}
+
+// ---- a listing that throws is a stall, never the cursor it was given ----
+
+TEST_CASE("scan throw: a listing that throws counts as a try, the third skips its directory and the sibling is read",
+          "[certificates_scan][stall][throw]") {
+    StallRig rig;
+    rig.mem.add_file("/r/a/x.dat", "");
+    rig.mem.add_file("/r/b/c.pem", "");
+    rig.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    int cuts = 1; // the first read enters /r/a (a cut page is an advance); every listing of /r/a after it throws
+    rig.cut = [&](const std::string& dir) { return dir == "/r/a" && cuts-- > 0; };
+    rig.throws = [](const std::string& dir) { return dir == "/r/a"; };
+    const auto read = cd::file_reader(pem_only_root(true), rig.leg());
+    LogCapture log;
+
+    const cd::Chunk entered = read("", 256, 1u << 24);
+    REQUIRE(entered.ok);
+    CHECK(depth_of(entered) == 1);
+    CHECK(tries_of(entered) == 0);
+    const cd::Chunk one = read(entered.end_position, 256, 1u << 24);
+    REQUIRE(one.ok); // never a failed slice with the cursor it was given
+    CHECK_FALSE(one.finished);
+    CHECK(tries_of(one) == 1);
+    CHECK(one.end_position != entered.end_position);
+    CHECK(one.gaps.empty());
+    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
+    CHECK(tries_of(two) == 2);
+    const cd::Chunk skipped = read(two.end_position, 256, 1u << 24);
+    REQUIRE(skipped.ok);
+    CHECK_FALSE(skipped.finished); // the directory is given up, the unit goes on
+    CHECK(has_gap(skipped, "no_progress"));
+    CHECK(depth_of(skipped) == 0);
+    CHECK(tries_of(skipped) == 0);
+    const Walked rest = walk_all_from(read, skipped.end_position);
+    REQUIRE(rest.items.size() == 1); // the sibling is read
+    CHECK(rest.items[0].occ.store_or_path == "/r/b/c.pem");
+    const std::string logged = log.text();
+    CHECK(logged.find("secret-store") == std::string::npos); // fixed text: what() reaches no log line
+    CHECK(logged.find("Alice Example") == std::string::npos);
+    CHECK(logged.find("a directory listing threw") != std::string::npos);
+
+    // a throw from the root's own listing is the same count, and the third try ends the root
+    StallRig top;
+    top.mem.add_file("/r/b/c.pem", "");
+    top.throws = [](const std::string&) { return true; };
+    const auto top_read = cd::file_reader(pem_only_root(true), top.leg());
+    const cd::Chunk first = top_read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    CHECK_FALSE(first.finished);
+    CHECK(tries_of(first) == 1);
+    CHECK(tries_of(top_read(first.end_position, 256, 1u << 24)) == 2);
+    const cd::Chunk ended = top_read(top_read(first.end_position, 256, 1u << 24).end_position, 256, 1u << 24);
+    CHECK(ended.finished);
+    CHECK(has_gap(ended, "no_progress"));
+    CHECK(ended.items.empty());
+}
+
+TEST_CASE("scan throw: a listing that throws once is read on the retry, and a root check that throws is a failed unit",
+          "[certificates_scan][stall][throw]") {
+    StallRig once;
+    once.mem.add_file("/r/a/x.dat", "");
+    once.mem.add_file("/r/b/c.pem", "");
+    once.tree.files["/r/b/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    int throws_left = 1;
+    once.throws = [&](const std::string& dir) { return dir == "/r/b" && throws_left-- > 0; };
+    const Walked walked = walk_all(cd::file_reader(pem_only_root(true), once.leg()));
+    CHECK(walked.items.size() == 1); // the control: the file is delivered, nothing is skipped
+    CHECK(walked.gaps.empty());
+
+    StallRig root;
+    cd::FileLeg leg = root.leg();
+    LogCapture log;
+    leg.root_state = [](const std::string&) -> cd::fsw::RootState { throw std::runtime_error("/home/alice/secret-store"); };
+    const cd::Chunk c = cd::file_reader(pem_only_root(true), leg)("", 256, 1u << 24);
+    CHECK_FALSE(c.ok);
+    CHECK(c.failure.state == "inaccessible");
+    CHECK(c.failure.reason == "read_failed");
+    CHECK(log.text().find("secret-store") == std::string::npos);
+    CHECK(log.text().find("a root check threw") != std::string::npos);
 }
