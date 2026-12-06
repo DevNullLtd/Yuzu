@@ -1008,6 +1008,28 @@ merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
 
+### Gateway kTLS fuzzing (`gateway-ktls-fuzz.yml`)
+
+libFuzzer over the gateway's kTLS handshake NIF (`gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c`, the C that parses
+TLS records from unauthenticated agents), under ASan + UBSan + LSan, via `scripts/ci/gateway-ktls-fuzz.sh` (its header
+and `docs/erlang-gateway-build.md`, "The kTLS NIF"). It is separate from ClusterFuzzLite because the NIF needs OpenSSL 3
+and a current `<linux/tls.h>`, which the pinned OSS-Fuzz base-builder lacks; a hosted `ubuntu-24.04` runner gets both
+from apt. Not a required status check.
+
+| Trigger | Seconds per mode (two modes run concurrently) |
+|---|---|
+| `pull_request` to dev/main touching the NIF, `c_src/fuzz/`, the script or the workflow | 240 |
+| push to dev on the same paths | 900 |
+| `schedule`, 03:17 UTC daily, checks out **dev** (main lags and lacks the NIF until a release) | 1800 |
+| `workflow_dispatch` (`seconds`, 1..3000) | 900 by default |
+
+`schedule` and `workflow_dispatch` fire only once the workflow file is on main; until then the PR and push-to-dev legs
+are the only live ones. The corpus persists in the GHA cache as an additive cache (daily time-bucket key, restored from
+the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). A failing
+fuzz step uploads the crash inputs and logs as a 7-day artifact (the repository is public: a reproducer is visible to
+signed-in users for that window, as with the ClusterFuzzLite crash artifacts), and a red non-PR run opens or comments
+on a `gateway-ktls-fuzz-broken` issue, which a human closes after the fix.
+
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
 Runs on every Linux CI leg immediately after `Build`, once
