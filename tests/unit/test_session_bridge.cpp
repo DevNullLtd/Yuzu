@@ -334,7 +334,7 @@ BridgeEnv test_env(ClaimRecorder recorder = {}) {
     return {&test_now, &test_wall, &test_random, std::move(recorder)};
 }
 
-/// Waits for writes to a store, without sleeping: a test passes what it is waiting for as a
+/// Waits for writes and deletes to a store, without sleeping: a test passes what it is waiting for as a
 /// predicate, which is looked at again after every write that lands.
 struct WriteWatch {
     std::mutex mu;
@@ -342,13 +342,15 @@ struct WriteWatch {
     std::atomic<std::uint64_t> writes{0};
 
     void attach(yuzu::test::FakeJournalStore& store) {
-        store.after_set = [this](std::string_view, std::string_view) {
+        const auto bump = [this] {
             ++writes;
             {
                 const std::lock_guard lock(mu);
             }
             changed.notify_all();
         };
+        store.after_set = [bump](std::string_view, std::string_view) { bump(); };
+        store.after_del = [bump](std::string_view) { bump(); }; // a purge deletes, it does not write
     }
     template <class Pred> bool until(Pred pred) {
         for (;;) {

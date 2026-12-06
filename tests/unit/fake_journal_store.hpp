@@ -97,6 +97,8 @@ public:
     /// Called after a write that landed, outside the store's lock, so a test can wait for it.
     std::function<void(std::string_view plugin, std::string_view key)> after_set;
     std::function<std::optional<int>(std::string_view plugin)> on_del_keys;
+    /// Called after a delete that ran, outside the store's lock, so a test can wait for it.
+    std::function<void(std::string_view plugin)> after_del;
 
     [[nodiscard]] ListResult list_keys_sized(std::string_view plugin,
                                              std::string_view prefix) override {
@@ -181,13 +183,15 @@ public:
         if (on_del_keys)
             if (const auto answer = on_del_keys(plugin))
                 return *answer;
-        auto lock = acquire();
-        const auto it = plugins_.find(std::string(plugin));
-        if (it == plugins_.end())
-            return 0;
         int deleted = 0;
-        for (const auto& k : keys)
-            deleted += static_cast<int>(it->second.erase(k));
+        {
+            auto lock = acquire();
+            if (const auto it = plugins_.find(std::string(plugin)); it != plugins_.end())
+                for (const auto& k : keys)
+                    deleted += static_cast<int>(it->second.erase(k));
+        }
+        if (after_del)
+            after_del(plugin);
         return deleted;
     }
 
