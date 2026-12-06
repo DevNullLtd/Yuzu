@@ -315,10 +315,11 @@ and the walk's depth, 45 levels, is the deepest position of 765-byte names that 
 **Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
 `continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
 of one walk on one device for 24 hours from its first use (`approval_continuation.hpp`). The server never retains `cursor`, so no
-approval record holds a token. A cursor is one device's, so a call that continues a walk names the same targets (every other target
-answers `bad_cursor`) and a call narrowed to one device of a larger target set is another approval subject (#8502). REST, the UI and
-definition runs spend one approval per slice: a non-administrator's cost for every slice, which grows with the disk, so raw MCP, or an
-administrator, is the practical route. An answer that read nothing (`busy`, `bad_cursor`) spends the approval it came with (#9561). It is
+approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
+same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval
+subject (#8502). A non-administrator can run a walk over raw MCP only. REST, the UI and definition runs give a non-administrator no
+way to redeem an approval and refuse the call; an administrator needs none. The first call of a walk spends the approval even when it
+reads nothing (`busy`, `bad_cursor`, #9561); a slice that carries a cursor rides the spent approval and consumes none. It is
 on by default; the plugin-config kill switch turns it off (`?action=walk`). Declaring the continuation parameter on a row is a
 security decision recorded here, in the catalogue's `static_assert`s and in the capability tests.
 
