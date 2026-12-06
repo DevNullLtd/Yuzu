@@ -116,10 +116,9 @@ constexpr const char* kServiceScopedRunRefusal =
     "operator who ran it and a service-scoped token has no such identity.";
 
 // The capture-sources push reads no result, so the run arms' reason (its results could not be read
-// back) does not apply to it. A service-scoped token is refused there for the other reason this
-// page's tools are operator tools: the token is meant to act only through the confined routes, and
-// the push changes what a device records about its users (behavioural telemetry), so it stays with an
-// operator session. Refused before the audit row, any permission probe and any dispatch.
+// back) does not apply to it. A service-scoped token is refused there by owner ruling (#9163): a
+// token confined to a service does not change what a device captures, which stays with an operator
+// session. Refused before the audit row, any permission probe, the result counter and any dispatch.
 constexpr const char* kServiceScopedPushRefusal =
     "Service-scoped API tokens cannot change capture sources. Use an operator session.";
 
