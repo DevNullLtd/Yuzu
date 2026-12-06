@@ -1232,7 +1232,7 @@ struct RestGsHarness {
         j["enforcement_mode"] = "enforce";
         j["severity"] = "high";
         j["os_target"] = "windows";
-        j["scope_expr"] = "tag:env=prod";
+        j["scope_expr"] = "tag:env == \"prod\"";
         return j.dump();
     }
 };
@@ -1577,6 +1577,9 @@ TEST_CASE("REST gs.rules: create refuses a severity or os_target outside its set
           "[pg][rest][guaranteed_state][create][sg5]") {
     RestGsHarness h;
     int n = 0;
+    // A parseable scope of exactly the 2048-byte bound: `tag:env == "<a...>"`.
+    const std::string edge_scope = "tag:env == \"" + std::string(2048 - 13, 'a') + "\"";
+    REQUIRE(edge_scope.size() == 2048);
     const auto post = [&](const std::string& key, const nlohmann::json& value) {
         auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(
             "r-v" + std::to_string(++n), "name-v" + std::to_string(n)));
@@ -1622,10 +1625,10 @@ TEST_CASE("REST gs.rules: create refuses a severity or os_target outside its set
         REQUIRE(res);
         CHECK(res->status == 201);
     }
-    auto edge = post("scope_expr", std::string(2048, 'a'));
+    auto edge = post("scope_expr", edge_scope);
     REQUIRE(edge);
     CHECK(edge->status == 201);
-    auto alias_ok = post("scope", "tag:env=prod");
+    auto alias_ok = post("scope", "tag:env == \"prod\"");
     REQUIRE(alias_ok);
     CHECK(alias_ok->status == 201);
 }
@@ -1640,6 +1643,7 @@ TEST_CASE("REST gs.rules: update refuses a wrong-typed field, an unused scope, a
                 ->status == 201);
     h.audit_log.clear();
 
+    const std::string edge_scope = "tag:env == \"" + std::string(2048 - 13, 'a') + "\"";
     const auto put = [&](const nlohmann::json& body) {
         const auto before = h.audit_log.size();
         auto res = h.sink.Put("/api/v1/guaranteed-state/rules/r-u", body.dump());
@@ -1695,7 +1699,7 @@ TEST_CASE("REST gs.rules: update refuses a wrong-typed field, an unused scope, a
         CHECK(r1 == 1);
         CHECK(r2 == 1);
         CHECK(r3 == 1);
-        auto [ok, r4] = put({{"scope_expr", std::string(2048, 'a')}, {"os_target", "macos"}});
+        auto [ok, r4] = put({{"scope_expr", edge_scope}, {"os_target", "macos"}});
         CHECK(ok->status == 200);
     }
     auto stored = h.store->get_rule("r-u");

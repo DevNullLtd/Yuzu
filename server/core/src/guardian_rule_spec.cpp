@@ -3,6 +3,8 @@
 #include "guardian_rule_spec.hpp"
 
 #include "guardian_resilience_schema.hpp"
+#include "guardian_rule_body_shape.hpp" // kRuleSpecMaxBytes
+#include "guardian_spark_pairs.hpp"      // kKnownGuardAssertionTypes (the published set)
 #include "guardian_schema_registry.hpp" // supported_registry_hives / value_types
 
 #include <yuzu/guardian_file_hash_limits.hpp> // kMaxFileHashBytes (#2233 item 6)
@@ -262,9 +264,9 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
         return std::nullopt;
     }
 
-    // Unknown assertion type is not this validator's job to gate — the agent marks
-    // an unknown assertion errored (G11). derive_rule_spec validates only the
-    // types we publish in the schema catalog.
+    // An unknown assertion type is refused by derive_rule_spec itself, before this runs (it is
+    // stored and never armed otherwise); this validator checks only the params of the types the
+    // schema catalog publishes.
     return std::nullopt;
 }
 
@@ -423,6 +425,23 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
         return out;
     }
 
+    // A spark or assertion type this server does not publish is stored and never armed (the agent
+    // marks it errored). The texts do not echo the caller's value.
+    if (std::find(kKnownGuardSparkTypes.begin(), kKnownGuardSparkTypes.end(),
+                  std::string_view(spark_type)) == kKnownGuardSparkTypes.end()) {
+        out.error = ResilienceParamError{
+            "unsupported spark type",
+            "use a spark type published by GET /api/v1/guaranteed-state/schemas"};
+        return out;
+    }
+    if (std::find(kKnownGuardAssertionTypes.begin(), kKnownGuardAssertionTypes.end(),
+                  std::string_view(assertion_type)) == kKnownGuardAssertionTypes.end()) {
+        out.error = ResilienceParamError{
+            "unsupported assertion type",
+            "use an assertion type published by GET /api/v1/guaranteed-state/schemas"};
+        return out;
+    }
+
     // Validate the assertion params against the published supported sets (H2), the
     // enforce-write dangerous-key denylist (H1, contract §6) and file-assertion
     // sanity (M1) before building the spec. Rejected → HTTP 400 (A4 envelope).
@@ -457,6 +476,13 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
     // JCS-canonicalised — full RFC-8785 canonicalisation lands with rule signing
     // (contract G3, deferred).
     out.spec_json = spec.dump();
+    if (out.spec_json.size() > kRuleSpecMaxBytes) {
+        out = RuleSpecResult{};
+        out.error = ResilienceParamError{
+            "the structured spark, assertion and remediation blocks must total at most 65536 bytes",
+            "shorten the params"};
+        return out;
+    }
     // yaml_source is a generated, never-parsed human-readable rendering (decision
     // 1). JSON is a valid YAML subset, so a header-commented pretty dump is honest.
     out.yaml_source =

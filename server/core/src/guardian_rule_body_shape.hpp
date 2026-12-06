@@ -22,6 +22,8 @@
 ///     are validated by `derive_rule_spec` and the resilience validator.
 ///   - Messages are compile-time literals: no caller byte reaches a refusal, an audit detail or a log.
 
+#include "scope_engine.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -95,6 +97,18 @@ inline constexpr std::size_t kRuleScopeExprMaxBytes = 2048;
 inline constexpr std::string_view kRuleSeverityText = "severity must be one of critical, high, medium, low";
 inline constexpr std::string_view kRuleOsTargetText = "os_target must be windows, linux, macos or empty";
 inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at most 2048 bytes";
+inline constexpr std::string_view kRuleScopeExprInvalidText =
+    "scope_expr is not a valid scope expression";
+
+/// Longest `yaml_source` (bytes) and longest derived structured spec (bytes). One rule travels to
+/// every in-scope agent in a push whose gRPC message the agent receives under the 4 MiB default
+/// (the agent sets no larger limit; not measured here), and nothing else bounded the nested
+/// params but the 4 or 16 MiB request-body cap, so one oversize rule could stall delivery to the
+/// agents in its scope (SG-5 governance, D-up-6). 64 KiB is a judgment call: a real rule is a few
+/// hundred bytes. It bounds one rule, not the sum of the rules in a push.
+inline constexpr std::size_t kRuleYamlSourceMaxBytes = 65536;
+inline constexpr std::size_t kRuleSpecMaxBytes = 65536;
+inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at most 65536 bytes";
 
 /// Exact lower-case tokens only: `Critical` is refused (the dashboard renders severity into a CSS
 /// class, so the closed set is also an XSS bound).
@@ -118,6 +132,13 @@ inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at mo
 
 [[nodiscard]] constexpr bool rule_scope_expr_ok(std::string_view v) noexcept {
     return v.size() <= kRuleScopeExprMaxBytes;
+}
+
+/// An empty scope is the deliberate "every agent of the OS target" choice; a non-empty one must
+/// parse, or the rule is stored and never armed (the reconcile reads an unparseable scope as
+/// "not a member of anything").
+[[nodiscard]] inline bool rule_scope_expr_parses(std::string_view v) {
+    return v.empty() || yuzu::scope::parse(v).has_value();
 }
 
 // ── The one check of a whole rule body ───────────────────────────────────────────────────────────
@@ -190,6 +211,10 @@ inline constexpr std::string_view kRuleIdMismatchText =
         scope = str("scope");
     if (scope && !rule_scope_expr_ok(*scope))
         return RuleBodyRefusal{"scope_expr", kRuleScopeExprText, RuleBodyRefusalKind::Value};
+    if (scope && !rule_scope_expr_parses(*scope))
+        return RuleBodyRefusal{"scope_expr", kRuleScopeExprInvalidText, RuleBodyRefusalKind::Value};
+    if (const auto* y = str("yaml_source"); y && y->size() > kRuleYamlSourceMaxBytes)
+        return RuleBodyRefusal{"yaml_source", kRuleYamlSourceText, RuleBodyRefusalKind::Value};
     return std::nullopt;
 }
 

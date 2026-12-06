@@ -816,9 +816,9 @@ void RbacStore::seed_defaults() {
             return; // txn destructor rolls back
         if (!txn.commit())
             spdlog::error("RbacStore: seed_defaults could not commit the grant {} {}:{}; the "
-                          "transaction did not complete and the grant may be missing until the "
-                          "next start",
-                          role, type, op);
+                          "commit was not confirmed (a lost answer may still have been applied), so "
+                          "the grant may be missing until the next start: {}",
+                          role, type, op, PQerrorMessage(c));
     };
 
     // Administrator: CRUD on everything + targeted Push + Attest + Rotate

@@ -46,6 +46,8 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
+
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -2051,6 +2053,31 @@ TEST_CASE("mgmt_group_body_is_object_of_strings: the type table", "[mgmt_group][
         CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupMemberBodyFields));
         CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupRoleBodyFields));
     }
+}
+
+TEST_CASE("mgmt_group_update_fields_ok: names a writable field, carries no stranger",
+          "[mgmt_group][body_shape][sg5]") {
+    using yuzu::server::mgmt_group_update_fields_ok;
+    using nlohmann::json;
+    // One writable field is enough, each of the five, with or without the read-only echoes.
+    for (const char* f : {"name", "description", "parent_id", "membership_type", "scope_expression"})
+        CHECK(mgmt_group_update_fields_ok(json{{f, "x"}}));
+    CHECK(mgmt_group_update_fields_ok(
+        json{{"name", "x"}, {"id", "g"}, {"created_by", "u"}, {"created_at", 1}, {"updated_at", 2}, {"members", json::array()}}));
+    // An empty body, a typo, a read-only echo alone and an unknown member beside a good one all fail.
+    CHECK_FALSE(mgmt_group_update_fields_ok(json::object()));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"membership", "dynamic"}}));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"id", "g"}, {"updated_at", 2}}));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"name", "x"}, {"nmae", "y"}}));
+    // Not an object.
+    for (const json& bad : {json(5), json(nullptr), json("s"), json::array(), json(true)})
+        CHECK_FALSE(mgmt_group_update_fields_ok(bad));
+    // The MCP tool names its own extra members, and only those.
+    static constexpr std::array<const char*, 2> kExtra = {"group_id", "approval_id"};
+    CHECK(mgmt_group_update_fields_ok(json{{"group_id", "g"}, {"name", "x"}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"group_id", "g"}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"group_id", "g"}, {"name", "x"}, {"other", 1}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"name", "x"}, {"group_id", "g"}}));
 }
 
 TEST_CASE("mgmt_group_body_shape: each fixed text names every field of its set",

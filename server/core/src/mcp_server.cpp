@@ -76,6 +76,7 @@
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_error.hpp"            // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_limits.hpp"           // name / group id bounds and the clean-text rule (REST, MCP, Settings)
+#include "mgmt_group_body_shape.hpp"      // update-body field set (REST PUT, MCP update)
 #include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows (REST and MCP)
 #include "rbac_text.hpp"                  // rbac_text_is_clean — identifier check shared with the owner
 #include "service_scope_policy.hpp"       // authz::kServiceScopeGlobalSafe (#2298 PR 3 §3c boot cross-check)
@@ -2055,9 +2056,9 @@ static const ToolDef kTools[] = {
     // Guard has no single owning device/service); the two per-agent reads use
     // the SAME scoped_perm_fn gate get_guardian_device_guards already uses.
     {"create_guardian_rule",
-     "Author a new Guaranteed State Guard (rule). Mirrors POST "
-     "/api/v1/guaranteed-state/rules exactly — same derive_rule_spec validation, same "
-     "create_rule store write. A structured Guard needs both 'spark' and 'assertion' blocks "
+     "Author a new Guaranteed State Guard (rule). Twin of POST "
+     "/api/v1/guaranteed-state/rules: same derive_rule_spec validation, same "
+     "create_rule store write; the scope alias `scope` is not accepted here, only scope_expr. A structured Guard needs both 'spark' and 'assertion' blocks "
      "(each with a 'type'); 'remediation' defaults to alert-only when omitted. Omit all three "
      "structured blocks and supply 'yaml_source' instead for a legacy, non-agent-enforceable "
      "Guard. Use get_guardian_schemas to discover the spark/assertion/remediation type "
@@ -2065,7 +2066,7 @@ static const ToolDef kTools[] = {
      "requires GuaranteedState:Write, denied outright to a service-scoped API token. REST's "
      "twin applies an MFA step-up check; MCP applies none. Requires a tiered bearer token (a "
      "tierless credential is refused at /mcp/v1/ admission). "
-     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and one denied audit row, and nothing is stored. ",
+     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes or one that does not parse as a scope expression, a yaml_source over 65536 bytes, a structured spec over 65536 bytes, an assertion type the schemas route does not publish, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is stored; each writes one denied audit row, except a rule_id that is not a JSON string on update and an update of a rule that does not exist (no row). ",
      R"j({"type":"object","properties":{)j"
      R"j("rule_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]+$","description":"Unique Guard identifier"},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256,"description":"Unique human-authored Guard name"},)j"
@@ -2105,7 +2106,7 @@ static const ToolDef kTools[] = {
      "denied outright to a service-scoped API token. REST's twin applies an MFA step-up "
      "check; MCP applies none. Requires a tiered bearer token (a tierless credential is "
      "refused at /mcp/v1/ admission). "
-     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and one denied audit row, and nothing is stored. A rule_id that is not a JSON string is -32602 with no audit row.",
+     "Input checks (both tools): a member of the wrong JSON type (strings: rule_id, name, enforcement_mode, severity, os_target, scope_expr, yaml_source; boolean: enabled; objects: spark, assertion, remediation; null counts as wrong), a severity or os_target outside the listed values (exact lower-case tokens), a scope_expr over 2048 bytes or one that does not parse as a scope expression, a yaml_source over 65536 bytes, a structured spec over 65536 bytes, an assertion type the schemas route does not publish, or a `scope` argument (not accepted: use scope_expr) is refused with -32602 and nothing is stored; each writes one denied audit row, except a rule_id that is not a JSON string on update and an update of a rule that does not exist (no row). A rule_id that is not a JSON string is -32602 with no audit row.",
      R"j({"type":"object","properties":{)j"
      R"j("rule_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":256},)j"
@@ -16350,6 +16351,23 @@ McpServer::HandlerFn McpServer::build_handler(
                         std::format("group_id must be at most {} bytes", kMgmtGroupIdMaxLen));
                     return;
                 }
+                // An update that names no writable field, or carries a member no group has
+                // (a typo such as "membership"), is refused: it used to answer success and change
+                // nothing (SG-5 governance, B-up-3).
+                {
+                    // approval_id and idempotency_key ride along on an approval-gated call (the supervised
+                    // tier ticket and the retry key); both are read before this handler.
+                    static constexpr std::array<const char*, 3> kGroupIdOnly = {
+                        "group_id", "approval_id", "idempotency_key"};
+                    if (!mgmt_group_update_fields_ok(args, kGroupIdOnly)) {
+                        res.set_content(a4_error(kInvalidParams,
+                                                 "update_management_group needs at least one of name, "
+                                                 "description, parent_id, membership_type and "
+                                                 "scope_expression, and no other field"),
+                                        "application/json");
+                        return;
+                    }
+                }
                 // #4353 follow-up: type- and length-check every optional field
                 // against the RAW args BEFORE the store lookup below, so the
                 // error a caller gets for an oversized field never depends on
@@ -21159,7 +21177,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
                         rid_it != args.end() && rid_it->is_string()
-                            ? audit_token(rid_it->get_ref<const std::string&>())
+                            ? audit_token(std::string_view(rid_it->get_ref<const std::string&>())
+                                              .substr(0, 256))
                             : std::string{},
                         refusal->audit_detail());
                     // retry-hint-exempt: caller-input rejection, not a store fault.

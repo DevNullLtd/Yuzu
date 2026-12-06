@@ -13,6 +13,7 @@
 
 #include "guardian_push_builder.hpp" // guardian::kKnownGuardSparkTypes (cross-check)
 #include "guardian_resilience_schema.hpp"
+#include "guardian_rule_body_shape.hpp"
 #include "guardian_rule_spec.hpp" // derive_rule_spec + dangerous-key denylist (H1)
 #include "guardian_schema_registry.hpp"
 
@@ -336,8 +337,8 @@ TEST_CASE("CROSS-CHECK: assertion-kind schema catalog == guardian::kKnownGuardAs
           "(#5718 empty-rule-set guard drift guard)",
           "[guardian][assertion][crosscheck]") {
     // The empty-rule-set guard (guardian_push_builder.cpp push_row_has_armable_spec) counts a row
-    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring rejects an unknown
-    // assertion type only in the `service-` family, so that array is the guard's whole notion of "published": it must be
+    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring (derive_rule_spec) now
+    // refuses a type outside this array, so the array is the authoring gate too: it must be
     // exactly the catalog's "assertion"-kind entries, or a published type would be refused as a
     // typo (a false refusal) or a retired one counted as armable.
     auto j = json::parse(guardian_schema_catalog().json);
@@ -823,11 +824,11 @@ TEST_CASE("derive_rule_spec: a non-string assertion param is refused under the t
                   std::string("assertion.params.") + key + " must be a JSON string");
         }
     }
-    // The same key under an UNKNOWN assertion type is the agent's business, not refused here.
+    // An UNKNOWN assertion type is refused before its params are looked at (SG-5).
     auto unknown = good_body("file-exists");
     unknown["assertion"]["type"] = "some-future-assertion";
     unknown["assertion"]["params"]["path"] = 5;
-    CHECK(derive_error(unknown) == "");
+    CHECK(derive_error(unknown) == "unsupported assertion type");
 }
 
 TEST_CASE("derive_rule_spec: file-hash-equals settle_ms is a non-negative integer or a numeric "
@@ -896,4 +897,31 @@ TEST_CASE("derive_rule_spec: a metadata-only body (no structured block) is untou
     auto spec = derive_rule_spec(json{{"name", "x"}, {"severity", "low"}}, "x", 1, true, "enforce");
     CHECK_FALSE(spec.error.has_value());
     CHECK_FALSE(spec.structured);
+}
+
+TEST_CASE("derive_rule_spec: an assertion type the server does not publish is refused",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    body["assertion"]["type"] = "file-existz";
+    CHECK(derive_error(body) == "unsupported assertion type");
+    body["assertion"]["type"] = "FILE-EXISTS";
+    CHECK(derive_error(body) == "unsupported assertion type");
+    // The spark type is held to its published set the same way.
+    auto spark = good_body("file-exists");
+    spark["spark"]["type"] = "registry-changed";
+    CHECK(derive_error(spark) == "unsupported spark type");
+    // Every published pair still derives.
+    for (const auto t : kKnownGuardAssertionTypes)
+        CHECK(derive_error(good_body(std::string(t))) == "");
+}
+
+TEST_CASE("derive_rule_spec: the derived structured spec is bounded",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    // One long-but-individually-legal string param pushes the whole spec over the bound.
+    body["spark"]["params"] = {{"note", std::string(kRuleSpecMaxBytes, 'a')}};
+    const auto msg = derive_error(body);
+    CHECK(msg.find("must total at most 65536 bytes") != std::string::npos);
+    // The good body is nowhere near it.
+    CHECK(derive_error(good_body("file-exists")) == "");
 }

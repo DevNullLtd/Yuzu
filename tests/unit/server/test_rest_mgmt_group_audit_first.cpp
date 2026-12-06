@@ -2264,6 +2264,31 @@ TEST_CASE("PUT /management-groups/{id}: a lost outcome row keeps the update and 
     CHECK(rows[0].result == "attempted");
 }
 
+TEST_CASE("PUT /management-groups/{id}: a body naming no writable field, or an unknown one, is a "
+          "400 with no audit row and no change",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-no-field");
+    for (const char* body : {R"({})", R"({"membership":"dynamic"})", R"({"id":"x"})",
+                             R"({"name":"renamed","nmae":"typo"})"}) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("the body must name at least one of name") != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+    CHECK(stored_group(h, gid).name == "update-no-field");
+    CHECK(h.rows_of(kUpdate).empty());
+    CHECK(h.audits.empty());
+
+    // The read-only members a GET returns are accepted and ignored beside a real change.
+    auto ok = h.update_group(gid, R"({"description":"d2","id":"ignored","created_by":"u","created_at":1,"updated_at":2,"members":[]})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(stored_group(h, gid).description == "d2");
+}
+
 TEST_CASE("PUT /management-groups/{id}: refusals that need no write leave no audit row and "
           "change nothing",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {

@@ -296,11 +296,12 @@ TEST_CASE("PgTxn commit() and an aborted transaction", "[pg][raii]") {
 #error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
 #endif
 
-TEST_CASE("PgTxn::commit() is declared [[nodiscard]]", "[pg][raii]") {
+TEST_CASE("LEXICAL check: PgTxn::commit() is declared [[nodiscard]]", "[raii]") {
     // The attribute only WARNS (the build has werror=false), so a later caller that drops the
     // result still compiles. This is a best-effort lexical backstop that the attribute has not
     // been removed; the compiler log (grep for PgTxn::commit / Wunused-result / C4834) is the
-    // authority for new callers.
+    // authority for new callers. Raw text, so a comment quoting the declaration would keep it
+    // green; it needs no database, which is why it carries no [pg] tag.
     std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "pg" / "pg_raii.hpp");
     REQUIRE(in.good());
     std::stringstream buf;

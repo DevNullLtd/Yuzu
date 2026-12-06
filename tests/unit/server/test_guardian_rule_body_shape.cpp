@@ -102,3 +102,39 @@ TEST_CASE("Guardian rule value sets: exact tokens, boundaries in bytes, near-mis
     CHECK(kRuleScopeExprText == "scope_expr must be at most 2048 bytes");
     static_assert(kRuleScopeExprMaxBytes == 2048);
 }
+
+TEST_CASE("check_rule_body: scope_expr must parse, yaml_source is bounded, on every mode",
+          "[guardian][sg5][body_shape]") {
+    for (const auto mode : {RuleBodyMode::Create, RuleBodyMode::Update}) {
+        // A valid expression, an empty one and an absent one pass.
+        CHECK_FALSE(check_rule_body(json{{"scope_expr", "tag:env == \"prod\""}}, mode).has_value());
+        CHECK_FALSE(check_rule_body(json{{"scope_expr", ""}}, mode).has_value());
+        CHECK_FALSE(check_rule_body(json::object(), mode).has_value());
+        // A non-empty one that does not parse is refused with the fixed text, naming the field.
+        for (const char* bad : {"((", "tag:", "ostype ==", "AND AND"}) {
+            INFO(bad);
+            const auto r = check_rule_body(json{{"scope_expr", bad}}, mode);
+            REQUIRE(r.has_value());
+            CHECK(r->field == "scope_expr");
+            CHECK(r->message == kRuleScopeExprInvalidText);
+            CHECK(r->audit_detail() == "invalid scope_expr value");
+        }
+        // yaml_source: the boundary is in bytes.
+        CHECK_FALSE(
+            check_rule_body(json{{"yaml_source", std::string(kRuleYamlSourceMaxBytes, 'a')}}, mode)
+                .has_value());
+        const auto big =
+            check_rule_body(json{{"yaml_source", std::string(kRuleYamlSourceMaxBytes + 1, 'a')}}, mode);
+        REQUIRE(big.has_value());
+        CHECK(big->field == "yaml_source");
+        CHECK(big->message == kRuleYamlSourceText);
+    }
+    // On create the `scope` alias is the effective scope when scope_expr is absent, so it parses too.
+    const auto alias = check_rule_body(json{{"scope", "(("}}, RuleBodyMode::Create);
+    REQUIRE(alias.has_value());
+    CHECK(alias->message == kRuleScopeExprInvalidText);
+    // The size bound is checked before the parse: an oversize unparseable scope names the bound.
+    const auto both = check_rule_body(json{{"scope_expr", std::string(2049, '(')}}, RuleBodyMode::Update);
+    REQUIRE(both.has_value());
+    CHECK(both->message == kRuleScopeExprText);
+}

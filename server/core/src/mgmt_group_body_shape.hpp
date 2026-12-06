@@ -38,6 +38,36 @@ namespace yuzu::server {
 inline constexpr std::array<const char*, 5> kMgmtGroupWriteBodyFields = {
     "name", "description", "parent_id", "membership_type", "scope_expression"};
 
+/// The read-only members a GET returns. A GET-edit-PUT client echoes them back, so an UPDATE body
+/// may carry them (they are ignored); a CREATE body may not.
+inline constexpr std::array<const char*, 5> kMgmtGroupReadOnlyEchoFields = {
+    "id", "created_by", "created_at", "updated_at", "members"};
+
+/// True when an UPDATE body names at least one writable field and carries no member that is
+/// neither a writable field, a read-only echo nor in `extra_allowed` (the MCP tool's `group_id`).
+/// Without it a typo such as {"membership": "dynamic"} or an empty body answered 200 with a success
+/// audit row and changed nothing (SG-5 governance, B-up-3). Presence only: the types are the
+/// caller's other check.
+[[nodiscard]] inline bool mgmt_group_update_fields_ok(const nlohmann::json& body,
+                                                      std::span<const char* const> extra_allowed = {}) {
+    if (!body.is_object())
+        return false;
+    const auto in = [](std::string_view key, auto&& list) {
+        for (const char* f : list)
+            if (key == f)
+                return true;
+        return false;
+    };
+    bool names_writable = false;
+    for (const auto& [key, value] : body.items()) {
+        if (in(key, kMgmtGroupWriteBodyFields))
+            names_writable = true;
+        else if (!in(key, kMgmtGroupReadOnlyEchoFields) && !in(key, extra_allowed))
+            return false;
+    }
+    return names_writable;
+}
+
 /// Add-member body: the one string field the route reads.
 inline constexpr std::array<const char*, 1> kMgmtGroupMemberBodyFields = {"agent_id"};
 
@@ -49,6 +79,13 @@ inline constexpr std::array<const char*, 3> kMgmtGroupRoleBodyFields = {
 inline constexpr std::string_view kMgmtGroupWriteBodyShapeText =
     "the body must be a JSON object whose name, description, parent_id, membership_type and "
     "scope_expression are strings";
+
+/// Refusal text for an update body that names no writable field or carries an unknown one
+/// (400, no audit row).
+inline constexpr std::string_view kMgmtGroupUpdateFieldsText =
+    "the body must name at least one of name, description, parent_id, membership_type and "
+    "scope_expression, and carry no other field than the read-only id, created_by, created_at "
+    "and updated_at";
 
 /// Refusal text for a wrong-shaped add-member body (400, no audit row).
 inline constexpr std::string_view kMgmtGroupMemberBodyShapeText =
