@@ -361,6 +361,9 @@ TEST_CASE("FileSearchJobStore list_active pages the jobs and resumes after a cur
     CHECK(ids(first) == std::vector<std::string>{"j1", "j2"});
     const FileSearchJobStore::ActiveCursor after{first->back().created_at_ms, first->back().job_id};
     CHECK(ids(fx.store().list_active(after, 2)) == std::vector<std::string>{"j3"});
+    // A cursor on the first of two tied jobs keeps the second.
+    CHECK(ids(fx.store().list_active(FileSearchJobStore::ActiveCursor{1000, "j1"}, 2)) ==
+          std::vector<std::string>{"j2", "j3"});
 
     // A cursor past the last job is an empty page, not a fault.
     const auto past = fx.store().list_active(FileSearchJobStore::ActiveCursor{1001, "j3"}, 2);
