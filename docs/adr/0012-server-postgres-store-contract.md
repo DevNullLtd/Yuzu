@@ -453,16 +453,6 @@ still commits. Only NUL is refused; tab, newline and the rest of the control ran
 are bound unchanged. The refusal is produced by a server-side `DO` block, so it needs `USAGE` on
 `plpgsql`, which every database has by default.
 
-## Update (2026-12-06) -- `pg::PgTxn::commit()` is `[[nodiscard]]`
-
-`commit()` returns `false` when the transaction is not known to have persisted. That includes a
-COMMIT whose answer was lost with the connection, which the server may have applied, so `false` is
-never proof that nothing was written. A caller that drops the result now draws a compiler warning
-(the build does not treat warnings as errors, so `tests/unit/server/test_pg_raii.cpp` also pins the
-attribute lexically). A caller that cannot act on the answer says so with an explicit `(void)` and a
-comment; the one seed-time grant lambda in `rbac_store.cpp` now logs the failure and carries on, so
-a later grant in the same seed still applies.
-
 A trust boundary (a route or tool that takes the value from a client) should validate first, so the
 client receives a client error (400 or -32602) rather than a store failure. `sanitize_pg_text`
 remains the rule for free text that should be kept: it replaces the byte and stores the rest. The
@@ -611,3 +601,17 @@ the pool, issues schema-qualified SQL, and no per-store class gained a cross-sch
 only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the
 statement closed with an undefined-table error, never a half population. It applies no authorization: the
 caller's `AccessReview:Read` gate is the surface's duty.
+
+## Update (2026-12-06) -- `pg::PgTxn::commit()` is `[[nodiscard]]`
+
+`commit()` returns `false` when the transaction is not known to have persisted. That includes a
+COMMIT whose answer was lost with the connection, which the server may have applied, so `false` is
+never proof that nothing was written. A caller that drops the result now draws a compiler warning
+(the build does not treat warnings as errors, so `tests/unit/server/test_pg_raii.cpp` also pins the
+attribute lexically). The one bare discard in the tree, the seed-time grant lambda in `rbac_store.cpp`
+(`seed_defaults`), now logs the failure and carries on, so a later grant in the same seed still
+applies. Three sites in `revocation_source_store.cpp` discard the result with an explicit `(void)`:
+`list()` and `get()` close a read-only snapshot transaction after the rows are loaded, and the
+unchanged branch of `replace()` closes a transaction that wrote nothing. They carry no comment of
+their own, because there is no write for the answer to confirm; a new discard of this kind must say
+why the answer cannot matter.
