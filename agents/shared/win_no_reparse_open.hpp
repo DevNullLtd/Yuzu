@@ -52,6 +52,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -60,6 +61,14 @@ namespace yuzu::win {
 /// An ASCII drive letter, `A` to `Z` or `a` to `z`: the one letter rule of this opener.
 [[nodiscard]] constexpr bool is_drive_letter(wchar_t c) noexcept {
     return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
+/// The check on the bare root's own handle: the attribute query succeeded, the handle is a directory
+/// (0x10, FILE_ATTRIBUTE_DIRECTORY) and not a reparse point (0x400, FILE_ATTRIBUTE_REPARSE_POINT).
+/// Pure, so every OS tests all three refusals; the Windows block static_asserts both values against
+/// the SDK. `open_volume_root` makes its three checks through this one call.
+[[nodiscard]] constexpr bool root_attributes_accepted(bool query_ok, std::uint32_t attributes) noexcept {
+    return query_ok && (attributes & 0x10u) != 0 && (attributes & 0x400u) == 0;
 }
 
 /// `X:\a\b\file` (or `X:/a/b/file`) -> `a\b\file`. Pure and lexical. nullopt (refuse) for anything
@@ -109,6 +118,10 @@ namespace yuzu::win {
 #include <limits>
 
 namespace yuzu::win {
+
+static_assert(0x10u == FILE_ATTRIBUTE_DIRECTORY, "root_attributes_accepted names FILE_ATTRIBUTE_DIRECTORY");
+static_assert(0x400u == FILE_ATTRIBUTE_REPARSE_POINT,
+              "root_attributes_accepted names FILE_ATTRIBUTE_REPARSE_POINT");
 
 /// Owns one HANDLE; closed in the destructor. Move-only.
 class NoReparseHandle {
@@ -200,9 +213,8 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     if (owned.get() == INVALID_HANDLE_VALUE)
         return {};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(owned.get(), &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+    if (!root_attributes_accepted(GetFileInformationByHandle(owned.get(), &info) != 0,
+                                  info.dwFileAttributes))
         return {};
     return owned;
 }

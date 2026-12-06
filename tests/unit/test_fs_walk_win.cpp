@@ -42,6 +42,9 @@
  *  - refusing a bare root in a listing fails the root-listing and root-page cases; opening a root by the
  *    below-root route (the relative open) fails the same cases, since that open refuses a root.
  *  - treating a bare root as a file fails the root-is-not-a-file case: the three file opens must refuse it.
+ *  - deleting any one of the three checks on the bare root's own handle (the query succeeded, it is a
+ *    directory, it is not a reparse point) from root_attributes_accepted fails the case that names it: a
+ *    root that is a reparse point, a plain file or an unreadable handle would be listed.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -660,6 +663,19 @@ TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter"
         INFO("non-letter " << static_cast<unsigned>(c));
         CHECK_FALSE(yuzu::win::is_drive_letter(c));
     }
+}
+
+TEST_CASE("fs_walk_win: a volume root's own handle is accepted only as a directory that is not a reparse point",
+          "[fs_walk][fs_win]") {
+    using yuzu::win::root_attributes_accepted;
+    constexpr std::uint32_t kDirectory = 0x10;    // FILE_ATTRIBUTE_DIRECTORY
+    constexpr std::uint32_t kReparsePoint = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+    constexpr std::uint32_t kArchive = 0x20;      // FILE_ATTRIBUTE_ARCHIVE, a plain file
+    CHECK(root_attributes_accepted(true, kDirectory));
+    CHECK_FALSE(root_attributes_accepted(true, kDirectory | kReparsePoint)); // a junction or mount point
+    CHECK_FALSE(root_attributes_accepted(true, kArchive));                   // not a directory
+    CHECK_FALSE(root_attributes_accepted(true, 0));
+    CHECK_FALSE(root_attributes_accepted(false, kDirectory)); // the attribute query failed
 }
 
 TEST_CASE("fs_walk_win: a bare drive root is exactly X:/", "[fs_walk][fs_win]") {
