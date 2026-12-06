@@ -115,6 +115,14 @@ constexpr const char* kServiceScopedRunRefusal =
     "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
     "operator who ran it and a service-scoped token has no such identity.";
 
+// The capture-sources push reads no result, so the run arms' reason (its results could not be read
+// back) does not apply to it. A service-scoped token is refused there for the other reason this
+// page's tools are operator tools: the token is meant to act only through the confined routes, and
+// the push changes what a device records about its users (behavioural telemetry), so it stays with an
+// operator session. Refused before the audit row, any permission probe and any dispatch.
+constexpr const char* kServiceScopedPushRefusal =
+    "Service-scoped API tokens cannot change capture sources. Use an operator session.";
+
 // A device id reaches `target_id` on every audit row and on the permission-denial audit, so an
 // over-long or control-byte id is refused with a 400 before any scoped check or audit write
 // (#7811). Returns true when refused; the same shape as hardware_routes.cpp's id floor.
@@ -1398,6 +1406,12 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         if (!session) {
             res.status = 401;
             res.set_content("auth required", "text/plain");
+            return;
+        }
+        // Refused before anything else (no audit row, no permission probe, no dispatch, not
+        // counted): see `kServiceScopedPushRefusal`.
+        if (is_service_scoped_session(*session)) {
+            push_refusal(res, kServiceScopedPushRefusal, kServiceScopedPushRefusal);
             return;
         }
         const auto count = [this](const char* result) {

@@ -742,6 +742,24 @@ TEST_CASE("echo routes: a throwing audit_fn is caught + flags Sec-Audit-Failed a
         CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
         CHECK(h.dispatch_calls == 0);
     }
+    SECTION("/capture-sources/push: a service-scoped token is refused before anything happens") {
+        // #9163: the push reads no result, but a service-scoped token still may not change
+        // capture sources: no audit row, no dispatch, and the refusal names no id or device.
+        EchoHarness h;
+        h.service_scoped = true;
+        std::unique_ptr<httplib::Response> r;
+        CHECK_NOTHROW(
+            r = h.sink.Post("/fragments/echo/capture-sources/push?device=dev-A&changes=process%3Don",
+                            ""));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
+              std::string::npos);
+        CHECK(r->get_header_value("HX-Trigger").find("showToast") != std::string::npos);
+        CHECK(h.dispatch_calls == 0);
+        CHECK(h.find_audit("echo.sources.configure", "attempted") == nullptr);
+        CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
+    }
     SECTION("/capture-sources/push — echo.sources.configure outcome row throws") {
         // The `attempted` row stored, the per-source outcome row throws: set-and-proceed.
         EchoHarness h;
