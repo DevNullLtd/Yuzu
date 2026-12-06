@@ -22,12 +22,14 @@ constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
 
 WalkVolumes read_walk_volumes() {
     // A table that cannot be had in full (a failed or capped read, a line that yielded no entry) is no table: a mount
-    // the walk did not see could be a network mount.
+    // the walk did not see could be a network mount. So is one with more entries than the walker keeps
+    // (fsw::kMaxKeptMounts, the bound the file search and the macOS shell hold): the plan is built on the command thread
+    // and its cost grows with the square of the entries.
     const auto raw = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
     std::optional<fsr::VolumePlan> plan;
     if (raw.ok()) {
         const yuzu::shared::MountTable table = yuzu::shared::mount_entries(raw.data);
-        if (table.malformed == 0)
+        if (table.malformed == 0 && table.entries.size() <= fsw::kMaxKeptMounts)
             plan = fsr::build_plan(table, "/", fsr::Os::linux_os);
     }
     return volumes_of(plan, fsr::Os::linux_os);
