@@ -2547,9 +2547,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "walk from / reads partial; files and keystore passwords as for scan; a directory over 50,000 entries is "
          "read in pages; one walk at a time per device"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 1,
-         "bounded content read + ordered walker over every local mount after discover's and scan's places, "
-         "libcrypto, the in-tree DER walk and an in-memory SQLite image",
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
+         "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
+         "over scan's places and every local mount, libcrypto, the in-tree DER walk and an in-memory SQLite image",
          "user profile directories are not read (not_attempted, user_dir_unmeasured); network and pseudo "
          "filesystems and mounts the plan refuses are not walked (reported not_attempted); files and keystore "
          "passwords as for scan"},

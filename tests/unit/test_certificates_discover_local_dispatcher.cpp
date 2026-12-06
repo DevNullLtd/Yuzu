@@ -430,9 +430,12 @@ TEST_CASE("certificates plugin: walk is declared constrained on all three legs a
         if (std::string_view{d->action_descriptors[i].action} == "walk")
             found = &d->action_descriptors[i];
     REQUIRE(found != nullptr);
+    // the macOS leg spawns the login-keychain argv in its discover stage (the hop discover's own leg declares, rung 2)
+    CHECK(found->linux_leg.rung == 1);
+    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->windows_leg.rung == 1);
     for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
         CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);
-        CHECK(leg->rung == 1);
         REQUIRE(leg->mechanism != nullptr);
         REQUIRE(leg->fallback != nullptr);
         CHECK(std::string_view(leg->fallback).find("not_attempted") != std::string_view::npos);
