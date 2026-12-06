@@ -280,7 +280,7 @@ The policy engine tracks compliance status per agent per policy. Each
 | `unknown` | Not yet evaluated, status invalidated, or the agent did not respond to a check within the grace window |
 | `fixing` | Fix instruction is currently running |
 | `error` | Check or fix instruction failed to execute, **or the policy is misconfigured** (e.g. an empty compliance expression — a policy that checks nothing is reported as `error`, never `compliant`), **or the agent's response could not be evaluated** (output nested past the depth guard, an evaluation that threw, or a compliance expression that fails to evaluate, such as a division by zero; all three are counted in `yuzu_server_policy_unevaluable_responses_total{reason}`; a numeric JSON value is compared as text and is not an error; `reason="expression"` covers an expression that evaluates to no value: a division by zero, a type error, a timeout, or an expression that does not parse or is over-long. A `result.<field>` the response lacks reads as an empty string, which is false: the verdict is `non_compliant`, not `error`, and nothing is counted; only that device is affected) |
-| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details` or `discover`), which has no gate, reads `unknown` instead, while a check on `certificates.scan`, which has one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
+| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details`, `discover` or `protocols`), which has no gate, reads `unknown` instead, while a check on `certificates.scan`, which has one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
 
 ### Action approval and the `blocked` status
 
@@ -435,7 +435,7 @@ What this means in use:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of seven of
-  the eight Forensics-tier plugins, and `certificates.scan`; the read actions `list`, `details` and `discover` of `certificates` carry
+  the eight Forensics-tier plugins, and `certificates.scan`; the read actions `list`, `details`, `discover` and `protocols` of `certificates` carry
   no gate, so a check on one is dispatched and reads `unknown`) is refused. A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
@@ -495,7 +495,7 @@ groups for policy evaluation.
   anything is sent (see [Action approval and the `blocked`
   status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
   `gated` and no check output; it does not show `unknown`.
-- The read actions of `certificates` `list`, `details` and `discover` have no execute gate (they are on the
+- The read actions of `certificates` `list`, `details`, `discover` and `protocols` have no execute gate (they are on the
   `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on one of them IS
   dispatched to the targets. The answer is withheld from the evaluator, and the policy shows `unknown` for every
   target. `scan` (it opens files nobody named) carries an execute gate like `delete`, so a policy check on it is
@@ -719,7 +719,7 @@ Both forms produce a 201 with `{"id": "<fragment-id>", "status": "created"}`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/compliance` | Fleet compliance summary (total, compliant, non_compliant, etc.). Permission: `Policy:Read`. |
-| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses. Permission: `Policy:Read`. |
+| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses, limited to the devices in the caller's scope. Permission: `Policy:Read` (fleet-read gate); audited, and refused with 503 if the audit row cannot be stored. A policy id with a control byte or over 256 bytes is refused with 400. |
 
 ### HTMX Fragments
 

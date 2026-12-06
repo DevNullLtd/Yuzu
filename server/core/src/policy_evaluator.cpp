@@ -1710,10 +1710,10 @@ void PolicyEvaluator::collect_ready() {
         // yields a verdict or a stored copy of its output, whichever way it got here. A check of a
         // plugin on the Forensics securable is not dispatched at all: every such action carries an
         // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`. A check
-        // of a `certificates` read action (`list`, `details` or `discover`), flagged by the stored-row
-        // tier but ungated, IS dispatched; its answer is withheld by this exclusion and every target
-        // reads `unknown`. `certificates.scan` carries an execute gate, so a check of it is refused
-        // like a Forensics action and shows `blocked`.
+        // of a `certificates` read action (`list`, `details`, `discover` or `protocols`), flagged by
+        // the stored-row tier but ungated, IS dispatched; its answer is withheld by this exclusion
+        // and every target reads `unknown`. `certificates.scan` carries an execute gate, so a
+        // check of it is refused like a Forensics action and shows `blocked`.
         const auto tier = d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
