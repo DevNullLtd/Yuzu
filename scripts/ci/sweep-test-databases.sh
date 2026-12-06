@@ -147,11 +147,12 @@ find_psql() {
     PSQL="psql"
     return 0
   fi
-  # Wee Tam's runner services don't put the PG bin dir on PATH. Look where
-  # Provision-Windows-Runner.ps1 looks, in its order: the zip install at
-  # C:\pgsql\bin (Wee Tam's layout; #8231: looking only in Program Files
-  # left the sweep red on every run), then the newest major under
-  # C:\Program Files\PostgreSQL (a winget install). MSYS2 paths.
+  # Wee Tam's runner services don't put the PG bin dir on PATH. Try the two
+  # install locations Provision-Windows-Runner.ps1 knows, in its order: the
+  # zip install at C:\pgsql\bin (Wee Tam's layout; #8231: looking only in
+  # Program Files left the sweep red on every run), then the newest major
+  # under C:\Program Files\PostgreSQL (a winget install; Provision pins one
+  # major, but psql is only the client). MSYS2 paths.
   local candidate
   if [[ -f /c/pgsql/bin/psql.exe ]]; then
     PSQL=/c/pgsql/bin/psql.exe
@@ -244,7 +245,12 @@ sweep_instance() { # label runner conn
     dropped_a=$(drop_listed "$runner" "$conn" "$label" force $stale) || pass_failed=1
   fi
 
-  is_super=$("$runner" "$conn" "$SQL_IS_SUPER") || is_super="f"
+  # A failed read is not "not a superuser": it would skip pass B on a green
+  # run, so it fails the instance (#8231 Gate 4).
+  if is_super=$("$runner" "$conn" "$SQL_IS_SUPER"); then :; else
+    echo "::warning::sweep: ${label}: superuser check failed — catalog-fact pass NOT run" >&2
+    is_super="f" pass_failed=1
+  fi
   if [[ "$is_super" == "t" ]]; then
     if orphan=$("$runner" "$conn" "$SQL_PASS_B"); then :; else
       echo "::warning::sweep: ${label}: pass-B (catalog-fact) query failed — orphaned names are NOT being swept" >&2

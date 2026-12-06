@@ -5071,7 +5071,9 @@ DSN mode the machine DSN's base port plus the next three per-agent ports
 (dark higher ports are the normal pre-cutover state and skip silently); a
 degraded sweep (psql missing, cluster dark, a pass query failing, or a
 listed name the bash charset guard refuses) exits nonzero so the weekly run
-goes red rather than rotting silently. In DSN mode psql is taken from PATH,
+goes red rather than rotting silently, as does a failed superuser check
+(it would otherwise skip pass B on a green run). In DSN and native mode
+psql is taken from PATH,
 then `C:\pgsql\bin` (Wee Tam's zip install), then the newest major under
 `C:\Program Files\PostgreSQL`, and its CRLF output is stripped before the
 names are read (#8231: until then the Windows sweep found no psql, and

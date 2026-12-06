@@ -3,8 +3,8 @@
 # Windows psql.exe does, with CRLF line endings (#8231). Before the fix, every
 # name but the last in a multi-row pass kept a trailing \r, the bash charset
 # guard refused it with a warning, and the run still exited 0: Wee Tam would
-# have dropped one database per pass. Also checks that a name the bash guard refuses turns
-# the run red.
+# have dropped one database per pass. Also checks that a name the bash guard
+# refuses, or a failed superuser check, turns the run red.
 #
 # Hermetic: no Postgres, no docker. A fake docker on PATH keeps the script's
 # container branch off (so a developer's real yuzu-ci-postgres containers are
@@ -41,7 +41,8 @@ sql="${!#}"
 rows() { while IFS= read -r line; do printf '%s\r\n' "$line"; done < "$1"; }
 case "$sql" in
   DROP\ DATABASE*) printf '%s\n' "$sql" >> "$FAKE_DIR/drops"; exit 0 ;;
-  *rolsuper*) printf 't\r\n' ;;
+  *rolsuper*) [[ -f "$FAKE_DIR/fail_super" ]] && { echo "fake psql: timeout" >&2; exit 124; }
+              printf 't\r\n' ;;
   *count\(\*\)*NOT\ \(*) printf '0\r\n' ;;
   *count\(\*\)*) printf '9\r\n' ;;
   *pg_stat_file*) rows "$FAKE_DIR/pass_b" ;;
@@ -98,6 +99,14 @@ printf '%s\n' yuzu_test_1700000000_a 'yuzu_test_1700000000_B' yuzu_test_17000000
 run_case "a refused name turns the run red" 1 2
 grep -q "refusing suspicious name" "$work/out" \
   || { echo "FAIL: no refusal warning for the refused name"; failures=$((failures + 1)); }
+
+# 3. The superuser check fails: pass A still drops, pass B is not run, and the
+#    run is red (a failed read must not look like "not a superuser").
+printf '%s\n' yuzu_test_1700000000_a yuzu_test_1700000000_b > "$work/pass_a"
+printf '%s\n' yuzu_test_old_x > "$work/pass_b"
+touch "$work/fail_super"
+run_case "a failed superuser check turns the run red" 1 2
+rm -f "$work/fail_super"
 
 if (( failures )); then
   echo "$failures failure(s)"
