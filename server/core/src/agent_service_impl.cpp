@@ -2144,17 +2144,19 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin,
                                                const std::string& action,
                                                const std::string& execution_id,
-                                               DispatchRecordLatch* latch) {
+                                               DispatchRecordLatch* latch,
+                                               const std::string& owner_key) {
     // Atomic snapshot — see notify_exec_tracker's identical load for the
     // detached gateway-forward-thread rationale (governance UAT 2026-05-06
     // Gate 7 re-review HIGH). A null tracker (not wired, or mid-shutdown) records nothing, which
     // the response side reads as unverified: counted below like any other failed record.
     //
-    // Best-effort: a false return degrades this one command (its responses are labelled
-    // unverified and carry no execution id; see record_command_dispatch's doc comment) and is
-    // deliberately not propagated to the dispatch caller — it is counted here so a sustained
-    // write-side degrade is visible in Prometheus (governance Gate 4/6 finding: previously
-    // log-only, asymmetric with the reap path's yuzu_exec_correlation_store_degrade_total).
+    // Best-effort: a false return from a failed write degrades this one command (its responses
+    // are labelled unverified and carry no execution id; see record_command_dispatch's doc
+    // comment; an owner conflict is the exception, below) and is deliberately not propagated to
+    // the dispatch caller; it is counted here so a sustained write-side degrade is visible in
+    // Prometheus (governance Gate 4/6 finding: previously log-only, asymmetric with the reap
+    // path's yuzu_exec_correlation_store_degrade_total).
     //
     // `latch` (dispatch_record_policy.hpp) is non-null only for a loop that writes one record per
     // target. Such a write uses the short fan-out lease budget, and once one write in the loop
@@ -2175,15 +2177,29 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
             tracker->note_unrecorded_dispatch();
         return;
     }
+    // #9163: an owner-conflict refusal (the id is already recorded for a different non-empty
+    // owner) is NOT a store outage. It must not trip the fan-out latch (the next target's write
+    // is unrelated and must still be attempted) and is not counted in
+    // `yuzu_exec_correlation_write_degrade_total` (that series means "check PostgreSQL health",
+    // which does not apply). The tracker logs it (throttled, command id only). The FIRST record
+    // still exists and is left unchanged, so replies to the id are NOT stored `~unverified`: they
+    // attach to the first record's plugin and execution id. For THIS execution id the dispatch is
+    // unrecorded, so the safe direction applies: its silent targets read `unknown`
+    // (`mark_correlation_lost`) and the unrecorded count widens the outbox redelivery horizon.
+    bool owner_conflict = false;
     const bool recorded =
         tracker && (latch ? tracker->record_command_dispatch(command_id, plugin, action,
-                                                             execution_id, latch->lease_timeout())
+                                                             execution_id, latch->lease_timeout(),
+                                                             owner_key, &owner_conflict)
                           : tracker->record_command_dispatch(command_id, plugin, action,
-                                                             execution_id));
+                                                             execution_id, std::nullopt, owner_key,
+                                                             &owner_conflict));
     if (!recorded) {
-        if (latch)
-            latch->trip();
-        metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        if (!owner_conflict) {
+            if (latch)
+                latch->trip();
+            metrics_.counter("yuzu_exec_correlation_write_degrade_total").increment();
+        }
         // #3678: see the skipped branch above. A null tracker has no sequence to advance (the
         // outbox's reader is then unreadable and holds), so there is nothing to count.
         if (tracker)

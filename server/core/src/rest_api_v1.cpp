@@ -20938,6 +20938,13 @@ void RestApiV1::register_routes(
             "so read no stored row, by reason (pool_exhausted, query_failed, tracker_unavailable "
             "or other); a miss or a mismatch is never counted",
             "counter");
+        metrics_registry->describe(
+            live::kPollRecordLookupDegradedMetric,
+            "Result polls of the Echo tree and hardware CI surfaces whose server dispatch-record "
+            "read degraded and so read no stored row, by surface (echo_tree, hardware_ci or "
+            "other) and reason (pool_exhausted, query_failed, tracker_unavailable or other); a "
+            "miss, a mismatch or an owner refusal is never counted",
+            "counter");
         // Pre-seed every series of the closed label set to 0 (observability-conventions.md:
         // bounded-label counters exist from boot), so an increase() or absent() rule sees the
         // series before the first read, and so the gauge is 0 rather than absent.
@@ -20948,6 +20955,11 @@ void RestApiV1::register_routes(
             for (const auto reason : live::kRecordLookupDegradeReasons)
                 (void)metrics_registry->counter(live::kLiveRecordLookupDegradedMetric,
                                                 {{"reason", std::string(reason)}});
+            for (const auto surface : live::kPollRecordDegradeSurfaces)
+                for (const auto reason : live::kRecordLookupDegradeReasons)
+                    (void)metrics_registry->counter(live::kPollRecordLookupDegradedMetric,
+                                                    {{"surface", std::string(surface)},
+                                                     {"reason", std::string(reason)}});
         } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail the route set
         }
         try {

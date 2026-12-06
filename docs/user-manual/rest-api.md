@@ -16116,9 +16116,11 @@ Render the **Capture sources** frame body for `/echo` (ADR-0015): an operator-sc
 
 Self-re-issuing poll that dispatches `echo.status` + `echo.compatibility` to one selected device and renders the per-source toggle table (enable state, hourly row count, per-OS support, category). First call dispatches and returns a polling fragment carrying the two command IDs; subsequent calls (`scmd`/`ccmd`/`n` params) poll until both complete.
 
-**Permission:** `Infrastructure:Read` (scoped to the device) + `Execution:Execute` (the read dispatches a live query). **Audit:** `echo.sources.read` at dispatch.
+**Permission:** `Infrastructure:Read` (scoped to the device) + `Execution:Execute` (the read dispatches a live query). **Audit:** `echo.sources.read` at dispatch; a service-scoped token is refused before dispatch with one `failure` row, `detail` `service_scoped_refused`.
 
 **Query params:** `device` (agent ID); `scmd`/`ccmd`/`n` (poll continuation, server-supplied).
+
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
 
 #### `POST /fragments/echo/capture-sources/push`
 
@@ -16130,15 +16132,17 @@ Apply staged capture-source enable/disable changes. The dashboard stages toggles
 
 **Audit:** `echo.sources.configure`, audit-first. One `attempted` row (`detail` = the validated changes as space-separated `<source>_enabled=<bool>` pairs, one per source, the last value winning) is stored before anything is dispatched; if it cannot be stored the route answers `503` with `Sec-Audit-Failed: true` and dispatches nothing. The permissions are decided and the caller derived again before each source is dispatched; a grant or session withdrawn after that row dispatches nothing, and one withdrawn between two sources stops the rest, each writing a `failure` row with `detail` `permission_revoked sent=<n> <pairs>` (`<n>` the changes that reached an agent so far, `<pairs>` the changes not dispatched). Each dispatched source gets **one outcome row** (set-and-proceed), `detail` = `<source>_enabled=<bool> command_id=<id>`. A dispatch the chokepoint refuses ends the batch with a `failure` row, `detail` `dispatch_denied reason=<token> sent=<n> <pairs>`, and a dispatch that throws ends it with `dispatch_exception sent=<n> <pairs>`. Every row names the principal of the session the handler resolved (resolved again before each source). A request with no valid change writes no row. Every answer after authentication carries its toast in the `HX-Trigger` header; outcomes are counted in `yuzu_echo_sources_push_total{result}`.
 
-**Responses:** `200` (pushed in full or in part, none applied, no valid change, the Execute note, dispatch unavailable, no device); `401` (no session, also the permission gate's own answer when the session ends mid-push); `403` (scoped `Infrastructure:Read` refused, the gate's own answer, or `dispatch_denied`); `500` (`dispatch_denied` with `unclassified` or `ambiguous`, or `dispatch_exception`); `503` with `Sec-Audit-Failed: true` (the `attempted` row was not stored, nothing dispatched).
+**Responses:** `200` (pushed in full or in part, none applied, no valid change, the Execute note, dispatch unavailable, no device, or a service-scoped token, which gets a note and an error toast, one `failure` audit row with `detail` `service_scoped_refused`, and no count or dispatch); `401` (no session, also the permission gate's own answer when the session ends mid-push); `403` (scoped `Infrastructure:Read` refused, the gate's own answer, or `dispatch_denied`); `500` (`dispatch_denied` with `unclassified` or `ambiguous`, or `dispatch_exception`); `503` with `Sec-Audit-Failed: true` (the `attempted` row was not stored, nothing dispatched).
 
 #### `GET /fragments/echo/process-tree/device-net`
 
 Self-re-issuing poll that dispatches read-only `echo.sql` over `$DNS_Hourly` + `$ARP_Hourly` to the selected host, for one hour, and renders the device-level **DNS-cache** and **ARP-table** panels embedded in the process-tree pane (ADR-0015). **Device-level, not per-process** (the DNS cache carries no pid).
 
-**Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only).
+**Permission:** `Infrastructure:Read` (scoped) + `Execution:Execute`. **Audit:** `echo.dns.read` **and** `echo.arp.read` (distinct verbs — separately countable) at dispatch (`hour=<epoch> command_id=<id>`) and again when the rows are rendered (`hour=<epoch> rows=<n>`, or a `failure` row with the hour only); a service-scoped token is refused before dispatch with one `failure` row per verb, `detail` `service_scoped_refused`.
 
 **Query params:** `device`; `hour` (the hour bucket start, epoch seconds; omitted = the last 24 hours, newest hour with rows); `dcmd`/`acmd`/`n` (poll continuation, server-supplied).
+
+**Result visibility (#9163):** a result renders only to the operator whose session dispatched the command (the server's dispatch record must name the `echo` plugin, this card's action and that operator). A service-scoped API token is refused on the first call with a `200` note and nothing is dispatched. For any other poll, a command id the server has no record for or one recorded for another operator reads as pending and then the timeout note ("No response from the device (timed out)"), with no audit row and no error naming the id. This binds the poll only: the stored rows stay readable by command id through the generic response readers, which are gated by `Response:Read` and not by the dispatching operator. See [echo.md](echo.md).
 
 ---
 
