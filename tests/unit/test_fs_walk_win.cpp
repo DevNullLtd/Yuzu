@@ -1,0 +1,1162 @@
+/**
+ * test_fs_walk_win.cpp -- tests for the shared Windows leg of the walker seam (agents/shared/fs_walk_win.hpp).
+ *
+ * TWO LAYERS.
+ *   - Every OS: the pure decisions of fs_walk_win.hpp over plain values: the lossless name conversion, the path
+ *     forms, the fixed-volume rule, the record-type rule, the directory-record parser and the listing built
+ *     from it (cap, truncation, order, a malformed batch), the FILETIME conversion and the ranged-read
+ *     loop. No Windows header, no filesystem, no clock.
+ *   - Windows only: the real leg over a real salted temporary tree (a junction, a symbolic link,
+ *     non-ASCII and unpaired-surrogate names, a capped listing, ranged reads, change detection). The
+ *     no-reparse guarantee is a property of the kernel's name resolution, so it can only be shown against
+ *     a real junction; every race is staged in explicit steps (list, then replace, then the second call),
+ *     never by timing.
+ *
+ * PROVENANCE. SYNTHETIC: the fixtures in this file are built here, and no test loads a capture. Every
+ * directory batch below is built in the test to the documented FILE_ID_BOTH_DIR_INFO layout (the offsets
+ * are the ones fs_walk_win.hpp names; its Windows shell static_asserts them against the SDK struct on the
+ * host that compiles it, so a wrong offset is a build failure there, not a silent misread here). The
+ * attribute values are the documented FILE_ATTRIBUTE_* constants.
+ *
+ * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
+ *  - typing a reparse point from FILE_ATTRIBUTE_DIRECTORY before FILE_ATTRIBUTE_REPARSE_POINT (a junction
+ *    carries both) fails the attribute table: a junction would be listed through.
+ *  - replacing WTF-8 with a lossy conversion fails the unpaired-surrogate cases: the listed name would
+ *    not open the file it came from.
+ *  - treating a failed or malformed batch as the end of the directory fails the error cases: a
+ *    half-read directory would read as a whole one.
+ *  - dropping the cut at max_dir_entries, or setting `truncated` without a further record, fails the
+ *    cap cases.
+ *  - counting a volume whose type cannot be told (UNKNOWN, NO_ROOT_DIR) as a skipped network drive, or
+ *    folding the three DriveClass answers into a bool, fails the volume-rule cases.
+ *  - dropping the volume_is_fixed test before an open (in either shell function), or testing it once at
+ *    planning only, fails the per-open case on Windows (the staged fixed-then-not-fixed step) and, on
+ *    every OS, the volume_is_fixed truth table the shell is a one-line call of.
+ *  - opening a file by its joined path (a path-resolving open) fails the junction cases on Windows: the
+ *    junction would be followed and the secret under its target opened.
+ *  - dropping the size or last-write comparison from unchanged() fails the resize and rewrite cases.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include <fs_walk_win.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "test_helpers.hpp"              // yuzu::test::TempDir
+#include "win_junction_test_support.hpp"  // yuzu::test::create_junction / JunctionCleanup
+
+#include <filesystem>
+#include <fstream>
+#endif
+
+using namespace yuzu::shared::fs_walk;
+namespace fs_read = yuzu::shared::fs_read;
+using Type = DirEntry::Type;
+
+namespace {
+
+// ---- byte helpers (SYNTHETIC records in the FILE_ID_BOTH_DIR_INFO layout) ----
+
+constexpr std::uint32_t kAttrNormal = 0x00000080;
+constexpr std::uint32_t kAttrArchive = 0x00000020;
+
+struct Rec {
+    std::u16string name;
+    std::uint32_t attrs{kAttrArchive};
+    std::uint64_t id{0};
+};
+
+void set32(std::string& b, std::size_t at, std::uint32_t v) {
+    std::memcpy(b.data() + at, &v, sizeof(v)); // the host is little-endian, as is every Windows target
+}
+
+void set64(std::string& b, std::size_t at, std::uint64_t v) {
+    std::memcpy(b.data() + at, &v, sizeof(v));
+}
+
+/// One record: the fixed part of 104 bytes, the name, padded to 8. `last` writes NextEntryOffset 0.
+[[nodiscard]] std::string record(const Rec& r, bool last) {
+    const std::size_t name_bytes = r.name.size() * sizeof(char16_t);
+    const std::size_t padded = (kDirInfoFileName + name_bytes + 7) & ~std::size_t{7};
+    std::string b(padded, '\0');
+    set32(b, kDirInfoNextEntryOffset, last ? 0 : static_cast<std::uint32_t>(padded));
+    set32(b, kDirInfoFileAttributes, r.attrs);
+    set32(b, kDirInfoFileNameLength, static_cast<std::uint32_t>(name_bytes));
+    set64(b, kDirInfoFileId, r.id);
+    if (name_bytes != 0)
+        std::memcpy(b.data() + kDirInfoFileName, r.name.data(), name_bytes);
+    return b;
+}
+
+[[nodiscard]] std::string batch(const std::vector<Rec>& recs) {
+    std::string out;
+    for (std::size_t i = 0; i < recs.size(); ++i)
+        out += record(recs[i], i + 1 == recs.size());
+    return out;
+}
+
+[[nodiscard]] std::span<const std::byte> bytes_of(const std::string& s) {
+    return std::as_bytes(std::span<const char>{s.data(), s.size()});
+}
+
+/// A batch source that serves `batches` in order, then the end of the directory; `fail_at` makes that
+/// call fail instead.
+[[nodiscard]] DirBatchSource serve(std::vector<std::string> batches, std::optional<std::size_t> fail_at = {}) {
+    struct State {
+        std::vector<std::string> batches;
+        std::size_t next{0};
+        std::optional<std::size_t> fail_at;
+    };
+    auto st = std::make_shared<State>();
+    st->batches = std::move(batches);
+    st->fail_at = fail_at;
+    return [st]() -> std::optional<std::span<const std::byte>> {
+        const std::size_t n = st->next++;
+        if (st->fail_at && *st->fail_at == n)
+            return std::nullopt;
+        if (n >= st->batches.size())
+            return std::span<const std::byte>{};
+        return bytes_of(st->batches[n]);
+    };
+}
+
+[[nodiscard]] Rec dot(std::u16string_view n) {
+    return Rec{std::u16string(n), 0x10, 1};
+}
+
+[[nodiscard]] std::vector<std::string> names_of(const ListResult& r) {
+    std::vector<std::string> out;
+    for (const auto& e : r.entries)
+        out.push_back(e.name);
+    return out;
+}
+
+[[nodiscard]] std::map<std::string, Type> by_name(const ListResult& r) {
+    std::map<std::string, Type> m;
+    for (const auto& e : r.entries)
+        m[e.name] = e.type;
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("component_legs_win: WTF-8 round-trips every UTF-16 sequence, unpaired surrogates included",
+          "[component_inventory][fs_win]") {
+    const std::vector<std::u16string> units = {
+        u"",
+        u"plain.jar",
+        u"pr\u00F6gram",                  // two-byte
+        u"\u65E5\u672C.jar",              // three-byte
+        u"x\U0001F600y",                  // a surrogate pair: one four-byte sequence
+        std::u16string{u"lone"} + static_cast<char16_t>(0xD800) + u".jar", // unpaired high
+        std::u16string{u"lone"} + static_cast<char16_t>(0xDFFF) + u".jar", // unpaired low
+        std::u16string{static_cast<char16_t>(0xDC00), static_cast<char16_t>(0xD800)}, // low then high: no pair
+        std::u16string{static_cast<char16_t>(0xD800), static_cast<char16_t>(0xD800), static_cast<char16_t>(0xDC00)},
+    };
+    for (const auto& u : units) {
+        const std::string w = wtf8_from_utf16(u);
+        const auto back = utf16_from_wtf8(w);
+        REQUIRE(back.has_value());
+        CHECK(*back == u);
+    }
+    // Well-formed text is plain UTF-8, byte for byte.
+    CHECK(wtf8_from_utf16(u"pr\u00F6gram") == "pr\xC3\xB6gram");
+    CHECK(wtf8_from_utf16(u"\U0001F600") == "\xF0\x9F\x98\x80");
+    // An unpaired surrogate is its own three-byte sequence, never U+FFFD.
+    CHECK(wtf8_from_utf16(std::u16string{static_cast<char16_t>(0xD800)}) == "\xED\xA0\x80");
+}
+
+TEST_CASE("component_legs_win: WTF-8 decoding refuses what the encoder cannot have written",
+          "[component_inventory][fs_win]") {
+    for (const std::string_view bad : {
+             std::string_view{"\x80"},                          // a stray continuation byte
+             std::string_view{"\xC3"},                          // a truncated two-byte sequence
+             std::string_view{"\xE6\x97"},                      // a truncated three-byte sequence
+             std::string_view{"\xF0\x9F\x98"},                  // a truncated four-byte sequence
+             std::string_view{"\xC0\x80"},                      // overlong NUL
+             std::string_view{"\xC1\xBF"},                      // overlong
+             std::string_view{"\xE0\x80\x80"},                  // overlong three-byte
+             std::string_view{"\xF0\x80\x80\x80"},              // overlong four-byte
+             std::string_view{"\xF4\x90\x80\x80"},              // past U+10FFFF
+             std::string_view{"\xF8\x88\x80\x80\x80"},          // a five-byte form
+             std::string_view{"\xFF"},                          // never a UTF-8 byte
+             std::string_view{"\xED\xA0\x80\xED\xB0\x80"},      // a surrogate pair written as two three-byte forms
+             std::string_view{"a\xC3(b"},                       // a sequence cut by a non-continuation byte
+         }) {
+        INFO(std::string(bad));
+        CHECK_FALSE(utf16_from_wtf8(bad).has_value());
+    }
+    // Two lone high surrogates in a row are two lone units, not a pair, and decode.
+    CHECK(utf16_from_wtf8("\xED\xA0\x80\xED\xA0\x80").has_value());
+}
+
+TEST_CASE("component_legs_win: a native path becomes the walk's form and back", "[component_inventory][fs_win]") {
+    CHECK(walk_path_from_native("C:\\Program Files\\") == "C:/Program Files");
+    CHECK(walk_path_from_native("C:\\Program Files\\\\") == "C:/Program Files");
+    CHECK(walk_path_from_native("d:/Program Files (x86)") == "d:/Program Files (x86)");
+    CHECK(walk_path_from_native("C:\\") == "C:/"); // a bare root keeps its one separator
+
+    const auto wide = native_path_from_walk("C:/Program Files/app/lib.dll");
+    REQUIRE(wide.has_value());
+    CHECK(*wide == u"C:\\Program Files\\app\\lib.dll");
+
+    // Only `X:/` plus something is a walk path; the open refuses the finer cases itself.
+    for (const std::string_view bad : {std::string_view{""}, std::string_view{"C:"}, std::string_view{"C:/"},
+                                       std::string_view{"/opt/app"}, std::string_view{"app/lib.dll"},
+                                       std::string_view{"//server/share/x"}, std::string_view{"C:\\x"},
+                                       std::string_view{"1:/x"}, std::string_view{"C:/a\0b", 6}})
+        CHECK_FALSE(native_path_from_walk(bad).has_value());
+    CHECK_FALSE(native_path_from_walk("C:/x\xFF").has_value()); // not WTF-8
+}
+
+TEST_CASE("component_legs_win: paths with non-ASCII and unpaired-surrogate names round-trip",
+          "[component_inventory][fs_win]") {
+    const std::u16string lone = std::u16string{u"dir"} + static_cast<char16_t>(0xD800);
+    for (const std::u16string& name : {std::u16string{u"pr\u00F6gram"}, std::u16string{u"\u65E5\u672C"},
+                                       std::u16string{u"\U0001F600"}, lone}) {
+        const std::string walk = "C:/Program Files/" + wtf8_from_utf16(name) + "/lib.dll";
+        const auto wide = native_path_from_walk(walk);
+        REQUIRE(wide.has_value());
+        CHECK(*wide == u"C:\\Program Files\\" + name + u"\\lib.dll");
+        // And back: the name the walk lists is the name the open will be given.
+        const std::string again = walk_path_from_native(wtf8_from_utf16(*wide));
+        CHECK(again == walk);
+    }
+}
+
+TEST_CASE("component_legs_win: GetDriveTypeW's answer is fixed, not fixed, or unknown, and unknown is never not-fixed",
+          "[component_inventory][fs_win]") {
+    CHECK(drive_class_from_type(kDriveFixed) == DriveClass::fixed);
+    for (const std::uint32_t t : {kDriveRemovable, kDriveRemote, kDriveCdrom, kDriveRamdisk}) {
+        INFO("drive type " << t);
+        CHECK(drive_class_from_type(t) == DriveClass::not_fixed);
+    }
+    // DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1) and anything undocumented cannot be told: they constrain.
+    for (const std::uint32_t t : {std::uint32_t{0}, std::uint32_t{1}, std::uint32_t{7}, std::uint32_t{0xFFFFFFFFu}}) {
+        INFO("drive type " << t);
+        CHECK(drive_class_from_type(t) == DriveClass::unknown);
+    }
+}
+
+TEST_CASE("component_legs_win: the drive of a walk path and the per-open fixed-volume gate",
+          "[component_inventory][fs_win]") {
+    CHECK(drive_of_walk_path("C:/Program Files") == 'C');
+    CHECK(drive_of_walk_path("e:/Apps/lib.dll") == 'E'); // upper case: the shell asks about `E:\`
+    for (const char* none : {"", "C:/", "C:", "/opt/app", "app", "//srv/share/x", "C:\\Program Files"}) {
+        INFO("path: " << none);
+        CHECK_FALSE(drive_of_walk_path(none).has_value());
+    }
+
+    // The gate the shell runs before every directory open and every file open: only `fixed` passes, and
+    // it asks about the path's own drive, every time it is called.
+    std::vector<char> asked;
+    DriveClass answer = DriveClass::fixed;
+    const DriveClassTest test = [&](char d) {
+        asked.push_back(d);
+        return answer;
+    };
+    CHECK(volume_is_fixed("c:/Program Files/App", test));
+    CHECK(asked == std::vector<char>{'C'});
+    answer = DriveClass::not_fixed;
+    CHECK_FALSE(volume_is_fixed("c:/Program Files/App", test)); // the drive stopped being fixed between two opens
+    answer = DriveClass::unknown;
+    CHECK_FALSE(volume_is_fixed("c:/Program Files/App", test)); // an unreadable type is a refusal, not a pass
+    CHECK(asked == std::vector<char>{'C', 'C', 'C'});           // asked again at each call, never cached
+
+    // A path that names no drive is refused without asking.
+    asked.clear();
+    answer = DriveClass::fixed;
+    CHECK_FALSE(volume_is_fixed("//srv/share/x", test));
+    CHECK_FALSE(volume_is_fixed("relative/path", test));
+    CHECK(asked.empty());
+}
+
+TEST_CASE("component_legs_win: a reparse point is a link whatever else its attributes say",
+          "[component_inventory][fs_win]") {
+    constexpr std::uint32_t kHidden = 0x2, kSystem = 0x4, kReadOnly = 0x1, kOffline = 0x1000;
+    CHECK(entry_type_from_attributes(kAttrReparsePoint) == Type::link);                     // a file symlink
+    CHECK(entry_type_from_attributes(kAttrReparsePoint | kAttrDirectory) == Type::link);    // a junction, a dir symlink
+    CHECK(entry_type_from_attributes(kAttrReparsePoint | kAttrDirectory | kHidden | kSystem) == Type::link);
+    CHECK(entry_type_from_attributes(kAttrReparsePoint | kOffline) == Type::link);          // a cloud stub
+    CHECK(entry_type_from_attributes(kAttrDirectory) == Type::dir);
+    CHECK(entry_type_from_attributes(kAttrDirectory | kHidden | kSystem) == Type::dir);
+    CHECK(entry_type_from_attributes(kAttrArchive) == Type::file);
+    CHECK(entry_type_from_attributes(kAttrNormal) == Type::file);
+    CHECK(entry_type_from_attributes(kReadOnly | kHidden) == Type::file);
+    CHECK(entry_type_from_attributes(0) == Type::file);
+    CHECK(entry_type_from_attributes(kAttrDevice) == Type::other);
+}
+
+TEST_CASE("component_legs_win: a batch gives name, type and file id, skips dot entries and sorts the listing",
+          "[component_inventory][fs_win]") {
+    const std::u16string lone = std::u16string{u"z"} + static_cast<char16_t>(0xD800) + u".jar";
+    const std::string b = batch({
+        dot(u"."),
+        dot(u".."),
+        Rec{u"b.jar", kAttrArchive, 22},
+        Rec{u"lib", 0x10, 33},
+        Rec{u"a.DLL", kAttrNormal, 11},
+        Rec{u"junction", 0x10 | kAttrReparsePoint, 44},
+        Rec{u"pr\u00F6gram.jar", kAttrArchive, 55},
+        Rec{lone, kAttrArchive, 66},
+    });
+    const ListResult r = list_from_batches(serve({b}), 100);
+    REQUIRE_FALSE(r.error);
+    CHECK_FALSE(r.truncated);
+    // Sorted by name bytes: upper case before lower, so a.DLL < b.jar < junction < lib < pr... < z...
+    CHECK(names_of(r) == std::vector<std::string>{"a.DLL", "b.jar", "junction", "lib", "pr\xC3\xB6gram.jar",
+                                                  wtf8_from_utf16(lone)});
+    const auto types = by_name(r);
+    CHECK(types.at("a.DLL") == Type::file);
+    CHECK(types.at("junction") == Type::link);
+    CHECK(types.at("lib") == Type::dir);
+    std::map<std::string, std::uint64_t> ids;
+    for (const auto& e : r.entries)
+        ids[e.name] = e.file_id;
+    CHECK(ids.at("a.DLL") == 11);
+    CHECK(ids.at("b.jar") == 22);
+    CHECK(ids.at("lib") == 33);
+    CHECK(ids.at("junction") == 44);
+    // The identity of the listed directory is not reported by this binding.
+    CHECK(r.dev == 0);
+    CHECK(r.file_id == 0);
+}
+
+TEST_CASE("component_legs_win: an empty directory and one with only dot entries are clean and empty",
+          "[component_inventory][fs_win]") {
+    const ListResult none = list_from_batches(serve({}), 10);
+    CHECK_FALSE(none.error);
+    CHECK(none.entries.empty());
+    const ListResult dots = list_from_batches(serve({batch({dot(u"."), dot(u"..")})}), 10);
+    CHECK_FALSE(dots.error);
+    CHECK_FALSE(dots.truncated);
+    CHECK(dots.entries.empty());
+}
+
+TEST_CASE("component_legs_win: records across several batches are one listing", "[component_inventory][fs_win]") {
+    const ListResult r = list_from_batches(
+        serve({batch({dot(u"."), Rec{u"c.jar"}}), batch({Rec{u"a.jar"}, Rec{u"b.jar"}}), batch({Rec{u"d.jar"}})}), 10);
+    REQUIRE_FALSE(r.error);
+    CHECK(names_of(r) == std::vector<std::string>{"a.jar", "b.jar", "c.jar", "d.jar"});
+}
+
+TEST_CASE("component_legs_win: the per-directory cap cuts the listing and says so only when a record remained",
+          "[component_inventory][fs_win]") {
+    const std::string five = batch({Rec{u"a"}, Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});
+
+    const ListResult cut = list_from_batches(serve({five}), 3);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.truncated);
+    CHECK(cut.entries.size() == 3);
+
+    const ListResult exact = list_from_batches(serve({five}), 5);
+    CHECK_FALSE(exact.truncated); // exactly the cap, nothing past it
+    CHECK(exact.entries.size() == 5);
+
+    const ListResult roomy = list_from_batches(serve({five}), 50000);
+    CHECK_FALSE(roomy.truncated);
+
+    // The cap met at the end of a batch: a further real record in the next batch is a truncation, a
+    // batch that holds only dot entries (or no further batch) is not.
+    const std::string two = batch({Rec{u"a"}, Rec{u"b"}});
+    const ListResult more = list_from_batches(serve({two, batch({Rec{u"c"}})}), 2);
+    CHECK(more.truncated);
+    CHECK(more.entries.size() == 2);
+    const ListResult dots_after = list_from_batches(serve({two, batch({dot(u"."), dot(u"..")})}), 2);
+    CHECK_FALSE(dots_after.truncated);
+    CHECK(dots_after.entries.size() == 2);
+    const ListResult ends = list_from_batches(serve({two}), 2);
+    CHECK_FALSE(ends.truncated);
+
+    // Dot entries are never counted against the cap.
+    const ListResult dotted = list_from_batches(serve({batch({dot(u"."), dot(u".."), Rec{u"a"}, Rec{u"b"}})}), 2);
+    CHECK_FALSE(dotted.truncated);
+    CHECK(dotted.entries.size() == 2);
+}
+
+TEST_CASE("component_legs_win: a failed or malformed batch is an error with no entries, never a short listing",
+          "[component_inventory][fs_win]") {
+    const auto is_error = [](const ListResult& r) {
+        return r.error && r.entries.empty() && !r.truncated;
+    };
+
+    // The OS failing at the first call, and after a good batch.
+    CHECK(is_error(list_from_batches(serve({}, 0), 10)));
+    CHECK(is_error(list_from_batches(serve({batch({Rec{u"a.jar"}}), batch({Rec{u"b.jar"}})}, 1), 10)));
+
+    const std::string good = batch({Rec{u"a.jar"}, Rec{u"b.jar"}});
+    // A name length that is odd, zero, or runs past the batch.
+    for (const std::uint32_t name_bytes : {std::uint32_t{3}, std::uint32_t{0}, std::uint32_t{4000}}) {
+        std::string b = good;
+        set32(b, kDirInfoFileNameLength, name_bytes);
+        INFO("name length " << name_bytes);
+        CHECK(is_error(list_from_batches(serve({b}), 10)));
+    }
+    // A next-entry offset that points past the batch, or back inside the record it belongs to.
+    for (const std::uint32_t next : {std::uint32_t{100000}, std::uint32_t{8}, std::uint32_t{kDirInfoFileName - 1}}) {
+        std::string b = good;
+        set32(b, kDirInfoNextEntryOffset, next);
+        INFO("next entry offset " << next);
+        CHECK(is_error(list_from_batches(serve({b}), 10)));
+    }
+    // A batch too short to hold the fixed part of a record at all, and a chain whose next record is cut.
+    CHECK(is_error(list_from_batches(serve({std::string(40, '\0')}), 10)));
+    std::string cut = good;
+    cut.resize(cut.size() - 8);
+    CHECK(is_error(list_from_batches(serve({cut}), 10)));
+
+    // No bad record is read past the batch: nothing before the error survives either.
+    const ListResult r = list_from_batches(serve({good, std::string(40, '\0')}), 10);
+    CHECK(is_error(r));
+}
+
+TEST_CASE("component_legs_win: a FILETIME is Unix seconds, rounded toward the past", "[component_inventory][fs_win]") {
+    CHECK(unix_seconds_from_filetime(116444736000000000ULL) == 0);
+    CHECK(unix_seconds_from_filetime(116444736000000000ULL + 9999999) == 0); // not yet the next second
+    CHECK(unix_seconds_from_filetime(116444736000000000ULL + 10000000) == 1);
+    CHECK(unix_seconds_from_filetime(116444736000000000ULL + 17000000000000000ULL) == 1700000000);
+    CHECK(unix_seconds_from_filetime(0) == -11644473600); // 1601-01-01, before the Unix epoch
+}
+
+TEST_CASE("component_legs_win: read_range serves exact ranges and a short answer only at end of file",
+          "[component_inventory][fs_win]") {
+    std::string file(100, '\0');
+    for (std::size_t i = 0; i < file.size(); ++i)
+        file[i] = static_cast<char>('a' + i % 26);
+    std::size_t calls = 0;
+    const auto reader = [&](std::size_t chunk) -> ReadOnce {
+        return [&file, &calls, chunk](std::uint64_t off, char* buf, std::size_t len) -> std::optional<std::size_t> {
+            ++calls;
+            if (off >= file.size())
+                return std::size_t{0};
+            const std::size_t n = std::min({len, chunk, file.size() - static_cast<std::size_t>(off)});
+            std::memcpy(buf, file.data() + off, n);
+            return n;
+        };
+    };
+
+    // Whatever size the OS answers in, the range is exact.
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+        calls = 0;
+        const auto head = read_range(0, 10, reader(chunk));
+        REQUIRE(head.has_value());
+        CHECK(*head == file.substr(0, 10));
+        const auto mid = read_range(40, 25, reader(chunk));
+        REQUIRE(mid.has_value());
+        CHECK(*mid == file.substr(40, 25));
+    }
+    // A short read only at the end of the file; at or past it, an empty answer (not an error).
+    const auto tail = read_range(95, 10, reader(4096));
+    REQUIRE(tail.has_value());
+    CHECK(*tail == file.substr(95));
+    const auto at_end = read_range(100, 10, reader(4096));
+    REQUIRE(at_end.has_value());
+    CHECK(at_end->empty());
+    const auto past = read_range(5000, 1, reader(4096));
+    REQUIRE(past.has_value());
+    CHECK(past->empty());
+    calls = 0;
+    const auto none = read_range(10, 0, reader(4096));
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+    CHECK(calls == 0); // nothing asked, nothing read
+
+    // An I/O error is an error, also after part of the range was read.
+    const ReadOnce fails_at_once = [](std::uint64_t, char*, std::size_t) { return std::optional<std::size_t>{}; };
+    CHECK_FALSE(read_range(0, 10, fails_at_once).has_value());
+    std::size_t n = 0;
+    const ReadOnce fails_second = [&n](std::uint64_t, char* buf, std::size_t len) -> std::optional<std::size_t> {
+        if (n++ == 0) {
+            std::memset(buf, 'x', 1);
+            return std::size_t{1};
+        }
+        (void)len;
+        return std::nullopt;
+    };
+    CHECK_FALSE(read_range(0, 10, fails_second).has_value());
+}
+
+TEST_CASE("component_legs_win: read_range refuses what it cannot serve whole instead of cutting it",
+          "[component_inventory][fs_win]") {
+    bool asked = false;
+    const ReadOnce any = [&asked](std::uint64_t, char*, std::size_t) -> std::optional<std::size_t> {
+        asked = true;
+        return std::size_t{0};
+    };
+    CHECK_FALSE(read_range(0, kMaxReadAt + 1, any).has_value());                       // over the per-call bound
+    CHECK(read_range(0, kMaxReadAt, any).has_value());                                 // exactly the bound is served
+    asked = false;
+    CHECK_FALSE(read_range(static_cast<std::uint64_t>(INT64_MAX) + 1, 1, any).has_value()); // past a signed offset
+    CHECK_FALSE(read_range(static_cast<std::uint64_t>(INT64_MAX), 1, any).has_value());     // offset + len overflows it
+    CHECK_FALSE(asked);                                                                // refused before any read
+}
+
+TEST_CASE("fs_walk_win: content_read_refusal decides in a fixed precedence (P3)", "[fs_walk][fs_win]") {
+    using S = fs_read::ReadStatus;
+    CHECK(content_read_refusal(0x20) == S::ok);   // archive
+    CHECK(content_read_refusal(0x80) == S::ok);   // normal
+    // A directory or a device wins over every other bit, a recall bit included.
+    for (const std::uint32_t attributes : {0x10u, 0x40u, 0x400010u}) {
+        INFO("attributes " << attributes);
+        CHECK(content_read_refusal(attributes) == S::not_regular);
+    }
+    // A recall or offline bit wins over the reparse bit: the measured unhydrated cloud files carry both.
+    for (const std::uint32_t attributes : {0x400020u, 0x401620u, 0x481620u, 0x501620u, 0x40020u, 0x1020u}) {
+        INFO("attributes " << attributes);
+        CHECK(content_read_refusal(attributes) == S::placeholder);
+    }
+    CHECK(content_read_refusal(0x420) == S::link); // a reparse point that is none of those
+}
+
+TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a floor from records across batches",
+          "[fs_walk][fs_win]") {
+    const auto source = [] {
+        return serve({batch({Rec{u"b"}, Rec{u"d"}, dot(u".")}), batch({Rec{u"a"}, Rec{u"c"}, Rec{u"e"}, dot(u"..")})});
+    };
+    const auto names = [](const ListResult& r) { return names_of(r); };
+
+    const ListResult capped = list_page_from_batches(source(), {}, 3);
+    CHECK_FALSE(capped.error);
+    CHECK(names(capped) == std::vector<std::string>{"a", "b", "c"});
+    CHECK(capped.truncated);
+    CHECK(capped.dev == 0); // the identity is the shell's to fill
+    CHECK(capped.file_id == 0);
+
+    const ListResult all = list_page_from_batches(source(), {}, 5);
+    CHECK(names(all) == std::vector<std::string>{"a", "b", "c", "d", "e"});
+    CHECK_FALSE(all.truncated); // exactly full is not a cut
+
+    CHECK(names(list_page_from_batches(source(), {"b", false}, 9)) == std::vector<std::string>{"c", "d", "e"});
+    CHECK(names(list_page_from_batches(source(), {"b", true}, 9)) == std::vector<std::string>{"b", "c", "d", "e"});
+    const ListResult cut = list_page_from_batches(source(), {"b", true}, 2);
+    CHECK(names(cut) == std::vector<std::string>{"b", "c"});
+    CHECK(cut.truncated);
+    // Unpaired-surrogate names are listed as WTF-8, as list() lists them.
+    CHECK(names(list_page_from_batches(serve({batch({Rec{std::u16string{u'x', char16_t{0xD800}}}})}), {}, 4)) ==
+          std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
+}
+
+TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a name it can take is",
+          "[fs_walk][fs_win][interrupted]") {
+    const std::string b = batch({Rec{u"a"}, dot(u"."), Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});
+    const auto decode = [&b](const PageSelector& page, std::vector<std::string>& built) {
+        return decode_dir_batch(
+            bytes_of(b),
+            [&built](DirEntry&& e) {
+                built.push_back(e.name);
+                return true;
+            },
+            [&page](std::string_view name) { return page.wants(name); });
+    };
+
+    // Floor "c", exclusive: a, b and c are not decoded into entries; d and e are. The chain is followed to its end
+    // past the refused records.
+    std::vector<std::string> built;
+    CHECK(decode(PageSelector({"c", false}, 4), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"d", "e"});
+
+    // Positive control: with no floor every name is built, the dot entry still is not.
+    built.clear();
+    CHECK(decode(PageSelector({}, 9), built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c", "d", "e"});
+
+    // A full page (cap 2, three kept) refuses names above its largest kept one: d and e are refused, a to c are not.
+    // A malformed record after refused ones is still malformed.
+    PageSelector full({}, 2);
+    for (const char* n : {"a", "b", "c"})
+        full.add(DirEntry{n, Type::file});
+    built.clear();
+    CHECK(decode(full, built) == BatchResult::more);
+    CHECK(built == std::vector<std::string>{"a", "b", "c"});
+    std::string torn = b;
+    torn.resize(torn.size() - 8);
+    CHECK(decode_dir_batch(bytes_of(torn), [](DirEntry&&) { return true; },
+                           [](std::string_view) { return false; }) == BatchResult::malformed);
+}
+
+TEST_CASE("fs_walk_win: list_page_from_batches asks the stop hook before every batch and a true answer is an "
+          "interrupted page",
+          "[fs_walk][fs_win][interrupted]") {
+    const auto source = [] { return serve({batch({Rec{u"a"}}), batch({Rec{u"b"}}), batch({Rec{u"c"}})}); };
+    int asked = 0;
+    // Positive control: a hook that never fires leaves the page whole; it is asked before each of three batches and
+    // before the end-of-directory answer.
+    const ListResult whole = list_page_from_batches(source(), {}, 9, [&asked] {
+        ++asked;
+        return false;
+    });
+    CHECK_FALSE(whole.interrupted);
+    CHECK(names_of(whole) == std::vector<std::string>{"a", "b", "c"});
+    CHECK(asked == 4);
+
+    // Firing on the third ask abandons the page after two batches: no entries, no error, no truncation.
+    asked = 0;
+    const ListResult cut = list_page_from_batches(source(), {}, 9, [&asked] { return ++asked == 3; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK_FALSE(cut.truncated);
+    CHECK(cut.entries.empty());
+    CHECK(asked == 3);
+    CHECK(list_page_from_batches(source(), {}, 9, {}).entries.size() == 3); // an empty hook is never asked
+}
+
+TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {
+    ListResult bad = list_page_from_batches(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8);
+    CHECK(bad.error);
+    CHECK(bad.entries.empty());
+    bad = list_page_from_batches(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8);
+    CHECK(bad.error);
+    CHECK(bad.entries.empty());
+}
+
+// ---- Windows only: the real leg over a real tree ----
+
+#if defined(_WIN32)
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void write_file(const fs::path& p, const std::string& body) {
+    std::ofstream f(p, std::ios::binary);
+    f << body;
+}
+
+/// A salted scratch tree. `root` is canonical, so no component of it is a reparse point: the system
+/// temp directory can itself be reached through one, and a leg that follows none would otherwise refuse
+/// the test's own root.
+struct WinTree {
+    yuzu::test::TempDir tmp{"yuzu_test_cfw_"};
+    fs::path root;
+
+    WinTree() {
+        REQUIRE(fs::create_directory(tmp.path));
+        root = fs::canonical(tmp.path);
+    }
+};
+
+[[nodiscard]] std::string walk_of(const fs::path& p) {
+    return walk_path_from_native(wtf8_from_utf16(p.generic_u16string()));
+}
+
+/// The real leg over the real tree, with the volume test fixed to `fixed` so these cases do not depend
+/// on the type of the drive the runner's temp directory happens to sit on; the live GetDriveTypeW wiring
+/// has its own case below.
+[[nodiscard]] FsOps real_ops() {
+    return make_fs_ops([](char) { return DriveClass::fixed; });
+}
+
+/// Nothing when `ec` is clear, SKIP when only a missing privilege stopped a symbolic link (no
+/// developer mode on the runner), FAIL for anything else: a set-up defect must not read as a skip.
+void require_link_or_skip(const std::error_code& ec) {
+    if (!ec)
+        return;
+    if (ec.value() == static_cast<int>(ERROR_PRIVILEGE_NOT_HELD))
+        SKIP("creating a symbolic link needs a privilege this account does not hold");
+    FAIL("could not create a symbolic link: " << ec.message());
+}
+
+} // namespace
+
+TEST_CASE("component_fs_win: a symbolic link inside the tree is reported as a link and never entered or opened",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    write_file(target / "secret.jar", "secret");
+    write_file(t.root / "real.jar", "real");
+
+    std::error_code ec;
+    fs::create_directory_symlink(target, t.root / "dlink", ec);
+    require_link_or_skip(ec);
+    fs::create_symlink(t.root / "real.jar", t.root / "flink.jar", ec);
+    require_link_or_skip(ec);
+
+    const FsOps ops = real_ops();
+    const ListResult top = ops.list(walk_of(t.root), 100);
+    REQUIRE_FALSE(top.error);
+    const auto types = by_name(top);
+    CHECK(types.at("dlink") == Type::link);
+    CHECK(types.at("flink.jar") == Type::link);
+    CHECK(types.at("real.jar") == Type::file);
+
+    CHECK(ops.list(walk_of(t.root / "dlink"), 100).error);
+    CHECK_FALSE(ops.open_file(walk_of(t.root / "dlink" / "secret.jar")).has_value());
+    CHECK_FALSE(ops.open_file(walk_of(t.root / "flink.jar")).has_value()); // a link leaf is never opened
+    CHECK(ops.open_file(walk_of(t.root / "real.jar")).has_value());        // the control
+}
+
+TEST_CASE("component_fs_win: a file reached only through a junction is never opened",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    write_file(target / "secret.jar", "secret");
+    const fs::path link = t.root / "link";
+    REQUIRE(yuzu::test::create_junction(link, target));
+    yuzu::test::JunctionCleanup cleanup{link};
+
+    const FsOps ops = real_ops();
+    CHECK_FALSE(ops.open_file(walk_of(link / "secret.jar")).has_value()); // through the junction: refused
+    const auto direct = ops.open_file(walk_of(target / "secret.jar"));     // the same bytes by their real path
+    REQUIRE(direct.has_value());
+    CHECK(direct->size == 6);
+    CHECK_FALSE(ops.open_file(walk_of(t.root / "absent.jar")).has_value());
+    CHECK_FALSE(ops.open_file(walk_of(target)).has_value()); // a directory is not a file
+}
+
+TEST_CASE("component_fs_win: a directory swapped for a junction after its listing is refused",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    const fs::path dir = t.root / "dir";
+    REQUIRE(fs::create_directory(dir));
+    write_file(dir / "inside.jar", "inside");
+    const fs::path victim = t.root / "victim";
+    REQUIRE(fs::create_directory(victim));
+    write_file(victim / "secret.jar", "secret");
+
+    const FsOps ops = real_ops();
+    const ListResult before = ops.list(walk_of(dir), 100);
+    REQUIRE_FALSE(before.error);
+    CHECK(names_of(before) == std::vector<std::string>{"inside.jar"});
+
+    // The planter's step: the listed directory is replaced by a junction to the victim.
+    fs::remove_all(dir);
+    REQUIRE(yuzu::test::create_junction(dir, victim));
+    yuzu::test::JunctionCleanup cleanup{dir};
+
+    const ListResult after = ops.list(walk_of(dir), 100);
+    CHECK(after.error);
+    CHECK(after.entries.empty());
+    CHECK_FALSE(ops.open_file(walk_of(dir / "secret.jar")).has_value());
+}
+
+TEST_CASE("component_fs_win: list honours the per-directory cap and reports truncation",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    for (const char* name : {"a.jar", "b.jar", "c.jar", "d.jar", "e.jar"})
+        write_file(t.root / name, "x");
+    const FsOps ops = real_ops();
+
+    const ListResult cut = ops.list(walk_of(t.root), 3);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.truncated);
+    CHECK(cut.entries.size() == 3);
+
+    const ListResult exact = ops.list(walk_of(t.root), 5);
+    CHECK_FALSE(exact.truncated);
+    CHECK(names_of(exact) == std::vector<std::string>{"a.jar", "b.jar", "c.jar", "d.jar", "e.jar"});
+
+    CHECK_FALSE(ops.list(walk_of(t.root), 50000).truncated);
+    // A directory that is not there, and one that is a file, are errors.
+    CHECK(ops.list(walk_of(t.root / "absent"), 10).error);
+    CHECK(ops.list(walk_of(t.root / "a.jar"), 10).error);
+}
+
+TEST_CASE("component_fs_win: read_at returns exact ranges and a short read only at end of file",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    std::string body(100, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = static_cast<char>('a' + i % 26);
+    write_file(t.root / "lib.dll", body);
+
+    const FsOps ops = real_ops();
+    const auto view = ops.open_file(walk_of(t.root / "lib.dll"));
+    REQUIRE(view.has_value());
+    CHECK(view->size == 100);
+    CHECK(view->mtime > 1600000000); // a real, recent last-write time as Unix seconds
+
+    const auto head = view->read_at(0, 10);
+    REQUIRE(head.has_value());
+    CHECK(*head == body.substr(0, 10));
+    const auto mid = view->read_at(37, 41);
+    REQUIRE(mid.has_value());
+    CHECK(*mid == body.substr(37, 41));
+    const auto all = view->read_at(0, 100);
+    REQUIRE(all.has_value());
+    CHECK(*all == body);
+    const auto tail = view->read_at(95, 10);
+    REQUIRE(tail.has_value());
+    CHECK(*tail == body.substr(95)); // five bytes: a short read only because the file ended
+    const auto at_end = view->read_at(100, 10);
+    REQUIRE(at_end.has_value());
+    CHECK(at_end->empty());
+    const auto past = view->read_at(1000000, 1);
+    REQUIRE(past.has_value());
+    CHECK(past->empty());
+    const auto again = view->read_at(0, 10); // the positioned read leaves nothing behind
+    REQUIRE(again.has_value());
+    CHECK(*again == body.substr(0, 10));
+
+    // A request over the per-call bound is refused, never cut.
+    CHECK_FALSE(view->read_at(0, kMaxReadAt + 1).has_value());
+
+    // An empty file is a view of size 0 that reads empty.
+    write_file(t.root / "empty.dll", "");
+    const auto empty = ops.open_file(walk_of(t.root / "empty.dll"));
+    REQUIRE(empty.has_value());
+    CHECK(empty->size == 0);
+    const auto nothing = empty->read_at(0, 8);
+    REQUIRE(nothing.has_value());
+    CHECK(nothing->empty());
+}
+
+TEST_CASE("component_fs_win: unchanged() turns false after the file is rewritten or resized",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    const fs::path p = t.root / "lib.dll";
+    const FsOps ops = real_ops();
+
+    { // resized: a longer file
+        write_file(p, "0123456789");
+        const auto view = ops.open_file(walk_of(p));
+        REQUIRE(view.has_value());
+        CHECK(view->unchanged());
+        {
+            std::ofstream f(p, std::ios::binary | std::ios::app);
+            f << "more";
+        }
+        CHECK_FALSE(view->unchanged());
+    }
+    { // resized: a shorter file
+        write_file(p, "0123456789");
+        const auto view = ops.open_file(walk_of(p));
+        REQUIRE(view.has_value());
+        fs::resize_file(p, 5);
+        CHECK_FALSE(view->unchanged());
+    }
+    { // rewritten in place at the same size: only the last-write time tells. It is set outright rather
+      // than waited for, so the case does not depend on the clock's tick.
+        write_file(p, "0123456789");
+        const auto view = ops.open_file(walk_of(p));
+        REQUIRE(view.has_value());
+        CHECK(view->unchanged());
+        const auto before = fs::last_write_time(p);
+        write_file(p, "ABCDEFGHIJ");
+        fs::last_write_time(p, before + std::chrono::seconds(2));
+        CHECK_FALSE(view->unchanged());
+    }
+    { // not touched: still unchanged however often it is asked
+        write_file(p, "0123456789");
+        const auto view = ops.open_file(walk_of(p));
+        REQUIRE(view.has_value());
+        CHECK(view->unchanged());
+        CHECK(view->unchanged());
+    }
+}
+
+TEST_CASE("component_fs_win: paths with non-ASCII and unpaired-surrogate names round-trip",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    const std::vector<std::u16string> dirs = {
+        u"pr\u00F6gram",
+        u"\u65E5\u672C",
+        u"\U0001F600",
+        std::u16string{u"lone"} + static_cast<char16_t>(0xD800), // an unpaired surrogate: NTFS allows it
+        std::u16string{u"lone"} + static_cast<char16_t>(0xDFFF),
+    };
+    for (const auto& d : dirs) {
+        const fs::path dir = t.root / std::wstring(d.begin(), d.end());
+        REQUIRE(fs::create_directory(dir));
+        write_file(dir / "lib.dll", "payload-" + wtf8_from_utf16(d).substr(0, 4));
+    }
+
+    const FsOps ops = real_ops();
+    const ListResult top = ops.list(walk_of(t.root), 100);
+    REQUIRE_FALSE(top.error);
+    REQUIRE(top.entries.size() == dirs.size());
+    for (const auto& d : dirs) {
+        const std::string name = wtf8_from_utf16(d);
+        const auto types = by_name(top);
+        REQUIRE(types.contains(name)); // the listed name is the directory's own, not a lossy one
+        CHECK(types.at(name) == Type::dir);
+
+        // The name that was listed opens the directory it came from, and the file in it.
+        const std::string dir_walk = walk_of(t.root) + "/" + name;
+        const ListResult inside = ops.list(dir_walk, 100);
+        REQUIRE_FALSE(inside.error);
+        CHECK(names_of(inside) == std::vector<std::string>{"lib.dll"});
+        const auto view = ops.open_file(dir_walk + "/lib.dll");
+        REQUIRE(view.has_value());
+        const auto bytes = view->read_at(0, 64);
+        REQUIRE(bytes.has_value());
+        CHECK(*bytes == "payload-" + name.substr(0, 4));
+    }
+}
+
+TEST_CASE("component_fs_win: a volume that is not fixed is refused at every open, not only at planning",
+          "[runtime][component_inventory][fs_win]") {
+    WinTree t;
+    write_file(t.root / "a.jar", "x");
+    const std::string dir = walk_of(t.root);
+    const std::string file = walk_of(t.root / "a.jar");
+    const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(dir[0])));
+
+    // A volume that is not fixed, or whose type cannot be told, refuses the directory open and the file
+    // open alike; the drive it is asked about is the path's own, once per open.
+    for (const DriveClass c : {DriveClass::not_fixed, DriveClass::unknown}) {
+        std::vector<char> asked;
+        const FsOps ops = make_fs_ops([&](char d) {
+            asked.push_back(d);
+            return c;
+        });
+        const ListResult listing = ops.list(dir, 100);
+        CHECK(listing.error);
+        CHECK(listing.entries.empty());
+        CHECK_FALSE(ops.open_file(file).has_value());
+        CHECK(asked == std::vector<char>{drive, drive});
+    }
+
+    // The staged step: the same leg, fixed when planned and used, then the drive stops being fixed
+    // (SUBST, a disk swap): the next open is refused although nothing about the path changed.
+    DriveClass now = DriveClass::fixed;
+    const FsOps ops = make_fs_ops([&](char) { return now; });
+    REQUIRE_FALSE(ops.list(dir, 100).error);
+    REQUIRE(ops.open_file(file).has_value());
+    now = DriveClass::not_fixed;
+    CHECK(ops.list(dir, 100).error);
+    CHECK_FALSE(ops.open_file(file).has_value());
+
+    // The live wiring (GetDriveTypeW through drive_class_from_type) opens this tree when its drive is fixed.
+    const wchar_t root[] = {static_cast<wchar_t>(drive), L':', L'\\', L'\0'};
+    if (GetDriveTypeW(root) != DRIVE_FIXED)
+        SKIP("the temporary directory is not on a fixed drive");
+    const FsOps live = make_fs_ops(live_drive_class);
+    CHECK_FALSE(live.list(dir, 100).error);
+    CHECK(live.open_file(file).has_value());
+}
+
+TEST_CASE("fs_walk_win: an attribute-only handle carries no data right, and the default open still reads (P8)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    write_file(t.root / "a.bin", "abcdef");
+    const auto wide = native_path_from_walk(walk_of(t.root / "a.bin"));
+    REQUIRE(wide.has_value());
+    const std::wstring path = win_detail::to_wstring(*wide);
+
+    const auto probe = yuzu::win::open_file_no_reparse(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                       FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    REQUIRE(probe.status == yuzu::win::NoReparseOpen::ok);
+    char buf[16] = {};
+    DWORD got = 0;
+    CHECK_FALSE(ReadFile(probe.file.get(), buf, sizeof buf, &got, nullptr));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED); // no data right was asked for
+    CHECK(content_stamp(probe.file.get()).has_value()); // the attributes are still readable
+
+    // The opener adds SYNCHRONIZE itself: an attribute-only mask without it is not `unsupported`.
+    const auto bare = yuzu::win::open_file_no_reparse(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                      FILE_READ_ATTRIBUTES);
+    CHECK(bare.status == yuzu::win::NoReparseOpen::ok);
+
+    const auto data = yuzu::win::open_file_no_reparse(path); // the existing two-argument form
+    REQUIRE(data.status == yuzu::win::NoReparseOpen::ok);
+    REQUIRE(ReadFile(data.file.get(), buf, sizeof buf, &got, nullptr));
+    CHECK(got == 6);
+}
+
+TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_regular_file answers as before (P3)",
+          "[fs_walk][fs_win]") {
+    using fs_read::ReadStatus;
+    WinTree t;
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    write_file(target / "secret.txt", "secret");
+    write_file(t.root / "plain.txt", "plain");
+    const fs::path link = t.root / "link";
+    REQUIRE(yuzu::test::create_junction(link, target));
+    yuzu::test::JunctionCleanup cleanup{link};
+
+    const DriveClassTest fixed = [](char) { return DriveClass::fixed; };
+    const auto reason = [&](const std::string& walk_path) {
+        const auto opened = open_for_content(walk_path, fixed);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    {
+        const auto plain = open_for_content(walk_of(t.root / "plain.txt"), fixed);
+        REQUIRE(plain.has_value());
+        const auto stamp = content_stamp(plain->get());
+        REQUIRE(stamp.has_value());
+        CHECK(stamp->size == 5);
+        CHECK(stamp->mtime_s > 1600000000); // a real, recent last-write time as Unix seconds
+
+        // The change time is FileBasicInfo.ChangeTime of the same handle, converted as the last-write time is.
+        FILE_BASIC_INFO basic{};
+        REQUIRE(GetFileInformationByHandleEx(plain->get(), FileBasicInfo, &basic, sizeof basic));
+        const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
+        CHECK(stamp->ctime_s == unix_seconds_from_filetime(change));
+        CHECK(stamp->ctime_ns == static_cast<std::int64_t>(change % 10000000u) * 100);
+        CHECK(content_stamp(plain->get()) == stamp); // two stamps of an untouched file agree
+    }
+    CHECK(reason(walk_of(link / "secret.txt")) == ReadStatus::refused); // a junction at an ancestor
+    CHECK(reason(walk_of(link)) == ReadStatus::refused);                // a junction as the leaf: a directory to the kernel
+    CHECK(reason(walk_of(target)) == ReadStatus::refused);              // a directory leaf: refused by the kernel
+    CHECK(reason(walk_of(t.root / "absent.txt")) == ReadStatus::not_found);
+    CHECK(reason("relative\\path") == ReadStatus::refused);              // not a walk path
+    const auto not_fixed = open_for_content(walk_of(t.root / "plain.txt"), [](char) { return DriveClass::not_fixed; });
+    REQUIRE_FALSE(not_fixed.has_value());
+    CHECK(not_fixed.error() == ReadStatus::mount_refused);
+
+    // open_regular_file keeps its single open: the same files open and refuse as before.
+    CHECK(open_regular_file(walk_of(t.root / "plain.txt"), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(link / "secret.txt"), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(target), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(t.root / "absent.txt"), fixed).has_value());
+}
+
+TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, which list() still does not (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    for (int i = 0; i < 30; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const FsOps ops = real_ops();
+    const std::string dir = walk_of(t.root / "d");
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.dev == 0);
+    CHECK(whole.file_id == 0);
+
+    // The identity the volume itself gives the directory.
+    const HANDLE h = ::CreateFileW((t.root / "d").c_str(), FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(h, &info));
+    ::CloseHandle(h);
+    const std::uint64_t serial = info.dwVolumeSerialNumber;
+    const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (std::size_t pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const ListResult page = ops.list_page(dir, floor, 8, {});
+        REQUIRE_FALSE(page.error);
+        CHECK(page.dev != 0);
+        CHECK(page.file_id != 0);
+        CHECK(page.dev == serial);
+        CHECK(page.file_id == index);
+        for (const auto& e : page.entries)
+            joined.push_back(e.name);
+        if (!page.truncated)
+            break;
+        REQUIRE_FALSE(page.entries.empty());
+        floor = {page.entries.back().name, false};
+    }
+    CHECK(joined == names_of(whole)); // the pages together equal list()
+
+    // The stop hook through the real seam: a hook that is already true is asked before the first batch, so the page
+    // is interrupted with no entries, no error and no identity.
+    const ListResult cut = ops.list_page(dir, {}, 8, [] { return true; });
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.error);
+    CHECK(cut.entries.empty());
+    CHECK(cut.dev == 0);
+    CHECK(cut.file_id == 0);
+}
+
+TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    const auto make = [&](const char* prefix) {
+        REQUIRE(fs::create_directory(t.root / "d"));
+        for (int i = 0; i < 30; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "%s%06d", prefix, i);
+            write_file(t.root / "d" / name, "");
+        }
+    };
+    make("n");
+    const FsOps ops = real_ops();
+    const std::string root = walk_of(t.root / "d");
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 8;
+    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    REQUIRE(first.stop == Stop::section_rows);
+    REQUIRE(visits.size() == 8);
+    REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
+
+    fs::rename(t.root / "d", t.root / "d_old");
+    make("a"); // every name sorts below the stale floor
+    visits.clear();
+    lim.max_rows = 1000;
+    const auto second = walk_ordered(root, first.position, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    CHECK(second.stop == Stop::complete);
+    CHECK(second.restarted);
+    CHECK(visits.size() == 30);
+}
+
+TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across slices (real host)",
+          "[.fs_walk_bigdir]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "big"));
+    for (int i = 0; i < 50001; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "big" / name, "");
+    }
+    const FsOps ops = real_ops();
+    const std::string root = walk_of(t.root / "big");
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_rows = 100000;
+    lim.max_entries = 20000;
+    yuzu::shared::file_search::Position pos;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 10);
+        const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + std::chrono::minutes{10}, visit);
+        if (res.stop == Stop::complete)
+            break;
+        REQUIRE(res.advanced);
+        CHECK_FALSE(res.restarted);
+        pos = res.position;
+    }
+    CHECK(visits.size() == 50001);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+}
+
+#endif // _WIN32

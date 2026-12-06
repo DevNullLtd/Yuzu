@@ -98,6 +98,19 @@ TEST_CASE("coverage: exact rows for two volumes and two gaps", "[file_search][co
     CHECK(fs::format_coverage_rows(e) == want);
 }
 
+TEST_CASE("coverage: a volume row names its source only when it was not walked, and stays seven fields wide",
+          "[file_search][coverage]") {
+    auto e = clean();
+    const std::string walked = fs::format_coverage_rows(e).front();
+    CHECK(walked == "volume|/|ext4|complete|none|extents=not_collected|entries=0");
+    e.volumes.back().source = "ntfs_enum";
+    const std::string recorded = fs::format_coverage_rows(e).front();
+    CHECK(recorded == "volume|/|ext4|complete|none|extents=not_collected|entries=0,source=ntfs_enum");
+    // the server's result-set matcher reads a line as data only at the declared width (seven fields)
+    for (const std::string& row : {walked, recorded})
+        CHECK(std::ranges::count(row, '|') == 6);
+}
+
 TEST_CASE("coverage: hostile names round-trip through decode_name", "[file_search][coverage]") {
     const std::string mp = std::string("/a|b\nc\xff") + "d";
     const std::string path = std::string("/p|q\r\n\xc3(") + "z";
@@ -214,6 +227,8 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::mount_table_changed, "mount_table_changed"},
         {Reason::firmlinks_only, "firmlinks_only"},
         {Reason::device_busy, "device_busy"},
+        {Reason::ntfs_read_failed, "ntfs_read_failed"},
+        {Reason::source_changed, "source_changed"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {

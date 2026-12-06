@@ -12812,6 +12812,158 @@ tests:
           - labels: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing", severity="warning"}'
             value: 1
 
+  # ── WP06 F4 on G01: the snapshot signals and the unwritten-agents gauge ───────────────────────
+  # CASE - a pair mismatch fires per phase at once (no hold); a flat pre-seeded counter stays quiet,
+  # and a rise of the SEPARATE snapshot_missing counter does not fire it (a fragment with no snapshot must not read as
+  # a repointed instruction). RED if `> 0` becomes `>= 0`, the `sum by (phase)` loses the label, a
+  # `for:` is added that delays the first firing past 2m, or the rule reads the other counter.
+  - interval: 1m
+    name: policy pair mismatch - an increase fires per phase, a flat counter and snapshot_missing stay quiet
+    input_series:
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="fix"}'
+        values: "0x15"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x5 1x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - a fragment with no snapshot has its own alert, per phase, and a mismatch does not fire it.
+  - interval: 1m
+    name: policy snapshot missing - an increase fires per phase, a flat counter and a mismatch stay quiet
+    input_series:
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="fix"}'
+        values: "0x15"
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x5 1x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - a deleted instruction fires per phase; a flat counter stays quiet.
+  - interval: 1m
+    name: policy instruction missing - an increase fires per phase, a flat counter stays quiet
+    input_series:
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - the unwritten-agents gauge fires after `for: 5m` and STAYS firing past one hour (the point
+  # of a state gauge: an increase() alert would clear an hour after the last failure while the stale
+  # verdict still stood). s_blip (one minute above zero) and s_flat (0) stay quiet. RED if the rule
+  # goes back to an increase() window (s_fail clears by 75m), if `for:` is dropped (s_blip fires),
+  # if `> 0` becomes `>= 0` (s_flat fires), or if the metric name drifts.
+  - interval: 1m
+    name: policy error verdict unwritten gauge - fires after 5m and outlives one hour; blip and zero quiet
+    input_series:
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_fail"}'
+        values: "0 0 0 3x100"
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_blip"}'
+        values: "0 0 3 0x100"
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_flat"}'
+        values: "0x103"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing", instance="s_fail", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 80m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing", instance="s_fail", severity="critical"}'
+            value: 1
+
+  # CASE - sre-1: at an evaluation cadence longer than an hour (70 minutes here) the three signal
+  # alerts stay firing between evaluations (a one-hour window would have cleared at 135m while the
+  # devices stayed blocked), and clear 25 hours after the last refusal. RED if a window drops below
+  # the cadence (quiet at 135m) or grows past 25h (still firing at 1800m).
+  - interval: 10m
+    name: policy snapshot signals - hold between slow evaluations, clear 25h after the last one
+    input_series:
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 135m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 1600m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 1800m
+        exp_samples: []
+
+  # CASE - sre-2: the retry alert fires when retries fall in at least three separate five-minute
+  # windows of the last hour: a steady stream (s_steady) and a retry every 15 minutes (s_periodic,
+  # which the earlier `increase[10m] > 0 for 10m` rule could never fire on). One burst (s_burst), two
+  # bursts (s_two), a flat counter and another phase stay quiet. RED if the phase matcher is lost,
+  # the window count drops to two (s_two fires) or rises past three (s_periodic quiet), the rule
+  # goes back to requiring a retry in every window, or the windows go back to increase()[5m] on a
+  # five-minute step (s_periodic's rises at 31m and 47m fall just after a step and are lost).
+  - interval: 1m
+    name: policy error verdict retry - retries in three windows fire; one or two bursts, flat and another phase do not
+    input_series:
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_steady",phase="error_verdict_retry"}'
+        values: "0+1x60"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_periodic",phase="error_verdict_retry"}'
+        values: "0x14 1x15 2x15 3x15"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_burst",phase="error_verdict_retry"}'
+        values: "0 0 5x59"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_two",phase="error_verdict_retry"}'
+        values: "0x9 1x20 2x31"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_flat",phase="error_verdict_retry"}'
+        values: "0x61"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_other",phase="claim"}'
+        values: "0+1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing", instance="s_periodic", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing", instance="s_steady", severity="warning"}'
+            value: 1
+
   # CASE WP07-D -- the encoding gauge at 1 fires YuzuPgServerEncodingNotUtf8; at 0 it stays quiet.
   - interval: 1m
     name: pg server encoding - not UTF8 fires
@@ -12902,4 +13054,134 @@ tests:
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
         eval_time: 30m
+        exp_samples: []
+
+  # ===== yuzu-live-signals (#9221 follow-up): the two live-card counters =====
+  # YuzuLiveResultRecordLookupDegraded: `sum by (instance) (increase(...[15m])) >= 240`, no hold.
+  #   240 is about 14 seconds of a failing store with one full live page open (11 pollers, about
+  #   12 lookups per 700 ms round); see the rule comment for the sizing.
+  # YuzuLiveCeilingNoVerdict: `sum by (instance, surface) (increase(...[1h])) > 0`, `for: 2m`.
+  # The cases pin the bound between 230 (quiet) and 250 (fires), not the exact 240.
+
+  # CASE LV-A -- a full page whose lookups all fail (480 in a minute) fires at once and keeps
+  # firing while the burst is inside the 15 minute window, then resolves. RED if the rule lost the
+  # metric name or the by (instance), or the [15m] window became [5m] (quiet at 12m) or [30m]
+  # (still firing at 17m).
+  - interval: 1m
+    name: live record lookup degraded - a failed page fires and later resolves
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="query_failed"}'
+        values: "0 0 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480 480"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE LV-B -- the bound sits between 230 and 250: a rise of 230 (about 13.5 seconds of a full
+  # page, just under) stays quiet, a rise of 250 fires, a short blip (60, about 3.5 seconds) and a
+  # flat pre-seeded series stay quiet. The extrapolation of `increase` can inflate a raw rise by
+  # under 2 percent, so 230 stays below 240. RED if the bound moved outside 230 to 250.
+  - interval: 1m
+    name: live record lookup degraded - the bound sits between 230 and 250
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="pool_exhausted"}'
+        values: "0 0 230 230 230 230 230 230 230 230 230 230 230 230 230 230 230 230 230 230"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s2",reason="pool_exhausted"}'
+        values: "0 0 250 250 250 250 250 250 250 250 250 250 250 250 250 250 250 250 250 250"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s3",reason="pool_exhausted"}'
+        values: "0 0 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s4",reason="pool_exhausted"}'
+        values: "0x19"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s2", severity="warning"}'
+            value: 1
+
+  # CASE LV-C -- the reasons add up per instance: three reasons at 100 each (300) cross the bound
+  # that no single reason does, and a second instance stays separate. RED if the `sum by
+  # (instance)` became a per-series comparison or lost the instance label.
+  - interval: 1m
+    name: live record lookup degraded - reasons sum per instance
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="pool_exhausted"}'
+        values: "0 0 100 100 100 100 100 100 100 100"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="query_failed"}'
+        values: "0 0 100 100 100 100 100 100 100 100"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="tracker_unavailable"}'
+        values: "0 0 100 100 100 100 100 100 100 100"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s2",reason="other"}'
+        values: "0 0 100 100 100 100 100 100 100 100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # CASE LV-D -- a single refusal fires after the 2 minute hold (pending from minute 2, firing
+  # from minute 4), carries the surface and stays visible inside the hour. RED if the hold moved
+  # off 2 minutes (a 3 minute hold is quiet at 4m, a 1 minute hold fires at 3m), the by
+  # (instance, surface) or the metric name changed.
+  - interval: 1m
+    name: live ceiling no verdict - one refusal fires after the hold
+    input_series:
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="mcp"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="rest"}'
+        values: "0x29"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s1", surface="mcp", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s1", surface="mcp", severity="warning"}'
+            value: 1
+
+  # CASE LV-E -- a healthy server (every surface pre-seeded at 0, never moving) never alerts, and
+  # a refusal at minute 5 is still visible at 55m and gone at 70m (the [1h] window, 5 minute
+  # samples). RED if the rule fired on a flat series, or the [1h] window were widened (still
+  # firing at 70m) or narrowed (quiet at 55m).
+  - interval: 5m
+    name: live ceiling no verdict - flat zero is quiet and the window is one hour
+    input_series:
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="dashboard"}'
+        values: "0x40"
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s2",surface="rest"}'
+        values: "0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", instance="s1"}'
+        eval_time: 150m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s2"}'
+        eval_time: 55m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s2", surface="rest", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", instance="s2"}'
+        eval_time: 70m
         exp_samples: []

@@ -623,7 +623,7 @@ struct RestNetHarness {
         if (perf)
             network_api = std::make_shared<yuzu::server::test::FnNetworkApi>(std::move(perf));
         api.register_routes(sink, auth_fn, perm_fn, audit_fn, nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}, {},
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                             nullptr, nullptr, {}, {}, {}, {}, std::move(network_api));
     }

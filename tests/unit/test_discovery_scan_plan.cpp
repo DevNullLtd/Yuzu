@@ -15,6 +15,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 #include <set>
 #include <string>
 #include <string_view>
@@ -551,4 +553,46 @@ TEST_CASE("degrade_severity: exhaustive ranking, UNAVAILABLE worst, OK/UNDECLARE
           degrade_severity(YUZU_RESULT_STATUS_CONSTRAINED));
     CHECK(degrade_severity(YUZU_RESULT_STATUS_OK) ==
           degrade_severity(YUZU_RESULT_STATUS_UNDECLARED));
+}
+
+// ── Destination guard over the swept hosts (#8277) ───────────────────────────
+
+TEST_CASE("discovery: every swept host is judged, not the CIDR base",
+          "[agent][discovery][destination][security][8277]") {
+    using yuzu::discovery::filter_hosts_by_policy;
+    namespace ob = yuzu::shared::outbound;
+    const auto strict = ob::DestinationPolicy::never_probeable_tier(false);
+    const auto loop = ob::DestinationPolicy::never_probeable_tier(true);
+
+    // A /24 inside carrier-grade NAT is allowed as a whole, EXCEPT the single Alibaba metadata
+    // address 100.100.100.200 that sits in it.
+    std::vector<std::string> cgnat;
+    for (int i = 1; i < 255; ++i)
+        cgnat.push_back("100.100.100." + std::to_string(i));
+    auto r = filter_hosts_by_policy(cgnat, strict);
+    CHECK(r.refused == 1);
+    CHECK(r.allowed.size() == 253);
+    CHECK(std::find(r.allowed.begin(), r.allowed.end(), "100.100.100.200") == r.allowed.end());
+
+    // Azure WireServer is one "public" address inside an otherwise-public /24.
+    auto az = filter_hosts_by_policy({"168.63.129.15", "168.63.129.16", "168.63.129.17"}, strict);
+    CHECK(az.refused == 1);
+    CHECK(az.allowed == std::vector<std::string>{"168.63.129.15", "168.63.129.17"});
+
+    // Loopback follows the opt-in; link-local never does.
+    CHECK(filter_hosts_by_policy({"127.0.0.1", "127.0.0.2"}, strict).refused == 2);
+    CHECK(filter_hosts_by_policy({"127.0.0.1", "127.0.0.2"}, loop).refused == 0);
+    CHECK(filter_hosts_by_policy({"169.254.169.254"}, loop).refused == 1);
+    // RFC 1918 is a routine sweep target.
+    CHECK(filter_hosts_by_policy({"192.168.1.1", "10.0.0.1"}, strict).refused == 0);
+    // Unparseable fails closed.
+    CHECK(filter_hosts_by_policy({"not-an-ip", "1.2.3", "1.2.3.4.5", "256.1.1.1"}, loop).refused == 4);
+}
+
+TEST_CASE("discovery: a destination refusal is a CONSTRAINED/PARTIAL degrade with a closed reason",
+          "[agent][discovery][destination][8277]") {
+    const auto d = yuzu::discovery::destinations_refused_degrade();
+    CHECK(d.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(d.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(std::string(d.reason) == "scan:destination_refused");
 }

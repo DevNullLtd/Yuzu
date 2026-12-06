@@ -440,7 +440,19 @@ cadences.
   an LMDB rpm database or a Berkeley DB hash version other than 9),
   `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
   `symlink_refused` and `not_regular` (the database, its directory or its
-  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error). The daily sync's own
+  `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error).
+  The read of one package's file lists (`file_search`'s `package_files` action,
+  which writes the token as its `search` row's reason, with no
+  `installed_apps:` prefix) uses the same sources and causes, and two more
+  cases. It also reads each dpkg package's list file under
+  `/var/lib/dpkg/info`, source `dpkg_list`: `unreadable` (a missing list
+  included), `symlink_refused`, `not_regular`, `corrupt`, `oversized`,
+  `unsupported_format` (an info layout it does not know, or one being
+  upgraded), `row_cap` (more files than the bound), `byte_cap` and `timeout`.
+  And it compares the dpkg roster before and after those reads, so a dpkg run
+  during them answers `dpkg_updates:locked`,
+  `dpkg_status:changed_during_read` or
+  `dpkg_status_d:changed_during_read`, with no file list. The daily sync's own
   constrained token does not carry the reason yet; read it from the agent log
   (where that is, `--log-file` or the console and your service manager, is under
   "Where the lines go" in the Guardian `T_*` log-lines entry of
@@ -1486,8 +1498,9 @@ place, **Hardware** and **Software**, each its own page:
     refused for lack of permission the dialog goes on to the confirm step without a count; any
     other preview error (an invalid expression, for example) is shown in the dialog before you
     can confirm. After you confirm, a
-    notice says how many devices were asked to sync and how many were skipped. It calls
-    `POST /api/v1/hardware/sync`.
+    notice says how many devices were asked to sync and how many were skipped; a repeat that
+    joins a run still spreading is told so, and that nothing new was sent, with that run's
+    counts. It calls `POST /api/v1/hardware/sync`.
     - **Who may.** The route needs `Execution:Execute`, checked as a **global** grant (or
       RBAC off). An operator whose `Execution:Execute` is limited to management groups is
       refused with `403` for every choice, including a single device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The route also
@@ -1496,9 +1509,8 @@ place, **Hardware** and **Software**, each its own page:
       `ManagementGroup:Write` grant (`403` otherwise).
     - **Confirmation.** A whole group (`group:<id>`) and the whole fleet are refused with
       `400` unless the request carries `"confirm": true`; a single device and a scope
-      expression never need it. The page's dialog does not send the confirmation yet, so
-      its **Whole fleet** choice, and a `group:<id>` typed as the scope, are answered `400`
-      naming it; **This device** and a scope expression run as before. An API or MCP caller
+      expression never need it. The page's dialog sends it for **Whole fleet** and for a
+      `group:<id>` typed as the scope, once you confirm. An API or MCP caller
       sends `"confirm": true` itself.
     - **Which devices.** A run reaches agents attached to **this server process** only.
       `skipped_offline` counts the devices this server process did not reach that are not too old: it has no live session for them (a disconnected device, or one attached to another server), or the send was refused by the live stream (for example a gateway-attached agent whose gateway lacks the dispatch capability).
@@ -1538,12 +1550,17 @@ place, **Hardware** and **Software**, each its own page:
       device accepted does not start the cooldown. A single device is exempt from the
       spread, the join and the cooldown. At most three send loops are alive in a server
       process at once, and a fourth is `409`: the server sends to its targets one after
-      another, and a connected agent that has stopped reading holds its run (the stalled
-      send itself is not cancelled). A server clock that steps backwards cannot lock a key
-      out: a last-run time in the future is ignored. The run state, the cooldown and the
-      budget are held in memory in each server process, not across a cluster: with several
-      active servers every one paces and joins on its own, and a restart forgets them (agents
-      keep the delays they already armed).
+      another, so each directly connected agent that does not accept the command delays the
+      run until the server cancels that agent's stream.
+      When a directly connected agent has not accepted a command by the write
+      deadline (30 seconds for an ordinary command, at most 32 minutes for the largest), the
+      server cancels that agent's stream; a command whose write had not completed is counted
+      in `skipped_offline`, and the agent reconnects once it sees the closed stream and the
+      commands it has already accepted have finished. A server clock that steps backwards
+      cannot lock a key out: a last-run time in the future is ignored. The run state, the
+      cooldown and the budget are held in memory in each server process, not across a
+      cluster: with several active servers every one paces and joins on its own, and a
+      restart forgets them (agents keep the delays they already armed).
     - **Audit and result.** The request is audited as `inventory.sync.request` (the
       whole-fleet row as `software_estate.sync.fleet_wide`) before anything is sent, and is
       refused if the audit row cannot be written. `202` means the request was sent, not that

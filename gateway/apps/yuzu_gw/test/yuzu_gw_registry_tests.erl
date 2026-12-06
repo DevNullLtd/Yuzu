@@ -25,6 +25,8 @@ registry_test_() ->
       {"re-register same agent_id replaces old", fun reregister_replaces/0},
       {"all_agents returns all ids", fun all_agents_list/0},
       {"agent_count is accurate", fun agent_count_accurate/0},
+      {"registered_since counts the registrations at or after a time",
+       fun registered_since_counts_new_registrations/0},
       {"the registry joins no pg group (the agent process joins its own)",
        fun no_pg_groups_from_registry/0},
       {"supersede and deregister-by-id tell the old process it is unrouted",
@@ -243,6 +245,21 @@ agent_count_accurate() ->
     lists:foreach(fun(Pid) -> kill_dummy(Pid) end, Pids),
     ?assertEqual(InitialCount,
                  await(fun yuzu_gw_registry:agent_count/0, InitialCount)).
+
+registered_since_counts_new_registrations() ->
+    Before = erlang:system_time(millisecond),
+    Old = yuzu_gw_registry:registered_since(Before),
+    Pids = [spawn_dummy() || _ <- lists:seq(1, 4)],
+    Ids = [iolist_to_binary(io_lib:format("since-~b", [I])) || I <- lists:seq(1, 4)],
+    lists:foreach(fun({Id, Pid}) ->
+        ok = yuzu_gw_registry:register_agent(Id, Pid, <<"s">>, [], <<>>)
+    end, lists:zip(Ids, Pids)),
+    After = erlang:system_time(millisecond) + 1,
+    %% the four just registered (plus any a concurrent test registered since)
+    ?assert(yuzu_gw_registry:registered_since(Before) >= Old + 4),
+    %% none registered in the future
+    ?assertEqual(0, yuzu_gw_registry:registered_since(After + 60000)),
+    lists:foreach(fun(Pid) -> kill_dummy(Pid) end, Pids).
 
 no_pg_groups_from_registry() ->
     Pid = spawn_dummy(),
