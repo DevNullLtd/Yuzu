@@ -822,10 +822,6 @@ TEST_CASE("walk disk source: a bare drive root reaches the leg's root check, any
         CHECK(source.kind == "disk");
     }
     CHECK(checked.size() == 2); // no refused root reached the leg
-    CHECK(cw::is_drive_root("C:/"));
-    CHECK_FALSE(cw::is_drive_root("C:"));
-    CHECK_FALSE(cw::is_drive_root("1:/"));
-    CHECK_FALSE(cw::is_drive_root("C:/a"));
 }
 
 TEST_CASE("walk pace: the hook runs before every source read of the discover and scan stages and every listing and read of a unit",

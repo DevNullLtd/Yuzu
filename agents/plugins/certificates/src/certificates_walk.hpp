@@ -28,6 +28,7 @@
 #include <file_search_cursor.hpp>
 #include <file_search_governor.hpp>
 #include <file_search_volume_plan.hpp>
+#include <fs_walk_win.hpp> // pure above its Windows guard: is_drive_root_walk_path, the one drive-root rule
 #include <user_profile_model.hpp>
 
 #include <algorithm>
@@ -216,7 +217,7 @@ inline constexpr long kErrorNoMoreItems = 259;
 
 enum class DriveClass { fixed, not_fixed, unknown };
 struct WinDrive {
-    char letter = 'C';
+    char letter = 'C'; ///< upper case, 'A' to 'Z': windows_volumes compares it with the upper-cased letter of a profile path
     DriveClass cls = DriveClass::unknown;
 };
 
@@ -362,18 +363,12 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     return s;
 }
 
-/// A bare drive root, `C:/`: scan::valid_root refuses a trailing slash, and the root of a drive is the one root that
-/// has it.
-[[nodiscard]] constexpr bool is_drive_root(std::string_view p) noexcept {
-    return p.size() == 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
-}
-
 /// One unit: the walk of its root with the scan's candidate rule, sniff, parser and integrity control, the disk depth,
-/// and paged directories (the one root that sets them). A root that is neither a valid root nor a bare drive root opens
-/// nothing.
+/// and paged directories (the one root that sets them). A root that is neither a valid root nor a bare drive root
+/// (`C:/`, fsw::is_drive_root_walk_path: scan::valid_root refuses its trailing slash) opens nothing.
 [[nodiscard]] inline cd::Source disk_source(const WalkUnit& unit, const cd::FileLeg& leg, bool links_are_gaps) {
     const std::string id = "walk:" + unit.path;
-    if (!is_drive_root(unit.walk_root) && !scan::valid_root(unit.walk_root))
+    if (!fsw::is_drive_root_walk_path(unit.walk_root) && !scan::valid_root(unit.walk_root))
         return note_source({id, {"inaccessible", "read_failed"}});
     cd::FileRoot fr;
     fr.id = id;
