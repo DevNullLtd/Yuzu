@@ -5345,8 +5345,9 @@ recorded here, not hidden. The typical passing rig run was about 117 s at 99 cas
 cases (one run), and the only CI sample is 120.83 s at 99 cases, so the trigger has already fired on
 the only CI sample and the split is owed before PR-B (#9657). A split must keep the cases that write under `HKCU\Software` in one shard, or give each
 shard its own sub-key, so that the concurrent shards no longer share that node.
-These are single-rig, author-run figures, not CI timings: the budget for each shard
-is at most 120 s, and past that the shard is split, never given a longer timeout.
+The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
+such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
+longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`

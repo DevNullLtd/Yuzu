@@ -1913,8 +1913,8 @@ flip, with a red-first test each:
       removes the sampled check; the `docs/user-manual/server-admin.md` paragraph for `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (find it by the variable
       name), which PR-B updates: it must carry the chain cost sentence, and its statement that enabling the check re-opens every
       watched key every interval (an open per key per interval) is false once the chain is on, because the chain adds opens at
-      every event verification and fire; the post-reload residual below (a decision, with experiment E2); the agent shard F split (#9657; a named PR-B precondition: F is one shard with a 240 s timeout, and the rule is to split it when a typical passing run exceeds 120 s (one passing run took 146.8 s, a recorded outlier), or before PR-B adds cases. The figures, each with its case count: rig 117 s at 99 cases; rig 120.30 s at 102 cases (one run); REAL CI, run 47676308782 (head 8a85db83ed, Windows MSVC debug), 120.83 s at 99 cases, over the budget. The cases added since (three model cases, 105 in all) are in no CI sample. The trigger has therefore already fired on the only CI sample, and the split is owed before PR-B; see
-      `docs/ci-architecture.md`, the Shard F paragraph); and a Windows ASan run plus an Application Verifier run. They catch different
+      every event verification and fire; the post-reload residual below (a decision, with experiment E2); the agent shard F split (#9657; a named PR-B precondition: F is one shard with a 240 s timeout, and the rule is to split it when a typical passing run exceeds 120 s, or before PR-B adds cases. The figures, each with its case count, live only in the Shard F paragraph of `docs/ci-architecture.md`; by those figures the trigger has already fired on the only CI sample, and the split is owed before PR-B. Six cases were added after that CI sample's head (the Windows case W10h and five model cases: the wide-unit separator case, the cut-rules case, two `chain_cause_text` cases and scenario 21), so F is 105 cases and none of those six is in a CI sample;
+      see the Shard F paragraph); and a Windows ASan run (#9021) plus an Application Verifier run. They catch different
       things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
       Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
       twenty-cycle handle pin in the tests catches only leaks. The nightly Windows ASan leg runs `--suite agent`
@@ -1939,22 +1939,31 @@ flip, with a red-first test each:
       it must carry the chain counters (partial, starved, install failed, lines held off) and the verify-lane counters
       `verify_workers_active` and `verify_admission_rejected`, because today a partial chain is invisible to the fleet. (e) REG-15-I2
       (owner ruling 2026-11-16: the default is off because Security-log eviction cannot be undone) was reasoned on one open per key
-      per interval. The chain makes the cost churn-driven, up to one event verification per watch per 5 seconds whatever the
-      interval, so the ruling must be RE-RULED by the owner before PR-B flips the default to 60 s. (f) The server-admin paragraph
-      (above). (g) The PR-B `docs/user-manual/upgrading.md` entry (D8c of #9604 item 3) carries the hold-off line: the per-watch
+      per interval. Owner Ruling 36 (2026-11-24, #7877 comment 7129473622, cited as Owner Ruling 36 in #9604) scheduled the 60 s flip once
+      the chain exists and says it does not authorize the `prefer_spark` flip; it did not re-rule the cost. The chain makes the cost
+      churn-driven, up to one event verification per watch per 5 seconds whatever the interval, so REG-15-I2 must be RE-RULED by the
+      owner before PR-B flips the default to 60 s. (f) The server-admin paragraph
+      (above). (g) The PR-B `docs/user-manual/upgrading.md` entry (D8c, acceptance criterion 3 of #9604) carries the hold-off line: the per-watch
       warnings repeat at most once an hour per watch and kind, which matters to SIEM rules keyed on repeated agent log lines.
       (h) Questionnaire and data-governance text: the agent log carries watched key paths (a per-user key shows its SID) and the
       Security-log volume must be measured (#9603 P7) before that text is written. (i) Deciders and reopen rules: the owner decides
       pass or fail of each measurement, as for File item 48, and records it on #9603. The four thresholds of the delivery plan, and what
-      a failure reopens: a quota failure at 5,000 watches reopens the per-watch fan-out design (the shared-trie alternative); thread
+      a failure reopens (the author's inference, not an owner ruling; #9603 records that D16 accepted the per-watch fan-out design on
+      the condition that the figures which would force the shared-trie design are recorded, and that, if a threshold was crossed, the
+      design question reopens before PR-B): a quota failure at 5,000 watches reopens the per-watch fan-out design (the shared-trie alternative); thread
       growth above one waiter thread per 64 waits plus the pool's four reopens the two-waits-per-watch design; paged pool above 1 KiB per
       watch at depth 8 (handles and threads) reopens the per-watch handle fan-out; an event verification queued beyond one floor at 500
       dependents and 10 changes per second (sibling churn) reopens the per-watch staging of event verifications. Owed measurements that
       have no bound in this tree: the Security-log events per chain open and per event verification (no bound recorded: owner decision);
       the end-to-end latency and the rename-loop throughput (no bound recorded: owner decision; the throughput is recorded and never
-      enforced); the sweeper cost at 50, 200 and 500 watches (the delivery plan's acceptance as #9603 quotes it: CPU below 1 percent of one
+      enforced); the `stop()` duration at scale (#9603 probe UP-13; no bound recorded: owner decision); the sweeper cost at 50, 200 and 500 watches (the delivery plan's acceptance as #9603 quotes it: CPU below 1 percent of one
       core at 500 idle watches, `mu_` held below 5 ms per pass at p99); and the lane-pinned scenario, a verification lane full of chain
-      verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision).
+      verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision). (j) Residuals (1) to (4) of the
+      register below are carried while dormant on the author's judgment alone: each must be fixed, or accepted by the owner on record,
+      before PR-B. (k) Two further trackers: #9023 (applying the held R2 closure edits to this document; acceptance criterion 5 of #9604, which blocks
+      the flip: applied, or explicitly deferred by the owner, before PR-B opens) and #9021 (the R2 measurement and CI evidence debt,
+      including the Windows ASan run of the compound Registry cases; #9604 does not name it, and its body does not mention Application
+      Verifier).
     - Chain arm budget against the health grace (to be measured under #9603). The chain arm budget (100 ms,
       `kRegChainTraversalBudget`) exceeds the 50 ms health grace (`kRegHealthGrace`, `kRegCallerWaitBudget`), so an establishment, re-arm
       or retry on a deep, audited or antivirus-slowed path can raise the "registry watch establishment pending past grace" Fault edge,
@@ -1964,9 +1973,9 @@ flip, with a red-first test each:
       evidence; the chain is on whenever an interval is set); a lane-full repair case, an everything-refused-then-recovery case and a
       case where the log hook and the failed-result hook both throw were not built (the first two are covered in
       substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
-      with the existing seams); a registry path with a leading, doubled or trailing separator is refused before the open (`denied`, ERROR_INVALID_NAME; the model pins the cut rules, and what Windows itself does with such a key is not measured); and the Linux
+      with the existing seams); a registry path with a leading or doubled separator is refused at that cut (`denied`, ERROR_INVALID_NAME, before the open; the model pins the cut rules), while a trailing separator is not refused and arms the watched key's own prefix as a redundant node (what Windows does with either kind of key is unmeasured); and the Linux
       model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate, the
-      one-component early return, the row 7 install on a strike or an excuse, the starvation observation, the lane's effective cap,
+      one-component early return, the row 7 install on a strike or an excuse, the starvation observation, the room test of the verification lane (active workers against the constant `kRegVerifyLaneCap`, in `chain_due_locked` in `spark_registry.cpp`; the model has no room test at all),
       `chain_enabled` and `want_chain_locked`, `chain_wake_locked`, or the `claim_warn` and `unclaim_warn` arithmetic (the Windows cases do; #9655). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
       sampled check off (86400 s) and assert that the watches return; in 5 of 60 isolated rig runs (and 2 of 40 in an instrumented loop) one watch stayed at
       coverage none with no fault, because after a hive reload alone a root-sheltered watch is recovered by the
@@ -2267,26 +2276,27 @@ flip, with a red-first test each:
       the factory path-verification interval is 0, so no shipped agent can reach it).**
       (1) No backoff on the periodic re-arm of a partial chain (g4-up-3). A watch whose chain stays partial, or that is in Ancestor
       mode, re-arms its chain at every periodic verification. For a permanent cause (`denied`, `vanished`, `notify_failed`) that
-      re-opens all K-1 ancestors every interval, for the life of the watch, with failure audits on an audited key; for a transient
+      re-opens up to K-1 ancestors every interval (fewer when a refused cut, an exhausted pass or the budget stops the arm early), for the life of the watch, with failure audits on an audited key; for a transient
       cause (`budget` on a slow hive) every periodic verification re-arms, which loads the 4-slot lane and can starve event
       verifications (row 3 restamps `due_at` to now + 50 ms, so the sweeper wakes at about 20 Hz). Trigger: a partial chain on an
-      audited or slow path, with many such watches. Accepted while dormant because both layers keep it off and the rate is bounded by
-      the interval and the lane's four slots. Tracked by #9651 (the scheduling issue; its body names the shared lane and the shared
-      backoff, and the periodic re-arm backoff is added to it by a comment drafted for the owner).
+      audited or slow path, with many such watches. Carried while dormant (author judgment: both layers keep it off, and the rate is bounded by
+      the interval and the lane's four slots); owner ruling pending. Tracker: #9651 covers only the lane half (outcomes 2 and 3: the
+      shared 4-slot lane and admission backoff, and the full-lane restamp wake); the periodic re-arm backoff itself is not in its body, it is
+      a drafted comment that has not been posted.
       (2) The unnamed-watch strike counts any signal (g4-up-4). The strike of an event verification of a watch that recorded no key name
       does not look at what changed: three signals at least one floor apart fault the watch with no rename, once per watch. A standard
       user's own sibling churn under `HKU\<SID>` can do it, after about three floors (15 s), costing a Faulted edge, a 30 s deaf
-      retry and a resync. Accepted while dormant for the same two reasons, and because the ladder is bounded to one per unnamed
-      episode. Tracker to be filed with the owner's go (the text is drafted).
+      retry and a resync. Carried while dormant for the same two reasons (author judgment), and because the ladder is bounded to one per unnamed
+      episode; owner ruling pending. Tracker: to be filed (the text is drafted).
       (3) A re-arm commit of an Ancestor-mode watch can report `complete` falsely (g4-up-5). The commit opens the shelter, then arms the
       chain by path, then reads names: a rename landing between the shelter open and the chain open leaves the shelter on the moved
       tree and the nodes on the new tree, with the cause `complete`. The next periodic verification catches it (an Ancestor-mode watch
-      re-walks its path at every check since #7877 item 33), but the chain adds a false completeness claim for up to one interval. Accepted while
-      dormant for the same two reasons. Tracker to be filed with the owner's go (the text is drafted).
+      re-walks its path at every check since #7877 item 33), but the chain adds a false completeness claim for up to one interval. Carried while
+      dormant for the same two reasons (author judgment); owner ruling pending. Tracker: to be filed (the text is drafted).
       (4) `stop()` closes handles one at a time with no bound (g4-up-6). Each watch can now hold up to 63 more handles, and a close
       stalled by a long hive operation (an open stalled up to 1.3 s in an earlier measurement; the close was not measured) could push a
-      service stop past the service-control timeout and the stop watchdog (#3737). Accepted while dormant for the same two reasons;
-      to be measured with the sweeper cost under #9603 (256 watches at depth 20 during a large hive save).
+      service stop past the service-control timeout and the stop watchdog (#3737). Carried while dormant for the same two reasons (author judgment);
+      owner ruling pending. Tracker: #9603 (its probe UP-13 measures `stop()` duration; 256 watches at depth 20 during a large hive save).
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
@@ -4825,6 +4835,8 @@ switch other than `--log-level`. The trigger is #4606 closing (the benchmark cam
 at that point, or no later than the PR-5 merge if that comes first, they must be retired or their
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
+
+**A fifth deliverable (Gate 8 enterprise-readiness, #7877 R3 PR-A), owned by the PR-5 author:** when `prefer_spark_` flips, remove every hard-coded sentence saying the Registry spark is "not enabled in any shipped agent" (each is true today and false after the flip), in these files: the `--spark-registry-path-verify-interval` help text in `agents/core/src/main.cpp`; the effective-state boot line in `agents/core/src/agent.cpp` (inside the `_WIN32` block that logs it); the Registry paragraph of `deploy/config/yuzu-agent.env.example`; the Registry paragraph of `docs/user-manual/guaranteed-state.md` (around line 82); and the changelog fragment `changelog.d/7877-registry-ancestor-chain.security.md` (the fragment in the tree until release; after release the flip's own fragment states the new posture instead). The PR-B interval-default flip removes only the interval layer, so it does not remove these sentences: they stay true until `prefer_spark_` is true for some agent.
 
 **Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
 present-tense statements that these lines are written synchronously, and that a blocked log sink

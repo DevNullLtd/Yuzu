@@ -225,21 +225,22 @@ history:
     Registry mechanism can also hold a name-only change notification on each ancestor of a watched
     key that it can open and register (the ancestor event chain), armed only by a positive
     path-verification interval. A signal stages one event verification per watch per 5 s on the
-    verification lane, and a decided answer settles the chain debt and, for a Target watch, sends the
+    verification lane, and a decided answer settles the chain debt (only when the install ran:
+    otherwise the snapshot is voided and the debt stays owed) and, for a Target watch, sends the
     watch's synthetic fire (an Ancestor watch has no key to have changed and stages none): that is
     how a parent renamed away and back inside one interval is noticed, through an ancestor the chain
-    holds. Two rules go beyond the plan. The repair pull (plan rule UP-3): when a re-arm replaces a
+    holds. Two rules go beyond the original plan. The repair pull: when a re-arm replaces a
     complete chain with a partial one for a transient cause, the periodic check can be pulled
     forward to about one floor (5 s) after the install, once per partial episode. The unnamed-watch
-    strike (plan rule UP-4): an event verification of a watch that recorded no key name cannot
+    strike: an event verification of a watch that recorded no key name cannot
     decide, so a decided answer is counted as a strike and three strikes fault the watch; any
     signal counts, so unrelated sibling churn can fault an unnamed watch after about three floors
-    (15 s), once per watch (a residual in the flip-gate register). A parent renamed away and back
+    (15 s), once per unnamed episode (a residual in the flip-gate register). A parent renamed away and back
     is not noticed through a level a partial chain does not watch, while the one-shot wait is spent
     (up to about 15 s after a signal when the verification lane has room, and longer while launches are refused; derived), for a re-pointed registry link, for the ancestors of
     an `HKCR` watch, or for a root-sheltered watch after a hive reload (no notification is promised to
     recover that one, only the sampled check does; with the check off it stays deaf until the next change among the names under the HKU root, with it on the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, probe latency and back-off; a bounded post-reload recheck for root-sheltered watches is a recorded follow-up, #9650). The chain has no switch of its own, and no rate bound is enforced on commits or
-    confirming opens. The per-watch Registry warnings gain a one-hour hold-off per watch and kind.
+    confirming opens. The per-watch Registry warnings (seven kinds: the last two, a partial chain and owed chain work that the verification lane did not launch for three floors, are new here) gain a one-hour hold-off per watch and kind; the seventh, the starvation warn, is staged while the starvation lasts and throttled by that hold-off to at most once an hour per watch.
     The chain's cost (handles, thread-pool waits, Security-log events) is not measured. Handles and
     kernel registrations grow with the number of watches times (K-1) ancestors (K path components);
     the pool waits are two per watch and the waiter threads about one per 64 waits, and neither
