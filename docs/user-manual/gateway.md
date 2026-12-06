@@ -2473,8 +2473,7 @@ turns it on.
 **Support status: experimental, opt-in, container images only.** The NIF is built
 into the gateway images; the release tarball and the `.deb`/`.rpm` packages are built
 without it, and the release fails if it is found in one, so `ktls => true` on a
-package install refuses to start
-(`ktls_nif_not_loaded`); carrying the NIF in the packages is planned, not done. Keep
+package install refuses to start (`ktls_nif_not_loaded`); carrying the NIF in the packages is planned, not done. Keep
 pilots and production on OTP `ssl` until this mode is declared supported. A stricter
 agent-listener posture (TLS 1.3 only, a hybrid post-quantum key exchange, a required
 client certificate, ML-DSA certificates) is planned as a separate later change, not
@@ -2580,7 +2579,7 @@ and the reason. The rest are `listen_failed` reasons in the boot log.
 | `{ktls_no_cipher, _}` | no AES-256-GCM suite in `ciphers` | add one, as a name string |
 | `ktls_delay_send` | `delay_send` in `socket_opts` (a configuration check), or VM-wide in `inet_default_listen_options` (refused at listen) | remove it |
 | `{ktls_kernel_refused, 2}` | `tls` module not loaded | `modprobe tls` on the host, and the `modules-load.d` line |
-| `ktls_nif_not_loaded`, `{ktls_nif_not_loaded, _}` | NIF not built (package install, or a build host without the headers) | use the gateway image |
+| `ktls_nif_not_loaded`, `{ktls_nif_not_loaded, _}` | NIF not built (a package install: the packages are built with the NIF disabled; or a source build on a host without the headers) | use the gateway image |
 | `{ktls_ctx, _}` | OpenSSL refused the certificate, key or CA files | check they are a readable PEM chain and its matching key |
 | `{ktls_probe, _}` | the loopback socket that tests the kernel could not be opened | check file-descriptor limits, then restart |
 | `{ktls_listener_exists, _}` | a second kTLS listener on the node | one per gateway |
