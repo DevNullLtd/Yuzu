@@ -1216,7 +1216,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 7); // file_search.search and .package_files, and the five certificates rows
+    CHECK(flagged_rows == 8); // file_search.search and .package_files, and the six certificates rows
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
