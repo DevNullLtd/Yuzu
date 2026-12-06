@@ -23699,9 +23699,27 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
         return a;
     };
     const std::size_t before_walk = dispatched.size();
+    const std::size_t pending_before_walk = appr.pending_count();
     const auto walk_minted = call(walk_arguments("", ""));
     REQUIRE(refused_with(walk_minted, yuzu::server::mcp::kApprovalRequired));
     const std::string walk_approval = walk_minted["error"]["data"]["approval_id"].get<std::string>();
+    {
+        // the stored subject names the continuation and holds no cursor (as the file_search ticket's does in step 1)
+        const auto row = appr.get(walk_approval);
+        REQUIRE(row.has_value());
+        const auto newline = row->scope_expression.find('\n');
+        REQUIRE(newline != std::string::npos);
+        CHECK(row->scope_expression.substr(0, newline) == "continuation=cursor window_s=86400");
+        const auto stored_arguments = row->scope_expression.substr(newline + 1);
+        CHECK(stored_arguments.find("cursor") == std::string::npos);
+        CHECK(stored_arguments.find("tok-w-pre") == std::string::npos);
+        CHECK(stored_arguments.find("\"source_kinds\":\"disk\"") != std::string::npos);
+    }
+    // A call that already carries a cursor mints the SAME ticket (the dedup key is the subject, which leaves the cursor out).
+    const auto walk_reminted = call(walk_arguments("tok-w-pre", ""));
+    REQUIRE(refused_with(walk_reminted, yuzu::server::mcp::kApprovalRequired));
+    CHECK(walk_reminted["error"]["data"]["approval_id"] == walk_approval);
+    CHECK(appr.pending_count() == pending_before_walk + 1);
     REQUIRE(appr.approve(walk_approval, "reviewer-bob", "").has_value());
     const auto walk_first = call(walk_arguments("", walk_approval));
     INFO("first walk slice: " << walk_first.dump());
