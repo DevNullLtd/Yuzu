@@ -20,7 +20,8 @@
 #
 # Needs clang with libFuzzer (Ubuntu: clang + libclang-rt-<ver>-dev), OpenSSL 3
 # headers (libssl-dev), <linux/tls.h> (linux-libc-dev), openssl(1). Linux only.
-# CC overrides the compiler. KTLS_FUZZ_REDACT_INPUTS=1 strips input bytes from
+# CC overrides the compiler. KTLS_FUZZ_REDACT_INPUTS=1 (a public run) prints no
+# log text, only each mode's statistics, and strips input bytes from
 # every log (libFuzzer's hex, escaped and Base64 dumps of a crashing input and
 # the bytes of dictionary entries) before any is printed, and again on exit
 # however the script ends, failing closed: a log it cannot redact is replaced by
@@ -103,7 +104,12 @@ if [ "${KTLS_FUZZ_REDACT_INPUTS:-0}" = 1 ]; then
 fi
 
 for mode in raw client; do
-    tail -n 40 "$work/logs/$mode.log"
+    # A public run prints no log text: a sanitizer report names the faulting
+    # function and line of a pre-authentication parser (SECURITY.md); its
+    # statistics line below is all it shows. A local run prints the tail.
+    if [ "${KTLS_FUZZ_REDACT_INPUTS:-0}" != 1 ]; then
+        tail -n 40 "$work/logs/$mode.log"
+    fi
     # The harness prints, at exit: runs=N steps continue=C tx_ready=T done=D error=E
     stats=$(grep -E '^ktls_fuzz: runs=' "$work/logs/$mode.log" | tail -n 1 || true)
     runs=$(sed -nE 's/.*runs=([0-9]+).*/\1/p' <<<"$stats")

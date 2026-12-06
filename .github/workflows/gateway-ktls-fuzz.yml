@@ -29,11 +29,11 @@
 # script has merge-minimised it. A cold cache falls back to seedgen's seeds.
 #
 # This repository is public and the NIF parses unauthenticated bytes, so no
-# run publishes a reproducer (SECURITY.md): crash inputs are never uploaded,
-# and libFuzzer's dump of a crashing input is redacted from the logs before any
-# is printed. A failing fuzz step uploads the redacted logs as a 7-day
-# artifact; the sanitizer stack trace in them stays public. Reproduce locally
-# with scripts/ci/gateway-ktls-fuzz.sh.
+# run publishes a reproducer or a crash location (SECURITY.md): nothing is
+# uploaded, the step log carries only each mode's statistics (no sanitizer
+# report), and the logs on the runner are redacted of input bytes. A failure
+# says only that fuzzing failed; reproduce locally with
+# scripts/ci/gateway-ktls-fuzz.sh (it prints the reports when run by hand).
 #
 # Not a required status check.
 
@@ -160,16 +160,6 @@ jobs:
           path: ${{ runner.temp }}/ktls-fuzz/corpus
           key: ${{ steps.cache-corpus.outputs.cache-primary-key }}
 
-      # Logs only, redacted: a crash input would be a public reproducer.
-      - name: Upload logs
-        if: failure() && steps.fuzz.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gateway-ktls-fuzz-logs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ktls-fuzz/logs/
-          retention-days: 7
-          if-no-files-found: warn
-
   # Nobody watches push and scheduled runs; a red one files (or comments on) a
   # gateway-ktls-fuzz-broken issue. A human closes it after the fix.
   alert:
@@ -192,7 +182,7 @@ jobs:
               ``,
               `**Run:** ${runUrl}`,
               ``,
-              `The run's artifact holds its logs for 7 days (no inputs). Triage privately:`,
+              `The run publishes no logs or inputs. Reproduce locally with scripts/ci/gateway-ktls-fuzz.sh;`,
               `if it is a memory-safety finding, follow SECURITY.md, not this issue.`,
               ``,
               `(auto-posted by .github/workflows/gateway-ktls-fuzz.yml; close after the fix.)`,

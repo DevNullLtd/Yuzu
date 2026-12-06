@@ -9,7 +9,8 @@
   The listener refuses to start, never falling back to OTP `ssl`, when the NIF is
   not built, the kernel has no `tls` module, the map is mutual TLS, the listener
   routes the management service, `ciphers` has no AES-256-GCM suite, or
-  `socket_opts` sets `delay_send`. To turn it off, set `ktls => false` and
+  `delay_send` is set (in `socket_opts`, or VM-wide in
+  `inet_default_listen_options`). To turn it off, set `ktls => false` and
   restart. `/readyz` gains a `ktls` check. The
   gateway images build the NIF (the Alpine builder gains `build-base`,
   `openssl-dev` and `linux-headers`); a host build needs the OpenSSL 3 headers.

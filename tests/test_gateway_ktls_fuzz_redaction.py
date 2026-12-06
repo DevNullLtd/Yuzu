@@ -12,8 +12,8 @@ libFuzzer log, then asserts that:
     never left as it was;
 
 and pins, lexically, the three lines that make it apply to every run: the EXIT
-trap, the workflow's KTLS_FUZZ_REDACT_INPUTS: '1', and an upload step that
-carries logs/ only. Uses the host's awk (BWK awk on macOS, mawk or gawk on
+trap, the workflow's KTLS_FUZZ_REDACT_INPUTS: '1', that the workflow uploads
+nothing, and that the script prints no log tail when redaction is on. Uses the host's awk (BWK awk on macOS, mawk or gawk on
 Linux). Stdlib only; skips (77) without bash.
 """
 import os
@@ -108,6 +108,10 @@ def main():
         failures.append("the workflow no longer sets KTLS_FUZZ_REDACT_INPUTS: '1' unconditionally")
     if "ktls-fuzz/crashes" in wf:
         failures.append("the workflow references the crashes directory (crash inputs must never be uploaded)")
+    if "upload-artifact" in wf:
+        failures.append("the workflow uploads an artifact (a public run publishes no logs or inputs)")
+    if not re.search(r'if \[ "\$\{KTLS_FUZZ_REDACT_INPUTS:-0\}" != 1 \]; then\n\s*tail -n 40', text):
+        failures.append("the script's log tail is no longer gated off when redaction is on")
 
     for f in failures:
         print("FAIL:", f)

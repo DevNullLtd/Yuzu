@@ -2563,18 +2563,23 @@ writes no log line. `/readyz` reports a `ktls` check that fails when a
 `ktls => true` listener has no live context, the NIF is not loaded (a hot load
 unloads it; connections are then refused without a crash report), or the kernel
 stopped taking kernel TLS (re-probed every minute, so a `tls` module unloaded
-after boot shows within about a minute, with a WARNING).
+after boot shows within about a minute, with a WARNING; only the kernel's own
+refusal counts, and a probe that fails for another reason keeps the last answer).
 
-**Refusals at start**, each a `listen_failed` reason in the boot log:
+**Refusals at start.** The first four rows are configuration checks: the
+gateway refuses to boot with `Refusing to start: invalid {yuzu_gw, grpc_listeners}`
+and the reason. The rest are `listen_failed` reasons in the boot log.
 
 | Reason | Cause | Fix |
 |---|---|---|
-| `{ktls_kernel_refused, 2}` | `tls` module not loaded | `modprobe tls` on the host, and the `modules-load.d` line |
-| `ktls_nif_not_loaded`, `{ktls_nif_not_loaded, _}` | NIF not built (package install, or a build host without the headers) | use the gateway image |
 | `ktls_requires_one_way_or_witness` | a mutual-TLS map | one-way or witnessing posture |
 | `ktls_only_on_agent_listener` | the listener routes `ManagementService` or has an `auth_fun` | only on the agent listener |
 | `{ktls_no_cipher, _}` | no AES-256-GCM suite in `ciphers` | add one, as a name string |
-| `ktls_delay_send` | `delay_send` in `socket_opts` or in `inet_default_listen_options` | remove it |
+| `ktls_delay_send` | `delay_send` in `socket_opts` (a configuration check), or VM-wide in `inet_default_listen_options` (refused at listen) | remove it |
+| `{ktls_kernel_refused, 2}` | `tls` module not loaded | `modprobe tls` on the host, and the `modules-load.d` line |
+| `ktls_nif_not_loaded`, `{ktls_nif_not_loaded, _}` | NIF not built (package install, or a build host without the headers) | use the gateway image |
+| `{ktls_ctx, _}` | OpenSSL refused the certificate, key or CA files | check they are a readable PEM chain and its matching key |
+| `{ktls_probe, _}` | the loopback socket that tests the kernel could not be opened | check file-descriptor limits, then restart |
 | `{ktls_listener_exists, _}` | a second kTLS listener on the node | one per gateway |
 
 **Turning it off.** Set `ktls => false` (or remove the key) and restart the

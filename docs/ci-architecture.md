@@ -1025,11 +1025,11 @@ from apt. Not a required status check.
 
 `schedule` and `workflow_dispatch` fire only once the workflow file is on main; until then the PR and push-to-dev legs
 are the only live ones. The corpus persists in the GHA cache as an additive cache (daily time-bucket key, restored from
-the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). A failing
-fuzz step uploads its logs as a 7-day artifact. The repository is public and the NIF parses unauthenticated bytes,
-so no run, of any trigger, uploads a crash input, and libFuzzer's dump of the crashing input is redacted from the logs
-before any is printed (`KTLS_FUZZ_REDACT_INPUTS=1`), per `SECURITY.md`; reproduce locally with the script. The
-sanitizer stack trace in those logs stays public. A red non-PR run opens or comments on a `gateway-ktls-fuzz-broken`
+the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). The
+repository is public and the NIF parses unauthenticated bytes, so no run, of any trigger, publishes a reproducer or a
+crash location (`SECURITY.md`): nothing is uploaded, the step log carries only each mode's statistics, never a sanitizer
+report, and the logs left on the runner are redacted of input bytes (`KTLS_FUZZ_REDACT_INPUTS=1`). Reproduce locally
+with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a `gateway-ktls-fuzz-broken`
 issue, which a human closes after the fix; a memory-safety finding is triaged under `SECURITY.md`, not in that issue.
 Each mode's statistics and corpus size go to the job summary.
 

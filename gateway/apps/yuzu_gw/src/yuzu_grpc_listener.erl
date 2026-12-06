@@ -557,12 +557,22 @@ ktls_reload(Tls, Seen, #{token := Token, failed := Failed} = Ktls) ->
 %% tick and report it through readiness (yuzu_gw_ktls_transport:ready/0).
 ktls_kernel_check() ->
     %% an unloaded NIF is readiness's other half (it says so itself); only a
-    %% loaded one can tell us about the kernel
+    %% loaded one can tell us about the kernel. Only the kernel's own refusal
+    %% of TCP_ULP "tls" changes the flag: a probe that failed for another
+    %% reason (a loopback socket error, EMFILE) says nothing about the kernel,
+    %% so it keeps the last answer and the next tick probes again.
+    Prev = yuzu_gw_ktls_transport:kernel_ok(),
     Ok = case yuzu_gw_ktls_nif:loaded() of
-             true -> try yuzu_gw_ktls:probe_kernel() =:= ok catch _:_ -> false end;
-             _ -> yuzu_gw_ktls_transport:kernel_ok()
+             true ->
+                 try yuzu_gw_ktls:probe_kernel() of
+                     ok -> true;
+                     {error, {ktls_kernel_refused, _}} -> false;
+                     _ -> Prev
+                 catch _:_ -> Prev
+                 end;
+             _ -> Prev
          end,
-    case yuzu_gw_ktls_transport:kernel_ok() of
+    case Prev of
         Ok -> ok;
         true -> logger:warning("gateway kTLS listener: the kernel no longer takes "
                                "TCP_ULP \"tls\" (module unloaded?); not ready");
