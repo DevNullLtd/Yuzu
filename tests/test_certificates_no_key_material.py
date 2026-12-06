@@ -38,7 +38,7 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      ossl_*provider*): the reader works in a private context with what the default provider carries. The default
      keystore password literal appears once, in the one constant, and that constant is named in one file. No
      certificates source but the walk sets `paged_dirs`: certificates_discover.hpp declares it and copies it into the
-     walker's limits, and no other file spells it. SQLite is opened only on `:memory:` and only
+     walker's limits, certificates_walk.hpp sets it (and must, in code), and no other file spells it. SQLite is opened only on `:memory:` and only
      certificates_keystore_nss.hpp deserializes an image: it never opens a path, and no NSS key table is named.
      The extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
@@ -98,7 +98,9 @@ DERIVATIONS = ("PKCS12_verify_mac", "PKCS12_pbe_crypt_ex", "PKCS12_key_gen_utf8_
 # Never loaded, anywhere: the reader works in a private context on the default provider only (ruling 2026-12-04).
 PROVIDER_LOWER = re.compile(r"\bossl_\w*provider\w*\b")
 PAGED_DIRS = re.compile(r"\bpaged_dirs\b")
-PAGED_DIRS_FILES = {"certificates_discover.hpp"}  # the member and its copy into the walker's limits
+PAGED_DIRS_FILES = {"certificates_discover.hpp",  # the member and its copy into the walker's limits
+                    "certificates_walk.hpp"}      # the one root that sets it
+PAGED_DIRS_SETTER = ("certificates_walk.hpp", re.compile(r"\bpaged_dirs\s*=\s*true\b"))
 SQLITE_OPEN = re.compile(r"\bsqlite3_open\w*\b")
 SQLITE_OPEN_MEMORY = re.compile(r'sqlite3_open_v2\s*\(\s*":memory:"')
 SQLITE_DESERIALIZE = re.compile(r"\bsqlite3_deserialize\b")
@@ -306,6 +308,15 @@ def password_constant_findings(src: str) -> list[str]:
                               f"(the one constant), found {n}"]
 
 
+def paged_dirs_pin_findings(name: str, src: str) -> list[str]:
+    """The walk header must set paged_dirs in code: a comment or a string that says so does not count."""
+    if name != PAGED_DIRS_SETTER[0]:
+        return []
+    if PAGED_DIRS_SETTER[1].search(lexh.lex(src, keep_strings=False)):
+        return []
+    return [f"{name}: does not set paged_dirs (the disk walk is the one root that pages a directory over the cap)"]
+
+
 def findings(name: str, src: str) -> list[str]:
     """One message per violation in one source file's text (comments removed)."""
     code = lexh.lex(src)
@@ -442,7 +453,8 @@ def scan() -> list[str]:
                  "certificates_keystore_bks.hpp", "certificates_keystore_nss.hpp", "certificates_file_leg.hpp",
                  "certificates_scan_win.cpp", "certificates_scan_linux.cpp", "certificates_scan_macos.cpp",
                  "certificates_discover.hpp", "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
-                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
+                 "certificates_discover_macos.cpp", "certificates_plugin.cpp", "certificates_walk.hpp", WIN_READ, KEYCHAIN,
+                 *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
     refusal_src = next((p for p in files if p.name == REFUSAL_FILE and p.is_file()), None)
@@ -455,6 +467,7 @@ def scan() -> list[str]:
             out.append(f"{path.name}: not found")
             continue
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(paged_dirs_pin_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
     if WIN_READ_HPP.is_file():
@@ -646,6 +659,16 @@ def self_check() -> list[str]:
         errs.append("self-check: did not flag paged_dirs in a discover shell")
     if findings("certificates_discover.hpp", "limits.paged_dirs = root.paged_dirs;\n"):
         errs.append("self-check: flagged paged_dirs in the file source, the one file that spells it")
+    # the walk header sets it, and must: a comment or a string that says so is not the code
+    walk_sets = "void f(FileRoot& fr) { fr.paged_dirs = true; }\n"
+    if findings("certificates_walk.hpp", walk_sets) or paged_dirs_pin_findings("certificates_walk.hpp", walk_sets):
+        errs.append("self-check: flagged the walk header setting paged_dirs")
+    for absent in ("void f(FileRoot& fr) {}\n", "// fr.paged_dirs = true;\n", "/* paged_dirs = true */\n",
+                   'auto s = "paged_dirs = true";\n', "void f(FileRoot& fr) { fr.paged_dirs = false; }\n"):
+        if not paged_dirs_pin_findings("certificates_walk.hpp", absent):
+            errs.append(f"self-check: did not flag the walk header without a code setting of paged_dirs: {absent!r}")
+    if paged_dirs_pin_findings("certificates_scan.hpp", "void f() {}\n"):
+        errs.append("self-check: required the paged_dirs setting in a file that is not the walk header")
     sqlite_good = 'sqlite3_open_v2(":memory:", &raw, F, nullptr);\nsqlite3_deserialize(db, "main", p, n, n, f);\n'
     if findings(NSS_FILE, sqlite_good):
         errs.append(f"self-check: flagged the good SQLite shape: {findings(NSS_FILE, sqlite_good)}")
