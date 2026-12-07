@@ -250,21 +250,34 @@ ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a k
 namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
 the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
 call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
-given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. The candidates, in order, are the
-delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a JKS, JCEKS or
-BKS with the delivered secret, the empty password and Java's default (a null password skips a Java store's integrity
-check, so nothing is verified by it and the store reads `not_verified`), each against the integrity value or MAC only
-(a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret first there too, and
-each such try is a decrypt the budget is asked for first). The row says which opened it (`ks.opened_with`:
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. On a machine root the candidates, in
+order, are the delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a
+JKS, JCEKS or BKS with the delivered secret, the empty password and Java's default (a null password skips a Java
+store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
+value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
+first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
+machine roots only.** A root that belongs to a local account (on Linux each per-user profile directory: a root with a
+user) is scanned with the candidates a scan that names no reference tries and never with the delivered secret: a
+PKCS#12 there is tried with none, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password
+and Java's default, and no row from such a root says `operator_password`. The row says which opened it (`ks.opened_with`:
 `operator_password`, `no_password`, `empty_password`, `default_password` or `not_verified`) and never says the
 password. Because the delivered secret is tried first, a keystore it opens does not say whether another candidate
 would also have opened it. A password is tried on offline keystore files only, never on a keychain, token, smart card
 or HSM, and every key derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones
 D10d states; a JKS or JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row
 or stored parameter; the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every
-exit, a throw included. **Residuals.** Whoever can place a keystore file under a scanned root (Linux per-user profile
-directories are among them) and read the scan's rows learns, for each planted file, whether its password equals the
-configured secret. If the secret changes between two slices of one scan, a keystore whose certificates were
+exit, a throw included. **Residuals.** A keystore under a per-user root is never tried with the delivered secret, so
+a local account that places keystore files in its own profile directory learns nothing about the secret, from rows or
+from timing. On a machine root the guess oracle remains. Whoever can place a keystore file under a root of the machine
+table (on Linux `/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm` and `/usr/java`: not writable by an ordinary
+account on a default install, writable by whoever an operator or a service made it so) learns, for each planted file,
+whether its password equals the configured secret, and needs no row to do it. A PKCS#12 stops at the first candidate
+that verifies, and a miss runs two or three more derivations at an iteration count the file's author chooses (up to
+1,000,000, about 0.06 to 0.07 s each on the vendored OpenSSL), so a hit and a miss differ by about 0.14 s a file,
+visible from the file's access timing; a reader of the rows sees `ks.opened_with` directly. One planted file is one
+equality guess, so the guess rate is the number of planted files a scan reaches (at most 50,000 names in a directory,
+D10) times the number of scans run with the reference. The 0.14 s is the measured cost of the derivations alone; no
+end-to-end timing run has been made. If the secret changes between two slices of one scan, a keystore whose certificates were
 part-delivered is read again from its start when the number of certificates it gives differs from the number its
 delivered block came from (the sealed position carries that number), so its certificates can be reported twice and its
 later rows can carry another `ks.opened_with` or a `keystore_locked` gap; no readable certificate is left out.
@@ -286,7 +299,11 @@ derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one 
 iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
-file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. One derivation
+file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported. The delivered
+secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as the other
+three: with a reference named and a secret that does not match, a default-password PKCS#12 with one encrypted safe and
+600,001 to 750,000 iterations ends `kdf_over_bound`, where a scan that names no reference opens it up to 750,000. The
+total budget is the same. One derivation
 cannot be interrupted: the action's deadline can be overshot by one, and the per-call limit was not measured on a
 slow host. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
 
