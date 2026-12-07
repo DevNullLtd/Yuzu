@@ -2882,7 +2882,8 @@ SECRETPY
     # different value). A PKCS#12 (and a JKS when a real keytool exists) is seeded under the run account's NSS
     # directory, a per-user root, with a random non-default password and a throwaway certificate; no private key is
     # written under the home. A per-user root is never given the delivered password (ADR-3010 D10c), so the file
-    # there stays locked in every scan. When the run account is root, a second PKCS#12 is seeded under /opt, a
+    # there stays locked in every scan, provided the run account's home is not itself below a machine root (a home
+    # under /srv, /opt, /usr/local/etc or /etc is also walked as that root, ADR-3010 D10c). When the run account is root, a second PKCS#12 is seeded under /opt, a
     # machine root, where the delivered password opens it. Three scans, each followed to its end and judged per
     # occurrence: A names it_ks, B names nothing, C names it_ks_other.
     KS_PW="$(openssl rand -hex 12)"
