@@ -2524,22 +2524,25 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "extension, or a .pub, .gpg, .pgp, .asc or .kbx name, is read only when its first 64 KiB hold a "
          "certificate, PKCS#7 or OpenPGP public key PEM block or an SSH public key line at the start of a line, a "
          "binary OpenPGP public keyring or GnuPG keybox header, a DER sequence or a keystore magic); each user's "
-         ".ssh and .gnupg are read by file name when the user's own account owns the file with one link; "
+         ".ssh and .gnupg are read by file name when the user's own account owns the file with one link, and no "
+         "other root opens a file in a directory with either name; "
          "keystore passwords tried: none, "
          "empty and the Java default; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported "
          "unsupported, never parsed"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk and an "
-         "in-memory SQLite image",
+         "bounded content read + ordered walker over fixed locations, libcrypto, the in-tree DER walk, the in-tree "
+         "SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and no root opens a file in a directory named .ssh or "
+         ".gnupg"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "bounded content read + ordered walker over fixed locations resolved through known folders, libcrypto, "
-         "the in-tree DER walk and an in-memory SQLite image",
+         "the in-tree DER walk, the in-tree SSH and OpenPGP decoders and an in-memory SQLite image",
          "per-user profile directories are not read (not_attempted, user_dir_unmeasured); files, keystore "
-         "passwords and unsupported formats as on Linux"},
+         "passwords and unsupported formats as on Linux, and no root opens a file in a directory named .ssh or "
+         ".gnupg"},
     },
     {
         /* .action      = */ "delete",

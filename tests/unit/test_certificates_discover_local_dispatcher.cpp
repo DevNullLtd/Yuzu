@@ -441,7 +441,13 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     // the SSH and OpenPGP names, extensions and the key directories' rule are in the text of the Linux leg
     for (const char* phrase : {"authorized_keys", ".pub", ".gpg", ".kbx", ".ssh and .gnupg", "owns the file with one link"})
         CHECK(note.find(phrase) != std::string::npos);
-    CHECK(std::string_view(found->linux_leg.mechanism).find("OpenPGP") != std::string_view::npos);
+    // every leg runs the shared SSH and OpenPGP candidate rules and decoders and says so; none opens a file in a key
+    // directory by the general rule
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(std::string_view(leg->mechanism).find("SSH and OpenPGP decoders") != std::string_view::npos);
+        CHECK(std::string_view(leg->fallback).find("directory") != std::string_view::npos);
+        CHECK(std::string_view(leg->fallback).find(".gnupg") != std::string_view::npos);
+    }
     CHECK(note.find("changeit") == std::string::npos); // the default password's text is one constant, nowhere else
 }
 
