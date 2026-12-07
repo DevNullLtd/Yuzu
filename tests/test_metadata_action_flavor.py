@@ -227,10 +227,11 @@ STRUCTURAL_VALUE_KEYS = ("repository", "image")
 # Bound on each git call. Docs Lint sets no step timeout (only the job's 5 minutes), so a hung
 # call is reported there by name. One call's worst case, GIT_TIMEOUT plus two GIT_DRAINs, stays
 # under meson's 30 s test timeout (the self-test reads tests/meson.build to hold that), but the
-# rest of the run takes several seconds more (about 7 s, and up to 15 s more when the overrun
-# self-tests retry a slow start), and a run lists the repository twice (RepositoryFiles and the
-# self-test's discover()), so under meson a hung listing ends as a bare meson timeout (unittest
-# prints errors at the end; measured: rc 124 at 30 s with no message). Run directly, as Docs Lint
+# rest of the run takes several seconds more (about 7 s, and up to about 16 s more when the
+# overrun self-tests retry a slow start), and a run lists the repository twice (RepositoryFiles
+# and the self-test's discover()), so under meson a hung listing ends as a bare meson timeout
+# (unittest prints errors at the end; measured: meson reports TIMEOUT, SIGTERM at 30 s, and no
+# message). Run directly, as Docs Lint
 # runs it, the hung call is named, twice. A listing takes milliseconds, so a call that needs
 # more than 20 s is itself the fault worth reporting. See the module docstring.
 GIT_TIMEOUT = 20
@@ -368,7 +369,8 @@ SKIP_WORKTREE_REMEDY = (
     "`git sparse-checkout disable` clears the bits, restores missing files and keeps local edits. It also "
     "sets extensions.worktreeConfig in the repository's config and writes its sparse settings, switched "
     "off, to the worktree's config.worktree. If no worktree of the repository needs a config.worktree of "
-    "its own, `git config --unset extensions.worktreeConfig` undoes that (unless it was set before). To "
+    "its own, `git config --unset extensions.worktreeConfig` undoes that (unless it was set before: "
+    "`git config extensions.worktreeConfig`, run before the disable, shows whether it was). To "
     "check, look for config.worktree files under `git rev-parse --git-common-dir` (the main worktree's at "
     "its top, a linked worktree's under worktrees/<name>/): one holding anything but the switched-off "
     "sparse settings is needed")
@@ -634,13 +636,14 @@ def tag_mover_problems(name, doc):
 # lists rather than relying on a later failure. A job that runs after the release job (as
 # docker-publish-agent-bundle does) needs other entries, so the refusal says which case is which.
 NEW_IMAGE_LISTS = (
-    "A new published image also needs: tests/test_image_publish.py's count of `image-publish.sh tag` "
-    "calls raised, and the hard-coded job lists in tests/test_image_vuln_gate.py and "
-    "tests/test_release_agent_only.py checked. If its job runs before the release job, it also needs "
-    "entries in scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES, in the release "
-    "job's `needs:` (nothing checks that one) and in tests/test_image_publish.py's SBOM_EDIT_ORDER; if it "
-    "needs the release job, as docker-publish-agent-bundle does, it cannot be in that `needs:`, and its "
-    "gate report is attached by a job like attach-bundle-gate-report instead")
+    "A new published image also needs these changes: raise tests/test_image_publish.py's count of "
+    "`image-publish.sh tag` calls, and check the hard-coded job lists in tests/test_image_publish.py, "
+    "tests/test_image_vuln_gate.py and tests/test_release_agent_only.py. If its job runs before the release "
+    "job, add the job to the release job's `needs:` (no test checks that it names every publish job), and "
+    "add entries to scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES and to "
+    "tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own `needs:`, "
+    "as docker-publish-agent-bundle does, it has none of those entries and cannot be in the release job's "
+    "`needs:`; a job like attach-bundle-gate-report attaches its gate report instead")
 
 
 def problems(texts):
@@ -964,6 +967,14 @@ class SelfTest(unittest.TestCase):
             "`image-publish.sh tag`; drop or rename the entry, or restore the call")
         cases["tag mover's refusal names the other image lists"] = (r + NEW_PUBLISH_JOB,
                                                                     "GATED_PUSH_JOBS. " + NEW_IMAGE_LISTS)
+        # Hard-coded, so dropping a clause from NEW_IMAGE_LISTS fails here: the case above pins only
+        # that the refusal carries the constant, whatever it says.
+        for clause in ("raise tests/test_image_publish.py's count of `image-publish.sh tag` calls",
+                       "tests/test_release_agent_only.py", "If its job runs before the release job",
+                       "the release job's `needs:` (no test checks", "GATE_REPORT_IMAGES and SBOM_BASES",
+                       "SBOM_EDIT_ORDER", "as docker-publish-agent-bundle does, it has none of those entries",
+                       "attach-bundle-gate-report"):
+            self.assertIn(clause, NEW_IMAGE_LISTS)
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
@@ -1316,7 +1327,7 @@ class SelfTest(unittest.TestCase):
             with mock.patch.object(subprocess, "Popen", side_effect=spy), \
                     self.assertRaises(subprocess.TimeoutExpired) as cm:
                 run_bounded([py, "-c", "import sys, time; sys.stderr.write('waiting'); sys.stderr.flush(); "
-                             "time.sleep(60)"], timeout=timeout, drain=2)
+                             "time.sleep(60)"], timeout=timeout, drain=0.5)  # drain < timeout: a swap is seen
             elapsed = time.monotonic() - start
             self.assertGreaterEqual(elapsed, timeout, "the child was killed before its timeout")
             self.assertLess(elapsed, 30)
