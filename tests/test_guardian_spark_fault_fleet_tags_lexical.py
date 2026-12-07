@@ -55,9 +55,6 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_guardian_baseline_fleet_tags_lexical as _base  # noqa: E402  (reuse the comment stripper)
-
 ROOT = Path(__file__).resolve().parent.parent
 AGENT_HEARTBEAT_HPP = ROOT / "agents" / "core" / "src" / "guardian_health_heartbeat.hpp"
 AGENT_CPP = ROOT / "agents" / "core" / "src" / "agent.cpp"
@@ -72,7 +69,72 @@ ROUTINE_GAUGES = ("yuzu_fleet_guardian_rules_skipped", "yuzu_fleet_guardian_rule
 TAG_RE = r"yuzu\.guardian_[a-z0-9_]+"
 FAULT_GAUGE_RE = r"yuzu_fleet_agents_guardian_[a-z0-9_]+"
 EMIT_FN = "emit_guardian_spark_fault_tags"
-strip = _base.strip_line_comments
+
+
+# The two comment strippers below are a deliberate copy of the ones in
+# test_guardian_baseline_fleet_tags_lexical.py, so this gate does not import another test module
+# (a rename or rework there must not break this file). If you fix a stripper bug, fix both.
+def strip_if0(src: str) -> str:
+    """Blank every line of a literal `#if 0` region (nesting-aware; an `#else` of the outermost
+    `#if 0` is live again). Line count is preserved."""
+    out = []
+    dead = 0
+    for line in src.splitlines():
+        directive = line.strip()
+        if dead == 0:
+            if re.match(r"#\s*if\s+0\b", directive):
+                dead = 1
+                out.append("")
+            else:
+                out.append(line)
+            continue
+        if re.match(r"#\s*if", directive):
+            dead += 1
+        elif re.match(r"#\s*endif", directive):
+            dead -= 1
+        elif dead == 1 and re.match(r"#\s*(else|elif)\b", directive):
+            dead = 0
+        out.append("")
+    return "\n".join(out)
+
+
+def strip_line_comments(src: str) -> str:
+    """Remove `#if 0` regions, `/* */` blocks and `//` comments, leaving string, character and raw
+    string literals intact (a `//` inside a string is code). Newlines are kept so a stripped block
+    cannot join two statements. Despite its historic name this also strips block comments."""
+    src = strip_if0(src)
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        two = src[i:i + 2]
+        if two == "//":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif two == "/*":
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(" " + "\n" * src.count("\n", i, j))
+            i = j
+        elif c == "R" and src[i + 1:i + 2] == '"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            m = re.match(r'R"([^()\\\s]{0,16})\(', src[i:])
+            end = src.find(")" + m.group(1) + '"', i + m.end()) if m else -1
+            j = n if end < 0 else end + len(m.group(1)) + 2
+            out.append(src[i:j])
+            i = j
+        elif c == '"' or (c == "'" and not (i > 0 and src[i - 1].isalnum())):
+            j = i + 1
+            while j < n and src[j] != c and src[j] != "\n":
+                j += 2 if src[j] == "\\" else 1
+            out.append(src[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+strip = strip_line_comments
 
 
 def read(p: Path) -> str:
