@@ -1649,6 +1649,7 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     key.fill(0x42);
     std::vector<std::string> rows;
     std::vector<std::string> positions;
+    std::vector<std::string> names; // the directory-entry names inside the sealed positions, which the position holds as base64
     std::string cursor;
     yuzu::test::LogCapture log;
     for (int slice = 0; slice < 20; ++slice) {
@@ -1667,6 +1668,11 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
         const auto decoded = cd::decode_cursor(cursor, key);
         REQUIRE(decoded.has_value());
         positions.push_back(decoded->position);
+        const auto file_pos = cd::detail::decode_file_pos(decoded->position);
+        REQUIRE(file_pos.has_value());
+        names.push_back(file_pos->pos.after);
+        for (const auto& frame : file_pos->pos.dirs)
+            names.push_back(frame.name);
     }
     log.stop();
     const std::string logged = log.text();
@@ -1675,15 +1681,19 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     CHECK(opened_for(occ, "a_open.p12") == std::vector<std::string>{"operator_password"});
     CHECK(has_coverage(coverage_of(Slice{rows, {}, 0}), "partial", "keystore_locked")); // a source reports its first gap only
     REQUIRE_FALSE(positions.empty());
+    // the control for the decoded names: a position names a file of the root, so the names are what a leak would sit in
+    CHECK(std::ranges::any_of(names, [&](const std::string& name) { return tree.files.contains("/r/" + name); }));
     CHECK(logged.find("a file's read or parse threw") != std::string::npos);
     CHECK(logged.find(kStopMarker) != std::string::npos); // the exception text reaches the log: why no throw may carry the password
-    // the password, its UTF-16BE bytes and its hex are in no row, no decoded cursor position and no log line
+    // the password, its UTF-16BE bytes and its hex are in no row, no cursor position (as sealed or decoded) and no log line
     for (const std::string& form : password_forms(op::kPassword)) {
         INFO("form of length " << form.size());
         for (const std::string& row : rows)
             CHECK(row.find(form) == std::string::npos);
         for (const std::string& position : positions)
             CHECK(position.find(form) == std::string::npos);
+        for (const std::string& name : names)
+            CHECK(name.find(form) == std::string::npos);
         CHECK(logged.find(form) == std::string::npos);
     }
 }
