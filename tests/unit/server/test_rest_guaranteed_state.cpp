@@ -6599,6 +6599,16 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
     for (const char* reason : {"pool_exhausted", "query_failed", "tracker_unavailable", "other"})
         CHECK(text.find(std::string("yuzu_server_live_result_record_lookup_degraded_total{reason=\"") +
                         reason + "\"} 0\n") != std::string::npos);
+    // #9163: the second degraded-record counter (the Echo tree / hardware CI polls), every
+    // {surface, reason} of its closed sets at 0 and nothing else.
+    CHECK(series_count("yuzu_server_poll_record_lookup_degraded_total") ==
+          yuzu::server::live::kPollRecordDegradeSurfaces.size() *
+              yuzu::server::live::kRecordLookupDegradeReasons.size());
+    for (const auto surface : yuzu::server::live::kPollRecordDegradeSurfaces)
+        for (const auto reason : yuzu::server::live::kRecordLookupDegradeReasons)
+            CHECK(text.find("yuzu_server_poll_record_lookup_degraded_total{surface=\"" +
+                            std::string(surface) + "\",reason=\"" + std::string(reason) +
+                            "\"} 0\n") != std::string::npos);
 }
 
 // ── #1549 review hardening: audit-on-open fail-closed, A4 denials, headers ──

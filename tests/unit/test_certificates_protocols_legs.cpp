@@ -1,7 +1,8 @@
 /**
  * test_certificates_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
  * plans and collect_source over fake boundaries (file, directory, registry, clock). Every
- * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable.
+ * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable, except the one
+ * Windows-only case at the end, which lists a real drive root and creates nothing.
  *
  * Fixture provenance: CONSTRUCTED; none is a capture.
  */
@@ -9,9 +10,15 @@
 
 #include "protocols_legs.hpp"
 
+#include <fs_walk_win.hpp> // the pure part: the rule a Windows leg lists a root by (a Windows build adds the leg)
+
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
+#if defined(_WIN32)
+#include <filesystem>
+#endif
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -2222,3 +2229,240 @@ TEST_CASE("protocols legs: candidates that are not there do not spend the file b
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("jdk.tls.disabledalgorithms|SSLv3") != std::string::npos);
 }
+
+namespace {
+
+/// The shell's path conversion (protocols_win.cpp walk_form): the walk spells every separator `/`.
+std::string walk_form(std::string path) {
+    std::ranges::replace(path, '\\', '/');
+    return path;
+}
+
+/// A fake Windows leg for the directory boundary: the listing rule is the real leg's own pure rule
+/// (fsw::dir_open_of), over a map of walk directories; a listing holds at most the cap it is asked for and
+/// reports `truncated` when the directory holds more. Records the drives it was asked about and the
+/// directories it listed.
+struct FakeWindowsLeg {
+    std::map<std::string, std::vector<fsw::DirEntry>> dirs; ///< walk directory -> its entries
+    fsw::DriveClass drive_class = fsw::DriveClass::fixed;
+    std::vector<char> asked;
+    std::vector<std::string> listed;
+
+    [[nodiscard]] fsw::FsOps ops() {
+        fsw::FsOps o;
+        o.list = [this](const std::string& dir, std::size_t cap) {
+            fsw::ListResult r;
+            const fsw::DriveClassTest test = [this](char drive) {
+                asked.push_back(drive);
+                return drive_class;
+            };
+            if (fsw::dir_open_of(dir, test) == fsw::DirOpen::refused) {
+                r.error = true;
+                return r;
+            }
+            listed.push_back(dir);
+            const auto it = dirs.find(dir);
+            if (it == dirs.end()) {
+                r.error = true;
+                return r;
+            }
+            const auto& all = it->second;
+            const auto kept = std::min(cap, all.size());
+            r.entries.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(kept));
+            r.truncated = all.size() > cap;
+            return r;
+        };
+        return o;
+    }
+
+    /// The typing read of list_config_dir as the Windows reader answers it for a bare root and for a
+    /// directory leaf: refused for a path that is no walk path (a bare root, as fs_walk_win.hpp
+    /// open_for_content answers) and for a directory leaf, which both mean "a directory, list it";
+    /// not_found for anything else. The reader's drive check is not modelled: below the root of a drive that
+    /// is not fixed the real reader answers mount_refused, and this one answers refused or not_found.
+    [[nodiscard]] ReaderFn reader() {
+        return [this](const std::string& path, const std::vector<std::string>&, std::uint64_t, std::size_t) {
+            ReaderCall c;
+            c.call = Bounded::Completed;
+            c.chunk.status = (!fsw::native_path_from_walk(path) || dirs.contains(path)) ? fr::ReadStatus::refused
+                                                                                       : fr::ReadStatus::not_found;
+            return c;
+        };
+    }
+};
+
+/// The boundaries of `f` with the directory listing wired to `leg` the way protocols_win.cpp wires the real
+/// one: list_config_dir over the leg's ops, a Windows walk path, no mount table.
+[[nodiscard]] Boundaries windows_boundaries(Fake& f, FakeWindowsLeg& leg) {
+    Boundaries b = f.boundaries();
+    b.list_dir = [ops = leg.ops(), reader = leg.reader()](const std::string& dir, std::size_t max) {
+        return list_config_dir(ops, walk_form(dir), max, RefusedMounts{std::vector<std::string>{}}, reader);
+    };
+    return b;
+}
+
+/// collect(), over boundaries the caller has already wired.
+Got collect_over(const SourceSpec& spec, const Boundaries& b) {
+    Got g;
+    const RowSink sink = [&](const Row& r) {
+        REQUIRE(row_matches_spec(r, spec));
+        g.rows.push_back(format_row(r));
+        return true;
+    };
+    g.end = collect_source(spec, b, sink);
+    return g;
+}
+
+[[nodiscard]] bool has_row(const Got& g, std::string_view needle) {
+    return std::ranges::any_of(g.rows, [&](const std::string& row) { return row.find(needle) != std::string::npos; });
+}
+
+[[nodiscard]] bool has_call(const Fake& f, const std::string& call) {
+    return std::ranges::find(f.calls, call) != f.calls.end();
+}
+
+const std::string kSshdRoot = "C:\\ProgramData\\ssh\\sshd_config";
+const std::string kSshRoot = "C:\\ProgramData\\ssh\\ssh_config";
+const std::string kIncludeRootSlash = "Include C:/*.conf\n";
+const std::string kIncludeRootBackslash = "Include C:\\*.conf\n";
+const std::string kIncludeBelowRoot = "Include C:/ProgramData/ssh/conf.d/*.conf\n";
+const std::string kCiphers = "Ciphers aes256-ctr\n";
+
+} // namespace
+
+TEST_CASE("protocols legs: on Windows an include at a drive root lists the root of a fixed drive and reads the "
+          "file that matches",
+          "[protocols][legs][boundary]") {
+    for (const std::string& include : {kIncludeRootSlash, kIncludeRootBackslash}) {
+        INFO("include: " << include);
+        FakeWindowsLeg leg;
+        leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file), entry("Users", fsw::DirEntry::Type::dir),
+                           entry("b.txt", fsw::DirEntry::Type::file)};
+        Fake f;
+        f.files[kSshdRoot] = include;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+        CHECK(leg.listed == std::vector<std::string>{"C:/"});
+        CHECK(leg.asked == std::vector<char>{'C'});
+        CHECK(has_call(f, "read C:/a.conf"));
+        CHECK_FALSE(has_call(f, "read C:/b.txt")); // the leaf pattern is matched
+        CHECK(has_row(g, "|ciphers|aes256-ctr"));
+    }
+}
+
+TEST_CASE("protocols legs: an include below a drive root is listed and read through the same fake leg",
+          "[protocols][legs][boundary]") {
+    FakeWindowsLeg leg;
+    leg.dirs["C:/ProgramData/ssh/conf.d"] = {entry("c.conf", fsw::DirEntry::Type::file)};
+    Fake f;
+    f.files[kSshdRoot] = kIncludeBelowRoot;
+    f.files["C:/ProgramData/ssh/conf.d/c.conf"] = kCiphers;
+    const Boundaries b = windows_boundaries(f, leg);
+    const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+    CHECK(leg.listed == std::vector<std::string>{"C:/ProgramData/ssh/conf.d"});
+    CHECK(leg.asked == std::vector<char>{'C'});
+    CHECK(has_call(f, "read C:/ProgramData/ssh/conf.d/c.conf"));
+    CHECK(has_row(g, "|ciphers|aes256-ctr"));
+}
+
+TEST_CASE("protocols legs: an include at a drive root is not listed on a drive that is not fixed or whose type "
+          "cannot be told",
+          "[protocols][legs][boundary]") {
+    for (const fsw::DriveClass c : {fsw::DriveClass::not_fixed, fsw::DriveClass::unknown}) {
+        FakeWindowsLeg leg;
+        leg.drive_class = c;
+        leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file)};
+        Fake f;
+        f.files[kSshdRoot] = kIncludeRootSlash;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        const auto g = collect_over(find(plan_windows(), "win.sshd"), b);
+        CHECK(leg.listed.empty());
+        CHECK(leg.asked == std::vector<char>{'C'});
+        CHECK_FALSE(has_call(f, "read C:/a.conf"));
+        CHECK_FALSE(has_row(g, "|ciphers|aes256-ctr"));
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == reason::unreadable);
+    }
+}
+
+TEST_CASE("protocols legs: a drive root listing is cut at 256 names and a cut root ends include_entries",
+          "[protocols][legs][boundary]") {
+    // The README and the changelog fragment state 256 names per listing: these literals are theirs, so the
+    // README's number is what fails if the bound moves.
+    const int names_at_the_cut = 256;
+    const int names_past_the_cut = 257;
+    // a.conf is first, so it is inside the cut; the rest are names the pattern does not match, so the 64-file
+    // bound is not in play.
+    const auto root_of = [](int names) {
+        FakeWindowsLeg leg;
+        auto& root = leg.dirs["C:/"];
+        root.push_back(entry("a.conf", fsw::DirEntry::Type::file));
+        for (int i = 1; i < names; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%03d", i);
+            root.push_back(entry(name, fsw::DirEntry::Type::file));
+        }
+        Fake f;
+        f.files[kSshdRoot] = kIncludeRootSlash;
+        f.files["C:/a.conf"] = kCiphers;
+        const Boundaries b = windows_boundaries(f, leg);
+        Got g = collect_over(find(plan_windows(), "win.sshd"), b);
+        return std::pair{std::move(g), has_call(f, "read C:/a.conf")};
+    };
+
+    const auto cut = root_of(names_past_the_cut);
+    CHECK(cut.second);
+    CHECK(has_row(cut.first, "|ciphers|aes256-ctr"));
+    CHECK(cut.first.end.state == CoverageState::partial);
+    CHECK(cut.first.end.reason == reason::include_entries);
+
+    // Control: a root of exactly 256 names is whole.
+    const auto whole = root_of(names_at_the_cut);
+    CHECK(whole.second);
+    CHECK(has_row(whole.first, "|ciphers|aes256-ctr"));
+    CHECK_FALSE(whole.first.end.reason == reason::include_entries);
+    CHECK(whole.first.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: the Windows client source reads an include at a drive root too",
+          "[protocols][legs][boundary]") {
+    FakeWindowsLeg leg;
+    leg.dirs["C:/"] = {entry("a.conf", fsw::DirEntry::Type::file)};
+    Fake f;
+    f.files[kSshRoot] = kIncludeRootSlash;
+    f.files["C:/a.conf"] = kCiphers;
+    const Boundaries b = windows_boundaries(f, leg);
+    (void)collect_over(find(plan_windows(), "win.ssh"), b);
+    CHECK(has_call(f, "read C:/a.conf"));
+}
+
+#if defined(_WIN32)
+
+TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive root", "[protocols][legs][boundary]") {
+    const auto temp = std::filesystem::canonical(std::filesystem::temp_directory_path());
+    const std::string walk = fsw::walk_path_from_native(fsw::wtf8_from_utf16(temp.generic_u16string()));
+    if (!fsw::drive_of_walk_path(walk))
+        SKIP("the temporary directory is not on a lettered drive");
+    const std::string root = walk.substr(0, 3);
+    const std::string first = fsw::wtf8_from_utf16(temp.relative_path().begin()->generic_u16string());
+    const RefusedMounts no_mounts = std::vector<std::string>{};
+    FakeReader refused; // the typing read of a root: refused, which list_config_dir takes for a directory
+    refused.status = fr::ReadStatus::refused;
+
+    const fsw::FsOps fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::fixed; });
+    const auto got = list_config_dir(fixed, root, 1'000'000, no_mounts, refused.fn());
+    REQUIRE(got.status == ListStatus::ok);
+    const auto lower = [](std::string v) {
+        std::ranges::transform(v, v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return v;
+    };
+    CHECK(std::ranges::any_of(got.dirs, [&](const std::string& d) { return lower(d) == lower(first); }));
+
+    // Control: the same call over a leg whose drive is not fixed.
+    const fsw::FsOps not_fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::not_fixed; });
+    CHECK(list_config_dir(not_fixed, root, 1'000'000, no_mounts, refused.fn()).status == ListStatus::unreadable);
+}
+
+#endif // _WIN32

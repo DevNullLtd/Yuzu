@@ -195,6 +195,13 @@ No changes to the `echo.sql` agent action; the change is purely server-side scop
   most 168 hours), and `… FROM $Process_Hourly` and `… FROM $TCP_Hourly` for **one
   hour** (`WHERE hour_ts = <hour>`). The agent runs them on its read-only authorizer
   connection (#760/#631). Every bound is an `int64` built from whole-hour values.
+- **A result renders only to the operator who dispatched it (#9163).** Each dispatch is recorded
+  with the operator's account name, and a result poll reads rows only for a command the server
+  recorded for the polling operator (and for the `echo` plugin and that card's action). Another
+  operator's id, a missing record and a service-scoped token (refused at the run step) show no
+  result. This is a display bind for the page's polls, applied with RBAC on or off, not an
+  authorization control: the stored rows remain readable by command id through the generic
+  response readers. See `docs/user-manual/echo.md` "Known limitations of the result binding".
 - **An answer is never shown as complete when it may not be.** The agent's `echo.sql`
   applies its own row limit (10,000 rows by default, whatever `LIMIT` the query names) and a 10 second statement deadline (a statement over it fails with `query exceeded the 10 s statement deadline`, never a short result), so
   an answer at that count is flagged ("Results were cut at 10,000 rows for this hour"). A

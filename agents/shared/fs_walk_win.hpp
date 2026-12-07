@@ -1,9 +1,10 @@
 /**
  * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
- * Windows leg, beside fs_walk_posix.hpp. The component_inventory plugin binds it; file_search does not use
- * it. TWO Windows legs remain in the tree: this one reads file content through a handle it opened and
- * refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds agent-core confined_fs,
- * opens nothing for data and carries the cloud rules. One leg for every consumer is #9311.
+ * Windows leg, beside fs_walk_posix.hpp. The component_inventory and certificates plugins bind it;
+ * file_search does not use it. TWO Windows legs remain in the tree: this one reads file content through a
+ * handle it opened and refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds
+ * agent-core confined_fs, opens nothing for data and carries the cloud rules. One leg for every consumer
+ * is #9311.
  *
  * PURE ABOVE THE GUARD, so every OS tests it: no Windows header, no I/O. Everything below `#if
  * defined(_WIN32)` is a thin shell that feeds the pure functions what the OS answers (a drive type, one
@@ -24,13 +25,20 @@
  * and, below an application's own directory, often by non-administrators, and the agent reads them as
  * a privileged account, so a junction or symbolic link planted anywhere on a path would make the agent
  * read what the planter cannot, or (for a junction to a UNC path) connect outbound with its identity.
- * Every directory and every file is therefore opened relative to its volume root in ONE kernel name
- * resolution that refuses a reparse point at any component (yuzu::win::open_dir_no_reparse and
+ * Every directory and every file below a volume root is therefore opened relative to that root in ONE kernel
+ * name resolution that refuses a reparse point at any component (yuzu::win::open_dir_no_reparse and
  * open_file_no_reparse, agents/shared/win_no_reparse_open.hpp): there is no path-based fallback and no
  * check-then-open window, and a directory swapped for a junction after it was listed is refused when it
  * is listed itself. An entry whose own attributes carry FILE_ATTRIBUTE_REPARSE_POINT is typed `link`
  * (counted by the walk) and never opened, whatever kind of reparse point it is. A file is read through
  * the handle that was opened and checked, never by path again.
+ *
+ * A BARE DRIVE ROOT (`X:/`, is_drive_root_walk_path) is listed through the opener's root handle
+ * (yuzu::win::open_drive_root_no_reparse): the CreateFileW on `X:\` that every open below a root makes first
+ * (no_reparse_detail::open_volume_root), checked to be a directory and not a reparse point. No name below
+ * the drive letter is resolved for it. It takes the same per-open fixed-drive check as every other open
+ * (dir_open_of). The file opens refuse a root: a root is never a file, and the typing read answers
+ * `refused` for it.
  *
  * VOLUMES. Only DRIVE_FIXED volumes are walked. At planning a root on a mapped network drive, a removable,
  * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
@@ -39,13 +47,14 @@
  * before every directory open and every file open (volume_is_fixed; the content open asks it once, for its two
  * opens), because a drive letter can be re-pointed inside the scan window; a drive that is no longer fixed is a
  * refused open, which the walk reports as dir_unreadable or a changed archive, never as an empty directory.
+ * A bare root's own drive is asked as well, before the root is listed (dir_open_of).
  * Nothing below a root can leave its volume, because a volume mount point is a reparse point.
  *
  * RESIDUALS, stated plainly:
- *  - NtCreateFile, GetFileInformationByHandleEx and ReadFile carry no deadline of their own. The 45 s
- *    wall budget in WalkLimits is checked between directories and between files; it is NOT a hard
- *    bound on one call, and a dead fixed volume can park a call, as it can for the runtimes plugin's
- *    read of the same primitive.
+ *  - NtCreateFile, CreateFileW (the root open), GetFileInformationByHandleEx and ReadFile carry no deadline of
+ *    their own. The 45 s wall budget in WalkLimits is checked between directories and between files; it is
+ *    NOT a hard bound on one call, and a dead fixed volume can park a call, as it can for the runtimes
+ *    plugin's read of the same primitive.
  *  - A file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
  *    Windows Overlay Filter) is counted as a link and not read: the leg never opens a reparse point to
  *    find out what it is.
@@ -211,12 +220,19 @@ namespace win_detail {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-/// `X:/` followed by at least one more character: a path below a drive root, never a bare root.
+/// `X:/` followed by at least one more character: a path below a drive root, not the root itself
+/// (is_drive_root_walk_path names that).
 [[nodiscard]] constexpr bool is_drive_relative_walk_path(std::string_view p) noexcept {
     return p.size() > 3 && is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/' && p.find('\0') == std::string_view::npos;
 }
 
 } // namespace win_detail
+
+/// Pure. A bare drive root: exactly `X:/`, three bytes. `C:`, `C:/x`, `/`, the backslash form and a
+/// path with an embedded NUL are none.
+[[nodiscard]] constexpr bool is_drive_root_walk_path(std::string_view p) noexcept {
+    return p.size() == 3 && win_detail::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/';
+}
 
 /// The walk's form of a native path (already WTF-8): every `\` becomes `/` (neither is legal inside a
 /// Windows name, so nothing is lost) and trailing separators go. `C:\Program Files\` reads
@@ -280,10 +296,10 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
 /// on `X:\`, through drive_class_from_type.
 using DriveClassTest = std::function<DriveClass(char drive)>;
 
-/// Pure. The upper-case drive letter of a walk path (`X:/` plus something), nullopt for any other path
-/// (UNC, relative, a bare drive root, an embedded NUL).
+/// Pure. The upper-case drive letter of a walk path: `X:/` plus something, or a bare drive root
+/// (`X:/`). nullopt for any other path (UNC, relative, `X:` alone, an embedded NUL).
 [[nodiscard]] inline std::optional<char> drive_of_walk_path(std::string_view walk_path) {
-    if (!win_detail::is_drive_relative_walk_path(walk_path))
+    if (!win_detail::is_drive_relative_walk_path(walk_path) && !is_drive_root_walk_path(walk_path))
         return std::nullopt;
     return win_detail::ascii_upper(walk_path[0]);
 }
@@ -298,6 +314,26 @@ using DriveClassTest = std::function<DriveClass(char drive)>;
 [[nodiscard]] inline bool volume_is_fixed(std::string_view walk_path, const DriveClassTest& drive_class) {
     const auto drive = drive_of_walk_path(walk_path);
     return drive && drive_class(*drive) == DriveClass::fixed;
+}
+
+/// Which open a directory listing takes.
+enum class DirOpen {
+    refused,     ///< not a walk path, or its drive is not fixed at the time of the call: nothing is opened
+    volume_root, ///< a bare `X:/`: the opener's checked root handle (yuzu::win::open_drive_root_no_reparse)
+    below_root,  ///< `X:/` plus something: opened relative to the root, no reparse point followed
+};
+
+/// Pure. The open a listing of `walk_path` takes. The drive type is asked on every call, a root's
+/// included, once and only for a path that names a drive: a spelling that is neither a root nor a
+/// path below one is refused without asking. The shell (win_detail::open_dir_for_listing) switches on this
+/// answer, so the gate and the open cannot disagree about which drive was judged.
+[[nodiscard]] inline DirOpen dir_open_of(std::string_view walk_path, const DriveClassTest& drive_class) {
+    const bool root = is_drive_root_walk_path(walk_path);
+    if (!root && !native_path_from_walk(walk_path))
+        return DirOpen::refused;
+    if (!volume_is_fixed(walk_path, drive_class))
+        return DirOpen::refused;
+    return root ? DirOpen::volume_root : DirOpen::below_root;
 }
 
 // ---- one directory listing, from the records the OS returns ----
@@ -631,16 +667,33 @@ struct Stamp {
     return drive_class_from_type(GetDriveTypeW(root));
 }
 
+namespace win_detail {
+
+/// The directory handle a listing of `dir` reads, by dir_open_of: the drive type is re-checked at every open,
+/// not only at planning (volume_is_fixed), and not fixed is a refusal. A root is opened through the opener's
+/// root handle; anything below a root relative to it. The letter opened is the upper-case letter the gate
+/// judged.
+[[nodiscard]] inline yuzu::win::NoReparseOpenResult open_dir_for_listing(const std::string& dir,
+                                                                       const DriveClassTest& drive_class) {
+    switch (dir_open_of(dir, drive_class)) {
+    case DirOpen::volume_root:
+        return yuzu::win::open_drive_root_no_reparse(static_cast<wchar_t>(*drive_of_walk_path(dir)));
+    case DirOpen::below_root:
+        return yuzu::win::open_dir_no_reparse(to_wstring(*native_path_from_walk(dir)));
+    case DirOpen::refused:
+        break;
+    }
+    return {}; // refused, no handle
+}
+
+} // namespace win_detail
+
 [[nodiscard]] inline ListResult list_directory(const std::string& dir, std::size_t cap, const DriveClassTest& drive_class) {
-    const auto wide = native_path_from_walk(dir);
-    // The volume is re-checked at every open, not only at planning (volume_is_fixed): not fixed is a refusal.
-    if (wide && volume_is_fixed(dir, drive_class)) {
-        const auto opened = yuzu::win::open_dir_no_reparse(win_detail::to_wstring(*wide));
-        if (opened.status == yuzu::win::NoReparseOpen::ok) {
-            std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t)); // 8-byte aligned records
-            bool restart = true;
-            return list_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), cap);
-        }
+    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
+    if (opened.status == yuzu::win::NoReparseOpen::ok) {
+        std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t)); // 8-byte aligned records
+        bool restart = true;
+        return list_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), cap);
     }
     ListResult out;
     // Not opened: missing, a reparse point on the way, refused, a volume that is not fixed, or a name it
@@ -659,10 +712,7 @@ struct Stamp {
                                                     const std::function<bool()>& stop) {
     ListResult failed;
     failed.error = true;
-    const auto wide = native_path_from_walk(dir);
-    if (!wide || !volume_is_fixed(dir, drive_class))
-        return failed;
-    const auto opened = yuzu::win::open_dir_no_reparse(win_detail::to_wstring(*wide));
+    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
     if (opened.status != yuzu::win::NoReparseOpen::ok)
         return failed;
     BY_HANDLE_FILE_INFORMATION info{};
@@ -793,9 +843,12 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
     return std::move(data.file);
 }
 
-/// The filesystem the walk goes through: every directory and file is opened relative to its volume root with
-/// no reparse point followed at any component, and an entry that is itself a reparse point is typed link and
-/// never opened. `drive_class` is re-asked before EVERY open (live_drive_class in production).
+/// The filesystem the walk goes through. A bare volume root (`X:/`) is listed through the opener's root handle,
+/// the CreateFileW on `X:\` that every open below a root makes first, checked to be a directory and not a
+/// reparse point; no name below the drive letter is resolved for it. Every directory and file BELOW a root is
+/// opened relative to that root with no reparse point followed at any component, and an entry that is itself a
+/// reparse point is typed link and never opened. `drive_class` is re-asked before EVERY open, a root's
+/// included (live_drive_class in production).
 [[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
     FsOps ops;
     ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };

@@ -8,8 +8,10 @@
 #include "live_model.hpp"
 #include "live_outcome.hpp"
 #include "live_zero_reach_outcome.hpp"
+#include "poll_record_degrade_metric.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -186,4 +188,46 @@ TEST_CASE("kind label vocabulary equals the kind table plus unknown, in table or
     // No duplicates.
     std::set<std::string_view> unique(live::kAllKindLabels.begin(), live::kAllKindLabels.end());
     CHECK(unique.size() == live::kAllKindLabels.size());
+}
+
+TEST_CASE("poll record degrade counter: a closed surface and reason count, anything else collapses",
+          "[live][outcome][poll_bind][9163]") {
+    yuzu::MetricsRegistry m;
+    const auto count = [&](const char* surface, const char* reason) {
+        return m.counter(live::kPollRecordLookupDegradedMetric,
+                         {{"surface", surface}, {"reason", reason}})
+            .value();
+    };
+    const auto fn = live::make_poll_record_degrade_fn(&m);
+    REQUIRE(fn);
+    for (const auto surface : {"echo_tree", "hardware_ci"})
+        for (const auto reason : live::kRecordLookupDegradeReasons) {
+            const std::string r(reason);
+            fn(surface, r);
+            CHECK(count(surface, r.c_str()) == 1.0);
+        }
+    // Unknown surface and unknown reason collapse onto the `other` sentinels, never a label value.
+    fn("some-command-id", "pool_exhausted");
+    CHECK(count("other", "pool_exhausted") == 1.0);
+    fn("echo_tree", "totally new reason text");
+    CHECK(count("echo_tree", "other") == 2.0); // the loop counted `other` once already
+    fn("", "");
+    CHECK(count("other", "other") == 1.0);
+    // The first counter is untouched by this one.
+    CHECK(m.counter(live::kLiveRecordLookupDegradedMetric, {{"reason", "pool_exhausted"}}).value() ==
+          0.0);
+    // A null registry counts nothing and does not throw.
+    CHECK_NOTHROW(live::make_poll_record_degrade_fn(nullptr)("echo_tree", "other"));
+}
+
+TEST_CASE("poll record degrade vocabulary: `other` is last and the surface label maps the closed set",
+          "[live][outcome][poll_bind][9163]") {
+    CHECK(live::kPollRecordDegradeSurfaces.back() == "other");
+    for (const auto s : live::kPollRecordDegradeSurfaces)
+        CHECK(live::poll_record_degrade_surface_label(s) == s);
+    CHECK(live::poll_record_degrade_surface_label("dex") == "other"); // not a surface until PR 2
+    CHECK(live::poll_record_degrade_surface_label("dashboard") == "other");
+    // The reason set is the first counter's, not a copy.
+    CHECK(live::record_lookup_degrade_label("query_failed") == "query_failed");
+    CHECK(live::record_lookup_degrade_label("x") == "other");
 }
