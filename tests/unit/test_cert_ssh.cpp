@@ -468,7 +468,7 @@ TEST_CASE("cert_ssh: known_hosts prefix: another marker, no host, empty host ite
     CHECK(sb::read_known_hosts_prefix("@revoked h " + key)->marker == sb::KnownHostsMarker::revoked);
     CHECK(sb::read_known_hosts_prefix("h " + key)->marker == sb::KnownHostsMarker::none);
     // what is refused
-    for (const std::string refused :
+    for (const std::string& refused :
          {std::string("@bogus h ") + key, std::string("@cert-authority"), std::string("@revoked"), std::string(),
           std::string("   "), std::string("h.example.org"), std::string("h.example.org \t "), std::string(",, ") + key,
           std::string("@revoked ,,, ") + key, std::string("@cert-authority  ")}) {
