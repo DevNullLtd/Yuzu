@@ -30936,13 +30936,28 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         std::lock_guard lk(gate.mu);
         gate.open = false; // the next probe of either key parks inside the hook
     }
+    const auto launches0 = [&] {
+        const auto c = h.counters();
+        return c.verify_launched + c.chain_verify_launched;
+    }();
     h.apply(ctl(50ms)); // both watches are due: one verification each, both parked
     REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + 2; }, kDeafBound));
     REQUIRE(eventually(
         [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
-    // The launch counter is bumped just after the worker is counted active: wait for it.
-    CHECK(eventually([&] { return h.counters().verify_launched >= 2; }, kDeafBound));
+    // The launch counter is bumped just after the worker is counted active: wait for it. The chain
+    // is seeded on and the Ancestor watch holds node 1 (HKCU\Software), which every concurrent
+    // registry writer shares: a signal there earns an EVENT verification for that watch, staged
+    // in the same visit as its periodic one and serving both. It takes a verify slot all the
+    // same, but is counted in `chain_verify_launched` and never in `verify_launched`, so the two
+    // parked workers above read as one periodic launch (#9746). Both counters are launch
+    // milestones of the same kind, so the barrier waits on their sum.
+    CHECK(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.verify_launched + c.chain_verify_launched >= launches0 + 2;
+        },
+        kDeafBound));
     CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
     SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {
@@ -34281,7 +34296,9 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
 //     count a shared signal can feed (`chain_signals`, `chain_verify_launched`,
 //     `chain_same_resync`, the synthetic fires) is asserted as a LOWER bound, or against another
 //     counter that moves with it; the counters nothing shared can feed (`notifications_consumed`,
-//     `verify_launched`, the admission counters of the ordinary lane) are exact;
+//     the admission counters of the ordinary lane) are exact, and `verify_launched` is exact as a
+//     COUNT but a shared signal can absorb a pulled periodic verification into an event one (counted
+//     in `chain_verify_launched`), so a wait on it needs the shared-signal guard (#9746);
 //   - the floor is shrunk with the `chain_floor` control (200 ms, or longer where a case needs a
 //     window it can observe); the interval is 86400 s where no periodic sample may run;
 //   - the verification worker is PARKED where a case must change the registry between a signal and
@@ -34899,7 +34916,7 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         CHECK(c0.chain_nodes_live == ChainRig::kNodes);
         st->throw_at(RegistryChainStage::reserve);
         st->clear_calls();
-        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
         REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
                            kDeafBound));
         REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
@@ -34910,10 +34927,24 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
             CHECK(c.chain_partial_now == 1);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
             CHECK(c.chain_installed_total > c0.chain_installed_total); // installed, partial
+            // The recorded order holds for exactly ONE install. A signal on a SHARED chain node
+            // (another job's write under HKCU\Software), counted at ANY time since the mechanism
+            // was created (set-up or the `quiesced()` sleep included: its event verification is
+            // staged up to one floor later), can leave an arm in flight when the injection was set: it
+            // installs a complete chain first (repoint, retire) and the sequence starts
+            // differently (#9746). This case's own signal is the one sibling write, so the total is
+            // 1 on a quiet box. Hook record first, then the signal count: a late signal can only
+            // skip, never fail.
             const auto seq = st->record_sequence();
-            REQUIRE(seq.size() >= 2);
-            CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
-            CHECK(seq[1] == RegistryChainStage::retire);
+            const auto signals_total = h.counters().chain_signals;
+            if (c0.chain_signals != 0 || signals_total > 1) {
+                chain_exact_counts_skipped("E4-2 side 1: a shared-node signal arrived, the install "
+                                           "order is not exact");
+            } else {
+                REQUIRE(seq.size() >= 2);
+                CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
+                CHECK(seq[1] == RegistryChainStage::retire);
+            }
         }
         // The periodic verification repairs it: a complete chain, the wait re-pointed.
         st->clear_injections();
@@ -36780,11 +36811,29 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
         // Read BEFORE the target write: the pulled verification can run before the pull counter is
         // observed, and a base read after it would then never see a further launch.
         const auto verify0 = h.counters().verify_launched;
-        REQUIRE(rig.write_target(1));
+        REQUIRE(rig.write_target(1)); // a value write on T: no chain node fires, so every chain
+                                      // signal this case sees is another job's
         REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
         // The pulled periodic verification runs once and degrades again; nothing pulls a second
-        // time.
-        REQUIRE(eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s));
+        // time. A signal on a SHARED chain node (another job's write under HKCU\Software), counted
+        // at any time since the mechanism was created, earns an event verification that is staged
+        // in the same visit as the pulled periodic one and serves both: it is counted in
+        // `chain_verify_launched`, never in `verify_launched`, so the wait never sees the launch
+        // (#9746). With no chain signal at all the pulled verification really did not launch: a
+        // failure.
+        if (!eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s)) {
+            const auto seen = h.counters();
+            const auto signals_seen = seen.chain_signals;
+            h.engine.stop();
+            if (signals_seen != 0)
+                chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived "
+                                        "and absorbed the pulled verification");
+            FAIL("the pulled periodic verification never launched and no chain signal was counted "
+                 "(verify_launched "
+                 << seen.verify_launched << " vs base " << verify0 << ", chain_verify_launched "
+                 << seen.chain_verify_launched << ", chain_repair_pulls " << seen.chain_repair_pulls
+                 << ")");
+        }
         const auto signals0 = h.counters().chain_signals;
         std::this_thread::sleep_for(1500ms);
         const auto c = h.counters();
