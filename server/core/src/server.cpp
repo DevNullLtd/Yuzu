@@ -15109,13 +15109,17 @@ private:
         return yuzu::server::schedule_arming_permitted(
             capability_registry_, rbac_store_.get(), principal, plugin, action, parameters,
             [this, &principal]() -> yuzu::server::ArmingResult {
-                if (!auth_db_ || principal.empty())
-                    return false;
-                auto user = auth_db_->get_user(principal);
-                if (user)
-                    return user->role == auth::Role::admin;
-                return yuzu::server::legacy_admin_lookup_failure(user.error());
+                return yuzu::server::stored_creator_is_admin(principal, stored_user_read(), false);
             });
+    }
+
+    /// The ONE auth-store read of a stored username (#9239): the arming check above, the dispatch
+    /// caller derivation below and the file search job tick all read the user through it. Empty
+    /// when no auth store is wired.
+    [[nodiscard]] yuzu::server::StoredUserRead stored_user_read() {
+        if (!auth_db_)
+            return {};
+        return [this](const std::string& username) { return auth_db_->get_user(username); };
     }
 
     yuzu::server::DispatchCaller derive_dispatch_caller_for_username(const std::string& username) {
@@ -15126,8 +15130,8 @@ private:
         // closed (stays false) on any resolution failure below, matching
         // principal_resolves's own fail-closed contract.
         bool principal_is_admin = false;
-        if (auth_db_ && !username.empty()) {
-            if (auto user = auth_db_->get_user(username)) {
+        if (const auto read_user = stored_user_read(); read_user && !username.empty()) {
+            if (auto user = read_user(username)) {
                 principal_resolves = true;
                 role_label = auth::role_to_string(user->role);
                 principal_is_admin = user->role == auth::Role::admin;
@@ -21074,14 +21078,8 @@ private:
             [this](const std::string& username) -> yuzu::server::ArmingResult {
             // An unwired authority is indeterminate (the job is held), the same answer
             // the stored-visibility resolver gives; a definite `false` would end the job.
-            if (!auth_db_)
-                return std::unexpected(std::string("auth store not wired"));
-            if (username.empty())
-                return false;
-            auto creator = auth_db_->get_user(username);
-            if (creator)
-                return creator->role == auth::Role::admin;
-            return yuzu::server::legacy_admin_lookup_failure(creator.error());
+            return yuzu::server::stored_creator_is_admin(
+                username, stored_user_read(), std::unexpected(std::string("auth store not wired")));
         };
         file_search_job_runner_ =
             std::make_unique<FileSearchJobRunner>(FileSearchJobRunner::Deps{

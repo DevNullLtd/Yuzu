@@ -26,7 +26,7 @@ Required statements (each is one requirement id below):
   * the file search job tick, which has no request, asks the stored-principal resolver with the
     RBAC store and the metrics registry, and reads stored rows only through read_slice_chunks with
     the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
-    shared with the administrator check;
+    shared with the administrator check, answered through the shared creator-admin helper;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
@@ -229,13 +229,17 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("file-search-job-admin-read",
      r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
      r"yuzu::server::ArmingResult\{"
-     r"if\(!auth_db_\)return std::unexpected\(std::string\(\"auth store not wired\"\)\);"
-     r"if\(username\.empty\(\)\)return false;"
-     r"auto creator=auth_db_->get_user\(username\);"
-     r"if\(creator\)return creator->role==auth::Role::admin;"
-     r"return yuzu::server::legacy_admin_lookup_failure\(creator\.error\(\)\);\};)",
-     "the file search job tick must read the creator's CURRENT legacy admin role fresh, in one "
-     "fail-closed lambda shared by the visibility and the administrator checks"),
+     r"return yuzu::server::stored_creator_is_admin\(username,stored_user_read\(\),"
+     r"std::unexpected\(std::string\(\"auth store not wired\"\)\)\);\};)",
+     "the file search job tick must read the creator's CURRENT legacy admin role fresh, through the "
+     "one shared creator-admin helper (an unwired auth store is unavailable, never a definite "
+     "answer), in one lambda shared by the visibility and the administrator checks"),
+    ("stored-user-read",
+     r"(?P<k>yuzu::server::StoredUserRead stored_user_read\(\)\{if\(!auth_db_\)return\{\};"
+     r"return\[this\]\(const std::string&username\)\{return auth_db_->get_user\(username\);\};\})",
+     "the ONE auth-store read of a stored username: the arming check, the dispatch caller derivation "
+     "and the file search job tick all read the user through it (an unwired store is an empty "
+     "function, never a stub user)"),
     ("file-search-job-visibility",
      r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
      r"\(const std::string&username\)\{"

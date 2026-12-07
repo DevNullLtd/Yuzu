@@ -52,8 +52,8 @@ def main() -> int:
     expect(g.problems_canonical(t) == [], "the real server.cpp must pass the gate")
     expect(len(g.REQUIRED) >= 42, "the required-statement list must not shrink silently")
     # The sessionless consumer's three statements are named here, so no row can be dropped.
-    expect({"file-search-job-admin-read", "file-search-job-visibility", "file-search-job-read"}
-           <= {r[0] for r in g.REQUIRED},
+    expect({"file-search-job-admin-read", "stored-user-read", "file-search-job-visibility",
+            "file-search-job-read"} <= {r[0] for r in g.REQUIRED},
            "the file search job tick's admin read, visibility and read bindings must stay required")
 
     # Delete each required statement's key text.
