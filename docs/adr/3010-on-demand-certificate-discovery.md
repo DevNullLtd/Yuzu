@@ -259,26 +259,25 @@ each such try is a decrypt the budget is asked for first). The row says which op
 `operator_password`, `no_password`, `empty_password`, `default_password` or `not_verified`) and never says the
 password. Because the delivered secret is tried first, a keystore it opens does not say whether another candidate
 would also have opened it. A password is tried on offline keystore files only, never on a keychain, token, smart card
-or HSM, and every key derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states;
-a JKS or JCEKS check derives no key. The text of
-the password reaches no row, cursor, log line, audit row or stored parameter; the UTF-16 form a JKS or JCEKS digest
-needs, each digest and each derived key are wiped on every exit, a throw included. **Residuals.** Whoever can place a
-keystore file under a scanned root (Linux per-user profile directories are among them) and read the scan's rows learns,
-for each planted file, whether its password equals the configured secret. If the secret changes between two slices of
-one scan, a keystore whose certificates were part-delivered is read again from its start when the number of
-certificates it gives differs from the number its delivered block came from (the sealed position carries that number),
-so its certificates can be reported twice and its later rows can carry another `ks.opened_with` or a `keystore_locked`
-gap; no readable certificate is left out. ADR-3011's residuals apply, among them that a gateway-routed agent is sent
-no secret. **No private key is parsed or returned:** key bags and key entries are skipped
-by their length without being parsed, and `tests/test_certificates_no_key_material.py` names, per file, what each
-reader may call. The buffer a read returns (the sniff, the read and the second read), each decrypted safe and
-each derived key are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the
-chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
-when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
-expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
-tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
-keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
-parsed or returned, not that none is read and not that every copy is wiped.
+or HSM, and every key derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones
+D10d states; a JKS or JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row
+or stored parameter; the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every
+exit, a throw included. **Residuals.** Whoever can place a keystore file under a scanned root (Linux per-user profile
+directories are among them) and read the scan's rows learns, for each planted file, whether its password equals the
+configured secret. If the secret changes between two slices of one scan, a keystore whose certificates were
+part-delivered is read again from its start when the number of certificates it gives differs from the number its
+delivered block came from (the sealed position carries that number), so its certificates can be reported twice and its
+later rows can carry another `ks.opened_with` or a `keystore_locked` gap; no readable certificate is left out.
+ADR-3011's residuals apply, among them that a gateway-routed agent is sent no secret. **No private key is parsed or
+returned:** key bags and key entries are skipped by their length without being parsed, and
+`tests/test_certificates_no_key_material.py` names, per file, what each reader may call. The buffer a read returns (the
+sniff, the read and the second read), each decrypted safe and each derived key are wiped on every exit after the read
+returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
+(`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
+and OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it). The shared reader has other callers, so
+wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
+block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
+bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
