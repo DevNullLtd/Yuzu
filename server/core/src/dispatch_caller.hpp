@@ -181,7 +181,7 @@ struct DispatchCaller {
     /// gate). NOT carried by the callers built by hand rather than derived from a session (the REST
     /// `caller_from_session` helpers, the REST result-set create literal,
     /// `DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire
-    /// path), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST
+    /// path and the file search job tick), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST
     /// bundle `pre_caller` DO, from the session's `token_scope_service`): a new surface that
     /// dispatches caller-chosen pairs on a service-scoped token's behalf must stamp it.
     /// `tests/test_dispatch_caller_stamping_sites_lexical.py` lists every construction site as
@@ -197,16 +197,17 @@ struct DispatchCaller {
     /// `tests/test_record_owner_read_site_lexical.py`). NEVER an authorization input: no gate,
     /// visibility filter or audit row consults it. Empty means "owns nothing": a service-scoped
     /// session, an empty username, and every hand-built caller (REST `caller_from_session`,
-    /// `DeploymentRoutes`, `caller_for_stored_username`, the scheduler and system callers, and the
+    /// `DeploymentRoutes`, `caller_for_stored_username` (the schedule fire path and the file search job
+    /// tick), the scheduler and system callers, and the
     /// callers `BundleOrchestrator::dispatch` rebuilds) leave it empty and so record `''`. A new
     /// stamping site is a diff against this comment and against
     /// `tests/test_dispatch_caller_stamping_sites_lexical.py`.
     std::string record_owner{};
 };
 
-/// Build the `DispatchCaller` for a STORED username with no live session —
-/// today only `ScheduleRunner`'s fire path, which re-resolves the schedule
-/// creator's authority from a bare string at fire time. Pure so the one
+/// Build the `DispatchCaller` for a STORED username with no live session. Its two users are the
+/// schedule fire path (`ScheduleRunner`) and the file search job tick (`FileSearchJobRunner`), which
+/// re-resolve a stored creator's authority from a bare string at each dispatch. Pure so the one
 /// decision that matters is directly testable:
 ///
 /// `principal_resolves == false` (the account no longer exists, the auth

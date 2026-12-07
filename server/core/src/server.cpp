@@ -15136,15 +15136,15 @@ private:
                 role_label = auth::role_to_string(user->role);
                 principal_is_admin = user->role == auth::Role::admin;
             } else {
-                spdlog::warn("schedule fire: creator '{}' no longer resolves ({}); denying "
-                             "fail-closed rather than firing on a stale identity",
+                spdlog::warn("stored creator '{}' does not resolve ({}); denying fail-closed "
+                             "rather than dispatching on a stale identity",
                              username,
                              user.error() == AuthDBError::UserNotFound ? "account deleted/unknown"
                                                                        : "auth store error");
             }
         } else if (!username.empty()) {
-            spdlog::warn("schedule fire: no auth store wired to verify creator '{}' exists; "
-                         "denying fail-closed",
+            spdlog::warn("no auth store wired to verify stored creator '{}' exists; denying "
+                         "fail-closed",
                          username);
         }
         if (!principal_resolves)
