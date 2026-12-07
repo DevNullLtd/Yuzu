@@ -542,6 +542,30 @@ TEST_CASE("component_fs_posix: list fills the device and inode of the directory 
     CHECK(missing.file_id == 0);
 }
 
+TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, whole or paged, and none for a failed one",
+          "[fs_walk][fs_posix]") {
+    // a real directory: the only proof that the uid of the opened directory's own fstat reaches the listing
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "d" / "a.txt", "a");
+    write_file(t.root / "d" / "b.txt", "b");
+    const std::string dir = (t.root / "d").string();
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    const auto whole = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.owner == static_cast<std::uint64_t>(st.st_uid));
+    CHECK(whole.owner == static_cast<std::uint64_t>(::geteuid())); // the test made the directory
+    const auto page = plain_ops().list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.owner == whole.owner);
+    // a directory that cannot be listed has no owner, and a cut listing still has one
+    CHECK_FALSE(plain_ops().list((t.root / "nope").string(), 100).owner.has_value());
+    const auto cut = plain_ops().list(dir, 1);
+    CHECK(cut.truncated);
+    CHECK(cut.owner == whole.owner);
+}
+
 TEST_CASE("component_fs_posix: a directory the account may not open is a permission_denied listing",
           "[runtime][component_inventory][fs_posix][component_fs_posix]") {
     if (::geteuid() == 0) {

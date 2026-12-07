@@ -612,6 +612,7 @@ private:
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
+        out.owner = static_cast<std::uint64_t>(st.st_uid);
 
         const int fd = a.fd();
         bool untyped = false;
