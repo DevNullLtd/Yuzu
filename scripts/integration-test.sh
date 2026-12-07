@@ -2880,9 +2880,11 @@ SECRETPY
     # ── certificates.scan with a keystore password delivered by reference (ADR-3010 D10c, ADR-3011) ──
     # Two secrets under the certificates plugin: it_ks (the password of the seeded keystores) and it_ks_other (a
     # different value). A PKCS#12 (and a JKS when a real keytool exists) is seeded under the run account's NSS
-    # directory, the one scanned root a non-root account can write, with a random non-default password and a
-    # throwaway certificate; no private key is written under the home. Three scans, each followed to its end and
-    # judged per occurrence: A names it_ks, B names nothing, C names it_ks_other.
+    # directory, a per-user root, with a random non-default password and a throwaway certificate; no private key is
+    # written under the home. A per-user root is never given the delivered password (ADR-3010 D10c), so the file
+    # there stays locked in every scan. When the run account is root, a second PKCS#12 is seeded under /opt, a
+    # machine root, where the delivered password opens it. Three scans, each followed to its end and judged per
+    # occurrence: A names it_ks, B names nothing, C names it_ks_other.
     KS_PW="$(openssl rand -hex 12)"
     KS_PW_OTHER="$(openssl rand -hex 12)"
     KS_A=not-asserted
@@ -2930,6 +2932,20 @@ SECRETPY
                 log "  No working keytool on this runner: only the PKCS#12 is seeded and asserted (the JKS is covered by the unit cases)"
             fi
         fi
+        KS_MACHINE_SEEDED=0
+        KS_MACHINE_DIR="/opt/yuzu_test_${KS_SALT}"
+        KS_P12_MACHINE_NAME="yuzu_test_${KS_SALT}_machine.p12"
+        if [[ "$KS_SEEDED" -eq 1 && "$KS_UID" == "0" ]]; then
+            if mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
+                KS_CREATED_DIRS+=("$KS_MACHINE_DIR")
+                if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" \
+                       -passout env:KS_SEED_PW > /dev/null 2>&1; then
+                    KS_SEEDED_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
+                    KS_MACHINE_SEEDED=1
+                fi
+            fi
+        fi
+        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-root PKCS#12 seeded (it needs a run account that is root and a writable /opt): the delivered password is asserted refused on the per-user root only"
         if [[ "$KS_SEEDED" -ne 1 ]]; then
             log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
             remove_ks_seed
@@ -2959,52 +2975,46 @@ SECRETPY
                 log "  scan $scan_label: slices $(sd_field SLICES "${!scan_result}"), status $(sd_field STATUS "${!scan_result}"), done $(sd_field DONE "${!scan_result}")"
                 grep -aE '^COV' <<< "${!scan_result}" | sort | uniq -c | while read -r cov_line; do log "    coverage $cov_line"; done || true
             done
-            # A: the delivered password opens the seeded files, each judged by its own occurrence
-            if ! ks_done A "$RESULT_A"; then
-                [[ "$(sd_field BUSY_ONLY "$RESULT_A")" == "yes" ]] || KS_A=fail
-            else
-                P12_A="$(ks_occ "$KS_P12_NAME" "$RESULT_A")"
-                TESTS=$((TESTS + 1))
-                if [[ "$P12_A" == "pkcs12 operator_password" ]]; then
-                    KS_A=pass
-                    pass "scan A: the seeded PKCS#12 is opened with the delivered password (ks.opened_with=operator_password)"
-                else
-                    KS_A=fail
-                    fail "scan A: the seeded PKCS#12 reads '${P12_A:-no occurrence}', not 'pkcs12 operator_password'"
-                fi
-                if [[ "$KS_JKS_SEEDED" -eq 1 ]]; then
-                    JKS_A="$(ks_occ "$KS_JKS_NAME" "$RESULT_A")"
-                    TESTS=$((TESTS + 1))
-                    if [[ "$JKS_A" == "jks operator_password" ]]; then
-                        pass "scan A: the seeded JKS is verified with the delivered password (ks.opened_with=operator_password)"
-                    else
-                        KS_A=fail
-                        fail "scan A: the seeded JKS reads '${JKS_A:-no occurrence}', not 'jks operator_password'"
-                    fi
-                fi
-            fi
-            # B and C: no password, and another secret, open nothing: judged only when A observed the files
-            for scan_label in B C; do
+            # The seeded file under the per-user root stays locked in every scan, judged by two signals: no occurrence
+            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line. A JKS there reads
+            # not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
+            for scan_label in A B C; do
                 scan_result="RESULT_$scan_label"
-                [[ "$KS_A" == "pass" ]] || continue
                 ks_done "$scan_label" "${!scan_result}" || { [[ "$(sd_field BUSY_ONLY "${!scan_result}")" == "yes" ]] || eval "KS_$scan_label=fail"; continue; }
                 P12_X="$(ks_occ "$KS_P12_NAME" "${!scan_result}")"
                 TESTS=$((TESTS + 1))
-                if [[ -z "$P12_X" ]] && ! grep -qF operator_password <<< "${!scan_result}"; then
+                if [[ -z "$P12_X" ]] && grep -qaF keystore_locked <<< "${!scan_result}"; then
                     eval "KS_$scan_label=pass"
-                    pass "scan $scan_label: the seeded PKCS#12 stays locked and no occurrence says operator_password"
+                    pass "scan $scan_label: the per-user PKCS#12 stays locked (keystore_locked, no occurrence), the delivered password is not used there"
                 else
                     eval "KS_$scan_label=fail"
-                    fail "scan $scan_label: the seeded PKCS#12 reads '${P12_X:-no occurrence}' or an occurrence says operator_password"
+                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line is present"
                 fi
                 if [[ "$KS_JKS_SEEDED" -eq 1 ]]; then
                     JKS_X="$(ks_occ "$KS_JKS_NAME" "${!scan_result}")"
                     TESTS=$((TESTS + 1))
                     if [[ "$JKS_X" == "jks not_verified" ]]; then
-                        pass "scan $scan_label: the seeded JKS is read and not verified (a JKS gives its certificates without a password)"
+                        pass "scan $scan_label: the per-user JKS is read and not verified (a JKS gives its certificates without a password)"
                     else
                         eval "KS_$scan_label=fail"
-                        fail "scan $scan_label: the seeded JKS reads '${JKS_X:-no occurrence}', not 'jks not_verified'"
+                        fail "scan $scan_label: the per-user JKS reads '${JKS_X:-no occurrence}', not 'jks not_verified'"
+                    fi
+                fi
+                if [[ "$KS_MACHINE_SEEDED" -eq 1 ]]; then
+                    P12_M="$(ks_occ "$KS_P12_MACHINE_NAME" "${!scan_result}")"
+                    TESTS=$((TESTS + 1))
+                    if [[ "$scan_label" == "A" ]]; then
+                        if [[ "$P12_M" == "pkcs12 operator_password" ]]; then
+                            pass "scan A: the machine-root PKCS#12 is opened with the delivered password (ks.opened_with=operator_password)"
+                        else
+                            eval "KS_$scan_label=fail"
+                            fail "scan A: the machine-root PKCS#12 reads '${P12_M:-no occurrence}', not 'pkcs12 operator_password'"
+                        fi
+                    elif [[ -z "$P12_M" ]]; then
+                        pass "scan $scan_label: the machine-root PKCS#12 stays locked"
+                    else
+                        eval "KS_$scan_label=fail"
+                        fail "scan $scan_label: the machine-root PKCS#12 reads '$P12_M', not locked"
                     fi
                 fi
             done
