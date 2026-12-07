@@ -108,26 +108,31 @@ What it pins in those files:
   resolves them; the `steps['<id>']` index form is refused) for the id of
   one of the job's own metadata-action steps (an id that is not read as text,
   such as `id: true`, is refused by name), and its `run` reads `$TAGS` and
-  names TAGS only to read it, so it cannot write TAGS itself (an assignment such as `TAGS=`, `TAGS+=` or
-  `TAGS[0]=`, with or without `export`, `local` or `declare`, or `read`,
-  `mapfile`, `readarray`, `unset`, `printf -v`, `declare -n` or `for` naming
-  it). The rule is a whitelist, so it fails closed: every mention of the name
-  TAGS in the script must be a plain read, `$TAGS`, `${TAGS}`, or `${TAGS`
-  followed by `:-`, `-`, `:?`, `?`, `:+` or `+`. Any other mention, an echo or
-  a comment included, is refused, as is a longer name ending in TAGS after a
-  letter (`XTAGS`) or after a positional parameter (`$1TAGS`, which bash reads
-  as TAGS). The script is checked as written and with its backslash-newlines
-  removed, as bash removes them, so a line continuation cannot split or hide
-  the name. A tag list typed by hand into TAGS would skip the flavor pin.
+  names TAGS only to read it, so it cannot write TAGS itself (an assignment
+  such as `TAGS=`, `TAGS+=` or `TAGS[0]=`, with or without `export`, `local`
+  or `declare`, or `read`, `mapfile`, `readarray`, `unset`, `printf -v`,
+  `declare -n` or `for` naming it). The rule is a closed whitelist, so it
+  fails closed: every mention of the name TAGS in the script must be a plain
+  read, `$TAGS`, `${TAGS}`, or `${TAGS` followed by `:-`, `-`, `:?`, `?`, `:+`
+  or `+`. Any other mention, an echo, a comment and other read-only forms such
+  as `${#TAGS}` or `${TAGS[@]}` included, is refused, as is a longer name
+  ending in TAGS after a letter (`XTAGS`) or after a positional parameter
+  (`$1TAGS`, which bash reads as TAGS). The script is checked as written and
+  with its backslash-newlines removed, as bash removes them, so a line
+  continuation cannot split or hide the name. A tag list typed by hand into
+  TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs;
 - any job in any workflow whose step runs `image-publish.sh tag` is one of
   those three jobs of release.yml, or a job of release.yml named in
   HAND_TAGGED_JOBS (docker-publish-agent-bundle, which has no metadata-action
   step and sets its one tag by hand on purpose), so a new publish job cannot
-  skip these checks. Each HAND_TAGGED_JOBS name must still be such a job of
-  release.yml. A mention of `image-publish.sh tag` in a comment or an echo in
-  a `run` counts as a call (this fails closed).
+  skip these checks. A mention of `image-publish.sh tag` in a comment or an
+  echo in a `run` counts as a call here (this fails closed). Each
+  HAND_TAGGED_JOBS name must still be such a job of release.yml; that check
+  counts the same mentions, so there it fails open: a stale entry whose job
+  only mentions the call in a comment or an echo survives (so does
+  tests/test_image_vuln_gate.py's count of the call, a plain substring count).
 
 What it cannot see: an action from another repository that wraps
 metadata-action (a remote composite action or reusable workflow); a fork whose
@@ -293,8 +298,10 @@ def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN):
         proc.kill()
         try:
             _, err = proc.communicate(timeout=drain)
-        except subprocess.TimeoutExpired:
-            err = b""  # something else holds the pipes; give up on them
+        except subprocess.TimeoutExpired as e2:
+            # Something else holds the pipes; give up on them, keeping the stderr read so far
+            # (POSIX carries it on the exception; Windows does not).
+            err = e2.stderr or b""
             if os.name != "nt":  # on Windows, communicate()'s reader threads still own them
                 proc.stdout.close()
                 proc.stderr.close()
@@ -319,13 +326,17 @@ def run_git(root, *args, env=None, note=""):
         err = (e.stderr or b"").decode("utf-8", "replace").strip()
         detail = f"; its stderr so far: {err}" if err else ""
         raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root}, or left a process "
-                           f"holding its output open{detail}{note}") from e
+                           f"holding its output open; it was killed, but it or a process it started may still "
+                           f"be running{detail}{note}") from e
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode("utf-8", "replace").strip()
         detail = f": {err}" if err else ""
         raise RuntimeError(f"git {args[0]} failed in {root}{detail}{note}; this lint needs a git checkout") from e
-    except (OSError, ValueError) as e:  # git missing from PATH or not executable; a NUL in an argument
+    except OSError as e:  # git missing from PATH or not executable
         raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; this lint needs git") from e
+    except ValueError as e:  # an argument or environment value the OS cannot pass (a NUL, say)
+        raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; an argument or "
+                           f"environment value cannot be passed to a process") from e
 
 
 def repo_env():
@@ -351,7 +362,9 @@ SKIP_WORKTREE_REMEDY = (
     "`git sparse-checkout disable` clears the bits, restores missing files and keeps local edits. It also "
     "sets extensions.worktreeConfig in the repository's config and writes its sparse settings, switched "
     "off, to the worktree's config.worktree. If no worktree of the repository needs a config.worktree of "
-    "its own, `git config --unset extensions.worktreeConfig` undoes that")
+    "its own, `git config --unset extensions.worktreeConfig` undoes that. To check, look for config.worktree "
+    "files under `git rev-parse --git-common-dir` (the main worktree's at its top, a linked worktree's under "
+    "worktrees/<name>/): one holding anything but the switched-off sparse settings is needed")
 
 
 def discover(root=ROOT):
@@ -582,7 +595,8 @@ def tag_step_problems(job, job_steps, meta_steps):
     w = tags_write(step["run"])
     if w:
         found.append(f"{where}: the Tag step's run mentions TAGS other than as a plain read ({w!r}); it must "
-                     f"only read the env value")
+                     f"only read the env value, as `$TAGS`, `${{TAGS}}` or `${{TAGS` followed by one of "
+                     f"{' '.join(TAGS_READ_AFTER)} (a closed list: widen tags_write() deliberately for another form)")
     return found
 
 
@@ -604,8 +618,17 @@ def tag_mover_problems(name, doc):
             fix = ("name it in this file's PUBLISH_JOBS (its tags then come from its metadata-action step) or, "
                    "for a tag set by hand, HAND_TAGGED_JOBS")
         found.append(f"{name}: job {job} runs `image-publish.sh tag` but is not one of {RELEASE_NAME}'s checked "
-                     f"publish jobs; {fix}, and in tests/test_image_vuln_gate.py's GATED_PUSH_JOBS")
+                     f"publish jobs; {fix}, and in tests/test_image_vuln_gate.py's GATED_PUSH_JOBS. {NEW_IMAGE_LISTS}")
     return found
+
+
+# Where else a new published image must be listed. GATE_REPORT_IMAGES is tied to no job list in
+# release.yml (the #5242 class of gap), so the refusal names it rather than relying on a later failure.
+NEW_IMAGE_LISTS = (
+    "A new published image also needs its entries in scripts/check-release-artifacts.sh's "
+    "GATE_REPORT_IMAGES and SBOM_BASES (nothing ties GATE_REPORT_IMAGES to release.yml), in the release "
+    "job's `needs:`, and in tests/test_image_publish.py's count of `image-publish.sh tag` calls and "
+    "SBOM_EDIT_ORDER")
 
 
 def problems(texts):
@@ -629,7 +652,7 @@ def problems(texts):
                 if not (isinstance(job_steps, list) and any(isinstance(s, dict) and isinstance(s.get("run"), str)
                                                             and TAG_RUN_RE.search(s["run"]) for s in job_steps)):
                     found.append(f"{RELEASE_NAME}: HAND_TAGGED_JOBS names {job}, which is not a job of this file "
-                                 f"that runs `image-publish.sh tag`; drop or rename the entry")
+                                 f"that runs `image-publish.sh tag`; drop or rename the entry, or restore the call")
         if parsed and name.startswith(".github/workflows/"):
             found += tag_mover_problems(name, doc)
     if RELEASE_NAME not in texts:
@@ -915,9 +938,21 @@ class SelfTest(unittest.TestCase):
                             "TAGS declared after an empty positional parameter": "declare -g $1TAGS=x:latest",
                             "TAGS read after an empty positional parameter": "read -r $9TAGS <<< x:latest",
                             "TAGS after a parameter split by a continuation": "declare -g $\\\n          1TAGS=x:latest",
-                            "TAGS split by a continuation": "TA\\\n          GS=x:latest"}.items():
+                            "TAGS split by a continuation": "TA\\\n          GS=x:latest",
+                            # Read-only, but outside the closed whitelist: refused (fails closed).
+                            "TAGS length read": 'echo "${#TAGS}"',
+                            "TAGS read as an array": 'printf "%s\\n" "${TAGS[@]}"'}.items():
             cases[label] = (r.replace("        run: |\n          mapfile", f"        run: |\n          {line}\n          mapfile", 1),
                             "job docker-publish: the Tag step's run mentions TAGS other than as a plain read")
+        cases["refusal says the whitelist is closed"] = (
+            cases["TAGS length read"][0], "(a closed list: widen tags_write() deliberately for another form)")
+        cases["hand-tagged job stops calling the tag mover"] = (
+            r.replace('run: exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/g" b 1 "$REF" "$TAG"', "run: echo done", 1),
+            "HAND_TAGGED_JOBS names docker-publish-agent-bundle, which is not a job of this file that runs "
+            "`image-publish.sh tag`; drop or rename the entry, or restore the call")
+        cases["tag mover's refusal names the other image lists"] = (
+            r + NEW_PUBLISH_JOB, "GATED_PUSH_JOBS. A new published image also needs its entries in "
+                                 "scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES")
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
@@ -964,6 +999,10 @@ class SelfTest(unittest.TestCase):
                                                     "other.yml: job docker-publish-agent-bundle runs `image-publish.sh tag`"),
             "tag mover outside release.yml is told to move": ({"other.yml": "on: push\njobs:\n" + NEW_PUBLISH_JOB},
                                                               "publish jobs; move the job into .github/workflows/release.yml"),
+            # A mention counts as a call for this check: it fails closed.
+            "tag mover named only in an echo": ({"other.yml": "on: push\njobs:\n  note:\n    runs-on: ubuntu-24.04\n"
+                                                 "    steps:\n      - run: echo run image-publish.sh tag later\n"},
+                                                "other.yml: job note runs `image-publish.sh tag`"),
         }
         for label, (files, expect) in cases.items():
             with self.subTest(label=label):
@@ -984,7 +1023,7 @@ class SelfTest(unittest.TestCase):
             text = unit * (300_000 // len(unit))
             start = time.monotonic()
             self.assertIsNone(tags_write(text))
-            self.assertLess(time.monotonic() - start, 3, unit)
+            self.assertLess(time.monotonic() - start, 0.5, unit)  # about 15 ms on Linux
         self.assertEqual(tags_write("read -r x\nTAGS=y"), "read -r x\nTAGS=y")
 
     def test_loader_fault_is_named_as_such(self):
@@ -1135,7 +1174,8 @@ class SelfTest(unittest.TestCase):
                 # the case cannot pass vacuously), but never on the lint's own listing.
                 marker = Path(tmp) / "fsmonitor-ran"
                 hook = Path(tmp) / "fsmonitor-hook"
-                hook.write_text(f"#!/bin/sh\necho ran > {shlex.quote(marker.as_posix())}\nexit 1\n")
+                # Bytes, so Windows does not write CRLF line endings into the shell script.
+                hook.write_bytes(f"#!/bin/sh\necho ran > {shlex.quote(marker.as_posix())}\nexit 1\n".encode())
                 hook.chmod(0o755)
                 git("config", "core.fsmonitor", shlex.quote(hook.as_posix()))  # git runs it through sh
                 git("ls-files")
@@ -1144,6 +1184,21 @@ class SelfTest(unittest.TestCase):
                 self.assertEqual(discover(Path(tmp)), sorted(expected))
                 self.assertFalse(marker.exists(), "the lint's listing ran the configured fsmonitor hook")
                 git("config", "--unset", "core.fsmonitor")
+
+                # `-c` settings passed through the environment are dropped with the repository-local
+                # variables, so a safe.directory supplied that way (in a container, say) does not reach
+                # the listing, and the failure names what was removed. git's test switch makes this
+                # repository look owned by another user; the plain listing first proves the setting
+                # works when it is passed through, so the case cannot pass vacuously.
+                os.environ.update(GIT_TEST_ASSUME_DIFFERENT_OWNER="1", GIT_CONFIG_COUNT="1",
+                                  GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*")
+                git("ls-files")
+                with self.assertRaisesRegex(RuntimeError, r"(?s)git ls-files failed in .*dubious ownership.*\(run "
+                                                          r"without the caller's repository-local GIT_CONFIG_COUNT\); "
+                                                          r"this lint needs a git checkout$"):
+                    discover(Path(tmp))
+                for k in ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+                    del os.environ[k]
 
                 # A skip-worktree entry on a path the lint does not scan is no reason to refuse.
                 git("add", "docs/actions.yml")
@@ -1198,12 +1253,27 @@ class SelfTest(unittest.TestCase):
             else:
                 os.environ["XDG_CONFIG_HOME"] = saved_xdg
 
+    def test_repo_env_folds_case_only_on_windows(self):
+        """Windows reads environment names in any case, so `Git_Dir` is removed there; POSIX git ignores it."""
+        env = {"Git_Dir": "/elsewhere", "GIT_WORK_TREE": "/w", "PATH": "/bin"}
+        with mock.patch(f"{__name__}.run_git", return_value=b"GIT_DIR\nGIT_WORK_TREE\n"), \
+                mock.patch.object(os, "environ", env):
+            with mock.patch.object(os, "name", "nt"):
+                on_windows = repo_env()
+            with mock.patch.object(os, "name", "posix"):
+                on_posix = repo_env()
+        self.assertEqual(on_windows, ({"PATH": "/bin"},
+                                      " (run without the caller's repository-local GIT_WORK_TREE, Git_Dir)"))
+        self.assertEqual(on_posix, ({"Git_Dir": "/elsewhere", "PATH": "/bin"},
+                                    " (run without the caller's repository-local GIT_WORK_TREE)"))
+
     def assert_remedy(self, message):
         """The skip-worktree remedy: what it must say, and no command that discards the edits a bit can hide."""
         self.assertIn(SKIP_WORKTREE_REMEDY, message)
         for wording in ("`git sparse-checkout disable`", "keeps local edits",
                         "sets extensions.worktreeConfig in the repository's config",
-                        "to the worktree's config.worktree", "`git config --unset extensions.worktreeConfig`"):
+                        "to the worktree's config.worktree", "`git config --unset extensions.worktreeConfig`",
+                        "look for config.worktree files under `git rev-parse --git-common-dir`"):
             self.assertIn(wording, message)
         for destructive in ("git checkout", "git switch", "git read-tree", "git reset", "git restore", "git stash",
                             "git clean", "git rm", "--force", "--hard", " -f "):
@@ -1211,37 +1281,75 @@ class SelfTest(unittest.TestCase):
 
     def test_git_overrun_and_failure_are_errors(self):
         py = sys.executable
-        # A child that overruns: killed, and its stderr so far kept.
-        start = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired) as cm:
-            run_bounded([py, "-c", "import sys, time; sys.stderr.write('waiting'); sys.stderr.flush(); time.sleep(60)"],
-                        timeout=2, drain=2)
-        self.assertEqual(cm.exception.stderr, b"waiting")
-        self.assertLess(time.monotonic() - start, 30)
-        # A child that starts a process holding its pipes, then overruns: the call still
-        # returns once the drain runs out (on Windows, subprocess.run() would wait for it).
-        # The grandchild lives GRANDCHILD_LIFE seconds, well past the bound asserted below.
-        with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
-            pid_file = os.path.join(tmp, "pid")
-            child = ("import subprocess, sys, time\n"
-                     f"g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({GRANDCHILD_LIFE})'],"
-                     " stdout=sys.stdout, stderr=sys.stderr)\n"
-                     f"open({pid_file!r}, 'w').write(str(g.pid))\n"
-                     f"time.sleep({GRANDCHILD_LIFE})\n")
+        procs = []  # every Popen run_bounded makes in the spied cases, so the test can inspect it
+        real_popen = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            procs.append(real_popen(*args, **kwargs))
+            return procs[-1]
+
+        # A child that overruns: killed and reaped, and its stderr so far kept. A child that has
+        # not written by the timeout (a loaded runner) proves nothing about the stderr, so the
+        # case runs once more with more time rather than flake; it normally starts in well under
+        # a second, and the retry costs time only when the first run was too slow.
+        for timeout in (1, 5):
+            procs.clear()
             start = time.monotonic()
-            try:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    run_bounded([py, "-c", child], timeout=3, drain=1)
-                self.assertLess(time.monotonic() - start, GRANDCHILD_LIFE - 5)
-                self.assertTrue(os.path.exists(pid_file), "the grandchild was not started, so the case proved nothing")
-            finally:
-                # Signal the pid only while the grandchild must still be alive (it started after
-                # `start` and sleeps GRANDCHILD_LIFE), so a reused pid is never hit.
-                if os.path.exists(pid_file) and time.monotonic() - start < GRANDCHILD_LIFE - 1:
+            with mock.patch.object(subprocess, "Popen", side_effect=spy), \
+                    self.assertRaises(subprocess.TimeoutExpired) as cm:
+                run_bounded([py, "-c", "import sys, time; sys.stderr.write('waiting'); sys.stderr.flush(); "
+                             "time.sleep(60)"], timeout=timeout, drain=2)
+            self.assertLess(time.monotonic() - start, 30)
+            self.assertEqual(len(procs), 1)
+            # returncode, not poll(): a poll() here would reap a child run_bounded left unreaped.
+            self.assertIsNotNone(procs[0].returncode, "the overrunning child was not killed and reaped")
+            if cm.exception.stderr:
+                break
+        self.assertEqual(cm.exception.stderr, b"waiting")
+        # A child that starts a process holding its pipes, then overruns, or exits at once (the
+        # holder alone keeps the call waiting): the call still returns once the drain runs out
+        # (on Windows, subprocess.run() would wait for it), with the child reaped and, on POSIX,
+        # the pipes closed and the stderr read so far kept. The grandchild lives GRANDCHILD_LIFE
+        # seconds, well past the bound asserted below. As above, a grandchild that has not
+        # started by the timeout proves nothing, so the case runs once more with more time.
+        for child_exits in (False, True):
+            for timeout in (1.5, 5):
+                with self.subTest(child_exits=child_exits, timeout=timeout), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
+                    pid_file = os.path.join(tmp, "pid")
+                    child = ("import subprocess, sys, time\n"
+                             "sys.stderr.write('started'); sys.stderr.flush()\n"
+                             f"g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({GRANDCHILD_LIFE})'],"
+                             " stdout=sys.stdout, stderr=sys.stderr)\n"
+                             f"open({pid_file!r}, 'w').write(str(g.pid))\n"
+                             + ("" if child_exits else f"time.sleep({GRANDCHILD_LIFE})\n"))
+                    procs.clear()
+                    started = False
+                    start = time.monotonic()
                     try:
-                        os.kill(int(Path(pid_file).read_text()), signal.SIGTERM)
-                    except (OSError, ValueError):
-                        pass
+                        with mock.patch.object(subprocess, "Popen", side_effect=spy), \
+                                self.assertRaises(subprocess.TimeoutExpired) as cm:
+                            run_bounded([py, "-c", child], timeout=timeout, drain=0.5)
+                        self.assertLess(time.monotonic() - start, GRANDCHILD_LIFE - 5)
+                        started = os.path.exists(pid_file)
+                        if started:
+                            self.assertIsNotNone(procs[0].returncode, "the child was not reaped")
+                            if os.name != "nt":  # Windows' reader threads keep the pipes and the stderr
+                                self.assertTrue(procs[0].stdout.closed and procs[0].stderr.closed,
+                                                "the pipes were not closed after the drain ran out")
+                                self.assertEqual(cm.exception.stderr, b"started")
+                    finally:
+                        # Signal the pid only while the grandchild must still be alive (it started after
+                        # `start` and sleeps GRANDCHILD_LIFE), so a reused pid is never hit.
+                        if os.path.exists(pid_file) and time.monotonic() - start < GRANDCHILD_LIFE - 1:
+                            try:
+                                os.kill(int(Path(pid_file).read_text()), signal.SIGTERM)
+                            except (OSError, ValueError):
+                                pass
+                if started:
+                    break
+            self.assertTrue(started, f"the grandchild was not started (child_exits={child_exits}), so the case "
+                                     f"proved nothing")
         # A child that does not exit when killed (as a git in uninterruptible I/O would not):
         # the call still returns after the drain and the wait, leaving the child unreaped.
         started = []
@@ -1269,6 +1377,7 @@ class SelfTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s in ") as cm:
                 run_git(ROOT, "ls-files")
             self.assertNotIn("stderr so far", str(cm.exception))
+            self.assertIn("it was killed, but it or a process it started may still be running", str(cm.exception))
         timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT, stderr=b"waiting for fsmonitor")
         with mock.patch(f"{__name__}.run_bounded", side_effect=timeout):
             with self.assertRaisesRegex(RuntimeError, r"within \d+ s in .*; its stderr so far: waiting for fsmonitor$"):
@@ -1283,7 +1392,17 @@ class SelfTest(unittest.TestCase):
                 run_git(ROOT, "ls-files", note=" (run without the caller's repository-local GIT_DIR)")
         missing = FileNotFoundError(2, "No such file or directory", "git")
         with mock.patch(f"{__name__}.run_bounded", side_effect=missing):
-            with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such file"):
+            with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*No such "
+                                                      r"file.*; this lint needs git$"):
+                run_git(ROOT, "ls-files")
+        # A value the OS cannot pass to a process is named as that, not as a missing git: a NUL
+        # in an argument (real, not mocked), and a value that cannot be encoded.
+        with self.assertRaisesRegex(RuntimeError, r"git could not be started for `git ls-files` in .*; an argument "
+                                                  r"or environment value cannot be passed to a process$"):
+            run_git(ROOT, "ls-files", "a\0b")
+        unencodable = UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed")
+        with mock.patch(f"{__name__}.run_bounded", side_effect=unencodable):
+            with self.assertRaisesRegex(RuntimeError, r"surrogates not allowed; an argument or environment value"):
                 run_git(ROOT, "ls-files")
 
         # Every git call is bounded and overrides core.fsmonitor.
