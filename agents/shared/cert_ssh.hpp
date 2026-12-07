@@ -11,10 +11,11 @@
  * option NAMES, and for known_hosts a hashed-or-plain flag and a host count.
  *
  * TOTALITY. The decode refuses a blob with a trailing byte, a type this table does not know, a certificate
- * whose signature field is not exactly an algorithm and a payload (a webauthn-sk signature is refused, #6263),
- * and any length that runs past its container. A line the decoder refuses is never an object: it is counted,
- * in exactly one of `objects`, `unknown_type`, `refused`, `oversized` or `other_lines`, and the caller makes
- * its source partial.
+ * whose signature algorithm is not a plain or security-key name of the table (a webauthn-sk name is refused, #6263),
+ * a certificate whose signature field is not exactly an algorithm and a payload, and any length that runs past its
+ * container. A line the decoder refuses is never an object: it is counted, in exactly one of `objects`,
+ * `unknown_type` (a key type or a signature algorithm this build does not read), `refused`, `oversized` or
+ * `other_lines`, and the caller makes its source partial.
  *
  * A certificate's critical option and extension VALUES (force-command, source-address) exist only inside the
  * certificate's own bytes; the typed fields carry their NAMES. Nothing here verifies a signature.

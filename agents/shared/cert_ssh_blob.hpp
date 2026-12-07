@@ -1,18 +1,21 @@
 #pragma once
 
-// cert_ssh_blob.hpp -- the SSH public key and certificate decoder, the authorized_keys options
-// grammar and the one-key-per-line reader. Header-only and portable; no file I/O, no subprocess,
-// no OS header. Hoisted from remote_access_audit_keys_parsers.hpp (shared with the certificates
-// plugin); that header keeps every name by using-declarations and its rows are unchanged.
+// cert_ssh_blob.hpp -- the SSH public key and certificate decoder, the authorized_keys options grammar, the
+// one-key-per-line reader and the known_hosts line prefix reader. Header-only and portable; no file I/O, no
+// subprocess, no OS header. Shared with the certificates plugin; remote_access_audit_keys_parsers.hpp re-exports every
+// name of this header, so there is one SSH blob decoder.
 //
-// decode_key_blob (complete bounded decode, sshkey.c; returns the PLAIN public blob),
-// fingerprint_sha256 (byte-identical to `ssh-keygen -lf`; a certificate fingerprints the key it
-// carries), parse_key_options (auth-options.c rules), try_read_key (one key off the front of a
-// line).
+// decode_key_blob (complete bounded decode, sshkey.c; returns the PLAIN public blob and, for a certificate, its
+// facts: serial, type, key id, principals, validity, the NAMES of its critical options and extensions, the signing key
+// and the signature algorithm, each value copied from the blob kept as a range of it), fingerprint_sha256
+// (byte-identical to `ssh-keygen -lf`; a certificate fingerprints the key it carries), parse_key_options
+// (auth-options.c rules), try_read_key (one key off the front of a line) and read_known_hosts_prefix (a known_hosts
+// line's marker and the shape of its host field).
 //
-// FINGERPRINTS AND OPTION NAMES ONLY. A key comment and an option VALUE (command=, from=, ...)
-// are NEVER emitted; option values are dequoted only to find where they end. An ECDSA point is
-// checked for length and 0x04 prefix, not curve membership.
+// WHAT LEAVES THIS HEADER: fingerprints, the facts of a certificate, option NAMES, and for a known_hosts line a hashed
+// flag and a host count. A key comment, an option VALUE (command=, from=, ...), a certificate's critical option and
+// extension VALUES and a known_hosts host name, salt or hash are NEVER emitted; option values are dequoted only to
+// find where they end. An ECDSA point is checked for length and 0x04 prefix, not curve membership.
 
 #include <base64.hpp>
 #include <sha256.hpp>

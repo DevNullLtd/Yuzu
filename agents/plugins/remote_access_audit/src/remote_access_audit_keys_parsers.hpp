@@ -37,8 +37,8 @@
 namespace yuzu::remote_access_audit {
 
 // ---------------------------------------------------------------------------
-// The key blob decoder, the options grammar and the key-line reader: hoisted to
-// agents/shared/cert_ssh_blob.hpp (shared with the certificates plugin); the names stay here.
+// The key blob decoder, the options grammar and the key-line reader are agents/shared/cert_ssh_blob.hpp, shared with the
+// certificates plugin; this header re-exports every name.
 // ---------------------------------------------------------------------------
 
 using yuzu::shared::ssh_blob::kMaxKeyLine;

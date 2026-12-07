@@ -1,7 +1,9 @@
-// certificates_ssh_openpgp.hpp -- SSH and OpenPGP in the certificates plugin: the one decode seam that picks the
-// decoder of an object by its kind. The decoders themselves are pure and live in agents/shared (cert_x509.hpp,
-// cert_ssh.hpp, cert_openpgp.hpp); this header adapts them to the slice driver (certificates_discover.hpp), which
-// carries each object's kind from the source that found it to the decode.
+// certificates_ssh_openpgp.hpp -- SSH and OpenPGP in the certificates plugin: the one decode seam that picks the decoder
+// of an object by its kind; the parsers that read one key file (SSH key lines, an OpenPGP keyring, a GnuPG keybox) into
+// file objects and coverage gaps; the admit rules of the key directories; and the tables and source builders of
+// discover's machine key directories. The decoders themselves are pure and live in agents/shared (cert_x509.hpp,
+// cert_ssh.hpp over cert_ssh_blob.hpp, cert_openpgp.hpp, cert_keybox.hpp); this header adapts them to the slice driver
+// (certificates_discover.hpp), which carries each object's kind from the source that found it to the decode.
 //
 // PRIVACY AND TOTALITY of what these kinds return are stated where they are decided: the decoders' header banners
 // and ADR-3010 D4 and D9 (a key comment, an option value and a known_hosts host name never reach a row; a blob or a

@@ -17,9 +17,10 @@
  * trailing byte or an empty stream means no certificate from that stream. A tag 5 (secret key) or 7 (secret subkey)
  * packet anywhere in a framed stream means no certificate from it, so a stop at a cap or at an unsupported packet
  * cannot hide one. A certificate is emitted only after `parse_openpgp_certificate` accepted it: a key or signature
- * version other than 4, or an algorithm this table does not know, is `unsupported`; a length that does not close
- * exactly is `refused`. An armor block with any label other than the public key label is never decoded, and what it
- * holds is not examined.
+ * version other than 4, a public-key algorithm or a signature hash algorithm this table does not know, is `unsupported`;
+ * a length that does not close exactly, and an MPI whose bit count is not the count its leading octet gives, are
+ * `refused`. An armor block with any label other than the public key label is never decoded, and what it holds is
+ * not examined.
  *
  * SELECTION RULES (one place, so packet order never decides by accident; each has a test):
  *  1. A signature's creation time (2), key expiration (9) and key flags (27) are read from its HASHED area only.
