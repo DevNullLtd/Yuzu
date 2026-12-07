@@ -271,6 +271,11 @@ procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
 netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
 # When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
 netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
+# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it. A build with
+# -Dbuild_examples=false still configures and skips that case; a build that made the plugin must
+# find it, so a lookup miss FAILS there.
+example_test_dep = build_examples ? [example_plugin_lib] : []
+example_test_args = build_examples ? ['-DYUZU_EXAMPLE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -325,6 +330,7 @@ agent_test_exe = executable(
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
+    'unit/test_command_secrets.cpp', # ADR-3011: agent-side per-command secret bag and scope (pure)
     'unit/test_guard_registry.cpp',
     'unit/test_guard_file.cpp',
     'unit/test_guard_service.cpp',
@@ -362,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_spark_key_rule_index.cpp',
     'unit/test_spark_mechanism.cpp',
     'unit/test_spark_registry_verdict.cpp', # #7877 R2: the pure verdict classifier (spark_registry_verdict.hpp), every platform
+    'unit/test_spark_registry_chain.cpp', # #7877 R3 PR-A: the pure chain header (spark_registry_chain.hpp), every platform
     'unit/test_spark_file_sentinel.cpp', # #7877 F2: the pure half of the File parent-directory watch (spark_file_sentinel.hpp), every platform
     'unit/test_spark_worker_pulse.cpp', # #8985: SparkWorkerPulse (spark_worker_pulse.hpp), the one definition of "inside a pass", every platform
     'unit/test_guardian_spark_bridge.cpp',
@@ -732,7 +739,7 @@ agent_test_exe = executable(
     'unit/test_certificates_protocols_parsers_servers.cpp',           # certificates protocols: nginx/Apache/IIS(libxml2)/HTTP.sys/RDP/SQL Server parsers over labelled fixtures; pure, portable
     'unit/test_certificates_protocols_parsers_ssh.cpp',               # certificates protocols: sshd_config/ssh_config parser on the shared lexer (Match/Host scopes, first value wins, references); pure, portable
     'unit/test_certificates_protocols_parsers_ipsec.cpp',             # certificates protocols: swanctl/ipsec.conf/OpenVPN/NetworkManager/wpa_supplicant/WLAN and wired profile XML parsers + the secret non-disclosure checks; pure, portable
-    'unit/test_certificates_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/clock boundaries; pure, portable
+    'unit/test_certificates_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/clock boundaries; portable, and one Windows-only case lists a real drive root
     'unit/test_certificates_protocols_action.cpp',                    # certificates protocols action: the binding resolver and the paged driver over fake boundaries, injected clock, sealed cursor; pure, portable
     'unit/test_certificates_protocols_local_dispatcher.cpp',          # certificates protocols: real plugin via LocalDispatcher + execute seam (family=ssh: file sources only), unguarded on every OS
     'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
@@ -795,7 +802,7 @@ agent_test_exe = executable(
     'unit/test_component_fs_posix.cpp',          # component_inventory: candidate roots, mount-table planning, scan and sweep targets (body POSIX-only)
     'unit/test_fs_walk_posix.cpp',               # walker seam: the shared POSIX leg (agents/shared/fs_walk_posix.hpp) over a real temporary tree (body POSIX-only)
     'unit/test_component_fs_win.cpp',            # SAM-49: component_inventory Windows roots, exclusions and targets, live known-folder roots; root planning portable
-    'unit/test_fs_walk_win.cpp',                 # walker seam: the shared Windows leg (agents/shared/fs_walk_win.hpp): WTF-8, walk paths, drive class, records and ranged reads portable; the leg over a salted real tree (reparse refusal, read_at, unchanged) Windows-only
+    'unit/test_fs_walk_win.cpp',                 # walker seam: the shared Windows leg (agents/shared/fs_walk_win.hpp): WTF-8, walk paths, drive class, records and ranged reads portable; the leg over a salted real tree (reparse refusal, read_at, unchanged) and over a real drive root (the root open, its listing and page identity, the fixed-drive gate, a root is no file) Windows-only
     'unit/test_component_inventory_local_dispatcher.cpp',  # component_inventory: real plugin via LocalDispatcher, unguarded on every OS (scan and native are dispatched on Windows only, as a hidden host-walk entry)
     'unit/test_runtimes_linux_parsers.cpp',      # Wave 10 PR10.1-b: Linux walk over materialized tree manifests (REAL CAPTURE structure plus labelled reconstructions; walk bodies POSIX-only)
     'unit/test_runtimes_local_dispatcher.cpp',   # Wave 10 PR10.1-b: real plugin via LocalDispatcher, unguarded on every OS
@@ -906,7 +913,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
-            netprobe_test_args +
+            netprobe_test_args + example_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',
@@ -934,7 +941,8 @@ agent_test_exe = executable(
              '-DYUZU_PLUGIN_SRC_DIR="' +
              (meson.project_source_root() / 'agents' / 'plugins').replace('\\', '/') +
              '"'] +
-            # /bigobj: test_spark_mechanism.cpp (15k lines) and test_guardian_spark_runtime.cpp
+            # /bigobj: test_spark_mechanism.cpp (about 33k lines since #7877 R3; it was 15k when this flag
+            # was added) and test_guardian_spark_runtime.cpp
             # hit MSVC's hard C1128 limit (65,279 sections per object) in the nightly
             # windows-asan build. Same cliff, same fix as the yuzu_server_tests target
             # below. Free on every other compiler.
@@ -1041,6 +1049,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
+                example_test_dep,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin by path
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
                 privacy_permissions_plugin_lib,  # Wave 8 PR8.5
@@ -1214,7 +1223,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   )
 endif
 
-# ── Agent unit tests: 4 tag-partitioned shards (#5073, #8852) ────────────────
+# ── Agent unit tests: 6 tag-partitioned shards (#5073, #8852, #7877) ────────────────
 # The single 'agent unit tests' entry (one Catch2 process, serial) was the
 # Windows suite's longest and had no headroom left: 2026-10-01 case-level sum
 # on real MSVC hardware (DGRHP, `-d yes`; 4134 cases in that timing record, while the
@@ -1224,20 +1233,22 @@ endif
 # failures per the #5073 CI forensics over runs 2026-09-28..2026-10-01 (that per-job
 # table is kept outside the repo, so this figure cannot be re-derived from the tree);
 # the other 47 were ordinary test failures, which sharding does not touch. It is now
-# five entries over the SAME binary (three from #5073, shard D from #8852, shard E from #7877 F2),
-# one positional tag spec each, so they run as concurrent OS processes.
+# six entries over the SAME binary (three from #5073, shard D from #8852, shard E from #7877 F2,
+# shard F from #7877 R3 A-9), one positional tag spec each, so they run as concurrent OS processes.
 #
 # PARTITION RULE (shard order matters): a case runs in the LOWEST-numbered
-# shard that holds any one of its tags, EXCEPT the dedicated shards D (#8852) and E
-# (#7877 F2), which are carved FIRST, E before D: a case holding an E tag runs in E
-# whatever other tags it has, and a case holding a D tag and no E tag runs in D
-# whatever other tags it has.
-# Shard A is the OR of its tags, each AND NOT every tag shards D and E hold; shard B is
-# the OR of its tags, each AND NOT every tag shards A, D and E hold; shard C is the
-# AND-NOT complement of every carved tag (A, B, D and E), so a NEW test, or a new tag,
+# shard that holds any one of its tags, EXCEPT the dedicated shards D (#8852), E
+# (#7877 F2) and F (#7877 R3 A-9), which are carved FIRST, in the order E, F, D: a case
+# holding an E tag runs in E whatever other tags it has, a case holding an F tag and no E
+# tag runs in F whatever other tags it has, and a case holding a D tag and no E or F tag
+# runs in D whatever other tags it has.
+# Shard A is the OR of its tags, each AND NOT every tag shards D, E and F hold; shard B is
+# the OR of its tags, each AND NOT every tag shards A, D, E and F hold; shard C is the
+# AND-NOT complement of every carved tag (A, B, D, E and F), so a NEW test, or a new tag,
 # lands in shard C automatically and can never be silently dropped (it can only
-# drift the balance). Shard D is the OR of its tags, each AND NOT every tag shard E
-# holds; shard E is the OR of its tags alone.
+# drift the balance). Shard D is the OR of its tags, each AND NOT every tag shards E and F
+# hold; shard F is the OR of its tags, each AND NOT every tag shard E holds; shard E is the
+# OR of its tags alone.
 # In Catch2 a ',' inside ONE spec is OR, adjacent `[a][b]` is AND,
 # `~` negates, and a second positional spec is ANDed (never ORed) but, measured,
 # only onto the LAST comma-separated OR term: that is why each shard is exactly ONE
@@ -1316,6 +1327,27 @@ endif
 # ([mechanism]). The [7877] cases compile on every platform (the cross-platform verdict and default
 # cases), so D is non-empty on Linux and macOS too and the checker's 'matched ZERO cases' guard holds.
 #
+# SHARD F (#7877 R3 PR-A, the Registry ancestor-chain cases): tag [r3chain], a DEDICATED shard
+# (agent_shard_f_tags), carved after E and before D. Shard D measured 118 s standalone on the
+# Windows rig with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined
+# it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
+# (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
+# given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
+# runs in D, which has almost no headroom. F holds the 62 Windows chain cases of
+# test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
+# under #ifdef _WIN32) and the 43 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
+# guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
+# carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
+# the rig are in docs/ci-architecture.md, in the paragraph on shard F under "agent-shard"
+# entries, because they rot; they are re-measured whenever a chain case is added.
+# F IS ONE SHARD ON PURPOSE. A split into two concurrent chain shards was tried and reverted: the
+# Windows chain cases write under the shared node HKCU\Software, and two shards doing so at the same
+# time broke each other's exact-count checks. PR-B TRIGGER (a named precondition of PR-B): split F
+# when a typical passing run exceeds 120 s (docs/ci-architecture.md holds the figures, including
+# the one outlier of 146.8 s), or before PR-B adds cases; a split must keep the cases that write
+# under that node in one shard, or give each shard its own sub-key.
+#
 # SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
 # (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about
 # 105s of its 240s on the Windows rig (44%, against the 50% budget rule); the F2 Windows cases
@@ -1349,7 +1381,7 @@ endif
 # 437 (B's count and last OR term changed in the 2026-10-04 re-balance; A's did
 # not), C 0; appending '[spark]' to A still lists all 539 of A's cases (the
 # reference set has 704 [spark] cases). So `--test-args '[tag]'` is exact
-# only for the comma-free shards, C and (a single tag each) D and E. For a targeted run call the binary directly,
+# only for the comma-free shards, C and (a single tag each) D, E and F. For a targeted run call the binary directly,
 # `build-*/tests/yuzu_agent_tests '[tag]'` (docs/build-guide.md, "Direct binary
 # invocation"). A genuinely empty shard is still caught loudly by the checker's
 # 'matched ZERO cases' failure. flake-retry.py strips both the spec and this flag
@@ -1383,46 +1415,58 @@ agent_shard_a_tags = ['ack', 'actions', 'browser_policy', 'drain', 'execution_ar
 agent_shard_b_tags = ['agent', 'liveness', 'mechanism', 'trigger_engine', 'log_handoff', 'posix_actions']
 agent_shard_d_tags = ['7877']
 agent_shard_e_tags = ['f2sentinel']
+agent_shard_f_tags = ['r3chain']
 _agent_e_terms = []
 _agent_e_excl = ''
 foreach t : agent_shard_e_tags
   _agent_e_terms += ['[' + t + ']' + agent_shard_suffix]
   _agent_e_excl += '~[' + t + ']'
 endforeach
+_agent_f_terms = []
+_agent_f_excl = ''
+foreach t : agent_shard_f_tags
+  _agent_f_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
+  _agent_f_excl += '~[' + t + ']'
+endforeach
 _agent_d_terms = []
 _agent_d_excl = ''
 foreach t : agent_shard_d_tags
-  _agent_d_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
+  _agent_d_terms += ['[' + t + ']' + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_d_excl += '~[' + t + ']'
 endforeach
 _agent_a_terms = []
 _agent_a_excl = ''
 foreach t : agent_shard_a_tags
-  _agent_a_terms += ['[' + t + ']' + _agent_d_excl + _agent_e_excl + agent_shard_suffix]
+  _agent_a_terms += ['[' + t + ']' + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_a_excl += '~[' + t + ']'
 endforeach
 _agent_b_terms = []
 _agent_b_excl = ''
 foreach t : agent_shard_b_tags
-  _agent_b_terms += ['[' + t + ']' + _agent_a_excl + _agent_d_excl + _agent_e_excl + agent_shard_suffix]
+  _agent_b_terms += ['[' + t + ']' + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_b_excl += '~[' + t + ']'
 endforeach
 agent_shard_specs = {
   'A': ','.join(_agent_a_terms),
   'B': ','.join(_agent_b_terms),
-  'C': _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + agent_shard_suffix,
+  'C': _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
   'D': ','.join(_agent_d_terms),
   'E': ','.join(_agent_e_terms),
+  'F': ','.join(_agent_f_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
 # `meson test`, so the shards must build it first.
 agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, firewall_plugin_lib]
-# Per-shard meson timeouts. Only shard C is raised (#7135); A, B, D and E keep the old single
+# Per-shard meson timeouts. Only shard C is raised (#7135); A, B, D, E and F keep the old single
 # entry's 240s, because only C was measured to need more. E's 240s sits over a measured
-# standalone case time under its 100s budget (see SHARD E above). D's 240s is sized against its
-# measured case time, about 105s for the 84 [7877] cases on the Windows rig (before dev's 7 File cases were merged in, not yet measured): 44% of 240s, under
-# the 50% budget rule, and about 2.3x headroom, in line with A's 240s over its ~98s once [7877]
+# standalone case time under its 100s budget (see SHARD E above). F's 240s is sized for the
+# chain cases' Windows case time (the measured figures are in docs/ci-architecture.md, Shard F
+# paragraph, because they rot), and it stays 240s: past 120s standalone F is split, never given
+# a longer timeout. D's 240s is sized against its
+# measured case time, now 117 to 118 s for 100 cases on the Windows rig (49% of 240s, right at
+# the 50% budget rule, so almost no headroom; it was about 105s for 84 cases, 44%, before the
+# chain cases came and left); A's 240s sits over its ~98s once [7877]
 # is out. The figure and its source are in the commit message that added D, because it rots.
 #
 # SHARD C's 480s IS A DELIBERATE, TEMPORARY EXCEPTION to docs/testing/unit-test-conventions.md
@@ -1443,7 +1487,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
@@ -1950,6 +1994,7 @@ if build_server
       'unit/server/test_rbac_admin_predicate.cpp', # A2: is_rbac_administrator/is_self_target
       'unit/server/test_rbac_admin_hint.cpp', # #6034: rbac_admin_hint == the real POST assign / PUT enforcement answer, per persona
       'unit/server/test_rbac_role_assignment.cpp', # A2: POST/DELETE .../rbac/roles/{name}/assignments + MCP twins
+      'unit/server/test_rbac_assignment_chaos.cpp', # Gate 5 chaos: concurrent unassign / enforcement flip / identity-row faults
       'unit/server/test_rbac_enforcement_toggle.cpp', # A1: PUT /api/v1/rbac/enforcement + MCP twin
       'unit/server/test_rbac_enforcement_read.cpp', # #6033: GET /api/v1/rbac/enforcement (REST twin of the enforcement fragment)
       'unit/server/test_rbac_enforcement_read_mcp.cpp', # #6033: MCP get_rbac_enforcement
@@ -1975,6 +2020,8 @@ if build_server
       'unit/server/test_oidc_provider.cpp',
       'unit/server/test_oidc_https.cpp', # #5692: discovery + JWKS over TLS, incl. the handler-thread leg
       'unit/server/test_egress_classifier_parity.cpp', # WP10: server oidc_egress_policy.hpp vs the agent twin outbound_address_policy.hpp over one address table
+      'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
+      'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
@@ -2028,6 +2075,7 @@ if build_server
       'unit/server/test_session_account_active.cpp',
       'unit/server/test_clock_drift_monitor.cpp',
       'unit/server/test_dispatch_chokepoint.cpp',
+      'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
       'unit/server/test_arming_param_escalation.cpp', # sg10: schedule/outbox arming judges the parameter-escalated securable
@@ -3992,42 +4040,44 @@ test('server feature option lint',
 # costliest first, each into the cheapest shard so far), not every third case by name, which put the
 # costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
 # on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# 60 s, not 30: with four CI jobs on the Windows runner at once, three of the six ran past 30 s
+# (2026-12-06, about 18 times the idle cost; owner waiver of #8371's keep-30 s acceptance).
 # A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 2 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 3 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '2/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 4 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '3/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 5 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '4/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 6 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 
 # scripts/deploy_build_dlls.py (the Windows build's DLL deploy step) fails on
@@ -4257,6 +4307,18 @@ test('network_config routes definition',
   args: [files('test_network_config_routes_definition.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# ADR-3011 (#9310): static lexical gate over the secret-delivery wiring that no unit test can
+# reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
+# audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
+# passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
+# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+test('secret delivery wiring lexical gate (ADR-3011)',
+  _python3_test,
+  args: [files('test_secret_delivery_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate
@@ -4835,6 +4897,17 @@ if _bash_test.found()
       suite: 'docs',
       timeout: 60,
     )
+    # #8231: the weekly test-database sweep against a fake psql that answers with
+    # CRLF rows, as Windows psql.exe does: every listed name is dropped, and a name
+    # the bash guard refuses turns the run red. The CRLF comes from the fake, so
+    # Linux covers the logic; it was also run once under MSYS2 bash on a Windows
+    # host. Needs python3 for a throwaway TCP listener (skips without it).
+    test('db sweep CRLF psql output (#8231)',
+      _bash_test,
+      args: [files('shell/test_sweep_test_databases_crlf.sh')],
+      suite: 'docs',
+      timeout: 60,
+    )
     # Gateway distribution-cookie policy (F24): the real container entrypoint and the real
     # systemd ExecStartPre string under bash, dash and busybox sh. Exit 77 (skip) when one
     # of the three shells is missing; CI's own step sets YUZU_REQUIRE_ALL_SHELLS=1.
@@ -5023,6 +5096,17 @@ test('server httplib clients use harden_outbound_client lexical gate (#8209)',
   args: [files('test_server_http_no_decompress_lexical.py')],
   suite: 'docs',
   timeout: 60,
+)
+
+# #8277: every outbound connection construct under server/core/src is classified (guarded by the
+# shared destination guard, own policy, or intentionally fixed with a reason), and the guarded files
+# call the guard, pin the connect and (ClickHouse sink) never follow redirects. Lexical; carries its
+# own mutation self-test.
+test('server outbound destination guard wiring lexical gate (#8277)',
+  _python3_test,
+  args: [files('test_server_outbound_destination_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # #8277: every outbound connection construct under agents/ is classified (guarded by the shared
@@ -6340,6 +6424,24 @@ test('policy dispatch wiring lexical selftest',
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #9163: only the sanctioned sites read a dispatch record's owner; the gate scans the server tree and
+# runs its own in-memory mutation self-test.
+test('record owner read site lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_record_owner_read_site_lexical.py')],
+  suite: 'docs',
+  # Reads every server/ and common/ source once, then about a dozen in-memory mutations.
+  timeout: 120,
+)
+# #9163: the result polls bind a stored result to its dispatch record (plugin, action) and owner; the
+# gate pins the wiring structure and runs its own in-memory mutation self-test.
+test('poll owner binding wiring lexical gate (#9163)',
+  _python3_test,
+  args: [files('test_poll_owner_binding_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # WP06 F4: the authorised-pair snapshot. No production create_fragment caller passes an empty

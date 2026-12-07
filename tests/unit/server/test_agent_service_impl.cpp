@@ -40,6 +40,7 @@
 #include "certificate_inventory_store.hpp"
 #include "enrollment_token_rejection.hpp"
 #include "event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: the record owner stamp and ExecutionOwnerKey::owns
 #include "execution_tracker.hpp"
 #include "gateway_mgmt_stub_pool.hpp" // #4672: build_gateway_forward_terminal_failure
 #include "gateway_service_impl.hpp"
@@ -268,6 +269,69 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
     REQUIRE(by_exec->size() == 1);
     CHECK((*by_exec)[0].execution_id == "exec-42");
     CHECK((*by_exec)[0].plugin == "echo");
+}
+
+// #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
+// `ServerImpl::derive_dispatch_caller` stamps it (`record_owner_of(execution_owner_key(session))`)
+// binds a poll only for the session that dispatched, and a different owner on the same id changes
+// nothing.
+TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
+          "conflicting owner leaves the record unchanged (#9163)",
+          "[pg][agent_service][executions][owner_key]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+
+    yuzu::server::auth::Session mina;
+    mina.username = "mina";
+    yuzu::server::auth::Session carol;
+    carol.username = "carol";
+    yuzu::server::auth::Session svc_token; // a service-scoped token minted by mina
+    svc_token.username = "mina";
+    svc_token.token_scope_service = "A";
+    const auto stamp = [](const yuzu::server::auth::Session& s) {
+        return yuzu::server::record_owner_of(yuzu::server::execution_owner_key(s));
+    };
+
+    SECTION("an operator dispatch records the owner and only that operator owns the record") {
+        h.svc.record_command_dispatch("echo-own-1", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+        // The minting account's service-scoped token owns nothing, even for its minter's record.
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a service-scoped session stamps an empty owner: the record is owned by nobody") {
+        CHECK(stamp(svc_token).empty());
+        h.svc.record_command_dispatch("echo-own-2", "echo", "sql", "exec-1", nullptr,
+                                      stamp(svc_token));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(svc_token).owns(*rec));
+    }
+    SECTION("a dispatch with no owner argument records an empty owner") {
+        h.svc.record_command_dispatch("echo-own-3", "echo", "sql", "exec-1");
+        const auto rec = ts.tracker->lookup_command_record("echo-own-3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->owner_key.empty());
+        CHECK_FALSE(yuzu::server::execution_owner_key(mina).owns(*rec));
+    }
+    SECTION("a second dispatch of the same id by another operator changes nothing") {
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-1", nullptr, stamp(mina));
+        h.svc.record_command_dispatch("echo-own-4", "echo", "sql", "exec-2", nullptr, stamp(carol));
+        const auto rec = ts.tracker->lookup_command_record("echo-own-4");
+        REQUIRE(rec.has_value());
+        CHECK(rec->execution_id == "exec-1");
+        CHECK(yuzu::server::execution_owner_key(mina).owns(*rec));
+        CHECK_FALSE(yuzu::server::execution_owner_key(carol).owns(*rec));
+    }
 }
 
 // ── process_gateway_response: per-status branches ──────────────────────────
@@ -785,6 +849,47 @@ TEST_CASE("evaluate_peer_binding: exact match short-circuits to ok (#1128)",
     const std::vector<std::string> wide{"0.0.0.0/0"};
     CHECK(AgentServiceImpl::evaluate_peer_binding(true, "10.0.0.1", "8.8.8.8", false, wide) ==
           O::exact_ok);
+}
+
+// ── ADR-3011 — does the Subscribe peer prove the agent? (stream_identity_bound) ──
+
+TEST_CASE("[stream_identity_bound] no identities is unbound: a plaintext listener and a TLS peer "
+          "with no client certificate both reach here with nothing (ADR-3011)",
+          "[agent_service][stream_identity_bound]") {
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] identities that do not contain the agent id are unbound "
+          "(a mismatched certificate)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> other{"agent-2", "yuzu://install/agent/agent-2"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(other, "agent-1", false, false));
+    // The match is exact: a prefix or a different case is a different identity.
+    const std::vector<std::string> near{"agent-10", "AGENT-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(near, "agent-1", false, false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity the wired recognizer rejects is unbound "
+          "(a foreign CA with a spoofed name)",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "agent-1", /*recognizer_wired=*/true,
+                                                        /*recognised=*/false));
+}
+
+TEST_CASE("[stream_identity_bound] a matching identity with no recognizer wired, or one the "
+          "recognizer accepts, is bound",
+          "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"host.example", "agent-1"};
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", false, false));
+    CHECK(AgentServiceImpl::stream_identity_bound(ids, "agent-1", true, true));
+}
+
+TEST_CASE("[stream_identity_bound] an empty agent id is unbound", "[agent_service][stream_identity_bound]") {
+    const std::vector<std::string> ids{"", "agent-1"};
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound(ids, "", false, false));
+    CHECK_FALSE(AgentServiceImpl::stream_identity_bound({}, "", true, true));
 }
 
 TEST_CASE("evaluate_peer_binding: default (no accommodation) rejects a mismatch (#1128)",
