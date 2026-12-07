@@ -31,8 +31,9 @@ and it is called from two sanctioned derivations in `server.cpp`. `ServerImpl::d
 (a dispatch made through it, for example `/api/command`, records its operator) and
 `ServerImpl::derive_live_dispatch_caller` (#9703: the caller of the DEX perf and process-perf panels and
 the device live cards, which stays system-authorized exactly as the shared `command_dispatch_fn` is and
-takes only the owner from the session, so the dispatch audit row says system while the record names the
-operator). Every other caller records `''`: the shared `command_dispatch_fn` (the policy evaluator,
+takes only the owner from the session, so the dispatch authorization identity is system while the record
+names the operator; the operator-named evidence rows, `dex.device.perf.query`, `dex.device.procperf.query`
+and `device.live.<kind>`, name the session account). Every other caller records `''`: the shared `command_dispatch_fn` (the policy evaluator,
 preflight and REST), the scheduler and the other stored-username
 callers (`caller_for_stored_username`), the outbox replay, deployments, the bundle steps, and the REST
 v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`). A record whose

@@ -535,11 +535,19 @@ its own, so leaving it, and the Scoring **Reload** button, still return to 7d.
   clicked **Load performance**: the server records that operator with the
   command and the panel's result poll reads rows only for a command recorded
   for the operator asking, so another operator who opens the same result URL
-  sees the waiting note and then the timeout note, with no audit row. A
+  sees the waiting note and then the timeout note ("No result is shown for this
+  command. It may belong to another operator, or the device may not have
+  answered. Reload to retry."), with no audit row. An administrator is not
+  exempt from the owner bind. The poll answers `400` for a command id that holds
+  any character other than a letter, a digit, `_` or `-`. If a result never
+  renders for the operator who ran the panel, read
+  `yuzu_exec_correlation_write_degrade_total` first (the dispatch record was not
+  written), then `yuzu_server_poll_record_lookup_degraded_total{surface="dex_perf"}`
+  (the record could not be read). A
   service-scoped API token cannot run the panel: it gets the note "Service-scoped
   API tokens cannot run this tool, because its results can only be read by the
-  operator who ran it and a service-scoped token has no such identity." and
-  nothing is dispatched (one `failure` audit row, `detail`
+  operator who ran it and a service-scoped token has no such identity. Use an
+  operator session." and nothing is dispatched (one `failure` audit row, `detail`
   `service_scoped_refused`; see the Audit log reference). This binds the poll
   only, and is not an authorization control: the stored rows stay readable by
   command id through the generic response readers.

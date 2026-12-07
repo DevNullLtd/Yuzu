@@ -240,6 +240,18 @@ In this entry's `icacls` commands, write a local account as `<computer name>\<ac
 
 **What to do.** Compare each step's pair with the `ITServiceOwner` role's permissions. `reason=forbidden` is the same word whether the minter lacks the grant or the ceiling does, and `service_scoped=true` says the token's ceiling may be the cause. Either change the `ITServiceOwner` ceiling to hold the pair, or run that bundle with an unscoped token whose owner holds it. Do not grant the minter more: it does not cure a ceiling refusal.
 
+## ⚠️ Breaking: a service-scoped API token can no longer run the DEX performance panels or the device Get-live-info cards (#9163, #9703)
+
+**What changed.** The DEX device performance and Top applications panels and the device Get-live-info cards now show a result only to the operator who dispatched the command, and a service-scoped session owns no result poll, so the run step refuses it before anything is dispatched.
+
+**Who is affected.** An integration that drove these panels or cards through the dashboard fragments (`/fragments/dex/device/perf`, `/fragments/dex/device/procperf`, `/fragments/device/live/run`) with a service-scoped API token. Operator sessions, and unscoped tokens used through REST and MCP, are not affected.
+
+**What you will see.** The fragment answers `200` with the note "Service-scoped API tokens cannot run this tool, because its results can only be read by the operator who ran it and a service-scoped token has no such identity. Use an operator session." and nothing is sent to the device. One `failure` audit row is written under the panel's own verb (`dex.device.perf.query`, `dex.device.procperf.query` or `device.live.<kind>`) with `detail` `service_scoped_refused`; a filter on `result=denied` does not find it.
+
+**What to do.** For live device state use `POST /api/v1/dex/devices/{id}/live` or the MCP tool `get_device_live`: each dispatches and reads the answer within the same request, and a service-scoped token keeps its `ITServiceOwner` ceiling there. The DEX performance panels have no live twin; the retained read of fleet application performance over time (`GET /api/v1/dex/perf/app` and MCP `get_dex_app_perf`) is the programmatic alternative for application data.
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
 ## ⚠️ Breaking: components are sent with the daily software sync, and `native` is on by default
 
 **In short.** Every agent of this build sends the components found inside applications (Java archives, native libraries, Python distributions and Node packages) with its daily software sync, and the `native` action is on by default. Nothing needs doing to receive the data. To keep the collection off, set a kill switch (below) on the server before any agent of this build connects. Affected: operators who relied on `native` being switched off, anything that reads the software component views (`GET /api/v1/inventory/software/components`, the MCP tool `query_software_components`), and reviewers of what the agents read on a host. Reference: [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
