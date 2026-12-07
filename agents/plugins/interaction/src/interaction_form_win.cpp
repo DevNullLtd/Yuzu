@@ -627,10 +627,9 @@ HWND next_tab_stop(const FormState& st, HWND from, bool backwards) {
     return stops.empty() ? nullptr : stops[tab_step(stops.size(), at, backwards)];
 }
 
-/// A key typed in a survey's multi-line text box, which IsDialogMessage left unanswered on a real
-/// host (Tab, Shift+Tab, Esc and Enter did nothing and the focus never left the box). The same
-/// effects it has elsewhere: Tab and Shift+Tab move the focus, Esc is IDCANCEL, Enter is the
-/// default button. True when the key was handled; the caller then neither translates nor
+/// A key typed in a survey's multi-line text box, which IsDialogMessage does not answer for Tab,
+/// Shift+Tab, Esc or Enter. The effects are those the keys have elsewhere on the form: Tab and
+/// Shift+Tab move the focus, Esc is IDCANCEL, Enter is the default button. True when the key was handled; the caller then neither translates nor
 /// dispatches it, so the box never sees a tab or a line break as a character.
 bool handle_text_answer_key(FormState& st, const MSG& msg) {
     if (msg.message != WM_KEYDOWN || st.spec->kind != FormKind::survey)

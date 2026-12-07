@@ -311,8 +311,7 @@ inline constexpr unsigned kKeyReturn = 0x0D;
 inline constexpr unsigned kKeyEscape = 0x1B;
 
 /// What a key does with the focus in a survey's multi-line text box. The form acts on these keys
-/// itself: on a real host IsDialogMessage left Tab, Esc and Enter unanswered there, and the focus
-/// could never leave the box.
+/// itself, since IsDialogMessage does not answer Tab, Esc or Enter for that box.
 enum class EditKeyAction { none, next_tab, previous_tab, decline, default_button };
 
 /// Tab to the next tab stop, Shift+Tab to the previous, Esc declines, Enter is the default button's
