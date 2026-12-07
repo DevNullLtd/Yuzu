@@ -44,7 +44,8 @@
 ///     expire by retention, which is 30 days by default; rows written while the retention
 ///     setting is 0 or below never expire), plus the agent's management-group memberships (#6352,
 ///     public key `management_group_memberships`, read-gated by `ManagementGroup`: every group,
-///     static and dynamic and root, in one statement; the enrolment row is NOT touched, so the same
+///     static and dynamic and root, in one transaction of two statements over the groups it locked
+///     at its start; the enrolment row is NOT touched, so the same
 ///     id can reconnect and its next Register attempts to add it back to the root group only).
 ///     The gate deliberately covers this store too (owner ruling, Dave Rae, 2026-11-17):
 ///     `Decommission:Delete` is the authority to remove the device's membership
@@ -54,7 +55,7 @@
 ///     nothing is granted; removal narrows reach and also ends group-targeted compliance policy,
 ///     Guardian and collection-settings coverage of the device, which the owner accepted. Tags stay
 ///     outside the cascade. The outcome audit row records the groups the device left
-///     (`management_group_memberships.groups=<n>:<ids>`, or `<n>:unrecorded` when the ids could not be copied after the delete committed).
+///     (`management_group_memberships.groups=<n>:<ids>`, or, defensively, `<n>:unrecorded` when the ids and the count disagree or building the evidence text failed after the commit).
 ///     This was originally a
 ///     hand-maintained conjunction over the per-store securables (rejected as of
 ///     Decision 9's reversal — see the ADR): it stopped scaling once a fourth

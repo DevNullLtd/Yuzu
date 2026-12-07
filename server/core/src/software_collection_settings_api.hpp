@@ -30,17 +30,36 @@
 #include <optional>
 #include <string>
 
+namespace yuzu::server {
+class CollectionSettingsOrphanOwner;
+}
+
 namespace yuzu::server::software_collection_settings_api {
 
 inline constexpr const char* kVerbUpdate = "software_estate.collection_settings.update";
 inline constexpr const char* kVerbRead = "software_estate.collection_settings.read"; // refusals only
 inline constexpr const char* kGroupTargetType = "ManagementGroup";
 
-/// The stores the functions read; all borrowed.
+/// The stores the functions read; all borrowed. The orphan owner is the fourth argument of the
+/// ONLY constructor that takes the stores, so a surface that builds this struct from its stores
+/// cannot omit it: the three-argument form no longer compiles (#7274). Null is still a value
+/// (the owner is optional at run time, for a rig that reaps nothing), but it must be written out.
+/// The default constructor builds the all-null "not wired yet" value a holder starts from.
 struct Stores {
     SoftwareCollectionSettingsStore* store{nullptr};
     ManagementGroupStore* mgmt_store{nullptr};
     PluginConfigStore* plugin_config_store{nullptr}; ///< the effective read only
+    /// After a PUT that may have landed, the targeted orphan cleanup for the written group
+    /// (software_collection_settings_api.cpp `put`). Null = no cleanup.
+    CollectionSettingsOrphanOwner* orphan_owner{nullptr};
+
+    Stores() = default;
+    Stores(SoftwareCollectionSettingsStore* store_in, ManagementGroupStore* mgmt_store_in,
+           PluginConfigStore* plugin_config_store_in, CollectionSettingsOrphanOwner* owner_in)
+        : store(store_in),
+          mgmt_store(mgmt_store_in),
+          plugin_config_store(plugin_config_store_in),
+          orphan_owner(owner_in) {}
 };
 
 /// False when a store the function needs is not wired (the surface answers 503, no retry hint).

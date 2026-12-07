@@ -2238,8 +2238,20 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
     }
+    // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();
+    s.rules_skipped = rules_skipped();
+    s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     return s;
+}
+
+std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
+    if (!prefer_spark_) // const, immutable for the object's lifetime: no lock needed to decide
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_)
+        return std::nullopt;
+    return guardian_spark_fault_stats(*spark_runtime_);
 }
 
 std::map<SparkType, std::uint64_t> GuardianEngine::unsupported_counts_by_type() const {
@@ -4019,9 +4031,11 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             if (res->verdict_forced)
                 ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
-                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
+                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
-                else
+                    // #7658: the CONFIRMED skip only; the pending skip below is not counted.
+                    rules_skipped_.fetch_add(1, std::memory_order_relaxed);
+                } else
                     preserved_tally_.note_pending(rule.rule_id());
             } else {
                 // #5719: a NON-skipped Armed or Accepted outcome is a rule the runtime (re)built.
@@ -4044,8 +4058,13 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     const bool forced_applies = forced != forced_rebuilds_.end() &&
                                                 !forced_target_key.empty() &&
                                                 forced->second.key == forced_target_key;
-                    rebuild_tally_.note(rule.rule_id(),
-                                        forced_applies ? forced->second.why : res->rebuild_reason);
+                    const auto effective_why =
+                        forced_applies ? forced->second.why : res->rebuild_reason;
+                    rebuild_tally_.note(rule.rule_id(), effective_why);
+                    // #7658: the EFFECTIVE reason decides, not attach_rule's own (which after a
+                    // scoped detach reads key_busy or first_attach for a faulted key).
+                    if (is_unhealthy_reason(effective_why))
+                        rules_rebuilt_unhealthy_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
             if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)

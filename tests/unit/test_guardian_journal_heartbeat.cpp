@@ -262,7 +262,15 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
                                      .detach_claim_failures = 1,
                                      .detach_post_commit_failures = 1,
                                      .claims_dropped_at_stop = 1,
-                                     .ack_maint_exceptions = 1});
+                                     .ack_maint_exceptions = 1,
+                                     // #7658: the two routine Spark-path volume tags.
+                                     .rules_skipped = 1,
+                                     .rules_rebuilt_unhealthy = 1});
+    // #7658: metrics.md names the three Spark runtime catch-counter tags; they have their own
+    // struct + emitter (present including 0 only while the Spark path is live).
+    yuzu::agent::emit_guardian_spark_fault_tags(emitted,
+                                                std::optional<yuzu::agent::GuardianSparkFaultStats>{
+                                                    yuzu::agent::GuardianSparkFaultStats{}});
     emit_guardian_backend_heartbeat_tag(emitted, /*prefer_spark=*/true,
                                         GuardianEngine::SparkAvailability::SparkFailed);
     // rung 9c PR-3: union in the arm-ledger + io-ceiling emitters too - both are

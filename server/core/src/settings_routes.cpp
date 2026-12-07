@@ -3,6 +3,7 @@
 /// Extracted from server.cpp — Phase 1 of the god-object decomposition.
 
 #include "settings_routes.hpp"
+#include "collection_settings_orphan_owner.hpp" // #7274: reap a deleted group's collection settings
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "cert_upload_files.hpp"
@@ -7348,6 +7349,13 @@ void SettingsRoutes::register_routes(
             }
             if (!existing->has_value()) {
                 refuse(404, "group not found");
+                // #7274: a retried delete after a lost reply finds the group already gone. Reap
+                // THIS group's collection settings and history (one group, root guard, absence
+                // checked inside the statement; never the general pass). Best effort: the reply,
+                // status, headers and audit rows are unchanged, and the owner never throws.
+                if (collection_settings_orphan_owner_ != nullptr)
+                    (void)collection_settings_orphan_owner_->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             }
             const std::string key = mgmt_group_delete_audit_key(*mgmt_group_store_, **existing);
@@ -7430,6 +7438,11 @@ void SettingsRoutes::register_routes(
                 log_unrecorded_cascade(*deleted, id, 0, CascadeLogReason::kOutcomeUnknown);
                 refuse(503, "The outcome of the delete is unknown; check the group and its roles "
                             "before trying again, it may have been, or may yet be, deleted");
+                // #7274: the group may be gone; the targeted reap deletes nothing unless it is
+                // absent (see the 404 arm above). The answer and audit rows are unchanged.
+                if (collection_settings_orphan_owner_ != nullptr)
+                    (void)collection_settings_orphan_owner_->reap_group(
+                        id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                 return;
             } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never
@@ -7439,6 +7452,10 @@ void SettingsRoutes::register_routes(
                         bound_audit, req, res, "management_group.delete", "failure",
                         "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", key));
                     refuse(404, "group not found");
+                    // #7274: the race 404 arm; same single-group reap as the pre-read 404.
+                    if (collection_settings_orphan_owner_ != nullptr)
+                        (void)collection_settings_orphan_owner_->reap_group(
+                            id, CollectionSettingsOrphanOwner::Trigger::kDeleteRetry);
                     return;
                 }
                 // Anything else did not delete and is a fault, never a 404 (the root answer
@@ -7469,6 +7486,13 @@ void SettingsRoutes::register_routes(
                                                              row_detail);
                     }))
                 audit_lost = true;
+            // #7274: the group is gone and every audit row is written; reap its collection
+            // settings and history. Best effort and silent to the caller: the owner never throws
+            // and logs and counts its own failure or decline. A restart reaps what a FAILED pass
+            // leaves; a pass DECLINED by the would-wipe rule leaves its set for as long as the
+            // rule holds (see collection_settings_orphan_owner.hpp).
+            if (collection_settings_orphan_owner_ != nullptr)
+                (void)collection_settings_orphan_owner_->sweep_after_group_delete();
             if (audit_lost)
                 set_toast("Group deleted, but its audit record could not be stored", "warning");
             res.set_content(render_management_groups_fragment(), "text/html; charset=utf-8");
