@@ -32,8 +32,9 @@
  *   K8 the keyblock of an OpenPGP blob frames as an OpenPGP packet stream (frame_openpgp_stream) and ends EXACTLY at
  *      its stated length.
  * A blob flagged secret (bit 0), or an OpenPGP keyblock holding a tag 5 or 7 packet, means no certificate from the
- * file. Trailing octets after the last blob refuse the file. K4, K5, K8 and the secret-flag read apply to every
- * OpenPGP or X.509 blob whatever its version, so a blob of another version cannot hide a secret flag by being skipped.
+ * file. Trailing octets after the last blob refuse the file. K4, K5 and the secret-flag read apply to every OpenPGP or
+ * X.509 blob whatever its version, and K8 to the keyblock of every OpenPGP blob whatever its version (an X.509 blob's
+ * keyblock is not an OpenPGP packet stream), so a blob of another version cannot hide a secret flag by being skipped.
  * An X.509 blob (written by gpgsm into the same file), a blob of another type and an OpenPGP blob of a version other
  * than 1 are counted as unsupported and never decoded. Nothing here verifies the checksum.
  */
