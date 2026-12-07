@@ -1152,7 +1152,7 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
         "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // a `..` component
         "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
         "dbl:x:1007:1007::/home//dbl:/bin/sh\n"              // an empty component
-        ":x:1011:1011::/home/anon:/bin/sh\n"                // no name: counted, never a root with an empty user
+        ":x:1011:1011::/home/anon:/bin/sh\n"                // personal-data-ok: synthetic test path; no name, counted
         "ok:x:1008:1008::/home/ok:/bin/sh\n"); // personal-data-ok: synthetic test path
     CHECK(dropped.dropped == 4);
     REQUIRE(dropped.users.size() == 1);
