@@ -5495,6 +5495,20 @@ test('guardian baseline fleet signal drift gate (#5605)',
   timeout: 30,
 )
 
+# #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
+# tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
+# both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by
+# looping the table, agent_registry.cpp must clear, read and PUBLISH (os-labelled, gated on
+# reporting > 0) from it, agent.cpp must keep its one call site, metrics.md must have a row per
+# gauge and tag, and no alert may read them. The C++ pin test stays green under a coordinated
+# rename; this gate does not. Carries its own in-memory mutation self-test. No build required.
+test('guardian spark fault fleet signal drift gate (#7658)',
+  _python3_test,
+  args: [files('test_guardian_spark_fault_fleet_tags_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every
 # health-store freshness read (sweep, perf/net snapshot, both device accessors) passes the ONE
 # kAgentHealthStaleness constant (the tests only ever use windows of 0 and 300 s); the field is
