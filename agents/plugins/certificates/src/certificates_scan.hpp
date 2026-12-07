@@ -30,6 +30,7 @@
 #include "certificates_keystore_java.hpp"
 #include "certificates_keystore_nss.hpp"
 #include "certificates_keystore_pkcs.hpp"
+#include "certificates_ssh_openpgp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,8 @@ namespace yuzu::certificates_scan {
 
 namespace cd = ::yuzu::certificates_discover;
 namespace keystore = ::yuzu::certificates_keystore;
+namespace ssh = ::yuzu::certificates_ssh_openpgp;
+namespace shc = ::yuzu::shared::cert;
 
 // ---- candidates ----
 
@@ -54,10 +57,16 @@ inline constexpr std::array<std::string_view, 15> kTier1Extensions = {
     ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c", ".spc",
     ".p12", ".pfx", ".jks", ".jceks", ".keystore", ".truststore", ".bks", ".ks",
 };
-inline constexpr std::array<std::string_view, 3> kTier1Names = {"cacerts", "jssecacerts", "cert9.db"};
-inline constexpr std::array<std::string_view, 12> kTier2Extensions = {
-    ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
+inline constexpr std::array<std::string_view, 8> kTier1Names = {
+    "cacerts", "jssecacerts", "cert9.db", "authorized_keys", "authorized_keys2", "administrators_authorized_keys",
+    "known_hosts", "ssh_known_hosts",
 };
+inline constexpr std::array<std::string_view, 17> kTier2Extensions = {
+    ".conf", ".cnf", ".cfg", ".config", ".ini", ".yaml", ".yml", ".json", ".xml", ".properties", ".ovpn", ".txt",
+    ".pub", ".gpg", ".pgp", ".asc", ".kbx",
+};
+/// Never opened in any rule: the name of a keyring that holds secret keys (a `.gpg` file is otherwise a candidate).
+inline constexpr std::array<std::string_view, 1> kNeverOpenedNames = {"secring.gpg"};
 /// Recognised by name and reported without a read: no reader exists for them (ADR-3010 D10b).
 inline constexpr std::array<std::string_view, 4> kUnsupportedExtensions = {".kdb", ".bcfks", ".uber", ".sst"};
 inline constexpr std::string_view kUnsupportedName = "cert8.db";
@@ -82,6 +91,8 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 [[nodiscard]] inline cd::Admit candidate(const std::string& name) {
     const std::string lower = lower_of(name);
     const auto in = [](const auto& table, std::string_view v) { return std::ranges::find(table, v) != table.end(); };
+    if (in(kNeverOpenedNames, lower))
+        return cd::Admit::skip;
     if (in(kTier1Names, lower))
         return cd::Admit::read;
     if (lower == kUnsupportedName)
@@ -99,15 +110,16 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 // ---- magic ----
 
 inline constexpr std::string_view kPemMarker = "-----BEGIN ";
-/// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads) or a PKCS#7. Each
+/// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads), a PKCS#7 or an
+/// OpenPGP public key block (the one armor label this reader decodes). Each
 /// is followed by its closing dashes, so `CERTIFICATE REQUEST` and `PRIVATE KEY` are none of them.
-inline constexpr std::array<std::string_view, 4> kCertificatePemLabels = {"CERTIFICATE-----", "TRUSTED CERTIFICATE-----",
-                                                                          "X509 CERTIFICATE-----", "PKCS7-----"};
+inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
+    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----", "PGP PUBLIC KEY BLOCK-----"};
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 /// What the first bytes of a file are.
-enum class Magic { none, pem, der, jks, jceks, sqlite };
+enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh };
 
 /// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
 /// scan_pem applies), so the PEM readers would find a block to read.
@@ -122,25 +134,32 @@ enum class Magic { none, pem, der, jks, jceks, sqlite };
     return false;
 }
 
-[[nodiscard]] inline Magic sniff_magic(std::string_view b) noexcept {
+[[nodiscard]] inline Magic sniff_magic(std::string_view b) {
     const auto starts = [&](std::string_view m) { return b.size() >= m.size() && b.substr(0, m.size()) == m; };
+    if (shc::keybox_magic(b))
+        return Magic::keybox;
     if (starts("\xFE\xED\xFE\xED"))
         return Magic::jks;
     if (starts("\xCE\xCE\xCE\xCE"))
         return Magic::jceks;
     if (starts(keystore::kSqliteMagic))
         return Magic::sqlite;
+    if (shc::openpgp_public_magic(b))
+        return Magic::openpgp;
     // a SEQUENCE whose length is indefinite (0x80) or in one to four following bytes: a certificate, a PKCS#7 or a PKCS#12
     if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0x30 &&
         (static_cast<unsigned char>(b[1]) == 0x80 || (static_cast<unsigned char>(b[1]) >= 0x81 && static_cast<unsigned char>(b[1]) <= 0x84)))
         return Magic::der;
-    return b.find(kPemMarker) != std::string_view::npos ? Magic::pem : Magic::none;
+    if (b.find(kPemMarker) != std::string_view::npos)
+        return Magic::pem;
+    return shc::ssh_key_line_start(b) ? Magic::ssh : Magic::none;
 }
 
-/// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic or
-/// a certificate or PKCS#7 PEM block at the start of a line. A PEM marker of any other label (a private key above
-/// all) is no hit, so such a file gets no read beyond the sniff.
-[[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) noexcept {
+/// FileRoot::sniff_hit of the scan roots: a tier 2 file is read in full when its first bytes hold a binary magic, an
+/// SSH public key line at the start of a line, or a certificate, PKCS#7 or OpenPGP public key PEM block at the start of
+/// a line. A PEM marker of any other label (a private key above all) is no hit, so such a file gets no read beyond the
+/// sniff. The sniff parses nothing: it looks at the first 64 KiB of a file and decides whether the file is read.
+[[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
     const Magic m = sniff_magic(first_bytes);
     return m == Magic::pem ? has_certificate_pem(first_bytes) : m != Magic::none;
 }
@@ -235,7 +254,16 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         if (!tier2)
             cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
     };
+    // a name the SSH grammars own is read by its grammar, never guessed from the bytes
+    if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
     switch (sniff_magic(bytes)) {
+    case Magic::keybox:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::keybox, false);
+    case Magic::openpgp:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+    case Magic::ssh:
+        return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false);
     case Magic::pem: {
         out = cd::parse_cert_file(name, bytes);
         detail::set_format(out, "pem");
@@ -245,6 +273,14 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
             out.objects.push_back(std::move(o));
         for (cd::SourceStatus& g : p7.gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
+        // an armored OpenPGP public key block in the same file (the only armor label read)
+        if (bytes.find("-----BEGIN PGP PUBLIC KEY BLOCK-----") != std::string::npos) {
+            cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false);
+            for (cd::FileObject& o : pgp.objects)
+                out.objects.push_back(std::move(o));
+            for (cd::SourceStatus& g : pgp.gaps)
+                cd::detail::push_unique(out.gaps, std::move(g));
+        }
         return out;
     }
     case Magic::der: {

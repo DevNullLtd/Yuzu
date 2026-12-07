@@ -639,7 +639,7 @@ class CertificatesScanDefinition(unittest.TestCase):
         listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
         self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
         listed_extensions = re.findall(r"[a-z0-9]+", listing.group(1))
-        listed_names = re.findall(r"[a-z0-9.]+", listing.group(2))
+        listed_names = re.findall(r"[a-z0-9._]+", listing.group(2))
         for ext in _constant_list(SCAN, "kTier1Extensions"):
             self.assertIn(ext.lstrip("."), listed_extensions, ext)
         for name in _constant_list(SCAN, "kTier1Names"):

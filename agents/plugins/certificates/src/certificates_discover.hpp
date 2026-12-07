@@ -557,6 +557,9 @@ struct FileObject {
     std::vector<sc::Prop> props;
     std::string alias{};                      ///< the container's own name for it (a keystore alias); empty for a file
     std::string key_association = "unknown";  ///< `present`, `none` or `unknown`: the container's own answer, no key is opened
+    /// The object is delivered only from a read that covered the file to its end: a decoder that proves a file holds
+    /// no secret packet can prove it only over the bytes it was given, so a cut read delivers none of these.
+    bool needs_whole_file{false};
 };
 
 struct ParsedFile {
@@ -841,6 +844,9 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
                     ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
+                    // the gap of the cut (walk_budget or deadline_exceeded) is already in f.parsed.gaps below
+                    if (read.stop != rd::ReadStop::complete)
+                        std::erase_if(parsed.objects, [](const FileObject& o) { return o.needs_whole_file; });
                     for (auto& g : f.parsed.gaps)
                         parsed.gaps.push_back(std::move(g));
                     return parsed;

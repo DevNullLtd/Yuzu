@@ -37,6 +37,7 @@
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
+#include "cert_ssh_openpgp_fixtures.hpp"
 
 
 #include <openssl/pkcs7.h>
@@ -1224,9 +1225,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
     env.key.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
-    env.decode = [](sc::Kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(der, as_of);
-    };
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     Slice out;
     const auto result = cd::run_slice(env, [&](std::string_view row) { out.rows.emplace_back(row); });
     out.exit_code = result.exit_code;
@@ -1525,4 +1524,383 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(chunk.failure.state == "not_attempted");
     CHECK(chunk.failure.reason == "user_dir_unmeasured");
     CHECK(cd::known_reason(chunk.failure.reason));
+}
+
+// ---- SSH public keys, OpenPGP public keyrings and GnuPG keyboxes ----
+
+namespace {
+
+namespace sfx = yuzu::test::ssh_openpgp_fixtures;
+
+std::string text_of(std::span<const unsigned char> b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+}
+
+std::vector<std::string> prop_values(const cd::Item& item, std::string_view key) {
+    std::vector<std::string> out;
+    for (const auto& p : item.occ.props)
+        if (p.key == key)
+            out.push_back(p.value);
+    return out;
+}
+
+std::string key_line_of(std::string_view name) {
+    for (const auto& k : sfx::kSshKeys)
+        if (k.name == name)
+            return std::string(k.line);
+    FAIL("no such fixture");
+    return {};
+}
+
+/// A key line of a type the table does not know (ssh-dss) whose blob leads with its own name.
+std::string dss_line() {
+    std::string blob;
+    for (const std::string_view s : {std::string_view("ssh-dss"), std::string_view("p")}) {
+        const auto n = static_cast<std::uint32_t>(s.size());
+        for (int i = 3; i >= 0; --i)
+            blob += static_cast<char>((n >> (8 * i)) & 0xFF);
+        blob += s;
+    }
+    return "ssh-dss " + yuzu::shared::base64_encode(blob) + " c";
+}
+
+bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+}
+
+Walked scan_walk(FakeTree& tree, const std::string& root = "/r") {
+    return walk_all(scan::scan_source({root, 2}, tree.leg()).read);
+}
+
+} // namespace
+
+TEST_CASE("scan candidates: the SSH names are read by name, the key extensions are sniffed, secring.gpg is never opened",
+          "[certificates_scan][candidates][ssh][openpgp]") {
+    using A = cd::Admit;
+    for (const char* name : {"authorized_keys", "authorized_keys2", "administrators_authorized_keys", "known_hosts", "ssh_known_hosts",
+                             "AUTHORIZED_KEYS", "Known_Hosts"})
+        CHECK(scan::candidate(name) == A::read);
+    for (const char* name : {"id_ed25519.pub", "x.gpg", "x.pgp", "x.asc", "pubring.kbx", "trustedkeys.gpg", "X.PUB"})
+        CHECK(scan::candidate(name) == A::sniff);
+    for (const char* name : {"secring.gpg", "SECRING.GPG", "x.ppk", "x.key"})
+        CHECK(scan::candidate(name) == A::skip);
+    CHECK(scan::kUnsupportedExtensions.size() == 4); // .kbx is read, not unsupported
+    // secring.gpg never reaches the reader, whatever it holds
+    FakeTree tree;
+    tree.files["/r/secring.gpg"] = text_of(sfx::kAlice.binary);
+    tree.files["/r/server.ppk"] = text_of(sfx::kAlice.binary);
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.empty());
+    CHECK(tree.reads.empty());
+}
+
+TEST_CASE("scan sniff: SSH key lines, armored public keys, binary keyrings and keyboxes are hits; private markers are not",
+          "[certificates_scan][sniff][ssh][openpgp]") {
+    CHECK(scan::sniff_hit(key_line_of("ed25519") + "\n"));
+    CHECK(scan::sniff_hit(dss_line() + "\n")); // a recognisable key of an unknown type is a hit: it is then format_unsupported
+    CHECK(scan::sniff_hit(std::string(sfx::kAlice.armored)));
+    CHECK(scan::sniff_hit(text_of(sfx::kAlice.binary)));
+    CHECK(scan::sniff_hit(text_of(sfx::kKeyboxTwoKeys.binary)));
+    CHECK(scan::sniff_magic(text_of(sfx::kKeyboxTwoKeys.binary)) == scan::Magic::keybox);
+    CHECK(scan::sniff_magic(text_of(sfx::kAlice.binary)) == scan::Magic::openpgp);
+    CHECK(scan::sniff_magic(key_line_of("ecdsa_256") + "\n") == scan::Magic::ssh);
+    // a private key marker, a secret keyring header and an armored block of another label are no hit
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n-----END OPENSSH PRIVATE KEY-----\n"));
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN PGP MESSAGE-----\n\nQUJD\n-----END PGP MESSAGE-----\n"));
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN PGP SIGNATURE-----\n\nQUJD\n-----END PGP SIGNATURE-----\n"));
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(40, 's'));
+    CHECK_FALSE(scan::sniff_hit(std::string(secret.begin(), secret.end())));
+    CHECK(scan::sniff_magic("plain prose with ssh-ed25519 in it\n") == scan::Magic::none);
+}
+
+TEST_CASE("scan sniff: a file whose only content is a private key marker or a secret keyring header is read once and never whole",
+          "[certificates_scan][sniff][ssh][openpgp]") {
+    FakeTree tree;
+    tree.files["/r/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n-----END OPENSSH PRIVATE KEY-----\n";
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(40, 's'));
+    tree.files["/r/old.gpg"] = std::string(secret.begin(), secret.end());
+    tree.files["/r/key.pub"] = key_line_of("ed25519") + "\n"; // the positive control: a hit is read again from offset 0
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.size() == 1);
+    CHECK(tree.reads["/r/id_ed25519"] == 1);
+    CHECK(tree.reads["/r/old.gpg"] == 1);
+    CHECK(tree.reads["/r/key.pub"] == 2); // the sniff, then the whole read
+}
+
+TEST_CASE("scan parser: authorized_keys, known_hosts and a .pub give objects of their kind and format",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] = "command=\"/bin/true\",no-pty " + key_line_of("ed25519") + "\n";
+    tree.files["/r/known_hosts"] = "host.example.org " + key_line_of("ecdsa_256") + "\n";
+    tree.files["/r/user.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 3);
+    CHECK(w.gaps.empty());
+    std::map<std::string, const cd::Item*> by_path;
+    for (const auto& i : w.items)
+        by_path[i.occ.store_or_path] = &i;
+    CHECK(by_path["/r/authorized_keys"]->kind == sc::Kind::ssh_key);
+    CHECK(prop_values(*by_path["/r/authorized_keys"], "container.format") == std::vector<std::string>{"ssh_authorized_keys"});
+    CHECK(prop_values(*by_path["/r/authorized_keys"], "ssh.line.option") == std::vector<std::string>{"command", "no-pty"});
+    CHECK(prop_values(*by_path["/r/known_hosts"], "container.format") == std::vector<std::string>{"ssh_known_hosts"});
+    CHECK(prop_values(*by_path["/r/known_hosts"], "ssh.known_hosts.host_count") == std::vector<std::string>{"1"});
+    CHECK(by_path["/r/user.pub"]->kind == sc::Kind::ssh_cert);
+    CHECK(prop_values(*by_path["/r/user.pub"], "container.format") == std::vector<std::string>{"ssh_public_key"});
+    // the bytes of an object are the decoded blob, never the line
+    for (const auto& i : w.items)
+        CHECK(i.id == sc::object_id({i.bytes.data(), i.bytes.size()}));
+}
+
+TEST_CASE("scan parser: a refused line makes the root partial and the good lines are still delivered",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] = key_line_of("ed25519") + "\nthis is not a key line\n" + key_line_of("ecdsa_256") + "\n";
+    tree.files["/r/known_hosts"] = "h.example.org " + dss_line() + "\n";
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.size() == 2);
+    CHECK(has_gap(w, "partial", "unreadable_file"));
+    // an unknown key type (a line that names its own type) is format_unsupported
+    FakeTree dss;
+    dss.files["/r/x.pub"] = dss_line() + "\n";
+    const Walked d = scan_walk(dss);
+    CHECK(d.items.empty());
+    CHECK(has_gap(d, "partial", "format_unsupported"));
+}
+
+TEST_CASE("scan parser: a .txt and an extensionless file of bare key lines reached by the sniff give ssh_key objects",
+          "[certificates_scan][parser][ssh]") {
+    FakeTree tree;
+    tree.files["/r/keys.txt"] = "# my keys\n" + key_line_of("ed25519") + "\n";
+    tree.files["/r/KEYS"] = key_line_of("rsa_3072") + "\n";
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 2);
+    for (const auto& i : w.items) {
+        CHECK(i.kind == sc::Kind::ssh_key);
+        CHECK(prop_values(i, "container.format") == std::vector<std::string>{"ssh_public_key"});
+    }
+    CHECK(w.gaps.empty());
+}
+
+TEST_CASE("scan parser: an OpenPGP keyring, binary or armored, gives certificates in order with offsets and indexes",
+          "[certificates_scan][parser][openpgp]") {
+    FakeTree tree;
+    tree.files["/r/ring.gpg"] = text_of(sfx::kAlice.binary) + text_of(sfx::kBob.binary);
+    tree.files["/r/export.asc"] = std::string(sfx::kCarol.armored) + std::string(sfx::kBob.armored);
+    const Walked w = scan_walk(tree);
+    REQUIRE(w.items.size() == 4);
+    CHECK(w.gaps.empty());
+    for (const auto& i : w.items) {
+        CHECK(i.kind == sc::Kind::openpgp);
+        CHECK(prop_values(i, "container.format") == std::vector<std::string>{"openpgp"});
+    }
+    // binary: the offset is the file offset of the certificate's first packet; armored: none
+    const auto& ring = w.items[2]; // /r/ring.gpg sorts after export.asc
+    CHECK(ring.occ.store_or_path == "/r/ring.gpg");
+    CHECK(w.items[0].occ.store_or_path == "/r/export.asc");
+    CHECK_FALSE(w.items[0].occ.offset.has_value());
+    CHECK(w.items[3].occ.offset == sfx::kAlice.binary.size());
+}
+
+TEST_CASE("scan parser: a secret packet in any stream of an OpenPGP file gives no object from it",
+          "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED: a tag 5 packet of filler stands for a secret key; no key material of any kind is here
+    const sfx::builder::Bytes secret = sfx::builder::packet(5, sfx::builder::Bytes(20, 's'));
+    const std::string secret_text(secret.begin(), secret.end());
+    FakeTree tree;
+    tree.files["/r/a.gpg"] = text_of(sfx::kAlice.binary) + secret_text;
+    const Walked w = scan_walk(tree);
+    CHECK(w.items.empty());
+    CHECK(has_gap(w, "partial", "format_unsupported"));
+    // in an armored file with two public blocks, a secret packet in the SECOND takes the first block's objects too
+    const std::string secret_block = [&] {
+        std::string body = yuzu::shared::base64_encode(text_of(sfx::kBob.binary) + secret_text);
+        std::string out = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n";
+        for (std::size_t i = 0; i < body.size(); i += 64)
+            out += body.substr(i, 64) + "\n";
+        return out + "-----END PGP PUBLIC KEY BLOCK-----\n";
+    }();
+    FakeTree two;
+    two.files["/r/b.asc"] = std::string(sfx::kAlice.armored) + secret_block;
+    const Walked b = scan_walk(two);
+    CHECK(b.items.empty());
+    CHECK(has_gap(b, "partial", "format_unsupported"));
+}
+
+TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
+    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
+    std::string bytes(sfx::kAlice.armored);
+    REQUIRE_FALSE(all_zero(bytes));
+    std::string scratch;
+    const auto parsed = cd::parse_and_wipe(
+        [&scratch](const std::string&, std::string& b) {
+            return yuzu::certificates_ssh_openpgp::parse_openpgp_file(b, false, scratch);
+        },
+        "k.asc", bytes);
+    CHECK(parsed.objects.size() == 1);
+    CHECK_FALSE(scratch.empty());
+    CHECK(all_zero(scratch));
+    CHECK(all_zero(bytes));
+}
+
+TEST_CASE("scan whole file: an object that needs the whole file is not delivered from a read cut at the window",
+          "[certificates_scan][whole_file]") {
+    FakeTree tree;
+    // a window of bytes and one over: the fake parser yields a marked object and an unmarked one from each
+    const std::string cut(static_cast<std::size_t>(cd::kFileWindowBytes) + 1, 'x');
+    const std::string whole(1024, 'x');
+    tree.files["/r/cut.dat"] = cut;
+    tree.files["/r/whole.dat"] = whole;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [](const std::string&, std::string&) {
+        cd::ParsedFile p;
+        for (const bool marked : {true, false}) {
+            cd::FileObject o;
+            o.der = {0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)};
+            o.needs_whole_file = marked;
+            p.objects.push_back(std::move(o));
+        }
+        return p;
+    };
+    root.admit = [](const std::string&) { return cd::Admit::read; };
+    const Walked w = walk_all(cd::file_reader(std::move(root), tree.leg()));
+    std::map<std::string, std::size_t> per_file;
+    for (const auto& i : w.items)
+        ++per_file[i.occ.store_or_path];
+    CHECK(per_file["/r/whole.dat"] == 2); // a file read whole delivers both
+    CHECK(per_file["/r/cut.dat"] == 1);   // the cut read delivers only the unmarked one
+    CHECK(has_gap(w, "partial", "walk_budget"));
+}
+
+TEST_CASE("scan rows: no row holds a comment, an option value, a host name, a salt or a hash of the seeded files",
+          "[certificates_scan][rows][ssh]") {
+    FakeTree tree;
+    tree.files["/r/authorized_keys"] =
+        "command=\"/opt/secret-script --token=hunter2\",from=\"203.0.113.9\" " + key_line_of("ed25519") + " alice@private-laptop\n";
+    tree.files["/r/known_hosts"] = "|1|c2FsdHNhbHRzYWx0c2FsdA==|aGFzaGhhc2hoYXNoaGFzaA== " + key_line_of("ecdsa_256") + "\n" +
+                                   "internal-db.example.org,10.9.8.7 " + key_line_of("rsa_3072") + "\n";
+    const auto req = request_with({}, cd::kScanSourceKinds);
+    const Slice s = run_slice_rows(one_root(tree), req);
+    REQUIRE(s.exit_code == 0);
+    for (const char* secret : {"secret-script", "hunter2", "203.0.113.9", "private-laptop", "c2FsdH", "aGFzaG", "internal-db", "10.9.8.7",
+                               "fixture@example.org"})
+        CHECK_FALSE(any_row_has(s, secret));
+    CHECK(any_row_has(s, "|ssh_key|ok|"));
+    CHECK(any_row_has(s, "ssh.known_hosts.host_count"));
+    CHECK(any_row_has(s, "ssh.line.option"));
+}
+
+TEST_CASE("scan acceptance: a filtered scan returns only the SSH certificate by principal and only the OpenPGP key by user id",
+          "[certificates_scan][ssh][openpgp][acceptance]") {
+    FakeTree tree;
+    tree.files["/r/user.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";                 // principals alice, bob
+    tree.files["/r/host.pub"] = std::string(sfx::kSshCerts[1].line) + "\n";                 // principals web01.example.org, web02.example.org
+    tree.files["/r/alice.gpg"] = text_of(sfx::kAlice.binary);                                 // alice@example.org
+    tree.files["/r/bob.gpg"] = text_of(sfx::kBob.binary);                                     // bob@example.org
+    tree.files["/r/ca.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));                           // an X.509 certificate beside them
+    const auto count_cert_rows = [&](const Slice& s) {
+        return std::ranges::count_if(s.rows, [](const std::string& r) { return r.starts_with("cert|"); });
+    };
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"where", "ssh.principal eq alice"}}, cd::kScanSourceKinds));
+        REQUIRE(s.exit_code == 0);
+        CHECK(count_cert_rows(s) == 1);
+        CHECK(any_row_has(s, "alice-laptop"));
+        CHECK_FALSE(any_row_has(s, "web01-host"));
+        CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return r.starts_with("coverage|"); }));
+        CHECK(s.trailer.starts_with("discover|ok|"));
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"where", "openpgp.user_id contains alice@example.org"}}, cd::kScanSourceKinds));
+        REQUIRE(s.exit_code == 0);
+        CHECK(count_cert_rows(s) == 1);
+        CHECK(any_row_has(s, "Alice Example"));
+        CHECK_FALSE(any_row_has(s, "Bob Example"));
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "ssh_cert"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 2);
+        for (const auto& r : s.rows)
+            if (r.starts_with("cert|"))
+                CHECK(r.find("|ssh_cert|") != std::string::npos);
+    }
+    {
+        const Slice s = run_slice_rows(one_root(tree), request_with({{"kind", "ssh_key"}}, cd::kScanSourceKinds));
+        CHECK(count_cert_rows(s) == 0); // the two .pub files hold certificates, not plain keys
+    }
+}
+
+TEST_CASE("scan parser: a pubring.kbx gives OpenPGP objects; an X.509 blob, a secret blob and a cut file are told apart",
+          "[certificates_scan][parser][openpgp][keybox]") {
+    {
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+        const Walked w = scan_walk(tree);
+        REQUIRE(w.items.size() == 2);
+        CHECK(w.gaps.empty());
+        for (const auto& i : w.items) {
+            CHECK(i.kind == sc::Kind::openpgp);
+            CHECK(prop_values(i, "container.format") == std::vector<std::string>{"gnupg_keybox"});
+        }
+    }
+    { // an X.509 blob: counted format_unsupported, the OpenPGP object still delivered
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxWithX509.binary);
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.size() == 1);
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    { // a blob flagged secret: no object from the file
+        std::string kbx = text_of(sfx::kKeyboxTwoKeys.binary);
+        kbx[32 + 7] = static_cast<char>(kbx[32 + 7] | 1); // flags bit 0 of the first OpenPGP blob
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = kbx;
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "format_unsupported"));
+    }
+    { // a keybox larger than the read window yields no object, and the root says why
+        std::string kbx = text_of(sfx::kKeyboxTwoKeys.binary);
+        kbx.append(static_cast<std::size_t>(cd::kFileWindowBytes), '\0');
+        FakeTree tree;
+        tree.files["/r/pubring.kbx"] = kbx;
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.empty());
+        CHECK(has_gap(w, "partial", "walk_budget"));
+    }
+}
+
+TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with walk_budget",
+          "[certificates_scan][parser][ssh]") {
+    std::string text;
+    const std::string line = "h.example.org " + key_line_of("ed25519") + "\n";
+    for (std::size_t i = 0; i < cd::kMaxCertsPerContainer + 5; ++i)
+        text += line;
+    std::string bytes = text;
+    const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
+    CHECK(parsed.objects.size() == cd::kMaxCertsPerContainer);
+    REQUIRE(parsed.gaps.size() == 1);
+    CHECK(parsed.gaps[0].reason == "walk_budget");
+}
+
+TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is unsupported; a sniff miss says nothing",
+          "[certificates_scan][parser][ssh][openpgp]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    std::string prose = "this file holds words\nand no keys\n";
+    const auto by_name = k::parse_key_file("x.pub", prose, k::KeyFormat::ssh, true);
+    CHECK(by_name.objects.empty());
+    REQUIRE(by_name.gaps.size() == 1);
+    CHECK(by_name.gaps[0].state == "unsupported");
+    CHECK(by_name.gaps[0].reason == "format_unsupported");
+    std::string again = prose;
+    const auto sniffed = k::parse_key_file("x.pub", again, k::KeyFormat::ssh, false);
+    CHECK(sniffed.objects.empty());
+    CHECK(sniffed.gaps.empty());
+    std::string blank = "  \n\n";
+    CHECK(k::parse_key_file("x.pub", blank, k::KeyFormat::ssh, true).gaps.empty());
+    std::string garbage = "not a keyring at all";
+    const auto pgp = k::parse_key_file("pubring.gpg", garbage, k::KeyFormat::openpgp, true);
+    REQUIRE(pgp.gaps.size() == 1);
+    CHECK(pgp.gaps[0].state == "unsupported");
+    std::string pgp_again = garbage;
+    CHECK(k::parse_key_file("pubring.gpg", pgp_again, k::KeyFormat::openpgp, false).gaps.empty());
 }
