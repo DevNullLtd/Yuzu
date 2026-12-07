@@ -340,6 +340,7 @@ agent_test_exe = executable(
     'unit/test_dex_win_poll.cpp',
     'unit/test_dex_perf_breach.cpp',
     'unit/test_net_quality_sampler.cpp',
+    'unit/test_clock_offset.cpp',          # heartbeat clock-offset estimator, jump detector, sleep-inclusive clock
     'unit/test_dex_linux_proc.cpp',
     'unit/test_dex_macos_perf.cpp',
     'unit/test_device_load_read.cpp',        # agent core device load reading: test seam, per-signal containment, real read, sysfs battery leg (Linux)

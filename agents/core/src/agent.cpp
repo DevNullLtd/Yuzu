@@ -70,6 +70,8 @@ __declspec(allocate(".CRT$XCB"))
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
 #include "dex_perf_breach.hpp" // A4: heartbeat device-utilization tags (perf counter reads)
+#include "clock_offset.hpp"            // heartbeat clock-offset estimate and jump detection
+#include "clock_suspend_inclusive.hpp" // sleep-inclusive monotonic clock for jump detection
 #include "net_quality_sampler.hpp" // slice 4a: heartbeat network-quality facts
 #include "guardian_drift_event.hpp" // guardian_event_refused_by_server
 #include "guardian_spark_send.hpp" // rung 7.7a: OutboxEntry -> GuaranteedStateEvent send mapping
@@ -3117,6 +3119,11 @@ public:
                         // ratio. Lambda-local so a reconnect re-baselines (a new
                         // session ships no rate until it has ≥2 readings again).
                         netq::RetransWindow hb_net_retrans_window;
+                        // Clock-offset window and jump baseline. Lambda-local so a new
+                        // session starts empty: its responder may be a different
+                        // gateway or server, whose clock the old samples do not describe.
+                        clockoff::ClockOffsetEstimator hb_clock_estimator;
+                        clockoff::ClockJumpDetector hb_clock_jumps;
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3189,6 +3196,43 @@ public:
                                               std::chrono::steady_clock::now() - start_time_)
                                               .count();
                             tags["yuzu.uptime_s"] = std::to_string(uptime);
+                            // Clock offset against the heartbeat responder (clock_offset.hpp):
+                            // check for a wall-clock jump since the last beat, then report the
+                            // window's estimate from earlier exchanges. Self-reported health
+                            // data only. Contained: the heartbeat loop has no enclosing
+                            // try/catch, and a throw here must not end the heartbeat thread.
+                            if (!cfg_.clock_offset_disable) try {
+                                if (const auto mono = clockoff::suspend_inclusive_now_ms()) {
+                                    const auto wall_ms =
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+                                    if (const auto jump = hb_clock_jumps.observe(
+                                            static_cast<std::int64_t>(wall_ms), *mono)) {
+                                        hb_clock_estimator.flush();
+                                        clock_jumps_.fetch_add(1, std::memory_order_relaxed);
+                                        clock_last_jump_ms_.store(*jump,
+                                                                  std::memory_order_relaxed);
+                                        spdlog::info("Wall clock jumped by {} ms; clock-offset "
+                                                     "samples discarded",
+                                                     *jump);
+                                    }
+                                    if (const auto est = hb_clock_estimator.estimate(*mono)) {
+                                        tags[clockoff::kClockTagOffsetMs] =
+                                            std::to_string(est->offset_ms);
+                                        tags[clockoff::kClockTagUncertMs] =
+                                            std::to_string(est->uncertainty_ms);
+                                    }
+                                }
+                                if (const auto n = clock_jumps_.load(std::memory_order_relaxed);
+                                    n > 0) {
+                                    tags[clockoff::kClockTagJumps] = std::to_string(n);
+                                    tags[clockoff::kClockTagLastJumpMs] = std::to_string(
+                                        clock_last_jump_ms_.load(std::memory_order_relaxed));
+                                }
+                            } catch (...) {
+                                spdlog::debug("Clock-offset heartbeat tags omitted this cycle");
+                            }
                             tags["yuzu.commands_executed"] = std::to_string(static_cast<int64_t>(
                                 metrics_.counter("yuzu_agent_commands_executed_total").value()));
                             tags["yuzu.plugins_loaded"] = std::to_string(plugins_.size());
@@ -3840,7 +3884,31 @@ public:
                             }
 
                             pb::HeartbeatResponse resp;
+                            // Clock-offset timing: wall clock at send, round trip on the
+                            // steady clock (a wall-clock step mid-call cannot corrupt it).
+                            // Read here rather than reusing `sent_at`, which was stamped
+                            // before the tags above were built.
+                            const auto hb_t1_wall_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+                            const auto hb_t1_steady = std::chrono::steady_clock::now();
                             auto status = hb_stub->Heartbeat(&ctx, req, &resp);
+                            const auto hb_rtt_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - hb_t1_steady)
+                                    .count();
+                            if (status.ok() && !cfg_.clock_offset_disable) try {
+                                if (const auto mono = clockoff::suspend_inclusive_now_ms()) {
+                                    if (const auto sample = clockoff::make_sample(
+                                            static_cast<std::int64_t>(hb_t1_wall_ms),
+                                            static_cast<std::int64_t>(hb_rtt_ms),
+                                            resp.server_time().millis_epoch(), *mono))
+                                        hb_clock_estimator.add(*sample);
+                                }
+                            } catch (...) {
+                                spdlog::debug("Clock-offset sample dropped this cycle");
+                            }
                             if (!status.ok()) {
                                 spdlog::warn("Heartbeat failed: {}", status.error_message());
                                 // Orphan condition (#1894): the Subscribe stream is
@@ -5496,6 +5564,12 @@ private:
     // heartbeat path applies its own escalating cooldown keyed on this counter,
     // which survives across re-registrations and resets on a healthy heartbeat.
     std::atomic<int> forced_rereg_streak_{0};
+    // Clock jumps seen by the heartbeat thread since the agent started, and the
+    // size of the latest (clock_offset.hpp). Members, not heartbeat-lambda
+    // locals, so the count survives a reconnect; only the heartbeat thread
+    // writes them and heartbeat threads run one at a time.
+    std::atomic<std::uint64_t> clock_jumps_{0};
+    std::atomic<std::int64_t> clock_last_jump_ms_{0};
     // Set when run() returns due to a fatal STARTUP failure (the #1303 fail-closed
     // TLS posture refused to connect, or an unreadable cert/key) — not a normal
     // stop(). main() maps it to a non-zero exit. Single-threaded: written in run()

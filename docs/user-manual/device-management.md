@@ -396,6 +396,36 @@ After registration, agents maintain a persistent gRPC bidirectional stream with 
 
 Heartbeat interval is configured agent-side (default: 30 seconds). The server's offline threshold is typically 3x the heartbeat interval.
 
+### Endpoint clock offset
+
+Each heartbeat reply carries the responder's clock time (`server_time`). The responder is the gateway for an agent connected through one, otherwise the server. The agent times each heartbeat's round trip and computes how far its own clock is from the responder's:
+
+- **Offset** = agent time at send + half the round trip − responder time. A positive value means the endpoint clock is ahead.
+- **Uncertainty** = half the round trip + 1 ms. The true offset lies within this distance of the reported value, provided the network delay is the same in both directions.
+
+The agent keeps the last eight usable exchanges and reports the one with the shortest round trip, which is the least affected by uneven network delay. An exchange is not used when the call failed, when the reply carries no time (an older responder), or when the round trip exceeds 2 seconds. An exchange older than 10 minutes is dropped. A reconnect starts the window again, since the new responder may be a different machine.
+
+The agent also compares how far its wall clock moved between two heartbeats with a clock that keeps counting while the system sleeps (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows). A difference above 1 second is reported as a clock jump and discards the window. Waking from sleep moves both clocks together and is not a jump; gradual correction by a time service is too small to count as one.
+
+The results are sent as heartbeat status tags:
+
+| Tag | Value | Sent when |
+|---|---|---|
+| `yuzu.clock_offset_ms` | Signed offset in milliseconds | At least one usable exchange is in the window |
+| `yuzu.clock_uncert_ms` | Uncertainty in milliseconds | Together with the offset |
+| `yuzu.clock_jumps` | Clock jumps detected since the agent started | At least one jump has been detected |
+| `yuzu.clock_last_jump_ms` | Signed size of the most recent jump in milliseconds (positive: the clock moved forward) | Together with the jump count |
+
+A missing offset tag means the offset is unknown (for example straight after the agent connects, or after a jump); it is never sent as `0`.
+
+Limits:
+
+- The offset is measured against the responder's clock, not against true time. A gateway or server with a wrong clock makes every agent it answers look wrong by the same amount, so keep gateways and servers synchronised with NTP.
+- The value is reported by the agent itself. It is a health signal and is not used for authorisation, certificate checks or audit timestamps.
+- The agent never changes the endpoint's clock.
+
+This release adds the measurement on the agent only; the server does not yet display or alert on these tags. `--clock-offset-disable` turns the measurement off.
+
 ---
 
 ## Agent CLI Flags
@@ -424,6 +454,7 @@ The full set of agent command-line flags:
 | `--log-max-size` | Size in bytes at which the agent's log file rotates. Applies whenever the agent writes a log file (`--log-file`, or the Windows-service default above), otherwise ignored (env `YUZU_LOG_MAX_SIZE`) | `52428800` (50 MB) |
 | `--log-max-files` | Number of rotated log files kept. Applies whenever the agent writes a log file, otherwise ignored (env `YUZU_LOG_MAX_FILES`) | `5` |
 | `--debug` | Sets the agent's `debug_mode` configuration value to `true`. In this release it enables no extra behaviour: the only effect is that the `status` plugin's `connection` output reports `debug_mode` as `true`. It does not change the log level; use `--log-level debug` or `--verbose` for more logging. No environment variable | off |
+| `--clock-offset-disable` | Stop measuring the endpoint's clock offset against the heartbeat responder (see [Endpoint clock offset](#endpoint-clock-offset)): nothing is computed and no `yuzu.clock_*` heartbeat tag is sent. Deploy-time setting, not a server-side runtime toggle. Env: `YUZU_AGENT_CLOCK_OFFSET_DISABLE` | off |
 | `--update-check-interval` | Seconds between OTA update checks. Values are clamped to between 1 second and 8,760 hours (one year); the startup log line `OTA update checker started (interval=…s)` shows the effective value. Ignored with `--no-auto-update` (env `YUZU_UPDATE_CHECK_INTERVAL`) | `21600` (6 hours) |
 | `--container-runtime-endpoint` | Linux only. Absolute path of ONE read-only unix socket the operator provides in front of the container runtime, used by the `virtualization` plugin's `runtime_posture` action to read container state. Unset, the plugin never opens a socket. The endpoint must admit only the four read-only requests the plugin sends (see [Container runtime posture endpoint](#container-runtime-posture-endpoint-linux-opt-in)). The runtime's own default sockets are refused even when named here. The packaged service unit never sets it; contract and recipes: `docs/virtualization-runtime-posture-design.md` (env `YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT`) | (none) |
 
