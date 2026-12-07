@@ -1554,7 +1554,9 @@ two flags also switch off the VM's carrier abandoning (and with it `+Muacful` fo
 two allocators), which is the likely reason the binary and ETS carriers the storm grew
 were kept: the comparison below changed the strategy and carrier abandoning together, so
 their effects were not measured apart. They are removed from this release's `vm.args`
-(`+MBlmbcs 512` stays). Compared at 5,000 TLS agents, three runs each on one Linux host
+(`+MBlmbcs 512` stays). Compared with the scale suite's `idle_memory` case (`docs/testing/gateway-scale-tests.md`),
+extended by a development harness with a full drop and reconnect that is not yet in this
+release, at 5,000 TLS agents, three runs each on one Linux host
 with a development build using the kTLS transport (2026-12-06), memory two minutes
 after the agents were back was about 10% above its pre-storm level with the two flags
 and level with it (about 0%) without them; ETS carriers kept after the storm fell from
