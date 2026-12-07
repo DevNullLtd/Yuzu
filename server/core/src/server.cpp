@@ -3562,6 +3562,22 @@ public:
                           detail::kGuardianHealthReportingHelp, "gauge");
         metrics_.describe(detail::kGuardianHealthTagRejectedGauge,
                           detail::kGuardianHealthTagRejectedHelp, "gauge");
+        // #7658: the Spark runtime catch-counter fault trio (a count of agents per os) and its
+        // two `{os}` meta gauges, from the SAME table AgentHealthStore::recompute_metrics clears
+        // and publishes from, so a count cannot ship without HELP.
+        for (const auto& m : detail::kGuardianSparkFaultMetrics)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        // #7658: the sweep's own health. The counter is registered at zero so increase() > 0
+        // sees the first failure (describe() alone does not publish a family).
+        metrics_.describe(detail::kHealthSweepFailuresCounter, detail::kHealthSweepFailuresHelp,
+                          "counter");
+        metrics_.counter(detail::kHealthSweepFailuresCounter);
+        metrics_.describe(detail::kHealthSweepLastSuccessGauge, detail::kHealthSweepLastSuccessHelp,
+                          "gauge");
+        metrics_.describe(detail::kGuardianSparkFaultReportingGauge,
+                          detail::kGuardianSparkFaultReportingHelp, "gauge");
+        metrics_.describe(detail::kGuardianSparkFaultTagRejectedGauge,
+                          detail::kGuardianSparkFaultTagRejectedHelp, "gauge");
         // rung 9c PR-3 arm-ledger fleet rollup (Decision 1). Registered from the
         // SAME table AgentHealthStore::recompute_metrics clears and publishes from
         // (guardian_arm_fleet_tags.hpp). RE-STATABLE gauges, not cumulative
@@ -11225,6 +11241,7 @@ public:
         // Spawn fleet health recomputation thread (aggregates agent heartbeat data)
         health_recompute_thread_ = std::thread([this]() {
             spdlog::info("Fleet health recomputation thread started (interval=15s)");
+            detail::HealthSweepLogLimiter sweep_log_limiter; // UP-4: this thread's log limiter
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 // Sleep in small increments for responsive shutdown
                 for (int i = 0; i < 3 && !stop_requested_.load(std::memory_order_acquire); ++i) {
@@ -11238,7 +11255,13 @@ public:
                 // delays revoked-agent teardown by the same amount. Make it
                 // visible.
                 const auto sweep_start = std::chrono::steady_clock::now();
-                health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);
+                // UP-4: a throw inside the sweep is contained and logged (rate-limited); it ends
+                // this sweep only, never the thread or the process, and the next tick runs again.
+                detail::run_health_sweep_contained(
+                    [this] {
+                        health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);
+                    },
+                    metrics_, sweep_log_limiter);
                 // #7429: agents on the retired `tar` plugin name. The flag lives on the sessions
                 // this replica holds (AgentRegistry, not the health store), so it is read here
                 // and set per replica; a count over server-held sessions has a true zero.
