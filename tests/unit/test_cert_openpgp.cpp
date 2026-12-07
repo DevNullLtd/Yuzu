@@ -4,19 +4,18 @@
  * throwaway container and carry its own readings (tests/unit/cert_ssh_openpgp_fixtures.hpp); a case gpg cannot
  * write is built with the packet builder over filler material and says CONSTRUCTED.
  *
- * MUTATION NOTES (each case FAILS if the named guard is removed; each was removed in turn and the case seen red):
- *  - whole-stream framing: dropping the `framing.whole` test in split_openpgp_keyring fails "whole stream" and the
- *    boundary sweep; dropping the `secret_seen` return fails "secret".
- *  - framing refusals: accepting a partial or indeterminate length fails "framing".
- *  - attribute run: not skipping every signature after a user attribute fails "object bytes".
- *  - versions and algorithms: reading a version 5 key, or an unknown algorithm, as version 4 fails "versions" and
- *    "algorithms"; dropping the exact-end test (`c.left() == 0`) fails "algorithms" (one extra octet).
- *  - subpacket areas consumed exactly: dropping the length test in parse_subpackets fails "subpackets".
- *  - selection rules: reading creation, expiry or flags from the unhashed area fails rule 1; taking the first of two
- *    equal subpackets fails rule 3; taking the first of two equal creation times fails rule 5; a fallback to an older
- *    signature fails rule 5; assigning a subkey signature to the wrong subkey fails "subkey association".
- *  - zero expiry: summing a zero key expiration fails "expiry".
- *  - CRC-24: skipping the comparison fails "armor".
+ * MUTATION NOTES (each guard was removed in turn and the named case went red):
+ *  - whole-stream framing: dropping the `framing.whole` test in split_openpgp_keyring fails "a stream is framed whole"
+ *    and "totality, framing"; dropping the `secret_seen` return fails "a secret key or secret subkey packet anywhere".
+ *  - the attribute run (a user attribute and every signature after it): "object bytes".
+ *  - the CRC-24 comparison: "armor".
+ *  - key versions (`body[0] != 4`): "versions" and "totality, framing"; the exact end of the key material
+ *    (`c.left() == 0`): "algorithms".
+ *  - selection rule 1 (creation time and key flags from the hashed area only): "selection rules"; rule 2 (the issuer
+ *    fingerprint is compared with the primary's): "selection rules"; rule 3 (the last of two equal subpackets wins):
+ *    "selection rules"; rule 5 (the later packet on equal creation times): "selection rules".
+ *  - a zero key expiration is no expiry: "expiry".
+ *  - a signature belongs to the nearest preceding subkey: "subkey association".
  */
 
 #include <catch2/catch_test_macros.hpp>

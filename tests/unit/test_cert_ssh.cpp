@@ -3,15 +3,16 @@
  * (agents/shared/cert_ssh.hpp over cert_ssh_blob.hpp). Pure. Fixtures are written by ssh-keygen and carry its
  * own reading (tests/unit/cert_ssh_openpgp_fixtures.hpp).
  *
- * MUTATION NOTES (each case FAILS if the named guard is removed; each was removed in turn and the case seen red):
- *  - trailing bytes: dropping `r.left() != 0` in decode_blob fails "framing" (one byte appended).
- *  - unknown type: accepting a type the table does not know fails "refusal" and the sniff case.
- *  - certificate signature framing (algorithm, payload, nothing after): dropping `sr.left() == 0` fails
- *    "refusal" (the webauthn-sk signature).
- *  - option and value privacy: copying an option value, the comment or a host name into a prop or field fails
- *    "authorized_keys privacy" and "known_hosts privacy".
- *  - counters: a line counted twice or in none fails "every line is in exactly one counter".
- *  - object bytes: bytes that are the line and not the decoded blob fail "identity" and the privacy cases.
+ * MUTATION NOTES (each guard was removed in turn and the named case went red):
+ *  - trailing bytes (`r.left() != 0` in decode_blob): "totality, framing" (one byte appended).
+ *  - the certificate signature's framing, algorithm and payload and nothing after (`sr.left() == 0`; a webauthn-sk
+ *    signature is refused): "refusal".
+ *  - a recognisable key of a type the table does not know (`unknown_named`): "refusal", "bare keys" and "sniff".
+ *  - the sniff of such a key (`ssh_key_line_start`'s second arm): "sniff".
+ *  - the object's bytes being the decoded blob and never the line: "authorized_keys privacy", "known_hosts privacy".
+ *  - the hashed flag of a known_hosts host field: "known_hosts privacy".
+ *  - every line in exactly one counter: "bare keys" and the two privacy cases.
+ *  - a NUL cut, an oversized line and the object cap: "bounds".
  */
 
 #include <catch2/catch_test_macros.hpp>

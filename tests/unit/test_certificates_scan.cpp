@@ -1553,6 +1553,16 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
 }
 
 // ---- SSH public keys, OpenPGP public keyrings and GnuPG keyboxes ----
+//
+// MUTATION NOTES for the cases below and the cases that follow them (each guard was removed in turn and a named case
+// went red): the kind passed to the decoder and the kind carried by a file object ("the driver hands each object's
+// kind", "scan parser"); the needs_whole_file erase ("scan whole file"); the owner test, the link test and the absent
+// owner (`stamp_refused`: "a file the account does not own, or with another link" and the keybox case); the same test
+// before a sniff hit ("the owner and link rule is applied before a sniff"); the presence listing's error, truncation
+// and file-type tests ("a public key beside its private key file says present"); the `-cert.pub` sibling name; the
+// secring.gpg skip in `candidate` and in `keyring_dir_admit`; the SSH arm of the sniff; the secret-packet and secret-blob
+// returns of the parsers; the unknown-type and walk_budget gaps of the SSH parser; the by-name `unsupported` answer; and
+// each of the four name-only admit rules.
 
 namespace {
 

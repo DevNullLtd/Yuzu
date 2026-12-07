@@ -4,14 +4,15 @@
  * (tests/unit/cert_ssh_openpgp_fixtures.hpp); the bounds are exercised with blobs built here over the keyblocks of
  * those fixtures, and the filler is CONSTRUCTED (GnuPG's index, trust data and checksum are never read).
  *
- * MUTATION NOTES (each case FAILS if the named guard is removed; each was removed in turn and the case seen red):
- *  - K1 (length below 6) and the short tail: "K1" and "whole file" fail; K2 (past the buffer): "K2"; K3 (the header,
- *    and no second one): "K3"; K4 (a blob of 15 octets): "K4"; K5 (the keyblock inside the blob, in 64 bits): "K5";
- *    K6 (the cap, with the walk continuing to the end): "K6"; K7 (before K2): "K7"; K8 (the keyblock ends exactly at
- *    its stated length): "K8".
- *  - the whole-file test: dropping `framing.whole` in split_keybox fails "whole file" and "truncation".
- *  - the secret test (flags bit 0, a tag 5 or 7 packet in a keyblock): "secret".
- *  - never-read metadata: reading any octet between the prefix and the keyblock into an object fails "metadata".
+ * MUTATION NOTES (each guard was removed in turn and the named case went red):
+ *  - K1 (a length below 6, and a tail too short for a prefix): "K1", "whole file", "truncation"; K2 (a length past the
+ *    buffer): "K2"; K3 (the header first, whole, versioned, and no second one): "K3"; K4 (a blob of 15 octets): "K4";
+ *    K5 (the keyblock inside the blob, in 64 bits, with a length): "K5"; K6 (the walk continues to the end after the
+ *    cap): "K6"; K7 (before K2): "K2" and "K7"; K8 (the keyblock ends exactly at its stated length): "K8".
+ *  - the whole-file test in split_keybox: "whole file", "K1", "truncation".
+ *  - the secret flag and the secret packet of a keyblock: "secret".
+ *  - a blob version other than 1 and an X.509 blob are counted and skipped: "types and versions", "an X.509 blob".
+ *  - the keybox magic (type 1 and version 1): "a header-only keybox is whole".
  */
 
 #include <catch2/catch_test_macros.hpp>
