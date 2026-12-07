@@ -2189,7 +2189,7 @@ TEST_CASE("discover key directories: the machine tables are valid roots and the 
     }
 }
 
-TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit, as before a whole read",
+TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit and before a whole read",
           "[certificates_scan][owner]") {
     // a root with an owner AND a sniffed name: the refusal comes after the sniff read and before sniff_hit sees the bytes
     FakeTree tree;
