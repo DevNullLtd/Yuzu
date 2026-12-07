@@ -102,9 +102,9 @@ personal data (ADR-0070 D8). The rows are visible at the Forensics read tier onl
 `AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
 correspondents), not only the key owner's.
 
-**ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the two declared departures below (fleet-wide versus single-target, and the DPIA), each with its ruling date.
+**ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
-- *Which files are read:* only the `.pub` halves and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
+- *Which files are read:* only the `.pub` halves, `authorized_keys`, `authorized_keys2` and `known_hosts`, and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
   and parses nothing (D10b).
 - *Link-safe opens, and the regular-file test:* the bounded reader's: no link is followed and an entry that is not a
   regular file is not read (ADR-3008).
@@ -119,8 +119,7 @@ correspondents), not only the key owner's.
   that read as well; it is a separate change.
 - *Fleet-wide versus single-target:* **declared departure (owner ruling, 2026-12-07).** The catalogue row of `scan`
   (`plugin_action_catalogue_certificates.hpp`) is `ReadOnly` at `Security:Read`, gated `AdminOrApproval`,
-  `StoredRowTier::ForensicsRead`, fleet-wide, and the action ships enabled. `scan` therefore returns a superset of
-  what `remote_access_audit` gates as Forensics, single-target and off by default. The row is as found; this decision
+  `StoredRowTier::ForensicsRead`, fleet-wide, and the action ships enabled. `scan` therefore reads, through a fleet-wide action that ships enabled, the per-user SSH key data (Linux accounts uid 0 and 1000 and above only) that `remote_access_audit` gates as Forensics, single-target and off by default. The row is as found; this decision
   does not alter it.
 - *Login evidence:* not collected by this plugin.
 - *DPIA and works-council consultation:* **declared departure (owner ruling, 2026-12-07).** D8 asks the slice decision
@@ -281,7 +280,7 @@ is injected, so `agents/shared` gains no second OpenSSL exception.
 
 An object's bytes are the base64-decoded SSH blob exactly as the line holds it (a certificate's blob whole), or one
 certificate's OpenPGP packets with tag 6, 13, 2 and 14 exactly as encoded; ring trust packets, marker packets, and a
-user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out.
+user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file whose first packet is one of them is not recognised as a keyring by its content (it is read as a keyring only by name) and a stream of nothing else is `format_unsupported`.
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
 
@@ -385,7 +384,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a public key block is public material).
+validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a block labelled public can still hold a secret packet, which makes the whole file yield no object, and the decode temporary of one line is at most 57 bytes).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
