@@ -63,9 +63,26 @@ WIN_READ_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_read.hpp"
 KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
-                "cert_ssh_blob.hpp", "cert_ssh.hpp",
+                "cert_ssh_blob.hpp", "cert_ssh.hpp", "cert_openpgp.hpp",
                 "sealed_token.hpp")
 WIN_READ = WIN_READ_CPP.name
+
+# The SSH and OpenPGP fixtures hold PUBLIC material only and say where they came from.
+FIXTURES = ROOT / "tests/unit/cert_ssh_openpgp_fixtures.hpp"
+FIXTURE_FORBIDDEN = re.compile(r"PRIVATE KEY|private-keys-v1\.d|SECRET KEY|SECRET SUBKEY", re.I)
+FIXTURE_PROVENANCE = (re.compile(r"debian:[\w.-]+@sha256:[0-9a-f]{64}"), re.compile(r"GnuPG \d+\.\d+\.\d+"),
+                      re.compile(r"OpenSSH_\d+\.\d+"))
+
+
+def fixture_findings(text: str) -> list[str]:
+    out = [f"{FIXTURES.name}: names {m.group(0)!r} (the fixtures hold public material only)"
+           for m in FIXTURE_FORBIDDEN.finditer(text)]
+    for rx in FIXTURE_PROVENANCE:
+        if not rx.search(text):
+            out.append(f"{FIXTURES.name}: does not record its provenance ({rx.pattern})")
+    return out
+
+
 KEYCHAIN = KEYCHAIN_CPP.name
 
 # ---- 1. OpenSSL ----
@@ -454,6 +471,10 @@ def scan() -> list[str]:
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
+    if FIXTURES.is_file():
+        out.extend(fixture_findings(FIXTURES.read_text(encoding="utf-8")))
+    else:
+        out.append(f"{FIXTURES.name}: not found")
     if WIN_READ_HPP.is_file():
         out.extend(table_findings(WIN_READ_HPP.read_text(encoding="utf-8")))
     if WIN_READ_CPP.is_file():
@@ -744,6 +765,14 @@ def self_check() -> list[str]:
     for good in good_shapes:
         if findings("self", good):
             errs.append(f"self-check: flagged {good!r}: {findings('self', good)}")
+    provenance = ("// debian:trixie-slim@sha256:" + "a" * 64 + " GnuPG 2.4.7 OpenSSH_10.5p1\n")
+    if fixture_findings(provenance):
+        errs.append(f"self-check: flagged good fixture text: {fixture_findings(provenance)}")
+    for bad in (provenance + "// the secret key of x", provenance + "// private-keys-v1.d", provenance + "-----BEGIN PGP PRIVATE KEY BLOCK-----"):
+        if not fixture_findings(bad):
+            errs.append(f"self-check: did not flag fixture text {bad!r}")
+    if not fixture_findings("// nothing recorded\n"):
+        errs.append("self-check: did not flag fixtures with no provenance")
     return errs
 
 

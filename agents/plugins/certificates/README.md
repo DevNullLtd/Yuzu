@@ -245,6 +245,25 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `ssh.line.option` | text | `prop` row | an authorized_keys option NAME, or the known_hosts marker cert-authority or revoked (never a value) |
 | `ssh.known_hosts.hashed` | bool | `prop` row | the known_hosts host field is hashed (the salt and hash are never returned) |
 | `ssh.known_hosts.host_count` | int | `prop` row | how many host patterns the known_hosts line names (the names are never returned) |
+| `openpgp.version` | int | `field` row | OpenPGP key version (4) |
+| `openpgp.fingerprint` | text | `field` row | key fingerprint, 40 lowercase hex digits |
+| `openpgp.key_id` | text | `field` row | long key id, the last 16 hex digits of the fingerprint |
+| `openpgp.created` | time | `field` row | key creation time |
+| `openpgp.expires` | time | `field` row | key expiry as the self-signature claims it (absent when it never expires) |
+| `openpgp.key.alg` | text | `field` row | public key algorithm name |
+| `openpgp.key.bits` | int | `field` row | key size in bits |
+| `openpgp.key.curve` | text | `field` row | elliptic curve name, or the OID in hex when unnamed |
+| `openpgp.user_id` | text | `field` row | a user id (a name and an e-mail address as the key's owner wrote them) |
+| `openpgp.usage` | text | `field` row | a usage the primary key's self-signature claims: certify, sign, encrypt or authenticate |
+| `openpgp.revoked` | bool | `field` row | a revocation self-signature of the primary key is present |
+| `openpgp.self_sig.hash_alg` | text | `field` row | hash algorithm of the self-signature the expiry and usage come from |
+| `openpgp.subkey.fingerprint` | text | `field` row | a subkey's fingerprint (each subkey's fields follow it) |
+| `openpgp.subkey.alg` | text | `field` row | a subkey's algorithm name |
+| `openpgp.subkey.bits` | int | `field` row | a subkey's size in bits |
+| `openpgp.subkey.created` | time | `field` row | a subkey's creation time |
+| `openpgp.subkey.usage` | text | `field` row | a usage a subkey's binding signature claims |
+| `openpgp.subkey.expires` | time | `field` row | a subkey's expiry as its binding signature claims it |
+| `openpgp.subkey.revoked` | bool | `field` row | a revocation self-signature of the subkey is present |
 | `occ.added` | time | `prop` row | when the store recorded the certificate (store-added time) |
 | `occ.modified` | time | `prop` row | when the store last changed the entry |
 | `file.birth` | time | `prop` row | file birth time |

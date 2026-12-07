@@ -23,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_filter.hpp>
+#include <cert_openpgp.hpp>
 #include <cert_ssh.hpp>
 #include <cert_x509.hpp>
 
@@ -485,6 +486,16 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
         for (const auto& f : cert::decode_ssh({reinterpret_cast<const unsigned char*>(blob.data()), blob.size()}).fields)
             emitted.insert(f.key);
     }
+    // the OpenPGP decoder's keys come from the gpg fixtures
+    for (const auto* k : {&ssh_fx::kAlice, &ssh_fx::kBob, &ssh_fx::kCarol, &ssh_fx::kEveRevoked}) {
+        const auto split = cert::split_openpgp_keyring(k->binary, 4);
+        for (const auto& c : split.certs)
+            for (const auto& f : cert::decode_openpgp({reinterpret_cast<const unsigned char*>(c.bytes.data()), c.bytes.size()},
+                                                      [](std::span<const unsigned char> d) {
+                                                          return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+                                                      }).fields)
+                emitted.insert(f.key);
+    }
     for (const auto& key : emitted) {
         INFO("emitted key " << key);
         const cert::KeyInfo* info = cert::find_key(key);
@@ -941,6 +952,18 @@ TEST_CASE("cert_filter: SSH principals and OpenPGP-style repeated values are mat
     CHECK(hit(alice_bob, "ssh.principal eq bob"));
     CHECK(hit(only_bob, "ssh.principal contains ob"));
     CHECK(cert::parse_where("ssh.principle eq alice").error == "unknown_key");
+    // OpenPGP user ids are matched by any value
+    cert::ObjectRecord pgp;
+    pgp.kind = cert::Kind::openpgp;
+    pgp.id = std::string(64, 'b');
+    pgp.decode = cert::DecodeStatus::ok;
+    pgp.fields = {{"openpgp.user_id", cert::FieldType::text, "Bob Example <bob@example.org>", std::nullopt},
+                  {"openpgp.user_id", cert::FieldType::text, "Bob Second <bob.second@example.org>", std::nullopt}};
+    CHECK(hit(pgp, "openpgp.user_id contains @example.org"));
+    CHECK(hit(pgp, "openpgp.user_id contains bob.second"));
+    CHECK_FALSE(hit(pgp, "openpgp.user_id contains alice"));
+    CHECK(hit(pgp, "kind eq openpgp"));
+    CHECK(cert::parse_where("openpgp.userid contains x").error == "unknown_key");
     // an X.509-only predicate never matches an SSH object that decoded
     cert::ObjectRecord key = record({});
     key.kind = cert::Kind::ssh_key;
