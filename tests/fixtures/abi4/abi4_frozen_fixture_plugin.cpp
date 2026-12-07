@@ -34,6 +34,7 @@ const YuzuPluginDescriptor kDescriptor = {
     /* .abi_version             = */ 4,
     /* .name                    = */ "abi4_frozen_fixture",
     /* .version                 = */ "1.0.0",
+    /* cutover-ok: the fixture's own name for the ABI 4 plugin load tests it serves */
     /* .description             = */ "Frozen ABI4-layout fixture plugin for loader backward-compat tests",
     /* .actions                 = */ kActions,
     /* .init                    = */ fixture_init,

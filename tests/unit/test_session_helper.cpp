@@ -325,6 +325,7 @@ TEST_CASE("session helper: the plugin reads the daemon's values, as one live mir
     Run run;
     run.hello({listed("session_fixture_plugin")});
 
+    // cutover-ok: a key the daemon removes between two calls of this one run
     SECTION("a value changes between two calls, and a key the daemon no longer has is gone") {
         CHECK(lines_of(run.call(1, "ask", {{"mode", "pref"}}, kPrefOne)) == "echo|ask\npref|one");
         CHECK(lines_of(run.call(2, "ask", {{"mode", "pref"}}, kPrefTwo)) == "echo|ask\npref|two");

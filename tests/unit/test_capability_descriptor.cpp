@@ -1,6 +1,6 @@
 /**
  * test_capability_descriptor.cpp — PR1.1 / #2204 ABI 3→4 descriptor tests, and
- * the ABI 5 append's backward compatibility.
+ * the ABI 5 append: ABI 1-4 layouts load with no session tables.
  *
  * Covers:
  *   - The ABI version macros widen to [1,5] (never narrow, never reorder).
@@ -93,7 +93,7 @@ constexpr const char* kPluginExt = ".so";
  * Locate a compiled fixture plugin by its meson target name: a tests/meson.build
  * shared_library with name_prefix: '' lands at <builddir>/tests/<name><ext>.
  * These fixtures' ABSENCE must FAIL the test, not skip it: their whole point is
- * proving backward compatibility against a real old-layout binary, and a "not
+ * proving that a real ABI 4-layout binary loads, and a "not
  * found -> skip" result would silently stop proving anything.
  */
 fs::path find_fixture(std::string_view base_name) {
@@ -402,7 +402,7 @@ TEST_CASE("plugin B2: gated_action_descriptor_count ignores a populated count wh
     CHECK(yuzu::agent::gated_action_descriptor_count(&d) == 0);
 }
 
-// ── ABI 5 append: older layouts and undeclared plugins ─────────────────────
+// ── ABI 5 append: ABI 1-4 layouts and undeclared plugins ───────────────────
 
 TEST_CASE("ABI4 fixture: a real old-layout plugin loads and has no session tables",
           "[capability][abi5][loader]") {

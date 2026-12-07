@@ -149,14 +149,14 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             found.append(("helper-mode", f"{path} names RouteMode::helper; only agent.cpp and "
                           f"session_helper.cpp may{HINT}"))
     if "RouteMode::helper" not in core.get(AGENT_CPP, ""):
-        found.append(("helper-mode", f"{AGENT_CPP} no longer names RouteMode::helper: the session "
+        found.append(("helper-mode", f"{AGENT_CPP} does not name RouteMode::helper: the session "
                       f"helper's dispatch has no route{HINT}"))
 
     # Handle replay and the bridge stop, in agent.cpp.
     agent = core.get(AGENT_CPP, "")
     for rid, pattern, why in REQUIRED_AGENT:
         if not re.search(pattern, agent, re.DOTALL):
-            found.append((rid, f"{AGENT_CPP} no longer holds this ordering: {why}{HINT}"))
+            found.append((rid, f"{AGENT_CPP} does not hold this ordering: {why}{HINT}"))
     loops = len(re.findall(_SHUTDOWN_LOOP, agent))
     if loops != 2:
         found.append(("two-shutdown-loops", f"{AGENT_CPP} has {loops} plugin shutdown loops, expected "
@@ -174,9 +174,9 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             found.append(("no-bounded-call", f"{path} calls bounded_call directly; the session and "
                           f"win_ files use the shared bounded driver (ADR-3008){HINT}"))
     if not _RUNEX.search(core.get(WIN_SESSION_TASK_CPP, "")):
-        found.append(("runex-only", f"{WIN_SESSION_TASK_CPP} no longer spells RunEx: this pin is stale{HINT}"))
+        found.append(("runex-only", f"{WIN_SESSION_TASK_CPP} does not spell RunEx: this pin is stale{HINT}"))
     if not _LOOKUP.search(core.get(WIN_ACCOUNT_SID_CPP, "")):
-        found.append(("lookup-only", f"{WIN_ACCOUNT_SID_CPP} no longer spells LookupAccountName: this "
+        found.append(("lookup-only", f"{WIN_ACCOUNT_SID_CPP} does not spell LookupAccountName: this "
                       f"pin is stale{HINT}"))
 
     # The task is stored with the descriptor the code gives it: without TASK_DONT_ADD_PRINCIPAL_ACE the
@@ -229,7 +229,7 @@ def selftest() -> int:
     expect("helper-mode" in ids(mutated(base, core_other, lambda t: t + canonical("auto m=RouteMode::helper;"))),
            "helper-mode: RouteMode::helper named in another file was NOT detected")
     expect("helper-mode" in ids(mutated(base, AGENT_CPP, lambda t: t.replace("RouteMode::helper", "RouteMode::daemon"))),
-           "helper-mode: the helper shim no longer naming it was NOT detected")
+           "helper-mode: the helper shim not naming it was NOT detected")
 
     expect("replay-before-write" in ids(mutated(base, AGENT_CPP, lambda t: t.replace("->replay_rows(", "->rows_for(", 1))),
            "replay-before-write: deleting the replay call was NOT detected")

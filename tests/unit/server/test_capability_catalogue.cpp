@@ -832,10 +832,10 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
     }
 }
 
-/// Exact-row pins for the `interaction` plugin's seven rows. The five dialog and do-not-disturb
-/// rows moved here from fragment d unchanged except for the stored-row tier; `survey_result` is a
-/// read and `survey_cancel` needs Infrastructure Write and no approval (owner decisions). Every
-/// row is in the Forensics read tier, because the tier is per plugin and the answers name the
+/// Exact-row pins for the `interaction` plugin's seven rows, each in the stored-row tier and none in
+/// fragment d; `survey_result` is a read and `survey_cancel` needs Infrastructure Write and no
+/// approval (owner decisions). Every row is in the Forensics read tier, because the tier is per
+/// plugin and the answers name the
 /// account that gave them. The generic invariants accept ANY seeded securable, gate and tier, so
 /// without this pin a dropped flag (answers readable at Response:Read) or a re-typed gate ships
 /// green. Checked on the fragment AND as the composed registry classifies each row.
@@ -899,7 +899,7 @@ TEST_CASE("capability catalogue: the interaction rows pin their exact classifica
     REQUIRE(set.has_value());
     CHECK(set->contains("interaction"));
 
-    // Fragment d no longer holds an interaction row: a second copy would be Ambiguous.
+    // Fragment d holds no interaction row: a second copy would be Ambiguous.
     for (const auto& row : capdecls::plugin_action_catalogue_d())
         CHECK(row.plugin != "interaction");
 }

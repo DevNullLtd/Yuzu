@@ -919,7 +919,7 @@ TEST_CASE("session bridge: release_calls ends the wait of a parked call and tell
         CHECK_FALSE(pipe->closed); // the helper has its grace, as for a call that ran out of time
     }
 
-    // A call that begins afterwards waits as before.
+    // A call that begins afterwards waits too.
     pipe->helper = answer_ok;
     CHECK(h.call().rc == 0);
 }
@@ -1964,7 +1964,7 @@ TEST_CASE("session bridge: an answer the store has not taken is not lost to a ca
           std::vector<std::string>{"stream_id|" + id, "state|cancelled", "cancelled_members|1"});
     const auto read = h.result_of(id);
     CHECK(has_line(read, "answer|yes")); // stored with the cancellation, not dropped by it
-    CHECK(read.provenance.empty()); // and no longer held
+    CHECK(read.provenance.empty()); // and not held
     CHECK(std::ranges::count(read.lines, "status|answered") == 1);
     CHECK(std::ranges::count(read.lines, "status|cancelled") == 1);
     CHECK(h.events("row_dropped") == 0);
