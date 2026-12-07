@@ -1547,6 +1547,21 @@ above the level before the storm at 5,000 agents, not for the pre-storm level. T
 effect at 20,000 agents and above has not been measured: check
 `yuzu_gw_beam_memory_bytes` and the container working set after a reconnect drill.
 
+*Update 2026-12-07: the binary and ETS allocators are on the VM's default strategy.*
+The figures above were measured with `+MBas aobf` and `+MEas aobf` in `vm.args`. Those
+two flags also switch off the VM's carrier abandoning, which is why the binary and ETS
+carriers the storm grew were kept. They are removed from this release's `vm.args`
+(`+MBlmbcs 512` stays). Compared at 5,000 TLS agents, three runs each on one Linux host
+with a development build using the kTLS transport (2026-12-06), memory two minutes
+after the agents were back was about 10% above its pre-storm level with the two flags
+and level with it (about 0%) without them; ETS carriers kept after the storm fell from
+about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change measurably,
+and idle CPU stayed within run-to-run spread. At 20,000 agents the post-storm figure
+could not be judged, because the pre-storm level was still rising in every run; ETS
+carriers kept after the storm were again much lower without the flags (about 38 MiB
+against about 524 MiB). These are single-host figures, not sizing figures: keep sizing
+for the post-storm level and check it with a reconnect drill.
+
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
 a release built on a glibc Linux host (the `.deb` and `.rpm`) have it; the default

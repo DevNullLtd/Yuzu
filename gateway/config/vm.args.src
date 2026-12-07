@@ -39,10 +39,23 @@
 ## does not size an async thread pool; +A above does that.)
 +SDcpu 0:0
 
-## Memory allocator tuning for many small processes
-+MBas aobf
+## Largest multiblock carrier size for the binary allocator (KiB).
+## 2026-12-07: the binary (+MBas) and ETS (+MEas) allocators are back on the
+## VM's default strategy. Until this date both were set to `aobf`, which also
+## turns off carrier abandoning (acul 0), so partly used carriers that a
+## reconnect storm grew stayed with their allocator instance instead of being
+## pooled and given back. In a three-run-per-setting comparison at 5,000 idle
+## TLS agents (development build with the kTLS transport, one Linux host,
+## 2026-12-06), memory two minutes after a full drop and reconnect sat about
+## 10% above its pre-storm level with `aobf` and level with it (about 0%) on
+## the default strategy; ETS carriers kept after the storm fell from about
+## +117 MiB to +20 MiB. Idle memory and reconnect time did not differ
+## measurably; mean idle CPU was slightly higher on the default strategy
+## (0.25 against 0.24 cores at 5,000), within run-to-run spread. At 20,000
+## agents the drop-level comparison could not be judged (the pre-storm level
+## was still rising), though ETS carriers kept after the storm were again far
+## lower without `aobf` (+38 MiB against +524 MiB).
 +MBlmbcs 512
-+MEas aobf
 
 ## Idle-memory allocator settings. Most of a gateway's agents are idle, each
 ## holding a small process heap; these settings let the VM give back pages it
