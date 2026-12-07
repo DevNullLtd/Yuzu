@@ -16,8 +16,9 @@
 /// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is the one read here that is gated: it opens many files an operator never
-/// named, so a dispatch needs an administrator or an approval; `delete` removes a certificate from a
-/// system/user store or keychain.
+/// named, so a dispatch needs an administrator or an approval; it takes one keystore password by reference
+/// (`keystore_secret_ref`, ADR-3011), and a dispatch that names the reference is judged under PluginSecret:Read;
+/// `delete` removes a certificate from a system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -26,8 +27,8 @@
 /// certificates action are withheld from a reader without a global `Forensics:Read`, exactly
 /// like the stored rows of a plugin on the `Forensics` securable (the same set, the same SQL
 /// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
-/// when it is read, by the plugin that wrote it. Dispatch stays on the row's own securable and gate, so none of this
-/// changes who can launch an action. There is no second read tier and no second permission
+/// when it is read, by the plugin that wrote it. Dispatch is judged on the row's own securable, parameter escalation
+/// and gate, so none of this changes who can launch an action. There is no second read tier and no second permission
 /// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
