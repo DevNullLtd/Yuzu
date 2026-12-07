@@ -3500,8 +3500,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     gate-report download, has a line that starts with `gh release upload` (after `- run:` or
     environment assignments; a job that only echoes those strings is not told apart) and no
     step-level `if:` or `continue-on-error` that could skip or excuse a step; that each gated
-    release.yml job's own text has exactly one push (PUSH_MARKERS; a script it runs is not
-    counted), so no second push, such as a release tag pushed with `docker push`, can sit outside
+    release.yml job's own text has exactly one push (PUSH_MARKERS; a script or action it
+    runs is not counted), so no second push, such as a release tag pushed with `docker push`, can sit outside
     the order chain;
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the

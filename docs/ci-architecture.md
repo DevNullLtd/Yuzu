@@ -1753,11 +1753,15 @@ the repository scripts a job names, and counting a remote reusable workflow as a
 unless the job is a gated release job or listed as not a release image. A job whose own text names
 a registry retag tool (crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or
 `cosign copy`) fails even if it is a gated release job or is listed as not a release image, and a
-gated job's own text may push only once (a script it runs is not counted): release tags move only
-through `image-publish.sh tag`. It reads text, so it cannot see a push assembled at run time (an
-`eval`, a command read from a file) or inside a remote action. It also pins the gate-before-push
-order, `--release`, the evidence upload and its status function, `--error-on=any` and the refresh
-argument.
+gated job's own text may push only once (a script or action it runs is not counted): release tags
+move only through `image-publish.sh tag`. It reads text, so it cannot see a push assembled at run
+time (an `eval`, a command read from a file) or inside a remote action. Nor does it see a tag call
+or retag tool reached through a variable, a wrapper script or an action (local or marketplace), an
+ordinary push of a release tag from a job listed as not a release image (that listing's rationale
+is the review point), a raw registry API write, or a `docker` push with global flags before `push`:
+the owner ruling on #9273 scoped these lexical checks to accidental edits, not disguised scripts.
+It also pins the gate-before-push order, `--release`, the evidence upload and its status function,
+`--error-on=any` and the refresh argument.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
 script (the release's checksums file and tarball were verified with `cosign verify-blob` when
