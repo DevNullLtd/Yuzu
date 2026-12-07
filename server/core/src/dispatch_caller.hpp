@@ -58,12 +58,18 @@ struct DispatchCaller {
     /// `nullopt`. See each surface's `CallerFn` doc comment for its specific
     /// fail-closed contract.
     yuzu::server::authz::VisibleSet exec_visible;
-    /// True ONLY for a background/system dispatcher that has no session at
-    /// all (a policy-engine tick, a scheduled fire with no operator in the
-    /// loop, ...). Set explicitly at each such call site — never a default
-    /// stand-in for "principal happens to be empty" — so a background
-    /// dispatch is a deliberate, greppable statement rather than a value
-    /// that merely looks the same as an unwired one.
+    /// True when the dispatch is authorized as the SYSTEM identity, with no
+    /// operator principal: a background dispatcher with no session at all (a
+    /// policy-engine tick, a scheduled fire with no operator in the loop, ...),
+    /// and ONE operator-driven exception, `ServerImpl::derive_live_dispatch_caller`
+    /// (#9703: the DEX perf/procperf polls and the device live cards). There the
+    /// authorization identity is still system and `principal` stays empty, but
+    /// `command_execution.owner_key` records the dispatching operator, so the
+    /// result poll can bind to them (a display bind, not an authorization
+    /// control). Set explicitly at each such call site — never a default
+    /// stand-in for "principal happens to be empty" — so a system dispatch is
+    /// a deliberate, greppable statement rather than a value that merely looks
+    /// the same as an unwired one.
     bool system = false;
 
     /// #1398: mirrors `auth::effective_role(session) == auth::Role::admin`
