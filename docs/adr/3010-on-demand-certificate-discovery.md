@@ -274,7 +274,7 @@ account on a default install, writable by whoever an operator or a service made 
 whether its password equals the configured secret, and needs no row to do it. A PKCS#12 stops at the first candidate
 that verifies, and a miss runs two or three more derivations at an iteration count the file's author chooses (up to
 1,000,000, about 0.06 to 0.07 s each on the vendored OpenSSL), so a hit and a miss differ by about 0.14 s a file,
-visible from the file's access timing; a reader of the rows sees `ks.opened_with` directly. One planted file is one
+visible to whoever times the scan's answer; a reader of the rows sees `ks.opened_with` directly. One planted file is one
 equality guess, so the guess rate is the number of planted files a scan reaches (at most 50,000 names in a directory,
 D10) times the number of scans run with the reference. The 0.14 s is the measured cost of the derivations alone; no
 end-to-end timing run has been made. If the secret changes between two slices of one scan, a keystore whose certificates were
