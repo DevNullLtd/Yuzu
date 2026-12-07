@@ -3098,6 +3098,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // layout erasure (idempotent), so a row left by an earlier deactivation is
                     // removed; it never changes this answer.
                     else {
+                        // Provenance BEFORE the replay sweep, as DELETE's already-inactive
+                        // branch does: an account SCIM did not provision is never swept here.
+                        if (!provenance_ok(auth_mgr, audit_store, req, resource->username,
+                                           resource->scim_id, "scim.user.deactivated", res)) {
+                            record_request(auth_mgr, "replace", res.status);
+                            return;
+                        }
                         std::vector<std::string> swept;
                         if (!converge_inactive_sweep_or_respond(
                                 DeprovisionCtx{scim_store, token_store, analytics_store},
@@ -3291,6 +3298,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                           // else: genuinely already inactive: the idempotent credential sweep
                           // runs again, then the best-effort layout erasure (see PUT).
                           else {
+                              // Provenance BEFORE the replay sweep (see PUT).
+                              if (!provenance_ok(auth_mgr, audit_store, req, resource->username,
+                                                 resource->scim_id, "scim.user.deactivated",
+                                                 res)) {
+                                  record_request(auth_mgr, "patch", res.status);
+                                  return;
+                              }
                               std::vector<std::string> swept;
                               if (!converge_inactive_sweep_or_respond(
                                       DeprovisionCtx{scim_store, token_store, analytics_store},
@@ -3457,6 +3471,43 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                            record_request(auth_mgr, "delete", res.status);
                            return;
                        }
+                       // Mirror inactive BEFORE the mapping row goes: the issuance gate reads the
+                       // mirror (an orphaned link also refuses), so from here a still-cached
+                       // session cannot mint, the second sweep below catches every mint in the
+                       // window, and a retry of any later failure finds an inactive resource and
+                       // converges through the already-inactive branch. Same failure arm as
+                       // deactivate(): the account is already down but the mirror still reads
+                       // active, so a retry meets deprovision_role_ok's 404 (the failed-
+                       // set_active shape, never converging).
+                       if (!scim_store->set_active(id, false)) {
+                           spdlog::error("ScimRoutes: ScimStore::set_active(false) failed for "
+                                        "scim_id={} on DELETE after the underlying account was "
+                                        "removed - inconsistent state, failing closed (500); a "
+                                        "retry will 404 and the mirror stays stale (#5673 / "
+                                        "#5214)",
+                                        id);
+                           send_scim_error(res, 500, "failed to persist the deactivated state");
+                           audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
+                                "auth account deactivated but scim_resource mirror write "
+                                "failed; " + revoke_detail);
+                           record_request(auth_mgr, "delete", 500);
+                           return;
+                       }
+                       if (post_removal_sweep_or_respond(ctx, auth_mgr, audit_store, req, res,
+                                                         resource->username, id,
+                                                         "scim.user.deleted", erased_principals,
+                                                         revoke_detail) ==
+                           AccountRemoval::Refused) {
+                           // The account is already down and the mapping row stays: the same
+                           // post-commit follow-ups the success path runs, and the retry converges.
+                           if (erased_principals.empty())
+                               erased_principals.push_back(resource->username);
+                           flag_owner_deprovisioned(engine_principal_store, auth_mgr, audit_store,
+                                                    req, resource->username);
+                           run_deprovisioned_hook(on_deprovisioned, erased_principals);
+                           record_request(auth_mgr, "delete", res.status);
+                           return;
+                       }
                    } else {
                        // Already deactivated — still re-verify provenance
                        // before the DELETE removes the mapping row, so a
@@ -3484,23 +3535,17 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        }
                    }
 
-                   // M-ATOMICITY (UP-5): check the ScimStore write too. On
-                   // the resource->active branch above, the AuthManager
-                   // write already succeeded — a failure here leaves the
-                   // account deactivated but the mapping row still present.
-                   // delete_by_scim_id's tri-state return distinguishes a
-                   // real DB error (nullopt — fail closed below so the IdP
-                   // retries) from "the mapping row is already gone" (false
-                   // — a concurrent/duplicate DELETE beat us to it; UP-N4/
-                   // FIX-4: that is idempotent SUCCESS, not a failure — the
-                   // account is deleted either way). The resource->active
-                   // branch above never calls set_active(false), so after a
-                   // failure here the mirror still reads active while the
-                   // account is already deactivated: a retry meets
-                   // `deprovision_role_ok`'s 404 and does NOT converge or
-                   // re-sweep (a documented residual, the same as a failed
-                   // set_active in deactivate(); the operator deletes any
-                   // leftover token by id).
+                   // M-ATOMICITY (UP-5): check the ScimStore write too. On the
+                   // resource->active branch above, the AuthManager write already succeeded and
+                   // the mirror already reads inactive, so a failure here leaves the account
+                   // deactivated, every credential swept and the mapping row still present:
+                   // a retry sees an inactive resource, re-runs the idempotent sweep through the
+                   // already-inactive branch and then deletes the mapping row.
+                   // delete_by_scim_id's tri-state return distinguishes a real DB error (nullopt
+                   // - fail closed below so the IdP retries) from "the mapping row is already
+                   // gone" (false - a concurrent/duplicate DELETE beat us to it; UP-N4/FIX-4:
+                   // that is idempotent SUCCESS, not a failure - the account is deleted either
+                   // way).
                    auto delete_result = scim_store->delete_by_scim_id(id);
                    if (!delete_result.has_value()) {
                        spdlog::error("ScimRoutes: ScimStore::delete_by_scim_id failed for "
@@ -3524,24 +3569,6 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                    "(concurrent/duplicate DELETE); treating as idempotent "
                                    "success",
                                    id);
-                   }
-                   // UP-3: only the branch that ran a fresh revoke sweeps again, and only
-                   // now that the mapping row is gone (the issuance gate refuses an orphaned
-                   // link). On a non-persisted sweep the best-effort erasure still runs: the
-                   // account and mapping are already deleted.
-                   const DeprovisionCtx sweep_ctx{scim_store, token_store, analytics_store};
-                   if (resource->active &&
-                       post_removal_sweep_or_respond(sweep_ctx, auth_mgr, audit_store, req, res,
-                                                     resource->username, id, "scim.user.deleted",
-                                                     erased_principals, revoke_detail) ==
-                           AccountRemoval::Refused) {
-                       if (erased_principals.empty())
-                           erased_principals.push_back(resource->username);
-                       flag_owner_deprovisioned(engine_principal_store, auth_mgr, audit_store, req,
-                                                resource->username);
-                       run_deprovisioned_hook(on_deprovisioned, erased_principals);
-                       record_request(auth_mgr, "delete", res.status);
-                       return;
                    }
                    // Set-and-proceed (UP-N2) — see the matching comment in
                    // `deactivate()`. `revoke_detail` is empty for the

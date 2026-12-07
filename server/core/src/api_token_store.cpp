@@ -643,6 +643,22 @@ enum class PrincipalLock { Acquired, PinFailed, LockFailed };
                                                 : PrincipalLock::LockFailed;
 }
 
+// A failed principal lock at a site that is NOT the issuance transaction (rotate, confirm, the pair
+// resolution, the sweep, revoke): the response text, one per cause, and a warn line carrying the
+// failed statement's text (PQerrorMessage can echo the principal id: it goes to the log only, as a
+// key token, never into the response). Both texts contain "rotation lock", which
+// engine_store_error_class.hpp classifies as retryable. The issuance sites keep their own counted
+// path (`note_issuance_store_unavailable`). Fails closed either way: the caller aborts the txn.
+[[nodiscard]] const char* note_principal_lock_failure(PGconn* conn, PrincipalLock outcome,
+                                                      std::string_view site,
+                                                      const std::string& principal_id) {
+    const bool pin = outcome == PrincipalLock::PinFailed;
+    spdlog::warn("[{}] principal lock {} failed at {} (principal {}): {}", kStoreName,
+                 pin ? "isolation pin" : "acquire", site, ::yuzu::log_key_token(principal_id),
+                 ::yuzu::log_key_token(PQerrorMessage(conn)));
+    return pin ? "failed to set rotation lock isolation level" : "failed to acquire rotation lock";
+}
+
 } // namespace
 
 // ── Construction ─────────────────────────────────────────────────────────────
@@ -963,7 +979,6 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
     }};
     auto hash = sha256_hex(raw);
     auto token_id = hash.substr(0, 24); // Display ID — 24 hex chars (96 bits, collision-resistant)
-    auto now = now_epoch();
 
     // principal_kind is bound as a parameter ($7): "human" by default, or
     // "engine" once the engine block above has validated the mint (design doc
@@ -989,6 +1004,9 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         }
         if (test_hook_after_issuance_lock_)
             test_hook_after_issuance_lock_();
+        // Read AFTER the lease and the lock wait: the bearer's expiry recheck and the new row's
+        // created_at / lifetime origin must not carry a time taken before a queued wait.
+        const auto now = now_epoch();
         std::optional<ApiToken> caller_row;
         if (auto refusal = recheck_bearer_caller(conn, caller, principal_id, now, caller_row)) {
             error_msg = *refusal;
@@ -1535,8 +1553,11 @@ void ApiTokenStore::resolve_rotation_pair_after_revoke(const std::string& princi
     // becomes a plain standalone credential and (crucially) drops out of the
     // sweep's predecessor scan (overlap_expires_at -> 0).
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired)
+        const auto lock = lock_principal_read_committed(conn, principal_id);
+        if (lock != PrincipalLock::Acquired) {
+            (void)note_principal_lock_failure(conn, lock, "resolve_rotation_pair", principal_id);
             return false;
+        }
         pg::PgResult r = pg::exec_params(
             conn,
             "UPDATE api_token_store.api_tokens "
@@ -1725,8 +1746,9 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
     // effect (or its absence), never an interleaved half-state. The ≤2
     // ceiling therefore holds under concurrency.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
-            error_msg = "failed to acquire rotation lock";
+        const auto lock = lock_principal_read_committed(conn, principal_id);
+        if (lock != PrincipalLock::Acquired) {
+            error_msg = note_principal_lock_failure(conn, lock, "rotate_engine_credential", principal_id);
             return false;
         }
 
@@ -1941,8 +1963,9 @@ ApiTokenStore::confirm_rotation(const std::string& principal_id, const std::stri
     // atomically in this same transaction, and can't race a concurrent
     // rotate/confirm/sweep for the same principal.
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
-            error_msg = "failed to acquire rotation lock";
+        const auto lock = lock_principal_read_committed(conn, principal_id);
+        if (lock != PrincipalLock::Acquired) {
+            error_msg = note_principal_lock_failure(conn, lock, "confirm_rotation", principal_id);
             return false;
         }
 
@@ -2693,8 +2716,9 @@ ApiTokenStore::confirm_token_rotation(const std::string& successor_token_id,
     std::string confirmed_group;
 
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
-            error_msg = "failed to acquire rotation lock";
+        const auto lock = lock_principal_read_committed(conn, principal_id);
+        if (lock != PrincipalLock::Acquired) {
+            error_msg = note_principal_lock_failure(conn, lock, "confirm_token_rotation", principal_id);
             return false;
         }
 
@@ -3400,8 +3424,10 @@ ApiTokenStore::SweepResult ApiTokenStore::sweep_expired_rotations(int64_t now) {
         // so this sweep can't race a concurrent manual rotate/confirm for
         // the same principal.
         const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
-            if (lock_principal_read_committed(conn, predecessor.principal_id) !=
-                PrincipalLock::Acquired) {
+            const auto lock = lock_principal_read_committed(conn, predecessor.principal_id);
+            if (lock != PrincipalLock::Acquired) {
+                (void)note_principal_lock_failure(conn, lock, "rotation_sweep",
+                                                  predecessor.principal_id);
                 pair_outcome = PairRevokeOutcome::kFailed;
                 return false;
             }
@@ -3692,8 +3718,9 @@ ApiTokenStore::revoke_for_principal(const std::string& principal_id) {
     // needed; the UPDATE's own WHERE clause is the authoritative "what
     // changed" answer (#1033).
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired) {
-            error_msg = "failed to acquire rotation lock";
+        const auto lock = lock_principal_read_committed(conn, principal_id);
+        if (lock != PrincipalLock::Acquired) {
+            error_msg = note_principal_lock_failure(conn, lock, "revoke_for_principal", principal_id);
             return false;
         }
         pg::PgResult res = pg::exec_params(

@@ -1104,13 +1104,13 @@ Stated plainly, this does not cover:
   deleted, which also revokes a token minted in that
   window by a session that was still cached. A second sweep that does not
   persist answers `500`. Retrying a `PATCH`/`PUT` `active:false`, or a `DELETE`
-  of an already-deactivated user, runs it again until it persists; a `DELETE`
-  of an active user (the retry answers `404`), a `POST /Users` with
-  `active:false` (the retry answers `409`) and a failure after the account is
+  (of an active user too: it writes the SCIM resource inactive before the second
+  sweep and the mapping delete), runs it again until it persists; a `POST /Users`
+  with `active:false` (the retry answers `409`) and a failure after the account is
   deactivated that stops the call before the second sweep (the mirror write
   answering `500 failed to persist the deactivated state`, or a failed durable
   session wipe) do not converge. A mint that lands after that second sweep,
-  inside the same cache bound, is the residual. In every case that does not
+  inside the same cache bound, is the residual. In either case that does not
   converge, an administrator deletes each leftover token by id with
   `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
   API-tokens list; the route needs an administrator or elevated session and is
@@ -1118,7 +1118,7 @@ Stated plainly, this does not cover:
   administrator API token is the simplest way to run the remedy; a local cookie
   session needs a fresh proof only if its account has an enrolled factor, an OIDC
   cookie session needs the identity provider's `amr` proof, and a SAML cookie
-  session is refused), and when the `500` names sessions ends them with
+  session is refused; a step-up window of 0 or less (`--mfa-step-up-window-secs`) turns the gate off), and when the `500` names sessions ends them with
   `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, the
   same step-up; an `oidc:` or `saml:` principal id is accepted). The only
   operator route that revokes a human user's tokens in one step is the dashboard

@@ -2740,6 +2740,70 @@ TEST_CASE("ScimRoutes: DELETE of an active user whose mapping-row delete fails a
     // The first revoke's detail follows, space separated (same grammar as every other row).
     CHECK(rows[0].detail.find(" api_tokens_revoked=") != std::string::npos);
     CHECK(rows[0].detail.find(" sessions_revoked=") != std::string::npos);
+
+    // The mirror was written inactive BEFORE the mapping delete, so the retry takes the
+    // already-inactive branch and converges (it does not meet the 404 of a still-active mirror).
+    const auto mirror = f.scim_store->get_by_scim_id(id);
+    REQUIRE(mirror.has_value());
+    CHECK_FALSE(mirror->active);
+    auto retry = f.del("/scim/v2/Users/" + id);
+    REQUIRE(retry);
+    CHECK(retry->status == 204);
+    CHECK_FALSE(f.scim_store->get_by_scim_id(id).has_value());
+}
+
+// ── DELETE of an ACTIVE user whose second sweep does not persist converges on retry ──────────────
+
+TEST_CASE("ScimRoutes: DELETE of an active user whose second sweep does not persist keeps the "
+          "mapping row with the mirror inactive; the retry sweeps the token and removes the row",
+          "[pg][scim][routes][adr2001][deprovision][issuance][failclosed][retry]") {
+    Fixture f;
+    f.token_store->set_issuance_gate(
+        [&](const std::string& p) { return decide_issuance(f.scim_store.get(), p); });
+    StarvedTokenStore starved{f.auth_db.dsn()};
+    HookedScim h{f, /*throws=*/false, &starved.store};
+    const auto id = json::parse(f.post("/scim/v2/Users", {{"userName", "rosalind"}})->body)["id"]
+                        .get<std::string>();
+    const std::string oidc_principal = oidc::oidc_principal_id(kWindowIssuer, "sub-rosalind");
+    REQUIRE(f.scim_store->upsert_link(kWindowIssuer, "sub-rosalind", id));
+
+    ResourceRowLock lock{f.auth_db.dsn(), id};
+    auto route = std::async(std::launch::async,
+                            [&] { return h.send(f, "DELETE", "/scim/v2/Users/" + id); });
+    LockReleaseGuard guard{lock};
+    REQUIRE(wait_until_route_parked(f.auth_db.dsn()));
+    // A cached session mints while the mirror still reads active.
+    auto late = f.token_store->create_token_for(IssuanceCaller::interactive(), "late",
+                                                oidc_principal, 0);
+    REQUIRE(late.has_value());
+    auto hog = starved.pool.try_acquire_for(std::chrono::seconds{5});
+    REQUIRE(hog);
+    lock.release();
+    auto res = route.get();
+    hog.reset();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+
+    // The mirror is inactive and the mapping row is still there, the gate is closed, and the
+    // token the second sweep could not revoke is still live.
+    const auto mirror = f.scim_store->get_by_scim_id(id);
+    REQUIRE(mirror.has_value());
+    CHECK_FALSE(mirror->active);
+    CHECK_FALSE(f.token_store
+                    ->create_token_for(IssuanceCaller::interactive(), "later", oidc_principal, 0)
+                    .has_value());
+    CHECK(f.token_store->list_active_for_principal(oidc_principal).size() == 1);
+    const auto partial = audit_rows(f, "scim.user.deleted", id);
+    REQUIRE(partial.size() == 1);
+    CHECK(partial[0].result == "partial");
+
+    // The retry (fault removed) takes the already-inactive branch: sweep, then the row goes.
+    auto retry = h.send(f, "DELETE", "/scim/v2/Users/" + id);
+    REQUIRE(retry);
+    CHECK(retry->status == 204);
+    CHECK_FALSE(f.token_store->validate_token(*late).has_value());
+    CHECK(f.token_store->list_active_for_principal(oidc_principal).empty());
+    CHECK_FALSE(f.scim_store->get_by_scim_id(id).has_value());
 }
 
 // ── create with active:false whose mirror write fails (G8C-COMP-3) ───────────────────────────────
@@ -2792,6 +2856,35 @@ TEST_CASE("ScimRoutes: create with active:false whose mirror write fails answers
     // The first revoke's detail follows (same grammar as the deactivate/delete arm).
     CHECK(row.detail.find(" api_tokens_revoked=") != std::string::npos);
     CHECK(row.detail.find(" sessions_revoked=") != std::string::npos);
+}
+
+TEST_CASE("ScimRoutes: DELETE of an active user whose mirror write fails answers 500 with the "
+          "mirror-failure detail; the retry meets the removed account (404, not converging)",
+          "[pg][scim][routes][delete][deprovision]") {
+    Fixture f;
+    const auto id = json::parse(f.post("/scim/v2/Users", {{"userName", "tamsin"}})->body)["id"]
+                        .get<std::string>();
+    ScimResourceUpdateFault fault{f.auth_db.pool()};
+    fault.arm();
+    auto res = f.del("/scim/v2/Users/" + id);
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(res->body.find("failed to persist the deactivated state") != std::string::npos);
+    CHECK_FALSE(f.auth_mgr.get_user_role("tamsin").has_value());
+    const auto mirror = f.scim_store->get_by_scim_id(id);
+    REQUIRE(mirror.has_value());
+    CHECK(mirror->active); // the mirror write failed, so it still reads active
+
+    const auto rows = audit_rows(f, "scim.user.deleted", id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "failure");
+    const std::string prefix = "auth account deactivated but scim_resource mirror write failed; ";
+    CHECK(rows[0].detail.rfind(prefix, 0) == 0);
+
+    auto retry = f.del("/scim/v2/Users/" + id);
+    REQUIRE(retry);
+    CHECK(retry->status == 404);
 }
 
 // ── Post-deprovision erasure hook (ADR-0071, deprovision_erasure.hpp) ───────

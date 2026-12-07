@@ -33,8 +33,9 @@ CHECK 7 (every principal lock goes through the pin). In api_token_store.cpp the 
   `lock_principal_read_committed`, which runs
   `pin_read_committed(` (`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`) BEFORE the lock, and the
   helper is called from at least 8 sites (mint, rotate, token and engine confirm, engine rotate,
-  the pair resolution after a revoke, the sweep re-assert, `revoke_for_principal`): a bare lock
-  at a database default of REPEATABLE READ or SERIALIZABLE takes its snapshot before it waits.
+  the pair resolution after a revoke, the sweep re-assert, `revoke_for_principal`), each as the
+  FIRST statement of its transaction lambda: a bare lock, or a statement before the pin, at a
+  database default of REPEATABLE READ or SERIALIZABLE takes its snapshot before it waits.
 CHECK 6 (the counters reach /metrics). server.cpp describes each of the five issuance counters once
   and publishes each from its own accessor (`gauge("<name>").set(static_cast<double>(
   api_token_store_->issuance_<x>()))`), so a counter that is incremented in the store but never
@@ -269,6 +270,15 @@ def check(read=_read_disk, files=None) -> list[str]:
         if calls < 8:
             fails.append(f"CHECK 7: lock_principal_read_committed is called from {calls} sites, "
                          "expected at least 8 (every principal-lock transaction)")
+        # Each call is the FIRST statement of its transaction lambda (optionally bound to a
+        # local, switched on or tested): nothing may run, and so take a snapshot, before the pin.
+        first = (r"\[[^\]]*\]\s*\([^()]*\)\s*(?:->\s*bool\s*)?\{ ?"
+                 r"(?:const auto \w+ = |switch \(|if \()?$")
+        for m in re.finditer(r"(?<!PrincipalLock )\block_principal_read_committed\s*\(", rest):
+            if not re.search(first, rest[max(0, m.start() - 160):m.start()]):
+                fails.append("CHECK 7: a lock_principal_read_committed( call is not the first "
+                             "statement of its transaction lambda: "
+                             + rest[max(0, m.start() - 60):m.start() + 40])
 
     # CHECK 6
     srv_live = live.get(SERVER_CPP, "")
@@ -338,9 +348,14 @@ def _selftest() -> list[str]:
          lambda s: s.replace("SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
                              "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", 1), "CHECK 7"),
         ("a principal-lock site stops using the helper", STORE_CPP,
-         lambda s: s.replace("lock_principal_read_committed(conn, principal_id) != PrincipalLock::Acquired",
-                             "lock_principal_removed(conn, principal_id) != PrincipalLock::Acquired", 1),
+         lambda s: s.replace("const auto lock = lock_principal_read_committed(conn, principal_id);",
+                             "const auto lock = lock_principal_removed(conn, principal_id);", 1),
          "CHECK 7"),
+        ("a statement runs before a principal lock", STORE_CPP,
+         lambda s: s.replace("const auto lock = lock_principal_read_committed(conn, principal_id);",
+                             "(void)PQexec(conn, \"SELECT 1\");\n"
+                             "        const auto lock = lock_principal_read_committed(conn, principal_id);",
+                             1), "CHECK 7"),
         ("a counter is no longer published", SERVER_CPP,
          lambda s: s.replace('metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")',
                              'metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total_x")', 1),

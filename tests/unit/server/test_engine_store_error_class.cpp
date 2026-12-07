@@ -209,6 +209,7 @@ TEST_CASE("classify_engine_store_error: round-trip over every error string "
         {"token is not a human-owned credential", E::ClientValidation},
         {"credential is not currently active — nothing to rotate", E::ClientValidation},
         {"failed to acquire rotation lock", E::Transient},
+        {"failed to set rotation lock isolation level", E::Transient},
         {"no active credential to rotate — mint one first", E::Transient},
         {"overlap window would exceed the predecessor credential's expiry", E::ClientValidation},
         {"overlap window would exceed the successor credential's expiry", E::ClientValidation},
@@ -276,7 +277,7 @@ TEST_CASE("classify_engine_store_error: round-trip over every error string "
 
     // See the TEST_CASE-level comment: this pins accidental drift in THIS
     // table, not drift between this table and the source.
-    REQUIRE(cases.size() == 41); // 39 -> 41: #3015 secret-required + secret-mismatch strings
+    REQUIRE(cases.size() == 42); // 39 -> 41: #3015 secret-required + secret-mismatch strings; 42: the rotation lock isolation-pin text
 
     for (const auto& c : cases) {
         CAPTURE(c.message);

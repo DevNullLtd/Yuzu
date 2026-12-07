@@ -266,9 +266,10 @@ void set_database_default_isolation(const std::string& dsn, const std::string& l
 
 // True once a backend of THIS test database is waiting on an advisory lock (the queued revoke or
 // confirm). Scoped to the test database: advisory locks of other databases show in pg_locks.
-// Polled against a deadline, never a fixed sleep.
+// Polled against a deadline, never a fixed sleep; the 10 s deadline matches the park wait in
+// `run_parked`, so a loaded runner cannot fail this poll while the park itself is still allowed.
 bool wait_for_advisory_waiter(const std::string& dsn) {
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 200; ++i) {
         PgConn conn{PQconnectdb(dsn.c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
         PgResult r{PQexec(conn.get(),
