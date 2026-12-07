@@ -421,7 +421,7 @@ def wipe_guard_findings(src: str) -> list[str]:
         body = _function_body(ident, re.compile(rf"\b{fn}\s*\([^)]*\)\s*\{{"))
         decl = re.search(rf"\bstd::string\s+{buf}\s*\([^;]*;", body)
         if not decl:
-            out.append(f"{KEYSTORE_FILE}: {fn} no longer declares std::string {buf} (the buffer the gate pins: update this gate)")
+            out.append(f"{KEYSTORE_FILE}: {fn} declares no std::string {buf} (the buffer the gate pins: update this gate)")
             continue
         end = body.find(";", decl.end())
         following = body[decl.end():end] if end != -1 else ""
