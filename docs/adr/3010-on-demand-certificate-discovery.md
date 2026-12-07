@@ -259,7 +259,8 @@ each such try is a decrypt the budget is asked for first). The row says which op
 `operator_password`, `no_password`, `empty_password`, `default_password` or `not_verified`) and never says the
 password. Because the delivered secret is tried first, a keystore it opens does not say whether another candidate
 would also have opened it. A password is tried on offline keystore files only, never on a keychain, token, smart card
-or HSM, and every attempt is charged to the file's budget (D10d), whose limits are the ones D10d states. The text of
+or HSM, and every key derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states;
+a JKS or JCEKS check derives no key. The text of
 the password reaches no row, cursor, log line, audit row or stored parameter; the UTF-16 form a JKS or JCEKS digest
 needs, each digest and each derived key are wiped on every exit, a throw included. **Residuals.** Whoever can place a
 keystore file under a scanned root (Linux per-user profile directories are among them) and read the scan's rows learns,
