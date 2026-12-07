@@ -16,6 +16,7 @@
 // default (kDefaultPassword; a Java store has no "none"), each tried against the integrity value or the MAC (a
 // PKCS#12 with no MAC: its first encrypted safe), and the one that verifies decrypts the safes. The delivered
 // password is tried first, so a keystore it opens does not say whether another candidate would also have opened it.
+// A per-user scan root is never given the delivered password (certificates_scan.hpp, scan_source; ADR-3010 D10c).
 // The text of a password never reaches a row, a cursor, a log line or an exception: a keystore says how it was
 // opened with `ks.opened_with` (OpenedWith), never with what, and no statement that names the password builds a
 // string, a property or a throw (tests/test_certificates_no_key_material.py).
@@ -34,14 +35,16 @@
 // symbol). PKCS12_unpack_p7encdata ignores the private context, so a safe is decrypted only through
 // PKCS12_pbe_crypt_ex with the context passed.
 //
-// WIPE. Every buffer a password reaches is owned by a guard built on the line after it is acquired: the UTF-16BE
-// form a JKS or JCEKS digest needs (PlainDeleter, built with the length OpenSSL returned), each digest, MAC value
-// and derived key (WipeOnExit). No std::string is ever built from the password. The decrypted safe is held in the
+// WIPE. Every buffer this plugin allocates for a password is owned by a guard built on the line after it is
+// acquired: the UTF-16BE form a JKS or JCEKS digest needs (PlainDeleter, built with the length OpenSSL returned),
+// each digest, MAC value and derived key (WipeOnExit). No std::string is ever built from the password. The decrypted safe is held in the
 // caller's `scratch` buffer, which is zero on every exit (a throw
 // included), and the OpenSSL copy of it is cleansed and freed at once. The octets OpenSSL keeps of every plaintext
 // safe are cleansed by the deleter of the safes stack, so a refusal, the certificate cap and a throw all cleanse them
 // too; every other internal copy (the decoded PKCS#12's own authenticated-safe octets, whose structure OpenSSL does
-// not expose) is freed, not wiped.
+// not expose) is freed, not wiped. The same holds for what OpenSSL allocates inside PKCS12_verify_mac and the
+// password-based decrypt calls (the password's BMPString form and the derived key and IV): the plugin cannot reach
+// those buffers, so it neither guards nor wipes them and no claim is made about them.
 //
 // BOUNDS. At most cd::kMaxCertsPerContainer certificates are taken from one file IN ALL: every safe's walk is given
 // the allowance the file has left, and a certificate that does not fit makes the file partial with `walk_budget`
@@ -303,7 +306,9 @@ struct PlainDeleter {
 /// JKS and JCEKS: SHA-1 over the password as UTF-16BE, the fixed string "Mighty Aphrodite" and everything before
 /// the stored value, equal to it. One pass of SHA-1 over a file that is at most the 16 MiB window per candidate:
 /// no derivation, so no budget. The candidates are tried in order, none skipped (a Java store has no "none"), and
-/// the UTF-16BE form comes from OpenSSL's own conversion, so a non-ASCII password reads as it does for a PKCS#12.
+/// the UTF-16BE form comes from OpenSSL's own conversion, so a non-ASCII password reads as it does for a PKCS#12
+/// (a byte string that is not valid UTF-8 is read as Latin-1 by that conversion, the same letters as for a PKCS#12:
+/// test_certificates_keystore_java.cpp pins it; agreement with keytool is not measured).
 /// Returns the candidate that matched, or not_verified.
 [[nodiscard]] inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {
     if (store.digest.size() != kJavaDigestBytes)
