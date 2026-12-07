@@ -615,6 +615,16 @@ enum class Admit {
     unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
 };
 
+/// What a root reads in a per-user key directory (`.ssh`, `.gnupg`) that it meets below itself: the file names it opens, how
+/// it parses them, and which file's presence says a key is associated with an object. Such a file is opened by NAME only
+/// (never by the root's own candidate rule and never sniffed) and is parsed only when the stamp of the read that delivered
+/// its bytes says root or the owner of the file's CONTAINING directory, and one hard link (ADR-0070 D8).
+struct KeyDirRule {
+    std::function<Admit(const std::string& name)> admit;
+    FileParser parse;
+    std::function<std::string(const std::string& name)> key_sibling{};
+};
+
 struct FileRoot {
     std::string id;
     std::string kind;
@@ -639,10 +649,18 @@ struct FileRoot {
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
     std::function<std::string(const std::string& name)> key_sibling{};
-    /// OPTIONAL: true for a directory below the root whose files this root never opens. Asked with the directory's path
-    /// from the root (`/` separated, empty for the root itself) before `admit` judges a file's name, so a skipped
-    /// directory's files are neither opened, sniffed nor read. Empty: none.
+    /// OPTIONAL: true for a directory below the root that another root of the plan reads, so this root never opens its
+    /// files (a file is read by ONE source). Asked with the directory's path from the root (`/` separated, empty for the
+    /// root itself) before `admit` judges a file's name, so a skipped directory's files are neither opened, sniffed nor
+    /// read. Empty: none.
     std::function<bool(std::string_view dir_below_root)> skip_dir{};
+    /// OPTIONAL, for a root with no `admit` rule of its own: the rule of a per-user key directory below it. Asked with a
+    /// file's directory (as for skip_dir) after skip_dir; a non-null answer means the directory is a key directory or sits
+    /// in one, and the file is admitted by that rule's names, parsed by its parser and held to the owner and link rule with
+    /// the owner of its containing directory, which one listing of that directory answers: an unknown owner (a failed
+    /// listing, a leg that reports none) refuses the file BEFORE any read. Null: `admit` decides, and the file is under no
+    /// owner rule of its own. The answer is valid while this root is.
+    std::function<const KeyDirRule*(std::string_view dir_below_root)> key_dir{};
 };
 
 namespace detail {
@@ -797,13 +815,34 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
         // objects or a gap).
-        // ADR-0070 D8: the stamp of the read that delivered the bytes must say root (uid 0) or the root's owner, and one
-        // link. An absent stamp, owner or link count refuses (an unknown is never an accepted).
-        const auto stamp_refused = [&](const std::optional<rd::FileStamp>& stamp) {
-            return root.owner.has_value() && !(stamp && stamp->owner && (*stamp->owner == 0 || *stamp->owner == *root.owner) &&
-                                               stamp->links && *stamp->links == 1);
-        };
-        const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
+        const auto process = [&](const std::string& name, const std::string& path, Admit admit,
+                                 const KeyDirRule* rule) -> bool {
+            // ONE listing of the file's directory: it answers the directory's owner below and the presence of a key file
+            // after the parse, so the directory is listed once for both.
+            std::optional<fsw::ListResult> dir_listing;
+            const auto listed = [&]() -> const fsw::ListResult& {
+                if (!dir_listing)
+                    dir_listing = leg.fs.list(path.substr(0, path.size() - name.size() - 1), 4096);
+                return *dir_listing;
+            };
+            // ADR-0070 D8: the owner a file's stamp may say besides root: the dedicated root's account, or for a file of a
+            // key directory under a general root the owner of its containing directory. An unknown directory owner refuses
+            // BEFORE any read, so a key file in a directory whose owner cannot be told is never opened.
+            const bool owner_rule = rule != nullptr || root.owner.has_value();
+            std::optional<std::uint64_t> expected_owner = root.owner;
+            if (rule != nullptr) {
+                const fsw::ListResult& dir = listed();
+                expected_owner = dir.error ? std::nullopt : dir.owner;
+                if (!expected_owner)
+                    return emit_gap(path, {"partial", "owner_or_link_refused"});
+            }
+            // The stamp of the read that delivered the bytes must say root (uid 0) or the expected owner, and one link. An
+            // absent stamp, owner or link count refuses (an unknown is never an accepted).
+            const auto stamp_refused = [&](const std::optional<rd::FileStamp>& stamp) {
+                return owner_rule && !(expected_owner && stamp && stamp->owner &&
+                                       (*stamp->owner == 0 || *stamp->owner == *expected_owner) && stamp->links &&
+                                       *stamp->links == 1);
+            };
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
@@ -866,7 +905,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
-                    ParsedFile parsed = parse_and_wipe(root.parse, name, read.bytes);
+                    ParsedFile parsed = parse_and_wipe(rule != nullptr ? rule->parse : root.parse, name, read.bytes);
                     // the gap of the cut (walk_budget or deadline_exceeded) is already in f.parsed.gaps below
                     if (read.stop != rd::ReadStop::complete)
                         std::erase_if(parsed.objects, [](const FileObject& o) { return o.needs_whole_file; });
@@ -877,12 +916,13 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
-            if (root.key_sibling && !f.parsed.objects.empty()) {
+            const auto& key_sibling = rule != nullptr ? rule->key_sibling : root.key_sibling;
+            if (key_sibling && !f.parsed.objects.empty()) {
                 // presence from ONE listing of the directory, never an open of the named file: a listing that failed or
                 // was cut says nothing, and the answer stays `unknown` (it is never `none`)
-                const std::string sibling = root.key_sibling(name);
+                const std::string sibling = key_sibling(name);
                 if (!sibling.empty()) {
-                    const auto listing = leg.fs.list(path.substr(0, path.size() - name.size() - 1), 4096);
+                    const fsw::ListResult& listing = listed();
                     if (!listing.error && !listing.truncated &&
                         std::ranges::any_of(listing.entries, [&](const fsw::DirEntry& e) {
                             return e.name == sibling && e.type == fsw::DirEntry::Type::file;
@@ -897,9 +937,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;
-            if (root.skip_dir && root.skip_dir(std::string_view(dir).substr(std::min(dir.size(), root.root.size()))))
+            const std::string_view below = std::string_view(dir).substr(std::min(dir.size(), root.root.size()));
+            if (root.skip_dir && root.skip_dir(below))
                 return false;
-            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
+            const KeyDirRule* rule = root.key_dir ? root.key_dir(below) : nullptr;
+            const Admit admit = rule != nullptr ? rule->admit(entry.name) : root.admit ? root.admit(entry.name) : Admit::read;
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
@@ -908,7 +950,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
-                return process(entry.name, path, admit);
+                return process(entry.name, path, admit, rule);
             } catch (const std::exception& e) {
                 spdlog::warn("certificates: a file's read or parse threw: {}", e.what()); // no path, no file name
             } catch (...) {
