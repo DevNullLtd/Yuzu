@@ -32888,6 +32888,29 @@ void chain_exact_counts_skipped(const char* what) {
     WARN("INCONCLUSIVE (exact counts skipped, " << n << " so far): " << what);
 }
 
+/// #9972: the ONE shape for "these counts are exact only when no shared-node signal was counted".
+/// Take every count the checks need (counters, hook counts) into locals BEFORE calling, then pass the
+/// checks as `exact`. The signal count is read here, AFTER those reads, so a late signal can only turn
+/// the checks into a skip, never fail them. A mechanism that saw no chain signal since it was created
+/// runs `exact` (every quiet run, and every YUZU_R3_REQUIRE_QUIET run, keeps the exact assertions).
+/// Otherwise the gap is recorded (`chain_exact_counts_skipped`: a WARN, or a failure under
+/// YUZU_R3_REQUIRE_QUIET) and `noisy` runs: put the bounds a shared signal cannot break there
+/// (lower bounds, upper bounds from `chain_signals`), or leave it out. Extend this helper, never copy
+/// the pattern by hand (#9972).
+template <typename Harness, typename Exact, typename Noisy>
+void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact, Noisy&& noisy) {
+    if (h.counters().chain_signals != 0) {
+        chain_exact_counts_skipped(what);
+        noisy();
+        return;
+    }
+    exact();
+}
+template <typename Harness, typename Exact>
+void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
+    chain_exact_if_quiet(h, what, std::forward<Exact>(exact), [] {});
+}
+
 } // namespace
 
 // W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every
