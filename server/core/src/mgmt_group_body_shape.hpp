@@ -24,32 +24,40 @@ namespace yuzu::server {
 /// True when `body` is a JSON object and every field named in `fields` is either absent or a
 /// JSON string. Anything else (a non-object body, a present number, bool, null, array or object)
 /// is false.
-[[nodiscard]] inline bool mgmt_group_body_is_object_of_strings(const nlohmann::json& body,
-                                                               std::span<const char* const> fields) {
+[[nodiscard]] inline bool
+mgmt_group_body_is_object_of_strings(const nlohmann::json& body,
+                                     std::span<const char* const> fields) {
     if (!body.is_object())
         return false;
-    for (const char* f : fields)
-        if (body.contains(f) && !body[f].is_string())
+    for (const char* f : fields) {
+        const auto it = body.find(f);
+        if (it != body.end() && !it->is_string())
             return false;
+    }
     return true;
 }
 
 /// Group create / update body: the five string fields the two routes read.
+/// Add EVERY body field a handler reads to the array its route checks: nothing mechanical ties the
+/// arrays to the handlers' reads, and a field read with `value(...)` but missing here is the
+/// bare-500 defect this header exists to prevent.
 inline constexpr std::array<const char*, 5> kMgmtGroupWriteBodyFields = {
     "name", "description", "parent_id", "membership_type", "scope_expression"};
 
 /// The read-only members a GET returns. A GET-edit-PUT client echoes them back, so an UPDATE body
-/// may carry them (they are ignored); a CREATE body may not.
+/// may carry them (they are ignored). Only `mgmt_group_update_fields_ok` (the UPDATE body) holds
+/// the key set closed; a CREATE body is not checked for unknown keys and ignores them.
 inline constexpr std::array<const char*, 5> kMgmtGroupReadOnlyEchoFields = {
     "id", "created_by", "created_at", "updated_at", "members"};
 
 /// True when an UPDATE body names at least one writable field and carries no member that is
 /// neither a writable field, a read-only echo nor in `extra_allowed` (the MCP tool's `group_id`).
-/// Without it a typo such as {"membership": "dynamic"} or an empty body answered 200 with a success
-/// audit row and changed nothing (SG-5 governance, B-up-3). Presence only: the types are the
-/// caller's other check.
-[[nodiscard]] inline bool mgmt_group_update_fields_ok(const nlohmann::json& body,
-                                                      std::span<const char* const> extra_allowed = {}) {
+/// Without it a typo such as {"membership": "dynamic"} or an empty body answered 200 with a
+/// success audit row and changed nothing (SG-5 governance, B-up-3). Presence only: the types are
+/// the caller's other check.
+[[nodiscard]] inline bool
+mgmt_group_update_fields_ok(const nlohmann::json& body,
+                            std::span<const char* const> extra_allowed = {}) {
     if (!body.is_object())
         return false;
     const auto in = [](std::string_view key, auto&& list) {

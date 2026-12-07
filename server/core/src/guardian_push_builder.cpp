@@ -11,10 +11,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -369,14 +371,15 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
         r->set_name(row.name);
         r->set_version(static_cast<std::uint64_t>(row.version));
         r->set_enabled(row.enabled);
-        // An enabled rule in this push that no agent can arm (legacy yaml-only, an unknown type or a
-        // mismatched pair, usually stored before authoring refused them) is delivered as a header
-        // and does nothing. Counted so an operator can find the rules that look enforced and are
-        // not (SG-5 governance, G8-up-3); the rule itself is unchanged.
+        // An enabled rule in this push that no agent can arm (legacy yaml-only, an unknown type or
+        // a mismatched pair, usually stored before authoring refused them) is delivered as a
+        // header and does nothing. Counted so an operator can find the rules that look enforced
+        // and are not (SG-5 governance, G8-up-3); the rule itself is unchanged.
         if (metrics && !push_row_has_armable_spec(row))
             metrics
                 ->counter("yuzu_guardian_push_rule_unarmable_total",
-                          {{"reason", row.spec_json.empty() ? "no_structured_spec" : "unarmable_spec"}})
+                          {{"reason", row.spec_json.empty() ? "no_structured_spec"
+                                                            : "unarmable_spec"}})
                 .increment();
 
         // Enforce-write denylist backstop (H1): a rule can reach enforce mode via

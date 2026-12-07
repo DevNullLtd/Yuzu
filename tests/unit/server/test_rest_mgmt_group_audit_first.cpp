@@ -19,6 +19,7 @@
  */
 
 #include "management_group_store.hpp"
+#include "mgmt_group_body_shape.hpp" // the fixed body-shape refusal text
 #include "mgmt_group_cascade_rows.hpp"
 #include "mgmt_group_error.hpp"
 #include "rest_api_v1.hpp"
@@ -3284,4 +3285,73 @@ TEST_CASE("PUT /management-groups/{id}: a PRESENT membership_type, description o
         REQUIRE(res);
         CHECK(res->status == 403);
     }
+}
+
+// ── PUT /management-groups/{id}: a wrong-typed or non-object body (B-qe-2) ─────────────────
+//
+// The create route has a route-level case for these shapes; the update route's own shape check
+// (the same helper, a different handler) had none. Every body below is valid JSON, so none is the
+// "invalid JSON" refusal: each lands on the fixed shape text. The group exists, so the 404 cannot
+// answer first. A refusal writes no audit row of any verb or result (the same claim the create
+// case makes: the check runs before any row) and changes nothing.
+
+TEST_CASE("PUT /management-groups/{id}: a non-object or wrong-typed body is a 400 with the fixed "
+          "shape text, no audit row, and the stored group unchanged",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-wrong-shape");
+    const ManagementGroup before = stored_group(h, gid);
+
+    const std::vector<std::string> bodies = {
+        R"([])",                                   // an array is not an object
+        R"("x")",                                  // nor is a string
+        R"(null)",                                 // nor null
+        R"(5)",                                    // nor a number
+        R"({"name":5})",                           // numeric name
+        R"({"membership_type":null})",             // null membership_type: present, not a string
+        R"({"description":["x"]})",                // array description
+        R"({"name":"renamed","parent_id":7})",     // one good field does not excuse a bad one
+    };
+    for (const auto& body : bodies) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find(std::string(kMgmtGroupWriteBodyShapeText)) != std::string::npos);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    }
+
+    const ManagementGroup after = stored_group(h, gid);
+    CHECK(after.name == before.name);
+    CHECK(after.description == before.description);
+    CHECK(after.parent_id == before.parent_id);
+    CHECK(after.membership_type == before.membership_type);
+    CHECK(after.scope_expression == before.scope_expression);
+    CHECK(after.updated_at == before.updated_at);
+    CHECK(h.rows_of(kUpdate).empty());
+    CHECK(h.audits.empty()); // no row of any verb or result, denied included
+
+    // An accepted twin of the first and the last body: the same field with a string value passes
+    // the shape check and updates the group.
+    auto ok = h.update_group(gid, R"({"name":"put-wrong-shape-ok","description":"d"})");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(stored_group(h, gid).name == "put-wrong-shape-ok");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a caller without ManagementGroup:Write sees 403 for a "
+          "non-object body (the gate runs before the shape check)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "put-wrong-shape-gate");
+    h.perm_override = [](const std::string& type, const std::string& op) {
+        return !(type == "ManagementGroup" && op == "Write");
+    };
+    for (const char* body : {R"([])", R"(null)", R"({"name":5})"}) {
+        INFO("body: " << body);
+        auto res = h.update_group(gid, body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(h.audits.empty());
 }

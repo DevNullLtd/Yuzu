@@ -374,10 +374,11 @@ std::atomic<std::uint64_t> g_matrix_stale_count{0};
 void note_platform_matrix_stale(yuzu::MetricsRegistry* metrics, std::string_view agent_id,
                                 std::string_view rule_id, std::string_view spark_type) {
     // The metric label is the CLOSED set advertised in docs/user-manual/metrics.md — never
-    // the raw authored token. spark.type is operator-authored free text with no membership
-    // check on the create/update path (guardian_rule_spec.cpp's derive_rule_spec validates
-    // only non-emptiness), so passing it through verbatim would let a privileged operator
-    // mint an unbounded, never-evicted Prometheus series per distinct typo/garbage value —
+    // the raw authored token. spark.type is operator-authored free text. derive_rule_spec
+    // (guardian_rule_spec.cpp) now refuses a type the server does not publish on create and
+    // update, but a rule stored before that check (or written past it) can still carry one, so
+    // passing it through verbatim would let a stored typo/garbage value
+    // mint an unbounded, never-evicted Prometheus series per distinct value, which is
     // exactly what docs/observability-conventions.md's closed/bounded/pre-seeded-label rule
     // exists to prevent (precedent: dispatch_confined_arms.hpp's kQuarantineGateOutcomes
     // drives both the pre-seed and the emit side from one closed constant). The raw token

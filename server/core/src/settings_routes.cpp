@@ -7181,7 +7181,9 @@ void SettingsRoutes::register_routes(
         }
         // The same membership set the REST and MCP twins hold (mgmt_group_limits.hpp): an empty
         // form value still means `static`; any other value must be `static` or `dynamic`. Fixed
-        // text, no audit row, like the two refusals above.
+        // text, no audit row, like the two refusals above. The one deliberate difference: REST and
+        // MCP refuse an explicit empty membership_type (400 / -32602), while this form keeps it as
+        // `static`, because a form posts the field even when it is left blank.
         if (!mtype.empty() && !mgmt_group_membership_type_ok(mtype)) {
             refuse_text(std::string(kMgmtGroupMembershipTypeText));
             return;

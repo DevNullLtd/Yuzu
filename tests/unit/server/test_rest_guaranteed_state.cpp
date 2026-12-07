@@ -27,6 +27,7 @@
 #include "dispatch_denial.hpp"    // #7114: the chokepoint refusal the live stub can return
 #include "guaranteed_state_store.hpp"
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
+#include "guardian_rule_body_shape.hpp" // SG-5: the refusal texts the handlers answer with
 #include "management_group_store.hpp"
 #include "mfa_step_up.hpp"
 #include "oidc_provider.hpp"
@@ -12306,4 +12307,208 @@ TEST_CASE("REST gs.rules: every create refusal names the rule by an id capped at
     auto rules = h.store->list_rules();
     REQUIRE(rules.has_value());
     CHECK(rules->empty());
+}
+
+// ── SG-5: the new Guardian authoring refusals through the REST handlers ─────────────────────
+//
+// An unparseable or unresolvable scope_expr (and scope alias), a name over 256 bytes, a
+// yaml_source over 65536 bytes, an unpublished spark or assertion type, a pair that cannot be
+// armed together and a derived spec over 65536 bytes are each ONE 400 with the exact fixed text,
+// ONE `denied` row whose detail is the closed literal (the body check) or the refusal message
+// (derive_rule_spec), and nothing stored. One violation per case, plus accepted twins.
+
+namespace {
+
+nlohmann::json sg5g_structured_body(const std::string& rule_id, const std::string& name) {
+    // The body the resilience tests call good_body("file-exists"), in audit mode (a structured
+    // enforce body is held to the dangerous-key denylist, which is not what these cases exercise).
+    return {{"rule_id", rule_id},
+            {"name", name},
+            {"enforcement_mode", "audit"},
+            {"spark", {{"type", "file-change"}, {"params", nlohmann::json::object()}}},
+            {"assertion",
+             {{"type", "file-exists"}, {"params", {{"path", "/etc/x"}, {"expected", "present"}}}}},
+            {"remediation", {{"type", "alert-only"}, {"params", nlohmann::json::object()}}}};
+}
+
+struct Sg5gCase {
+    const char* label;
+    std::function<void(nlohmann::json&)> mutate;
+    std::string message; // the 400's error.message, exactly
+    std::string detail;  // the denied row's detail, exactly
+};
+
+const char* const kSg5gSpecTooBigText =
+    "the structured spark, assertion and remediation blocks must total at most 65536 bytes";
+
+// Every refusal that applies to BOTH create and update (the scope alias is create-only).
+std::vector<Sg5gCase> sg5g_shared_cases() {
+    namespace g = yuzu::server::guardian;
+    return {
+        {"unparseable scope_expr", [](auto& b) { b["scope_expr"] = "(("; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable scope_expr attribute",
+         [](auto& b) { b["scope_expr"] = "ostyp != \"windows\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"unresolvable ostype value", [](auto& b) { b["scope_expr"] = "ostype == \"plan9\""; },
+         std::string(g::kRuleScopeExprInvalidText), "invalid scope_expr value"},
+        {"scope_expr over 2048 bytes", [](auto& b) { b["scope_expr"] = std::string(2049, 'a'); },
+         std::string(g::kRuleScopeExprText), "invalid scope_expr value"},
+        {"name over 256 bytes", [](auto& b) { b["name"] = std::string(257, 'n'); },
+         std::string(g::kRuleNameText), "invalid name value"},
+        {"yaml_source over 65536 bytes",
+         [](auto& b) { b["yaml_source"] = std::string(65537, 'y'); },
+         std::string(g::kRuleYamlSourceText), "invalid yaml_source value"},
+        {"unpublished spark type", [](auto& b) { b["spark"]["type"] = "registry-changed"; },
+         "unsupported spark type", "unsupported spark type"},
+        {"unpublished assertion type", [](auto& b) { b["assertion"]["type"] = "file-existz"; },
+         "unsupported assertion type", "unsupported assertion type"},
+        {"a pair that cannot be armed together",
+         [](auto& b) { b["spark"]["type"] = "registry-change"; },
+         "this spark type and assertion type cannot be armed together",
+         "this spark type and assertion type cannot be armed together"},
+        {"derived spec over 65536 bytes",
+         [](auto& b) { b["spark"]["params"] = {{"note", std::string(65536, 'a')}}; },
+         kSg5gSpecTooBigText, kSg5gSpecTooBigText},
+    };
+}
+
+std::string sg5g_error_message(const std::string& body) {
+    const auto j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.contains("error") || !j["error"].contains("message"))
+        return {};
+    return j["error"]["message"].get<std::string>();
+}
+
+} // namespace
+
+TEST_CASE("REST gs.rules: create answers each new authoring refusal with its fixed text, one "
+          "denied row and nothing stored; the same body at the edge is accepted",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    int n = 0;
+    auto cases = sg5g_shared_cases();
+    // Create only: the `scope` alias is held to the same resolvability rule.
+    cases.push_back({"unparseable scope alias",
+                     [](auto& b) {
+                         b["scope"] = "((";
+                         b.erase("scope_expr");
+                     },
+                     std::string(yuzu::server::guardian::kRuleScopeExprInvalidText),
+                     "invalid scope_expr value"});
+
+    for (const auto& c : cases) {
+        INFO(c.label);
+        const std::string rid = "sg5g-c" + std::to_string(++n);
+        auto body = sg5g_structured_body(rid, "name-" + rid);
+        c.mutate(body);
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == c.message);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id == rid);
+        CHECK(h.audit_log.back().detail == c.detail);
+    }
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 0);
+
+    // Accepted twins: the unmodified body, each bound at its edge, a resolvable scope.
+    const auto accepted = [&](const char* label,
+                              const std::function<void(nlohmann::json&)>& mutate) {
+        INFO(label);
+        const std::string rid = "sg5g-ok" + std::to_string(++n);
+        auto body = sg5g_structured_body(rid, "name-" + rid);
+        mutate(body);
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 201);
+    };
+    accepted("unmodified", [](auto&) {});
+    accepted("name of 256 bytes", [](auto& b) { b["name"] = std::string(256, 'n'); });
+    accepted("resolvable scope_expr", [](auto& b) { b["scope_expr"] = "ostype != \"windows\""; });
+    accepted("resolvable scope alias", [](auto& b) { b["scope"] = "tag:env == \"prod\""; });
+    const auto after = h.store->rule_count_checked();
+    REQUIRE(after.has_value());
+    CHECK(*after == 4);
+}
+
+TEST_CASE("REST gs.rules: create accepts a legacy yaml_source of exactly 65536 bytes and "
+          "refuses one byte more",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    auto ok = h.sink.Post("/api/v1/guaranteed-state/rules",
+                          RestGsHarness::make_rule_body("sg5g-y1", "y1", std::string(65536, 'y')));
+    REQUIRE(ok);
+    CHECK(ok->status == 201);
+    auto big = h.sink.Post("/api/v1/guaranteed-state/rules",
+                           RestGsHarness::make_rule_body("sg5g-y2", "y2", std::string(65537, 'y')));
+    REQUIRE(big);
+    CHECK(big->status == 400);
+    CHECK(sg5g_error_message(big->body) ==
+          std::string(yuzu::server::guardian::kRuleYamlSourceText));
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
+TEST_CASE("REST gs.rules: update answers each new authoring refusal with its fixed text, one "
+          "denied row and the stored rule unchanged; a valid structured update is accepted",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    const std::string rid = "sg5g-u";
+    auto created = sg5g_structured_body(rid, "name-u");
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", created.dump())->status == 201);
+    const auto before = h.store->get_rule(rid);
+    REQUIRE(before.has_value());
+    REQUIRE(before->has_value());
+    const auto original = **before;
+    h.audit_log.clear();
+
+    for (const auto& c : sg5g_shared_cases()) {
+        INFO(c.label);
+        // The PUT body is the structured blocks plus the one field the case breaks. rule_id and
+        // enforcement_mode are left out: the first must match the URL and the second is immutable.
+        auto body = sg5g_structured_body(rid, "name-u");
+        body.erase("rule_id");
+        body.erase("enforcement_mode");
+        body.erase("name");
+        c.mutate(body);
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid, body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == c.message);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id == rid);
+        CHECK(h.audit_log.back().detail == c.detail);
+    }
+    const auto after = h.store->get_rule(rid);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->version == original.version); // no refusal bumped it
+    CHECK((*after)->name == original.name);
+    CHECK((*after)->spec_json == original.spec_json);
+    CHECK((*after)->scope_expr == original.scope_expr);
+
+    // Accepted twin: the unmodified structured blocks plus a resolvable scope re-author the rule.
+    auto ok = sg5g_structured_body(rid, "name-u");
+    ok.erase("rule_id");
+    ok.erase("enforcement_mode");
+    ok.erase("name");
+    ok["scope_expr"] = "ostype != \"windows\"";
+    auto res = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid, ok.dump());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto updated = h.store->get_rule(rid);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated->has_value());
+    CHECK((*updated)->version == original.version + 1);
+    CHECK((*updated)->scope_expr == "ostype != \"windows\"");
 }

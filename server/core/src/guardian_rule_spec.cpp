@@ -81,7 +81,8 @@ std::optional<ResilienceParamError> string_member_error(const nlohmann::json& ob
 // replaced by `{}` for validation (the original still stored) or skipped the resilience check.
 // Runs on blocks that are objects only: a non-object block is refused by the callers' type table
 // (guardian_rule_body_shape.hpp) before derive_rule_spec runs.
-std::optional<ResilienceParamError> block_shape_error(const nlohmann::json& body, const char* block) {
+std::optional<ResilienceParamError> block_shape_error(const nlohmann::json& body,
+                                                      const char* block) {
     const auto b = body.find(block);
     if (b == body.end() || !b->is_object())
         return std::nullopt;
@@ -218,7 +219,8 @@ validate_assertion_params(const std::string& assertion_type, const nlohmann::jso
         // zero stays the agent's rule, as for max_bytes.)
         if (params.contains("settle_ms") && !params["settle_ms"].is_string() &&
             !params["settle_ms"].is_number_unsigned() &&
-            !(params["settle_ms"].is_number_integer() && params["settle_ms"].get<std::int64_t>() >= 0))
+            !(params["settle_ms"].is_number_integer() &&
+              params["settle_ms"].get<std::int64_t>() >= 0))
             return ResilienceParamError{
                 "settle_ms must be a non-negative integer",
                 "set assertion.params.settle_ms in milliseconds, or omit it"};
@@ -393,8 +395,8 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
             return body[key];
         return nlohmann::json::object();
     };
-    // Nested types first (SG-5): everything below reads `type` with `.value(...)`, which THROWS on a
-    // present non-string, and treats a non-object `params` as absent. The callers' top-level type
+    // Nested types first (SG-5): everything below reads `type` with `.value(...)`, which THROWS on
+    // a present non-string, and treats a non-object `params` as absent. The callers' top-level type
     // table (guardian_rule_body_shape.hpp) guarantees each block is an object or absent, so the
     // `json_block` leniency for a non-object block below is unreachable from them.
     for (const char* block : {"spark", "assertion", "remediation"})

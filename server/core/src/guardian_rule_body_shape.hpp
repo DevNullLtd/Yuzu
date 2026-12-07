@@ -1,28 +1,38 @@
 #pragma once
 
 /// @file guardian_rule_body_shape.hpp
-/// ONE definition of the JSON types and the value sets a Guardian rule body may carry, shared by the
-/// REST routes (`POST /api/v1/guaranteed-state/rules`, `PUT .../rules/{id}`), the two MCP tools
-/// (`create_guaranteed_state_rule`, `update_guaranteed_state_rule`) and the dashboard form, so the
-/// transports cannot disagree about what a well-formed body is. Pure: no store, no I/O, no logging.
+/// ONE definition of the JSON types and the value sets a Guardian rule body may carry, shared by
+/// the REST routes (`POST /api/v1/guaranteed-state/rules`, `PUT .../rules/{id}`) and the two MCP
+/// tools (`create_guardian_rule`, `update_guardian_rule`), so the transports cannot disagree
+/// about what a well-formed body is. The dashboard form does NOT call `check_rule_body`: it
+/// shares only `rule_severity_ok` (its create form clamps a bad severity to medium where REST and
+/// MCP refuse; its edit route refuses one) and the name bound (`kRuleNameMaxBytes`,
+/// `kRuleNameText`). Pure: no store, no I/O, no logging.
 ///
-/// EXTEND this, never fork it: a second copy of the type table or of a value set is the defect this
-/// header exists to prevent (a rule body read with `body.value(...)` THROWS on a wrong-typed member on
-/// REST and silently falls back to the default on MCP; an empty `scope_expr` offers a rule to every
-/// agent of its OS target).
+/// EXTEND this, never fork it: a second copy of the type table or of a value set is the defect
+/// this header exists to prevent (a rule body read with `body.value(...)` THROWS on a wrong-typed
+/// member on REST and silently falls back to the default on MCP; an empty `scope_expr` offers a
+/// rule to every agent of its OS target).
 ///
 /// What this header decides, and what it does not:
-///   - `first_wrong_typed_rule_field` answers "is every PRESENT top-level member of the JSON type its
-///     reader assumes?" (`null` is a wrong type). After it passes, the `body.value(...)` / `param_str`
-///     reads that follow are well-typed and stay as written. `version` is not in the table: both
-///     transports already read it strictly.
-///   - The value predicates are checked on a PRESENT field, at the route and tool, never in a store,
-///     so a stored rule holding a legacy value stays editable when the edit omits that field.
-///   - Nested fields (`spark.*`, `assertion.params.*`, `remediation.*`) are NOT decided here: they
-///     are validated by `derive_rule_spec` and the resilience validator.
-///   - Messages are compile-time literals: no caller byte reaches a refusal, an audit detail or a log.
+///   - `first_wrong_typed_rule_field` answers "is every PRESENT top-level member of the JSON type
+///     its reader assumes?" (`null` is a wrong type). After it passes, the `body.value(...)` /
+///     `param_str` reads that follow are well-typed and stay as written. `version` is not in the
+///     table: create reads it strictly on both transports (a JSON integer from 1 to
+///     2147483647); update never reads it (the stored version is bumped server-side, so the last
+///     write wins; tracked #4303).
+///   - The value predicates are checked on a PRESENT field, at the route and tool, never in a
+///     store, so a stored rule holding a legacy value stays editable when the edit omits that
+///     field.
+///   - Nested fields (`spark.*`, `assertion.params.*`, `remediation.*`) are NOT decided here:
+///     they are validated by `derive_rule_spec` and the resilience validator.
+///   - Messages are compile-time literals: no caller byte reaches a refusal, an audit detail or
+///     a log. A literal that spells out a number is pinned to its constant by a `static_assert`
+///     below.
 
 #include "guardian_rule_scope.hpp"
+
+#include <yuzu/log_token.hpp> // kRuleIdMaxLength
 
 #include <nlohmann/json.hpp>
 
@@ -75,7 +85,8 @@ inline constexpr std::array<RuleBodyField, 12> kRuleBodyFields{{
 /// The first row of `kRuleBodyFields`, in table order, whose member is PRESENT in `body` with the
 /// wrong JSON type, or nullptr when every present member is well-typed (or `body` is not an object,
 /// which the callers refuse separately). Never throws.
-[[nodiscard]] inline const RuleBodyField* first_wrong_typed_rule_field(const nlohmann::json& body) noexcept {
+[[nodiscard]] inline const RuleBodyField*
+first_wrong_typed_rule_field(const nlohmann::json& body) noexcept {
     if (!body.is_object())
         return nullptr;
     for (const auto& f : kRuleBodyFields) {
@@ -88,20 +99,30 @@ inline constexpr std::array<RuleBodyField, 12> kRuleBodyFields{{
 
 // ── Value sets and bounds ────────────────────────────────────────────────────────────────────────
 
-inline constexpr std::array<std::string_view, 4> kRuleSeverities{"critical", "high", "medium", "low"};
+inline constexpr std::array<std::string_view, 4> kRuleSeverities{"critical", "high", "medium",
+                                                                  "low"};
 inline constexpr std::array<std::string_view, 3> kRuleOsTargetNames{"windows", "linux", "macos"};
 
-/// Longest `scope_expr` (bytes, not characters). Equals the published schema's `maxLength`.
+/// Longest `scope_expr` (bytes, not characters). Equals the `maxLength` of the MCP tool schemas
+/// (`create_guardian_rule`, `update_guardian_rule`) and the number the OpenAPI descriptions
+/// state; the REST OpenAPI rule schema is shared with responses and carries it as prose only.
+/// A judgment call, not a parser limit: `yuzu::scope::parse` accepts longer and a
+/// management-group `scope_expression` is capped at 4096; a Guard's expression is evaluated
+/// against every agent on every push, so it is held tighter. Raising it means this constant,
+/// `kRuleScopeExprText`, the two MCP schemas and the OpenAPI and manual text together.
 inline constexpr std::size_t kRuleScopeExprMaxBytes = 2048;
 
-inline constexpr std::string_view kRuleSeverityText = "severity must be one of critical, high, medium, low";
-inline constexpr std::string_view kRuleOsTargetText = "os_target must be windows, linux, macos or empty";
+inline constexpr std::string_view kRuleSeverityText =
+    "severity must be one of critical, high, medium, low";
+inline constexpr std::string_view kRuleOsTargetText =
+    "os_target must be windows, linux, macos or empty";
 /// Longest `name` (bytes). The push builder copies it into every in-scope agent's push unchanged.
 inline constexpr std::size_t kRuleNameMaxBytes = 256;
 inline constexpr std::string_view kRuleNameText = "name must be at most 256 bytes";
 /// Longest rule id carried into an audit row's target (a longer one is cut; the refusal text and
-/// the store still see the whole value). The audit target index has a row-size limit.
-inline constexpr std::size_t kRuleAuditTargetMaxBytes = 256;
+/// the store still see the whole value). The audit target index has a row-size limit. Tied to
+/// the rule id bound (`yuzu::kRuleIdMaxLength`, log_token.hpp) so the two cannot drift apart.
+inline constexpr std::size_t kRuleAuditTargetMaxBytes = ::yuzu::kRuleIdMaxLength;
 inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at most 2048 bytes";
 inline constexpr std::string_view kRuleScopeExprInvalidText =
     "scope_expr is not a valid scope expression, or names an attribute the server does not "
@@ -117,6 +138,15 @@ inline constexpr std::size_t kRuleYamlSourceMaxBytes = 65536;
 inline constexpr std::size_t kRuleSpecMaxBytes = 65536;
 inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at most 65536 bytes";
 
+// The refusal texts spell their number out (a literal cannot interpolate a constant), and the
+// OpenAPI and MCP descriptions and `maxLength` values do too: a changed bound must change them all.
+static_assert(kRuleScopeExprMaxBytes == 2048, "update kRuleScopeExprText and the schema texts");
+static_assert(kRuleNameMaxBytes == 256, "update kRuleNameText and the schema texts");
+static_assert(kRuleYamlSourceMaxBytes == 65536 && kRuleSpecMaxBytes == 65536,
+              "update kRuleYamlSourceText, the structured-spec refusal in guardian_rule_spec.cpp "
+              "and the schema texts");
+static_assert(kRuleAuditTargetMaxBytes == 256, "the audit target bound is the rule id bound");
+
 /// Exact lower-case tokens only: `Critical` is refused (the dashboard renders severity into a CSS
 /// class, so the closed set is also an XSS bound).
 [[nodiscard]] constexpr bool rule_severity_ok(std::string_view v) noexcept {
@@ -126,8 +156,9 @@ inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at 
     return false;
 }
 
-/// `windows`, `linux`, `macos` or empty (all OSes). `Windows` and `darwin` still MATCH on a stored
-/// rule (the push builder lower-cases and maps darwin to macos) but are refused on NEW input.
+/// `windows`, `linux`, `macos` or empty (all OSes). `Windows` and `darwin` still MATCH on a
+/// stored rule (the push builder lower-cases and maps darwin to macos) but are refused on NEW
+/// input.
 [[nodiscard]] constexpr bool rule_os_target_ok(std::string_view v) noexcept {
     if (v.empty())
         return true;
@@ -143,7 +174,8 @@ inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at 
 
 /// An empty scope is the deliberate "every agent of the OS target" choice; a non-empty one must
 /// parse AND use only attributes a push resolves (`guardian_rule_scope.hpp`), or the rule is
-/// stored and never armed, or arms fleet-wide on a misspelt attribute under `!=` / `NOT`.
+/// stored and never armed, or arms fleet-wide on a misspelt attribute under `!=` / `NOT`. (The
+/// name is historical: "parses" now means "resolvable".)
 [[nodiscard]] inline bool rule_scope_expr_parses(std::string_view v) {
     return rule_scope_expr_resolvable(v);
 }
@@ -152,7 +184,9 @@ inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at 
 
 enum class RuleBodyMode {
     Create, // REST create: the `scope` alias of `scope_expr` is still accepted
-    Update, // REST update and both MCP tools: `scope` is refused; a body `rule_id` must match
+    // REST update and BOTH MCP tools, create included (the name is historical: it means "no
+    // `scope` alias"): `scope` is refused; a body `rule_id` must match the URL one.
+    Update,
 };
 
 enum class RuleBodyRefusalKind { Type, Unused, Value };
@@ -176,18 +210,20 @@ struct RuleBodyRefusal {
     }
 };
 
-inline constexpr std::string_view kRuleScopeUnusedText = "scope is not accepted here; use scope_expr";
+inline constexpr std::string_view kRuleScopeUnusedText =
+    "scope is not accepted here; use scope_expr";
 inline constexpr std::string_view kRuleIdMismatchText =
     "rule_id in the body must match the URL, or be omitted";
 
-/// The first refusal of a rule body, in this order: an unused `scope` (update and MCP), the type table,
-/// the other unused field (a mismatched body rule_id), then the value sets and bound; nullopt when
-/// the body passes. Checked only on PRESENT members (an absent one keeps its default on create and its stored value on update). `url_rule_id` is the id in the URL
-/// for a REST update (empty for create and for MCP, whose id is an argument, not a body member).
-/// Never throws; `body` must be a JSON object.
-[[nodiscard]] inline std::optional<RuleBodyRefusal> check_rule_body(const nlohmann::json& body,
-                                                                    RuleBodyMode mode,
-                                                                    std::string_view url_rule_id = {}) {
+/// The first refusal of a rule body, in this order: an unused `scope` (update and MCP), the type
+/// table, the other unused field (a mismatched body rule_id), then the value sets and bounds;
+/// nullopt when the body passes. Checked only on PRESENT members (an absent one keeps its
+/// default on create and its stored value on update).
+///
+/// `url_rule_id` is the id in the URL for a REST update (empty for create and for MCP, whose id
+/// is an argument, not a body member). Never throws; `body` must be a JSON object.
+[[nodiscard]] inline std::optional<RuleBodyRefusal>
+check_rule_body(const nlohmann::json& body, RuleBodyMode mode, std::string_view url_rule_id = {}) {
     // A present `scope` of ANY type is refused on update and on the MCP tools (the type row of
     // `scope` applies to REST create only, where the alias is accepted), so this runs first.
     if (mode == RuleBodyMode::Update && body.contains("scope"))
@@ -200,30 +236,37 @@ inline constexpr std::string_view kRuleIdMismatchText =
         if (!url_rule_id.empty()) {
             const auto it = body.find("rule_id"); // a string: the type table has run
             if (it != body.end() && it->get_ref<const std::string&>() != url_rule_id)
-                return RuleBodyRefusal{"rule_id", kRuleIdMismatchText, RuleBodyRefusalKind::Unused};
+                return RuleBodyRefusal{"rule_id", kRuleIdMismatchText,
+                                       RuleBodyRefusalKind::Unused};
         }
     }
 
     const auto str = [&](std::string_view key) -> const std::string* {
         const auto it = body.find(key);
-        return it != body.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
+        return it != body.end() && it->is_string() ? &it->get_ref<const std::string&>()
+                                                   : nullptr;
     };
     if (const auto* nm = str("name"); nm && nm->size() > kRuleNameMaxBytes)
         return RuleBodyRefusal{"name", kRuleNameText, RuleBodyRefusalKind::Value};
     if (const auto* sv = str("severity"); sv && !rule_severity_ok(*sv))
-        return RuleBodyRefusal{"severity", kRuleSeverityText, RuleBodyRefusalKind::Value};
+        return RuleBodyRefusal{"severity", kRuleSeverityText,
+                               RuleBodyRefusalKind::Value};
     if (const auto* os = str("os_target"); os && !rule_os_target_ok(*os))
-        return RuleBodyRefusal{"os_target", kRuleOsTargetText, RuleBodyRefusalKind::Value};
+        return RuleBodyRefusal{"os_target", kRuleOsTargetText,
+                               RuleBodyRefusalKind::Value};
     // On create the effective scope is `scope_expr`, else the `scope` alias.
     const std::string* scope = str("scope_expr");
     if (!scope && mode == RuleBodyMode::Create)
         scope = str("scope");
     if (scope && !rule_scope_expr_ok(*scope))
-        return RuleBodyRefusal{"scope_expr", kRuleScopeExprText, RuleBodyRefusalKind::Value};
+        return RuleBodyRefusal{"scope_expr", kRuleScopeExprText,
+                               RuleBodyRefusalKind::Value};
     if (scope && !rule_scope_expr_parses(*scope))
-        return RuleBodyRefusal{"scope_expr", kRuleScopeExprInvalidText, RuleBodyRefusalKind::Value};
+        return RuleBodyRefusal{"scope_expr", kRuleScopeExprInvalidText,
+                               RuleBodyRefusalKind::Value};
     if (const auto* y = str("yaml_source"); y && y->size() > kRuleYamlSourceMaxBytes)
-        return RuleBodyRefusal{"yaml_source", kRuleYamlSourceText, RuleBodyRefusalKind::Value};
+        return RuleBodyRefusal{"yaml_source", kRuleYamlSourceText,
+                               RuleBodyRefusalKind::Value};
     return std::nullopt;
 }
 

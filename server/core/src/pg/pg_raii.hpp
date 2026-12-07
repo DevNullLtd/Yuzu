@@ -264,9 +264,15 @@ public:
     /// transaction does the guard stay armed; the destructor then issues
     /// ROLLBACK once more. It does not loop.
     /// A failed statement the caller recovered from with `ROLLBACK TO
-    /// SAVEPOINT` leaves the transaction usable and still commits. A
-    /// transaction that is already idle (the caller ended it) takes the
-    /// previous path.
+    /// SAVEPOINT` leaves the transaction usable and still commits.
+    ///
+    /// A connection that is already idle (the caller ended the transaction
+    /// itself) is not the aborted case: `COMMIT` runs, the server answers
+    /// `PGRES_COMMAND_OK` after a "no transaction in progress" WARNING, and
+    /// commit() returns true although THIS guard committed nothing. `true`
+    /// therefore proves the guard saw a successful COMMIT, not that its own
+    /// statements persisted; a caller that ends the transaction itself must not
+    /// also rely on commit().
     [[nodiscard]] bool commit() noexcept {
         if (!conn_)
             return false;
@@ -291,7 +297,9 @@ public:
 private:
     PGconn* conn_{nullptr};
     bool committed_{false};
-    bool rolled_back_{false}; // commit() rolled back an aborted transaction and the ROLLBACK took effect or the connection was lost
+    // commit() rolled back an aborted transaction and the ROLLBACK took effect, or the connection
+    // was lost.
+    bool rolled_back_{false};
 };
 
 } // namespace yuzu::server::pg

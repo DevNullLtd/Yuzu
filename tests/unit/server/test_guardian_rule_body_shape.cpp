@@ -169,3 +169,139 @@ TEST_CASE("check_rule_body: name is bounded in bytes", "[guardian][sg5][body_sha
     CHECK(r->field == "name");
     CHECK(r->message == kRuleNameText);
 }
+
+// ── Create mode: the `scope` alias and its precedence (R2-qe-2) ─────────────────────────────
+//
+// REST create is the only caller that passes RuleBodyMode::Create. The effective scope is
+// `scope_expr` when present (even empty), else the `scope` alias; both are held to the same bound
+// and the same resolvability rule. Every refusal below has an accepted twin that differs only in
+// the bad token, so a parse failure elsewhere cannot pass as the intended refusal.
+
+TEST_CASE("check_rule_body Create: the scope alias is checked when scope_expr is absent",
+          "[guardian][sg5][body_shape]") {
+    const char* const good = "tag:env == \"prod\"";
+    // Accepted twin: a valid alias alone.
+    CHECK_FALSE(check_rule_body(json{{"scope", good}}, RuleBodyMode::Create).has_value());
+    // The same alias with a bad token is refused with the field named scope_expr.
+    const auto bad = check_rule_body(json{{"scope", "(("}}, RuleBodyMode::Create);
+    REQUIRE(bad.has_value());
+    CHECK(bad->field == "scope_expr");
+    CHECK(bad->message == kRuleScopeExprInvalidText);
+    CHECK(bad->audit_detail() == "invalid scope_expr value");
+    // An unresolvable attribute through the alias is refused the same way.
+    const auto unres =
+        check_rule_body(json{{"scope", "ostyp != \"windows\""}}, RuleBodyMode::Create);
+    REQUIRE(unres.has_value());
+    CHECK(unres->message == kRuleScopeExprInvalidText);
+    CHECK_FALSE(check_rule_body(json{{"scope", "ostype != \"windows\""}}, RuleBodyMode::Create)
+                    .has_value());
+    // The alias is bounded in bytes: the bound is the exact edge.
+    const std::string edge =
+        "tag:env == \"" + std::string(kRuleScopeExprMaxBytes - 13, 'a') + "\"";
+    REQUIRE(edge.size() == kRuleScopeExprMaxBytes);
+    CHECK_FALSE(check_rule_body(json{{"scope", edge}}, RuleBodyMode::Create).has_value());
+    const auto big = check_rule_body(json{{"scope", edge + "a"}}, RuleBodyMode::Create);
+    REQUIRE(big.has_value());
+    CHECK(big->message == kRuleScopeExprText);
+}
+
+TEST_CASE("check_rule_body Create: scope_expr wins over the alias, even when empty",
+          "[guardian][sg5][body_shape]") {
+    const char* const good = "tag:env == \"prod\"";
+    // A valid scope_expr with a broken alias: the alias is never read.
+    CHECK_FALSE(check_rule_body(json{{"scope_expr", good}, {"scope", "(("}}, RuleBodyMode::Create)
+                    .has_value());
+    // A broken scope_expr with a valid alias: the scope_expr is the effective scope, so refused.
+    const auto bad =
+        check_rule_body(json{{"scope_expr", "(("}, {"scope", good}}, RuleBodyMode::Create);
+    REQUIRE(bad.has_value());
+    CHECK(bad->message == kRuleScopeExprInvalidText);
+    // An EXPLICIT empty scope_expr is the effective scope: the alias is not read, so even a
+    // broken one passes. This pins the "present wins" rule so a change to it is deliberate.
+    CHECK_FALSE(check_rule_body(json{{"scope_expr", ""}, {"scope", "(("}}, RuleBodyMode::Create)
+                    .has_value());
+    // A non-string alias is a type refusal on create (the table row applies there), and an unused
+    // field refusal on update.
+    const auto typed = check_rule_body(json{{"scope", 5}}, RuleBodyMode::Create);
+    REQUIRE(typed.has_value());
+    CHECK(typed->field == "scope");
+    CHECK(typed->audit_detail() == "invalid scope type");
+    const auto unused = check_rule_body(json{{"scope", good}}, RuleBodyMode::Update);
+    REQUIRE(unused.has_value());
+    CHECK(unused->field == "scope");
+    CHECK(unused->audit_detail() == "unused scope field");
+}
+
+TEST_CASE("check_rule_body: the order is unused scope, type table, id mismatch, then values",
+          "[guardian][sg5][body_shape]") {
+    // Update: an unused scope beats a wrong-typed member that sits earlier in the table.
+    const auto a = check_rule_body(json{{"rule_id", 5}, {"scope", "x"}}, RuleBodyMode::Update);
+    REQUIRE(a.has_value());
+    CHECK(a->field == "scope");
+    // The type table beats a value refusal.
+    const auto b = check_rule_body(json{{"name", 5}, {"severity", "nope"}}, RuleBodyMode::Update);
+    REQUIRE(b.has_value());
+    CHECK(b->field == "name");
+    CHECK(b->audit_detail() == "invalid name type");
+    // A body rule_id that differs from the URL beats a value refusal; an equal or absent one
+    // does not.
+    const auto c = check_rule_body(json{{"rule_id", "other"}, {"severity", "nope"}},
+                                   RuleBodyMode::Update, "mine");
+    REQUIRE(c.has_value());
+    CHECK(c->message == kRuleIdMismatchText);
+    CHECK(c->audit_detail() == "unused rule_id field");
+    const auto d = check_rule_body(json{{"rule_id", "mine"}, {"severity", "nope"}},
+                                   RuleBodyMode::Update, "mine");
+    REQUIRE(d.has_value());
+    CHECK(d->field == "severity");
+    // An EMPTY url id (create, MCP) never compares: the id is not a body-versus-URL question.
+    CHECK_FALSE(check_rule_body(json{{"rule_id", "anything"}}, RuleBodyMode::Update, {})
+                    .has_value());
+    CHECK_FALSE(check_rule_body(json{{"rule_id", "anything"}}, RuleBodyMode::Create, "mine")
+                    .has_value());
+    // An empty object passes in both modes.
+    CHECK_FALSE(check_rule_body(json::object(), RuleBodyMode::Create).has_value());
+    CHECK_FALSE(check_rule_body(json::object(), RuleBodyMode::Update, "mine").has_value());
+}
+
+// ── rule_scope_expr_resolvable, directly (R2-qe-2) ───────────────────────────────────────────
+
+TEST_CASE("rule_scope_expr_resolvable: each refusal class has an accepted twin",
+          "[guardian][sg5][body_shape][scope]") {
+    CHECK(rule_scope_expr_resolvable(""));
+
+    // An unparseable expression, against a parseable one.
+    CHECK_FALSE(rule_scope_expr_resolvable("(("));
+    CHECK(rule_scope_expr_resolvable("tag:env == \"prod\""));
+
+    // An unknown attribute under != or NOT (the case that would arm fleet-wide), against the real
+    // one.
+    CHECK_FALSE(rule_scope_expr_resolvable("ostyp != \"windows\""));
+    CHECK(rule_scope_expr_resolvable("ostype != \"windows\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("NOT os == \"windows\""));
+    CHECK(rule_scope_expr_resolvable("NOT tag:tier == \"x\""));
+
+    // from_result_set is a scope kind a push never resolves.
+    CHECK_FALSE(rule_scope_expr_resolvable("from_result_set:abc"));
+    CHECK(rule_scope_expr_resolvable("tag:abc == \"x\""));
+
+    // A bad ostype value under ==, != and IN (compared case-insensitively), against a good one.
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype == \"plan9\""));
+    CHECK(rule_scope_expr_resolvable("ostype == \"Linux\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype != \"plan9\""));
+    CHECK(rule_scope_expr_resolvable("ostype != \"darwin\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype IN (\"windows\", \"plan9\")"));
+    CHECK(rule_scope_expr_resolvable("ostype IN (\"windows\", \"linux\")"));
+
+    // A MATCHES pattern that does not compile, against one that does.
+    CHECK_FALSE(rule_scope_expr_resolvable("hostname MATCHES \"(\""));
+    CHECK(rule_scope_expr_resolvable("hostname MATCHES \"^web-\""));
+
+    // A valid combination.
+    CHECK(rule_scope_expr_resolvable("tag:env == \"prod\" AND ostype != \"linux\""));
+    // The wrapper the body check calls agrees with the function it wraps.
+    CHECK(rule_scope_expr_parses("ostype == \"windows\"") ==
+          rule_scope_expr_resolvable("ostype == \"windows\""));
+    CHECK(rule_scope_expr_parses("ostyp != \"windows\"") ==
+          rule_scope_expr_resolvable("ostyp != \"windows\""));
+}

@@ -4,7 +4,6 @@
 #include "enablement_resolver.hpp"
 #include "scope_engine.hpp"
 
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -17,7 +16,8 @@ bool rule_scope_expr_resolvable(std::string_view scope_expr) {
         auto parsed = yuzu::scope::parse(scope_expr);
         if (!parsed)
             return false;
-        const auto kinds = yuzu::server::enablement::durable_attribute_kinds(yuzu::server::detail::scope_kind_catalog());
+        const auto kinds = yuzu::server::enablement::durable_attribute_kinds(
+            yuzu::server::detail::scope_kind_catalog());
         return yuzu::server::enablement::validate_selector_attributes(*parsed, kinds).has_value();
     } catch (...) {
         return false; // an exception from the parser is a refusal, never an admission

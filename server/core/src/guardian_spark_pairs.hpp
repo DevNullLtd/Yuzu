@@ -41,7 +41,8 @@ inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
 // guard (`push_row_has_armable_spec`) counts a row only when its assertion type is one of these
 // AND it fits the row's spark type (`kKnownGuardPairs` below). Authoring (`derive_rule_spec`)
 // refuses a spark or assertion type outside these arrays (SG-5), so a typo'd one is a 400 and is
-// never stored; a row stored before that change can still carry one, and arms nothing. test_guardian_resilience_schema.cpp's CROSS-CHECK test binds this array to the
+// never stored; a row stored before that change can still carry one, and arms nothing.
+// test_guardian_resilience_schema.cpp's CROSS-CHECK test binds this array to the
 // catalog's "assertion"-kind entries, and its two `service-<state>` entries to
 // supported_service_states(), so a type added to the catalog without an entry here fails that
 // test. Update this array, the catalog and validate_assertion_params together when adding an

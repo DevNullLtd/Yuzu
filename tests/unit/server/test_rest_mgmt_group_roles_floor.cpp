@@ -47,7 +47,6 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
-
 #include <ctime>
 #include <filesystem>
 #include <fstream>
