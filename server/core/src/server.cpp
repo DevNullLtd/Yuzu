@@ -15214,7 +15214,7 @@ private:
     /// `principal_role` mirrors the `role` audited on scope-evaluation rows
     /// (see `dispatch_confined`'s own `principal_role` param below).
     yuzu::server::DispatchCaller derive_dispatch_caller(const auth::Session& sess) {
-        return yuzu::server::DispatchCaller{
+        auto caller = yuzu::server::DispatchCaller{
             .principal = sess.username,
             .principal_role = auth::role_to_string(sess.role),
             .exec_visible = derive_exec_visible(sess),
@@ -15227,12 +15227,28 @@ private:
             // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
             // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
             .service_scoped = !sess.token_scope_service.empty(),
-            // #9163: the ONE stamping site of the record owner. `execution_owner_key` is empty for
-            // a service-scoped session and for an empty username, so those record '' (owns
-            // nothing). Never an authorization input; read only at the record call in
-            // `build_classified_command`.
-            .record_owner = yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess)),
         };
+        // #9163: the record owner, stamped through the ONE helper. Empty for a service-scoped
+        // session and for an empty username (owns nothing). Never an authorization input; read only
+        // at the record call in `build_classified_command`.
+        yuzu::server::stamp_record_owner(caller, sess);
+        return caller;
+    }
+
+    /// #9163/#9703: the SECOND sanctioned record-owner stamping site. The caller for the DEX perf
+    /// panels and the device live cards, which dispatch read-only canned queries as SYSTEM (the
+    /// same authorization `command_dispatch_fn` has always given them: `.system = true`, empty
+    /// principal, no `exec_visible`, no elevation fields) but whose result polls must bind to the
+    /// operator who dispatched. `sess` is read ONLY to derive the owner through
+    /// `stamp_record_owner`; nothing else is copied from it, so this cannot turn an arbitrary
+    /// operator dispatch into a system-authorized one. The dispatch AUTHORIZATION identity is
+    /// therefore system while the command record says the operator; the operator-named evidence
+    /// rows (`dex.device.*.query`, `device.live.<kind>`) name the session account. The shared
+    /// `command_dispatch_fn` (policy evaluator, preflight, REST) is untouched and still records ''.
+    yuzu::server::DispatchCaller derive_live_dispatch_caller(const auth::Session& sess) {
+        auto caller = yuzu::server::DispatchCaller{.system = true};
+        yuzu::server::stamp_record_owner(caller, sess);
+        return caller;
     }
 
     /// Review finding (external PR review, #3133): ScheduleRunner has no live
@@ -16050,7 +16066,8 @@ private:
         // that id on a frame of its own, and the content of a frame is not validated.
         //
         // #9163: the record also carries the OWNER, the caller's `record_owner` (stamped only by
-        // `derive_dispatch_caller`; empty for every other caller, which then owns nothing). This
+        // `derive_dispatch_caller` and `derive_live_dispatch_caller`; empty for every other caller,
+        // which then owns nothing). This
         // is the one place it is read, and it is never an authorization input. A write refused
         // because the id is already recorded for a different owner is logged by the tracker and is
         // NOT counted as a degrade (it is not a store outage; see
@@ -22516,19 +22533,30 @@ private:
         // over the crash-observation projection). Read-only; NO mock data — real
         // aggregations or a "no data" placeholder. Gates on GuaranteedState:Read.
         dex_routes_ = std::make_unique<DexRoutes>();
+        // The perf/procperf result polls read a stored row only for a command id whose SERVER
+        // dispatch record names echo/sql and is owned by the polling session (#9163): the SAME
+        // shared lookup, owner-admits closure and degrade counter the Echo tree and the Hardware
+        // Actions poll get. All three must be wired or no poll renders a result (fail closed).
+        dex_routes_->set_command_record_fn(poll_command_record_fn);
+        dex_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
+        dex_routes_->set_poll_record_degrade_fn(
+            yuzu::server::live::make_poll_record_degrade_fn(&metrics_));
         dex_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, guaranteed_state_store_.get(), dex_fleet_fn,
             audit_fn,
             // A4 device perf panel: canned echo.sql dispatch through the shared
             // chokepoint (untracked path — empty execution_id, same posture as
             // the dashboard Echo SQL surface).
-            [command_dispatch_fn](const std::string& plugin, const std::string& action,
-                                  const std::vector<std::string>& agent_ids,
-                                  const std::string& scope_expr,
-                                  const std::unordered_map<std::string, std::string>& parameters)
+            // #9163/#9703: still SYSTEM-authorized (same as `command_dispatch_fn`), but through the
+            // owner-stamping live caller so the record carries the dispatching operator.
+            [this, command_dispatch_caller_fn](
+                const auth::Session& sess, const std::string& plugin, const std::string& action,
+                const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                const std::unordered_map<std::string, std::string>& parameters)
                 -> yuzu::server::ConfinedDispatchOutcome {
-                return command_dispatch_fn(plugin, action, agent_ids, scope_expr, parameters,
-                                           /*execution_id=*/"");
+                return command_dispatch_caller_fn(plugin, action, agent_ids, scope_expr, parameters,
+                                                  /*execution_id=*/"",
+                                                  derive_live_dispatch_caller(sess));
             },
             // Narrow ResponseStore seam for the result poll.
             [this](const std::string& command_id,
@@ -22806,8 +22834,9 @@ private:
         // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
         device_routes_->set_metrics(&metrics_);
         // The result poll reads a stored row only for a command id whose SERVER dispatch record
-        // binds the kind's plugin and action (the record `build_classified_command` writes before
-        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // binds the kind's plugin and action and names the polling operator as its owner (the
+        // record `build_classified_command` writes before any frame is sent).
+        // `execution_tracker_` is read per call: it outlives every handler
         // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
         // resets the tracker. It is null only when startup was refused (no Postgres pool was
         // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
@@ -22826,6 +22855,9 @@ private:
                 }
                 return execution_tracker_->lookup_command_record(command_id, degrade_reason);
             });
+        // The same owner-admits closure the Echo and hardware polls take: a card's result renders
+        // only for the operator who dispatched it (#9163; unwired = no result renders).
+        device_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
@@ -22842,13 +22874,16 @@ private:
             // high-frequency-read rationale. Agentic-first parity (a machine-readable
             // MCP/REST equivalent + discovery) for live-info AND the DEX-perf sibling
             // is a tracked cross-cutting follow-up, not this PR (PR #1522 review #3).
-            [command_dispatch_fn](const std::string& plugin, const std::string& action,
-                                  const std::vector<std::string>& agent_ids,
-                                  const std::string& scope_expr,
-                                  const std::unordered_map<std::string, std::string>& parameters)
+            // #9163/#9703: still SYSTEM-authorized (same as `command_dispatch_fn`), but through the
+            // owner-stamping live caller so the record carries the dispatching operator.
+            [this, command_dispatch_caller_fn](
+                const auth::Session& sess, const std::string& plugin, const std::string& action,
+                const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                const std::unordered_map<std::string, std::string>& parameters)
                 -> yuzu::server::ConfinedDispatchOutcome {
-                return command_dispatch_fn(plugin, action, agent_ids, scope_expr, parameters,
-                                           /*execution_id=*/"");
+                return command_dispatch_caller_fn(plugin, action, agent_ids, scope_expr, parameters,
+                                                  /*execution_id=*/"",
+                                                  derive_live_dispatch_caller(sess));
             },
             // Narrow ResponseStore seam for the result poll.
             [this](const std::string& command_id,

@@ -190,7 +190,10 @@ jobs:
   docs-lint-wiring-tripwires:
     name: Docs lint (wiring tripwires)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # 8, not 5: dev's own runs of this shard already take 3m20s to 4m11s, and the lexical gates
+    # added for the owner-bound polls (#9163) run self-tests that mutate the real sources, so a
+    # loaded runner pushed the shard past 5 minutes and cancelled it mid-step.
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
