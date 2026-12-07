@@ -639,6 +639,10 @@ struct FileRoot {
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
     std::function<std::string(const std::string& name)> key_sibling{};
+    /// OPTIONAL: true for a directory below the root whose files this root never opens. Asked with the directory's path
+    /// from the root (`/` separated, empty for the root itself) before `admit` judges a file's name, so a skipped
+    /// directory's files are neither opened, sniffed nor read. Empty: none.
+    std::function<bool(std::string_view dir_below_root)> skip_dir{};
 };
 
 namespace detail {
@@ -892,6 +896,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
+                return false;
+            if (root.skip_dir && root.skip_dir(std::string_view(dir).substr(std::min(dir.size(), root.root.size()))))
                 return false;
             const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
             if (admit == Admit::skip)

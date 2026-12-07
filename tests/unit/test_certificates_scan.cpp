@@ -1180,7 +1180,6 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
     for (const auto& r : roots) {
         const bool key_dir = r.path == "/home/alice/.ssh" || r.path == "/home/alice/.gnupg";
         CHECK(r.owner.has_value() == key_dir);
-        CHECK(r.by_name == key_dir);
         CHECK(static_cast<bool>(r.admit) == key_dir);
         if (key_dir) {
             CHECK(*r.owner == 1000);
@@ -1985,8 +1984,8 @@ TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is
 
 namespace {
 
-const scan::ScanRoot kSshRoot{"/home/alice/.ssh", 1, "alice", yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, true, true, 1000};
-const scan::ScanRoot kGnupgRoot{"/home/alice/.gnupg", 1, "alice", yuzu::certificates_ssh_openpgp::gnupg_dir_admit, true, false, 1000};
+const scan::ScanRoot kSshRoot{"/home/alice/.ssh", 1, "alice", yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, true, 1000};
+const scan::ScanRoot kGnupgRoot{"/home/alice/.gnupg", 1, "alice", yuzu::certificates_ssh_openpgp::gnupg_dir_admit, false, 1000};
 
 /// Marks a file's stamp as the account's own, with one link.
 void own(FakeTree& tree, const std::string& path, std::uint64_t uid = 1000, std::uint64_t links = 1) {
@@ -2095,6 +2094,126 @@ TEST_CASE("scan key directories: a file the account does not own, or with anothe
     std::size_t calls = 0;
     CHECK(walk_all(counted_source(kSshRoot, other, calls).read).items.size() == 1);
     CHECK(calls == 1);
+}
+
+TEST_CASE("scan key directories: scan_source gives a dedicated root the owner it checks, so a foreign owner or a second link is refused",
+          "[certificates_scan][owner][ssh][openpgp][scan_source_owner]") {
+    // through scan_source, the way the shell builds the root: every refusal case above builds its own FileRoot
+    const std::string pub = key_line_of("ed25519") + "\n";
+    FakeTree ssh;
+    ssh.files["/home/alice/.ssh/authorized_keys"] = pub;                        // another owner
+    ssh.files["/home/alice/.ssh/authorized_keys2"] = pub;                       // a second link
+    ssh.files["/home/alice/.ssh/known_hosts"] = "h.example.org " + pub;         // the control: the account's own
+    ssh.owners["/home/alice/.ssh/authorized_keys"] = 0;
+    ssh.link_counts["/home/alice/.ssh/authorized_keys"] = 1;
+    own(ssh, "/home/alice/.ssh/authorized_keys2", 1000, 2);
+    own(ssh, "/home/alice/.ssh/known_hosts");
+    const Walked w = walk_all(scan::scan_source(kSshRoot, ssh.leg()).read);
+    REQUIRE(w.items.size() == 1);
+    CHECK(w.items[0].occ.store_or_path == "/home/alice/.ssh/known_hosts");
+    CHECK(w.items[0].occ.user == "alice");
+    CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+
+    FakeTree gpg;
+    gpg.files["/home/alice/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary);   // another owner
+    gpg.files["/home/alice/.gnupg/trustedkeys.gpg"] = text_of(sfx::kBob.binary); // the control
+    gpg.owners["/home/alice/.gnupg/pubring.gpg"] = 0;
+    gpg.link_counts["/home/alice/.gnupg/pubring.gpg"] = 1;
+    own(gpg, "/home/alice/.gnupg/trustedkeys.gpg");
+    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg()).read);
+    REQUIRE(g.items.size() == 1);
+    CHECK(g.items[0].occ.store_or_path == "/home/alice/.gnupg/trustedkeys.gpg");
+    CHECK(has_gap(g, "partial", "owner_or_link_refused"));
+}
+
+TEST_CASE("scan roots: a home under a general root is read once, by its key directories, under the owner and one-link rule",
+          "[certificates_scan][owner][roots][ssh][openpgp][general_root]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    // the names of the key directories are the one table the plan and the exclusion read
+    CHECK(scan::in_user_key_dir("/alice/.ssh"));
+    CHECK(scan::in_user_key_dir("/alice/.gnupg/private-keys-v1.d"));
+    CHECK(scan::in_user_key_dir("/.SSH"));
+    CHECK(scan::in_user_key_dir("/a/.GnuPG/b"));
+    CHECK(scan::in_user_key_dir(".ssh"));
+    CHECK_FALSE(scan::in_user_key_dir(""));
+    CHECK_FALSE(scan::in_user_key_dir("/alice/ssh"));
+    CHECK_FALSE(scan::in_user_key_dir("/alice/.sshx/keys"));
+    CHECK_FALSE(scan::in_user_key_dir("/alice/x.ssh"));
+    for (const auto& spec : scan::kLinuxUserKeyRoots)
+        CHECK(scan::in_user_key_dir(std::string("/h/") + std::string(spec.path)));
+
+    // a passwd home under /srv: the general root /srv reaches the same files the dedicated roots read
+    const auto run_plan = [&](FakeTree& tree) {
+        Walked all;
+        for (const scan::ScanRoot& root : scan::linux_roots({{"alice", "/srv/alice", 1000}})) {
+            auto w = walk_all(scan::scan_source(root, tree.leg()).read);
+            for (auto& i : w.items)
+                all.items.push_back(std::move(i));
+            for (auto& g : w.gaps)
+                all.gaps.push_back(std::move(g));
+        }
+        return all;
+    };
+    FakeTree tree;
+    tree.files["/srv/alice/.ssh/authorized_keys"] = pub;                       // another owner: refused
+    tree.files["/srv/alice/.ssh/id_ed25519.pub"] = pub;                        // a second link: refused
+    tree.files["/srv/alice/.ssh/known_hosts"] = "h.example.org " + pub;        // the account's own: read
+    tree.files["/srv/alice/.ssh/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"; // a private key file
+    tree.files["/srv/alice/.ssh/notes"] = "words\n";                           // an extensionless file: a sniff candidate
+    tree.files["/srv/alice/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary); // the account's own
+    tree.files["/srv/alice/.gnupg/private-keys-v1.d/abc.key"] = "x";
+    tree.files["/srv/alice/.gnupg/secring.gpg"] = "x";
+    tree.owners["/srv/alice/.ssh/authorized_keys"] = 0;
+    tree.link_counts["/srv/alice/.ssh/authorized_keys"] = 1;
+    own(tree, "/srv/alice/.ssh/id_ed25519.pub", 1000, 2);
+    own(tree, "/srv/alice/.ssh/known_hosts");
+    own(tree, "/srv/alice/.gnupg/pubring.gpg");
+    const Walked w = run_plan(tree);
+    CHECK(has_gap(w, "partial", "owner_or_link_refused"));
+    REQUIRE(w.items.size() == 2); // no row from any source for a refused file, and no second row for a clean one
+    for (const auto& i : w.items) {
+        CHECK(i.occ.user == "alice"); // every row carries the account: no general root made it
+        CHECK((i.occ.source_id.ends_with("/.ssh") || i.occ.source_id.ends_with("/.gnupg")));
+    }
+    // each file of the home was opened by ONE source: the dedicated one. The private key files and the notes never were
+    for (const auto& [path, calls] : tree.reads)
+        CHECK(calls == 1);
+    for (const char* never : {"/srv/alice/.ssh/id_ed25519", "/srv/alice/.ssh/notes", "/srv/alice/.gnupg/private-keys-v1.d/abc.key",
+                              "/srv/alice/.gnupg/secring.gpg"})
+        CHECK_FALSE(tree.reads.contains(never));
+
+    // a general root alone opens nothing in a key directory, at any depth and in any case; it still reads the rest
+    FakeTree general;
+    general.files["/srv/x/.ssh/id_ed25519"] = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n";
+    general.files["/srv/x/.ssh/id_ed25519.pub"] = pub;
+    general.files["/srv/x/.ssh/authorized_keys"] = pub;
+    general.files["/srv/x/.SSH/known_hosts"] = "h.example.org " + pub;
+    general.files["/srv/x/.gnupg/pubring.gpg"] = text_of(sfx::kAlice.binary);
+    general.files["/srv/x/deep/er/.GnuPG/trustedkeys.gpg"] = text_of(sfx::kBob.binary);
+    general.files["/srv/x/keys/deploy.pub"] = pub;
+    general.files["/srv/x/ssh/authorized_keys"] = pub;
+    const Walked g = walk_all(scan::scan_source({"/srv", 4}, general.leg()).read);
+    CHECK(g.items.size() == 2);
+    std::set<std::string> read_paths;
+    for (const auto& [path, calls] : general.reads)
+        read_paths.insert(path);
+    CHECK(read_paths == std::set<std::string>{"/srv/x/keys/deploy.pub", "/srv/x/ssh/authorized_keys"});
+    for (const auto& i : g.items)
+        CHECK(i.occ.user.empty());
+    // the same tree with the skip removed would have read the key directories (the control for the case above)
+    cd::FileRoot open_root;
+    open_root.id = "scan:/srv";
+    open_root.kind = "file";
+    open_root.root = "/srv";
+    open_root.store_id = "/srv";
+    open_root.parse = scan::scan_parser({});
+    open_root.depth = 4;
+    open_root.admit = scan::candidate;
+    open_root.sniff_hit = scan::sniff_hit;
+    open_root.verify_multi_chunk = true;
+    FakeTree control;
+    control.files = general.files;
+    CHECK(walk_all(cd::file_reader(open_root, control.leg())).items.size() > 2);
 }
 
 TEST_CASE("scan key directories: a keybox in ~/.gnupg is held to the same owner and link rule", "[certificates_scan][owner][openpgp][keybox]") {

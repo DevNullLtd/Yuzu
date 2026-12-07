@@ -387,10 +387,9 @@ struct ScanRoot {
     std::size_t depth = 0;
     std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
     /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
-    /// candidate rule; `by_name` selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
+    /// candidate rule, which also selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
     /// file; `owner` is the account whose files are accepted (ADR-0070 D8: owner and one link).
     std::function<cd::Admit(const std::string&)> admit{};
-    bool by_name = false;
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
 };
@@ -463,11 +462,27 @@ inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
 }};
 /// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
 /// file) and only for a file the home's own account owns with one link. A separate table so the browser and NSS table
-/// above keeps its two-member entries.
+/// above keeps its two-member entries. These two names are the one spelling of the directories: linux_roots builds the
+/// dedicated roots from them, and in_user_key_dir keeps every other root out of them.
 inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
     {".ssh", 1},
     {".gnupg", 1},
 }};
+
+/// True when a directory below a root (its path from the root, `/` separated) is one of the key directories or sits in
+/// one: some component of it is a name of kLinuxUserKeyRoots, compared in ASCII lower case. A root that reads files by the
+/// general candidate rule opens nothing in such a directory (scan_source): a per-user key file is read only by the
+/// dedicated root of its directory, by name and under the owner and one-link rule.
+[[nodiscard]] inline bool in_user_key_dir(std::string_view dir_below_root) {
+    while (!dir_below_root.empty()) {
+        const std::size_t slash = dir_below_root.find('/');
+        const std::string component = lower_of(std::string(dir_below_root.substr(0, slash)));
+        if (std::ranges::any_of(kLinuxUserKeyRoots, [&](const RootSpec& k) { return component == k.path; }))
+            return true;
+        dir_below_root = slash == std::string_view::npos ? std::string_view{} : dir_below_root.substr(slash + 1);
+    }
+    return false;
+}
 /// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
 inline constexpr std::size_t kMaxScanUsers = 64;
 
@@ -509,8 +524,10 @@ struct LocalUser {
     for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
-        out.push_back({u.home + "/.ssh", kLinuxUserKeyRoots[0].depth, u.name, ssh::ssh_user_dir_admit, true, true, u.uid});
-        out.push_back({u.home + "/.gnupg", kLinuxUserKeyRoots[1].depth, u.name, ssh::gnupg_dir_admit, true, false, u.uid});
+        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[0].path), kLinuxUserKeyRoots[0].depth, u.name,
+                       ssh::ssh_user_dir_admit, true, u.uid});
+        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
+                       ssh::gnupg_dir_admit, false, u.uid});
     }
     return out;
 }
@@ -604,10 +621,12 @@ struct LocalUsers {
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    fr.parse = root.by_name ? ssh::key_dir_parser() : scan_parser(leg.stop);
+    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(leg.stop);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
+    if (!root.admit) // the general candidate rule opens nothing in a key directory: its dedicated root reads it
+        fr.skip_dir = in_user_key_dir;
     fr.owner = root.owner;
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
