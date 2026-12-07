@@ -87,23 +87,11 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
         add(root, true);
 
     // The machine's SSH directory and the system OpenPGP keyrings, after the trust roots, on the same mounts and leg. A
-    // mount table that could not be read refuses them as it refuses the trust roots.
+    // mount table that could not be read leaves no leg, which refuses them as it refuses the trust roots (key_source).
     namespace ko = ::yuzu::certificates_ssh_openpgp;
     const auto add_keys = [&](std::string id, std::string kind, std::string_view root, auto admit, bool ssh) {
-        if (!table_ok) {
-            Source s;
-            s.id = std::move(id);
-            s.kind = std::move(kind);
-            s.read = [](const std::string&, std::size_t, std::size_t) {
-                Chunk c;
-                c.ok = false;
-                c.failure = {"inaccessible", "read_failed"};
-                return c;
-            };
-            plan.push_back(std::move(s));
-        } else {
-            plan.push_back(ko::key_dir_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh, leg));
-        }
+        plan.push_back(ko::key_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh,
+                                      table_ok ? std::optional<FileLeg>(leg) : std::nullopt));
     };
     // source ids: linux:ssh:<root> (kind machine) and linux:openpgp:<root> (kind trust), built like the p11-kit ids above
     add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);

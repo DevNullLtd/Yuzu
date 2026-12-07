@@ -150,15 +150,14 @@ std::vector<Source> store_plan() {
 }
 
 /// The machine's SSH directory under ProgramData: the system known_hosts and the host public keys. A lookup that failed
-/// is one failing source, never "no SSH directory".
+/// leaves no leg and no root: one failing source, never "no SSH directory" (key_source).
 Source ssh_source(const PlatformCtx& ctx) {
     namespace ko = ::yuzu::certificates_ssh_openpgp;
     const auto program_data = known_folder_program_data();
-    if (!program_data)
-        return failing_source("win:ssh", "machine", {"inaccessible", "read_failed"});
-    const std::string root = *program_data + "/ssh";
-    return ko::key_dir_source("win:ssh:" + root, "machine", root, ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
-                              make_win_file_leg(ctx.stop));
+    const std::string root = program_data ? *program_data + "/ssh" : std::string{};
+    return ko::key_source(program_data ? "win:ssh:" + root : "win:ssh", "machine", root, ko::kKeyDirDepth,
+                          ko::ssh_machine_dir_admit, true,
+                          program_data ? std::optional<FileLeg>(make_win_file_leg(ctx.stop)) : std::nullopt);
 }
 
 } // namespace

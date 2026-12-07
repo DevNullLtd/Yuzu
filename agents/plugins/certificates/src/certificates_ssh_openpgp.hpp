@@ -320,4 +320,25 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     return s;
 }
 
+/// The source of one machine key directory when the shell may have no leg to read it with. A mount table that could not
+/// be read (Linux, macOS) or a ProgramData lookup that failed (Windows) leaves none, and the source then keeps its id and
+/// kind, answers `inaccessible` with `read_failed` and reads nothing: never "no such directory" (ADR-3010 D5). This is
+/// the one place that decision is made; the three discover shells build every SSH and keyring source through it.
+[[nodiscard]] inline cd::Source key_source(std::string id, std::string kind, std::string root, std::size_t depth,
+                                           std::function<cd::Admit(const std::string&)> admit, bool ssh,
+                                           const std::optional<cd::FileLeg>& leg) {
+    if (leg)
+        return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg);
+    cd::Source s;
+    s.id = std::move(id);
+    s.kind = std::move(kind);
+    s.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.ok = false;
+        c.failure = {"inaccessible", "read_failed"};
+        return c;
+    };
+    return s;
+}
+
 } // namespace yuzu::certificates_ssh_openpgp

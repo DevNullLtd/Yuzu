@@ -219,14 +219,12 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     plan.push_back(failing_source("mac:trust:user", "trust", {"not_attempted", "needs_user_session"}));
 
     // The machine's SSH directory: the system known_hosts and the host public keys. There is no system OpenPGP keyring
-    // location on macOS and none is read. An unreadable mount table is one failing source, as for the scan roots.
+    // location on macOS and none is read. An unreadable mount table leaves no leg: one failing source (key_source).
     namespace ko = ::yuzu::certificates_ssh_openpgp;
-    const std::string ssh_id = "mac:ssh:" + std::string(ko::kMacosSshRoot);
-    if (auto mounts = ::yuzu::shared::read_macos_network_mounts())
-        plan.push_back(ko::key_dir_source(ssh_id, "machine", std::string(ko::kMacosSshRoot), ko::kKeyDirDepth,
-                                          ko::ssh_machine_dir_admit, true, make_posix_file_leg(std::move(*mounts), ctx.stop)));
-    else
-        plan.push_back(failing_source(ssh_id, "machine", {"inaccessible", "read_failed"}));
+    auto mounts = ::yuzu::shared::read_macos_network_mounts();
+    plan.push_back(ko::key_source("mac:ssh:" + std::string(ko::kMacosSshRoot), "machine", std::string(ko::kMacosSshRoot),
+                                  ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
+                                  mounts ? std::optional<FileLeg>(make_posix_file_leg(std::move(*mounts), ctx.stop)) : std::nullopt));
     return plan;
 }
 

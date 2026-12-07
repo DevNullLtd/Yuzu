@@ -2267,6 +2267,50 @@ TEST_CASE("discover key directories: the machine tables are valid roots and the 
     }
 }
 
+TEST_CASE("discover key directories: no leg (an unreadable mount table, a failed ProgramData lookup) is one failing source that reads nothing",
+          "[certificates_scan][ssh][openpgp][roots][discover_failure]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    struct Row {
+        const char* id;
+        const char* kind;
+        const char* root;
+        std::function<cd::Admit(const std::string&)> admit;
+        bool ssh;
+    };
+    const Row rows[] = {
+        {"linux:ssh:/etc/ssh", "machine", "/etc/ssh", k::ssh_machine_dir_admit, true},
+        {"linux:openpgp:/etc/apt", "trust", "/etc/apt", k::keyring_dir_admit, false},
+        {"mac:ssh:/private/etc/ssh", "machine", "/private/etc/ssh", k::ssh_machine_dir_admit, true},
+        {"win:ssh", "machine", "", k::ssh_machine_dir_admit, true},
+    };
+    for (const Row& r : rows) {
+        CAPTURE(r.id);
+        // no leg: the source keeps its id and kind and answers `inaccessible` with `read_failed`, never an empty success
+        const cd::Source failing = k::key_source(r.id, r.kind, r.root, k::kKeyDirDepth, r.admit, r.ssh, std::nullopt);
+        CHECK(failing.id == r.id);
+        CHECK(failing.kind == r.kind);
+        const cd::Chunk c = failing.read("", 256, 1u << 20);
+        CHECK_FALSE(c.ok);
+        CHECK(c.failure.state == "inaccessible");
+        CHECK(c.failure.reason == "read_failed");
+        CHECK(c.items.empty());
+        CHECK(c.gaps.empty());
+        // the same arguments with a leg are the reader of the directory: the files are read and rows come out
+        FakeTree tree;
+        tree.files[std::string(r.root) + "/ssh_known_hosts"] = "h.example.org " + pub;
+        tree.files[std::string(r.root) + "/a.gpg"] = text_of(sfx::kAlice.binary);
+        const cd::Source live = k::key_source(r.id, r.kind, r.root, k::kKeyDirDepth, r.admit, r.ssh, tree.leg());
+        CHECK(live.id == r.id);
+        CHECK(live.kind == r.kind);
+        if (std::string_view(r.root).empty())
+            continue; // the failing lookup has no root to read
+        const Walked w = walk_all(live.read);
+        CHECK(w.items.size() == 1);
+        CHECK(tree.reads.size() == 1);
+    }
+}
+
 TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit and before a whole read",
           "[certificates_scan][owner]") {
     // a root with an owner AND a sniffed name: the refusal comes after the sniff read and before sniff_hit sees the bytes
