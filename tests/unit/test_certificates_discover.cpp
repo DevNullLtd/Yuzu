@@ -1170,7 +1170,7 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
           "[certificates_discover]") {
     for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "hku_list_incomplete", "needs_user_session",
                          "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
-                         "abandoned_call_pending", "call_in_progress", "slice_continues", ""})
+                         "abandoned_call_pending", "call_in_progress", "slice_continues", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
