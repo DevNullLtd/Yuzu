@@ -103,6 +103,39 @@ TEST_CASE("build_agent_push: empty scope_expr is fleet-wide, never consults the 
     CHECK(rule_ids(push) == std::vector<std::string>{"fleet"});
 }
 
+// #8952 G8-ch-1: the one serialization seam refuses an over-limit push whole.
+TEST_CASE("serialize_push_bounded: a push over the limit is refused whole and counted; at the "
+          "limit it is the full message",
+          "[guardian_push_builder][sg5]") {
+    yuzu::MetricsRegistry metrics;
+    auto push = guardian::build_agent_push({row("r1", "windows", ""), row("r2", "windows", "")},
+                                           "windows", always_in_scope, /*full_sync=*/true, 5);
+    REQUIRE(push.rules_size() == 2);
+    const std::size_t size = push.ByteSizeLong();
+    REQUIRE(size > 0);
+
+    auto at_limit = guardian::serialize_push_bounded(push, size, &metrics);
+    REQUIRE(at_limit.has_value());
+    CHECK(at_limit->size() == size);
+    ::yuzu::guardian::v1::GuaranteedStatePush parsed;
+    REQUIRE(parsed.ParseFromString(*at_limit));
+    CHECK(parsed.rules_size() == 2);  // every rule, never a truncated list
+    CHECK(parsed.full_sync());
+    CHECK(metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}}).value() ==
+          0.0);
+
+    auto over = guardian::serialize_push_bounded(push, size - 1, &metrics);
+    CHECK_FALSE(over.has_value());
+    CHECK(metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}}).value() ==
+          1.0);
+    // Every call observed the real size, refused or not.
+    CHECK(metrics.histogram("yuzu_guardian_push_bytes").snapshot().count == 2);
+
+    // A null registry is allowed and changes nothing about the answer.
+    CHECK(guardian::serialize_push_bounded(push, size, nullptr).has_value());
+    CHECK_FALSE(guardian::serialize_push_bounded(push, size - 1, nullptr).has_value());
+}
+
 TEST_CASE("build_agent_push: spec_json round-trips into typed proto blocks",
           "[guardian_push_builder]") {
     auto push = guardian::build_agent_push({row("r", "windows", "tag:a")}, "windows",

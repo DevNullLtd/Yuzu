@@ -8,6 +8,7 @@
 #include <functional>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -356,6 +357,19 @@ build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::strin
                     const std::function<bool(const std::string& scope_expr)>& in_scope,
                     bool full_sync, std::uint64_t generation, bool emit_verdicts,
                     ::yuzu::MetricsRegistry* metrics);
+
+// Serialize a built push for the wire, or refuse to: nullopt when the serialized message is larger
+// than `max_bytes` (production: `kGuardianPushMaxBytes`, guardian_types.hpp), in which case NOTHING
+// is sent. Never truncates: a full_sync push means "a rule not listed is removed", so a narrowed
+// one would disarm the rules it dropped; the agent instead keeps the rules it already has until the
+// rule set fits again (docs/user-manual/guaranteed-state.md, "Push size"). Every call observes the
+// real size in `yuzu_guardian_push_bytes`; a refusal also counts
+// `yuzu_guardian_push_refused_total{reason="too_large"}`. Every production send of a
+// `GuaranteedStatePush` goes through this one function (pinned by
+// tests/test_guardian_reconcile_wiring_lexical.py), so no writer can skip the check.
+[[nodiscard]] std::optional<std::string>
+serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
+                       std::size_t max_bytes, ::yuzu::MetricsRegistry* metrics);
 
 // The closed value set of the `reason` label on yuzu_server_guardian_pushes_dispatched_total.
 // A new value is added here (and so pre-seeded to 0 at boot), never as an ad-hoc literal.

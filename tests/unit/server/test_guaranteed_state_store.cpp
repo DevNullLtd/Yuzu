@@ -1059,6 +1059,60 @@ TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-foun
     CHECK(store.update_rule(disabled, &legacy).has_value());
 }
 
+// #8952 D-up-6: the stored rules are bounded in total, so no agent's push can outgrow what an agent
+// receives. An estimate (the real size is checked at send time), refusing growth only.
+TEST_CASE("GuaranteedStateStore: the total push cost of the stored rules is bounded; shrinking "
+          "and disabling stay possible over the limit",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    // Fill most of the budget with a few maximal rules (64 KiB specs): each costs spec + fixed.
+    const std::string big(65536, 'x');
+    int created = 0;
+    for (; created < 80; ++created) {
+        auto r = make_rule("big-" + std::to_string(created), "big-name-" + std::to_string(created));
+        r.spec_json = big;
+        auto ok = store.create_rule(r);
+        if (!ok.has_value()) {
+            CHECK(ok.error().find("push size limit") != std::string::npos);
+            CHECK_FALSE(is_conflict_error(ok.error()));
+            break;
+        }
+    }
+    // About 3.5 MiB / (64 KiB + overhead) rules fit, so the loop stopped on the limit, not the cap.
+    REQUIRE(created < 80);
+    REQUIRE(created >= 50);
+
+    // A small rule still does not fit once the budget is spent; growing a stored one is refused.
+    auto small = make_rule("small-1", "small-name-1");
+    small.spec_json = std::string(1 << 20, 'y');
+    CHECK_FALSE(store.create_rule(small).has_value());
+
+    const auto first = **store.get_rule("big-0");
+    auto grown = first;
+    grown.spec_json = big + std::string(1 << 20, 'z'); // far more than the slack left
+    auto grew = store.update_rule(grown, &first);
+    REQUIRE_FALSE(grew.has_value());
+    CHECK(grew.error().find("push size limit") != std::string::npos);
+
+    // An update that does not grow the rule (disable it, or shorten it) is accepted.
+    auto disabled = first;
+    disabled.enabled = false;
+    CHECK(store.update_rule(disabled, &first).has_value());
+    const auto again = **store.get_rule("big-0");
+    auto shorter = again;
+    shorter.spec_json = "short";
+    CHECK(store.update_rule(shorter, &again).has_value());
+
+    // The freed room admits a rule of that size again, and a delete frees more.
+    auto fits = make_rule("fits-1", "fits-name-1");
+    fits.spec_json = big;
+    CHECK(store.create_rule(fits).has_value());
+    CHECK(store.delete_rule("big-1").has_value());
+}
+
 // Tripwire (best effort, lexical): the store's update writers are compare-and-set only when a
 // caller passes the row it read, so a NEW production caller that omits it silently restores
 // last-writer-wins (#8952 D-up-1, D-up-2, B-up-2). Every `update_rule(` / `update_group(` call in
@@ -1102,6 +1156,23 @@ TEST_CASE("every production update_rule and update_group call passes the row it 
             pos = i;
         }
         CHECK(calls >= site.min_calls);
+    }
+}
+
+// Tripwire (best effort, lexical): a Guardian push reaches the wire only through
+// guardian::serialize_push_bounded, so the size limit cannot be skipped by a new send site.
+TEST_CASE("the two Guardian push send sites serialize through serialize_push_bounded",
+          "[guardian_push_builder][sg5]") {
+    namespace fs = std::filesystem;
+    for (const char* file : {"guardian_reconcile_flow.hpp", "server.cpp"}) {
+        INFO(file);
+        std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / file, std::ios::binary);
+        REQUIRE(in);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        CHECK(src.find("serialize_push_bounded(") != std::string::npos);
+        CHECK(src.find("push.SerializeAsString()") == std::string::npos);
     }
 }
 

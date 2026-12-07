@@ -25,6 +25,7 @@
 /// transitive closure for a bare `*Store` token; a forward declaration would
 /// still match).
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -79,6 +80,28 @@ inline constexpr bool rule_version_in_range(int64_t v) noexcept {
 /// update instead of overflowing.
 inline constexpr bool rule_version_exhausted(int64_t v) noexcept {
     return v >= kMaxRuleVersion;
+}
+
+/// Largest serialized `__guard__.push_rules` message the server will send to one agent. The agent
+/// receives under gRPC's 4 MiB default (no max-receive channel argument is set) and the gateway
+/// limit is 4194304 too, so a larger message is refused by the transport and drops the agent's
+/// command stream, protective commands included. 3.5 MiB leaves room for the command envelope.
+/// A push over it is NEVER truncated: a `full_sync` push means "any rule not listed is removed",
+/// so a narrowed one would disarm the rules it left out. It is withheld whole instead (see
+/// `guardian::serialize_push_bounded`) and the agent keeps the rules it already has.
+inline constexpr std::size_t kGuardianPushMaxBytes = 3 * 1024 * 1024 + 512 * 1024;
+/// Per-rule allowance for the push framing around a rule's text fields (field tags, lengths,
+/// the scope and the fixed members) in `rule_push_cost_bytes`.
+inline constexpr std::size_t kGuardianPushRuleOverheadBytes = 1024;
+/// The create-time estimate of how many bytes one rule adds to a push: the stored text a push
+/// carries plus `kGuardianPushRuleOverheadBytes`. The sum over every stored rule bounds the largest
+/// push any one agent can be sent (a push is a subset of the rules); it is an estimate, so
+/// the send-time check against the real serialized size is the guarantee. `yaml_source` is not
+/// in a push and is not counted. The same formula is evaluated in SQL by
+/// `GuaranteedStateStore` (`kRulePushCostSql`); keep the two equal.
+inline std::size_t rule_push_cost_bytes(const GuaranteedStateRuleRow& r) noexcept {
+    return r.spec_json.size() + r.name.size() + r.rule_id.size() + r.scope_expr.size() +
+           r.prerequisites.size() + kGuardianPushRuleOverheadBytes;
 }
 
 struct GuaranteedStateEventRow {

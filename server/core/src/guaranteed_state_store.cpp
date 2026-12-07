@@ -931,6 +931,45 @@ int64_t GuaranteedStateStore::compute_ttl_epoch() const {
 
 // ── Rule CRUD (fail-hard) ─────────────────────────────────────────────────────
 
+namespace {
+// The SQL twin of `rule_push_cost_bytes` (guardian_types.hpp): keep the two equal.
+constexpr const char* kRulePushCostSql =
+    "(COALESCE(octet_length(spec_json),0) + COALESCE(octet_length(name),0) + "
+    "COALESCE(octet_length(rule_id),0) + COALESCE(octet_length(scope_expr),0) + "
+    "COALESCE(octet_length(prerequisites),0) + 1024)";
+
+/// Refuse a rule write that would take the stored rules past the size one push can carry
+/// (`kGuardianPushMaxBytes`). The sum of every stored rule's cost bounds the largest push any one
+/// agent is sent (a push is a subset of the rules), so refusing here keeps every agent's push
+/// under the limit without knowing which agent a rule reaches. An UPDATE that does not make its
+/// rule larger is never refused, so a set that is already over the limit (stored before this
+/// check) can still be edited down, disabled and deleted. An estimate, and a write racing another
+/// write can both pass it: the send-time check on the real serialized size is the guarantee
+/// (`guardian::serialize_push_bounded`). Returns the refusal text, or nullopt to proceed; a
+/// probe that fails is a refusal too (fail-hard writes).
+std::optional<std::string> push_budget_refusal(PGconn* conn, const GuaranteedStateRuleRow& row,
+                                               bool is_update) {
+    const std::string sql =
+        std::string("SELECT COALESCE(SUM(") + kRulePushCostSql +
+        ") FILTER (WHERE rule_id <> $1), 0)::bigint, COALESCE(MAX(" + kRulePushCostSql +
+        ") FILTER (WHERE rule_id = $1), 0)::bigint FROM "
+        "guaranteed_state_store.guaranteed_state_rules";
+    pg::PgResult r = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{row.rule_id});
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1)
+        return "push size check failed: " + std::string(PQerrorMessage(conn));
+    const std::int64_t others = std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    const std::int64_t current = std::strtoll(PQgetvalue(r.get(), 0, 1), nullptr, 10);
+    const std::int64_t added = static_cast<std::int64_t>(rule_push_cost_bytes(row));
+    if (is_update && added <= current)
+        return std::nullopt;
+    if (others + added > static_cast<std::int64_t>(kGuardianPushMaxBytes))
+        return "the Guardian rule set would exceed the push size limit (" +
+               std::to_string(kGuardianPushMaxBytes) +
+               " bytes in total across all rules): shorten or delete a rule first";
+    return std::nullopt;
+}
+} // namespace
+
 std::expected<void, std::string>
 GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
     if (!open_)
@@ -942,6 +981,8 @@ GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
     if (!lease)
         return std::unexpected("no database connection: " + pool_.last_error());
     PGconn* conn = lease.get();
+    if (auto refusal = push_budget_refusal(conn, row, /*is_update=*/false))
+        return std::unexpected(*refusal);
 
     pg::PgResult res = pg::exec_params(
         conn,
@@ -995,6 +1036,8 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
     if (!lease)
         return std::unexpected("no database connection: " + pool_.last_error());
     PGconn* conn = lease.get();
+    if (auto refusal = push_budget_refusal(conn, row, /*is_update=*/true))
+        return std::unexpected(*refusal);
 
     std::vector<std::optional<std::string>> params{
         row.name, row.yaml_source, std::to_string(row.version),

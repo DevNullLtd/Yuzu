@@ -416,6 +416,26 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
     return push;
 }
 
+std::optional<std::string>
+serialize_push_bounded(const ::yuzu::guardian::v1::GuaranteedStatePush& push,
+                       std::size_t max_bytes, ::yuzu::MetricsRegistry* metrics) {
+    const std::size_t size = push.ByteSizeLong();
+    if (metrics) {
+        metrics
+            ->histogram("yuzu_guardian_push_bytes",
+                        std::vector<double>{16384, 65536, 262144, 524288, 1048576, 2097152,
+                                            3145728, 3670016, 4194304})
+            .observe(static_cast<double>(size));
+    }
+    if (size > max_bytes) {
+        if (metrics)
+            metrics->counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}})
+                .increment();
+        return std::nullopt;
+    }
+    return push.SerializeAsString();
+}
+
 ::yuzu::guardian::v1::GuaranteedStatePush
 build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
                     const std::function<bool(const std::string& scope_expr)>& in_scope,
