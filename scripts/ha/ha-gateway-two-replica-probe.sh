@@ -542,7 +542,8 @@ converge_churn() { # restart every agent, then each gateway in turn, and wait fo
 # was measured on ONE 20-agent pair rig: over 9 runs the last rise of replay_no_delivery_path came 228-859 s after
 # the fleet re-registered (6 runs watched for 900 s, 3 for 1800 s; nothing rose after 538 s in those three; 859 s
 # came from a run capped at 900 s, so it is a lower bound), and
-# 5 of 5 runs passed at settle 1200 / window 600. That is not a proven bound; re-check it on a larger fleet. Both
+# 5 of 5 runs passed at settle 1200 / window 600. That is an empirical lab default for 20 agents on one host: not
+# an SLO, not a production convergence bound, and settle time plausibly grows with fleet size, so re-check it on a larger fleet. Both
 # replicas stay up throughout: a replica restart or rejoin is NOT exercised (a replica restart INSIDE a window
 # invalidates the run: the container start stamp is compared).
 relogin() { login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2"; }
@@ -567,6 +568,8 @@ cmd_converge() {
     local out; out="$STATE/converge-$(date +%H%M%S)"; mkdir -p "$out"
     echo "interrupted or unfinished: no summary was written" > "$out/INVALID"   # removed only when the whole command finishes
     echo "runs=$runs settle=$settle window=$window sample=$sample agents=$total tag=$SPIKE_TAG script_sha=$(git -C "$REPO_ROOT" hash-object "${BASH_SOURCE[0]}" 2>/dev/null | cut -c1-12) client_sha=$(git -C "$REPO_ROOT" hash-object "$CLIENT" 2>/dev/null | cut -c1-12) load=$(cut -d' ' -f1-3 /proc/loadavg)" > "$out/meta.txt"
+    # what was measured: the commit of the harness, whether the tree was dirty, and the IMAGE IDs behind the free-text tag
+    echo "head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) dirty_paths=$(git -C "$REPO_ROOT" status --porcelain -- scripts/ha deploy/docker 2>/dev/null | wc -l) image_ids=$(for i in server gateway agent; do docker image inspect --format '{{.Id}}' "yuzu-spike-$i:$SPIKE_TAG" 2>/dev/null | cut -c1-19; done | tr '\n' ',')" >> "$out/meta.txt"
     say "converge: $runs runs, settle ${settle}s, window ${window}s, $total agents -> $out"
     local r passed=0 consecutive=0 best=0
     for r in $(seq 1 "$runs"); do
@@ -630,7 +633,11 @@ cmd_converge() {
       echo "lab rig, $total agents, one host: this does not lift the #5649 / ADR-2002 §7g gate; the run count and settle are this script's own defaults"; } | tee "$out/summary.txt"
     echo "meta: $out/meta.txt"
     rm -f "$out/INVALID"
-    if [ "$passed" -eq "$runs" ]; then sha256sum "$out/summary.txt" | cut -d' ' -f1 > "$out/COMPLETE"; RUN_FINISHED=1
+    # COMPLETE seals a manifest of every result file (RESULT, meta, metrics, probes, summary), not just the summary line.
+    # SHA-256 with no signature is evidence against an accidental edit, not against an adversary: this is a lab artefact.
+    if [ "$passed" -eq "$runs" ]; then
+        (cd "$out" && find . -type f ! -name COMPLETE ! -name INVALID ! -name manifest.sha256 ! -name 'log-*' | LC_ALL=C sort | xargs sha256sum) > "$out/manifest.sha256"
+        sha256sum "$out/manifest.sha256" | cut -d' ' -f1 > "$out/COMPLETE"; RUN_FINISHED=1
     else echo "$((runs - passed)) of $runs runs failed" > "$out/INVALID"; fi
 }
 
