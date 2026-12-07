@@ -353,6 +353,24 @@ TEST_CASE("cert_openpgp: a stream is framed whole before any certificate is emit
     CHECK(cert::split_openpgp_keyring(sp(Bytes{}), 8).refused == 1);
 }
 
+TEST_CASE("cert_openpgp: a marker or ring trust packet before the first key is left out, not an unsupported stream",
+          "[cert_openpgp]") {
+    // mutation: dropping the tag 10 / 12 skip before the first primary key makes both cases read unsupported=1, certs=0
+    const Bytes alice = bytes_of(fx::kAlice.binary);
+    const Bytes marker{0xCA, 3, 'P', 'G', 'P'};      // tag 10, the literal "PGP"
+    const Bytes ring_trust{0xCC, 2, 0x01, 0x00};     // tag 12, two octets
+    for (const Bytes& lead : {marker, ring_trust, cat({marker, ring_trust})}) {
+        const auto split = cert::split_openpgp_keyring(sp(cat({lead, alice})), 8);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.unsupported == 0);
+        CHECK(split.refused == 0);
+    }
+    // the control: a first packet of any other kind is still an unsupported stream
+    const auto other = cert::split_openpgp_keyring(sp(cat({Bytes{0xC2, 2, 0, 0}, alice})), 8);
+    CHECK(other.certs.empty());
+    CHECK(other.unsupported == 1);
+}
+
 TEST_CASE("cert_openpgp: object bytes are the tag 6, 13, 2 and 14 packets; trust, markers and attribute runs are left out",
           "[cert_openpgp]") {
     // CONSTRUCTED: one certificate with a user attribute, three signatures after it and a ring trust packet between

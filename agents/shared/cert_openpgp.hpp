@@ -101,6 +101,7 @@ struct ArmorBlock {
 [[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, std::string& out, std::vector<ArmorBlock>& blocks) {
     constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
     constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+    out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: `out` never reallocates, so no unwiped copy is freed
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
             s.remove_suffix(1);
@@ -759,6 +760,10 @@ struct OpenPgpSplit {
             in_cert = true;
             attr_run = false;
         } else if (!in_cert) {
+            if (p->tag == 10 || p->tag == 12) { // a marker or ring trust packet before the first key is left out (D9)
+                at += packet_len;
+                continue;
+            }
             ++out.unsupported; // a first packet that is not a public key
             return out;
         } else {
