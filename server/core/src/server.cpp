@@ -22655,8 +22655,9 @@ private:
         // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
         device_routes_->set_metrics(&metrics_);
         // The result poll reads a stored row only for a command id whose SERVER dispatch record
-        // binds the kind's plugin and action (the record `build_classified_command` writes before
-        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // binds the kind's plugin and action and names the polling operator as its owner (the
+        // record `build_classified_command` writes before any frame is sent).
+        // `execution_tracker_` is read per call: it outlives every handler
         // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
         // resets the tracker. It is null only when startup was refused (no Postgres pool was
         // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
@@ -22675,6 +22676,9 @@ private:
                 }
                 return execution_tracker_->lookup_command_record(command_id, degrade_reason);
             });
+        // The same owner-admits closure the Echo and hardware polls take: a card's result renders
+        // only for the operator who dispatched it (#9163; unwired = no result renders).
+        device_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
