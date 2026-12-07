@@ -20,6 +20,8 @@
 #endif
 #include <windows.h>
 
+#include "certificates_file_leg.hpp"
+#include "certificates_ssh_openpgp.hpp"
 #include "certificates_win_blob.hpp"
 
 #include <win_profiles.hpp>
@@ -100,9 +102,9 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
     return s;
 }
 
-} // namespace
-
-std::vector<Source> build_platform_plan(const PlatformCtx&) {
+/// The stores and the profile rows. The HKU listing failing ends THIS function early, so nothing that must always be in
+/// the plan is added here: the SSH source is appended by build_platform_plan, outside this function.
+std::vector<Source> store_plan() {
     std::vector<Source> plan;
     yuzu::certificates_win::ProfileFacts facts;
 
@@ -144,6 +146,26 @@ std::vector<Source> build_platform_plan(const PlatformCtx&) {
 
     for (const auto& step : yuzu::certificates_win::plan_profiles(facts))
         plan.push_back(failing_source(step.id, "user", step.status));
+    return plan;
+}
+
+/// The machine's SSH directory under ProgramData: the system known_hosts and the host public keys. A lookup that failed
+/// is one failing source, never "no SSH directory".
+Source ssh_source(const PlatformCtx& ctx) {
+    namespace ko = ::yuzu::certificates_ssh_openpgp;
+    const auto program_data = known_folder_program_data();
+    if (!program_data)
+        return failing_source("win:ssh", "machine", {"inaccessible", "read_failed"});
+    const std::string root = *program_data + "/ssh";
+    return ko::key_dir_source("win:ssh:" + root, "machine", root, ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
+                              make_win_file_leg(ctx.stop));
+}
+
+} // namespace
+
+std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
+    std::vector<Source> plan = store_plan();
+    plan.push_back(ssh_source(ctx));
     return plan;
 }
 

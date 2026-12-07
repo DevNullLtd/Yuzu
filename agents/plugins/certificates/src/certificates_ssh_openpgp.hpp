@@ -16,8 +16,10 @@
 #include <cert_x509.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -263,6 +265,60 @@ namespace detail {
     if (lower.ends_with(".pub") && name.size() > 4)
         return name.substr(0, name.size() - 4);
     return {};
+}
+
+// ---- discover: the machine's SSH directory and the system OpenPGP keyrings ----
+//
+// Machine scope only (a per-user file is `scan`'s, behind the owner and link rule above). Plain data, so every OS's
+// table is checked on every OS: the Windows root is `<ProgramData>/ssh`, resolved by the shell. `/etc/apt` at depth 1
+// also reaches `/etc/apt/keyrings` and `/etc/apt/trusted.gpg.d`, which is why neither is a root of its own. macOS has no
+// system OpenPGP location and no keyring source; neither has Windows.
+
+inline constexpr std::string_view kLinuxSshRoot = "/etc/ssh";
+inline constexpr std::string_view kMacosSshRoot = "/private/etc/ssh"; // `/etc` is a link, and a link root is refused
+inline constexpr std::array<std::string_view, 3> kLinuxKeyringRoots = {"/etc/apt", "/usr/share/keyrings", "/etc/pki/rpm-gpg"};
+inline constexpr std::size_t kKeyDirDepth = 1;
+
+/// The machine's SSH directory: the system known_hosts and the host PUBLIC keys. A host private key (`ssh_host_*_key`),
+/// authorized_keys and sshd_config are skipped and never opened.
+[[nodiscard]] inline cd::Admit ssh_machine_dir_admit(const std::string& name) {
+    const std::string lower = detail::ascii_lower(name);
+    return lower == "ssh_known_hosts" || (lower.size() > 4 && lower.ends_with(".pub")) ? cd::Admit::read : cd::Admit::skip;
+}
+
+/// A system keyring directory: the keyring extensions, the distribution key files (`RPM-GPG-KEY-*`) and a GnuPG keybox.
+/// `secring.gpg` and every other name are skipped.
+[[nodiscard]] inline cd::Admit keyring_dir_admit(const std::string& name) {
+    const std::string lower = detail::ascii_lower(name);
+    if (lower == "secring.gpg")
+        return cd::Admit::skip;
+    if (lower.ends_with(".gpg") || lower.ends_with(".pgp") || lower.ends_with(".asc") || lower.ends_with(".kbx") ||
+        name.starts_with("RPM-GPG-KEY"))
+        return cd::Admit::read;
+    return cd::Admit::skip;
+}
+
+/// The source of one machine key directory: a walk over the shared file source, read by name, with no owner rule (a
+/// machine root) and the presence answer for an SSH directory's `.pub` files.
+[[nodiscard]] inline cd::Source key_dir_source(std::string id, std::string kind, std::string root, std::size_t depth,
+                                               std::function<cd::Admit(const std::string&)> admit, bool ssh,
+                                               const cd::FileLeg& leg) {
+    cd::FileRoot fr;
+    fr.id = id;
+    fr.kind = kind;
+    fr.root = root;
+    fr.store_id = root;
+    fr.parse = key_dir_parser();
+    fr.depth = depth;
+    fr.admit = std::move(admit);
+    fr.verify_multi_chunk = true;
+    if (ssh)
+        fr.key_sibling = ssh_key_sibling;
+    cd::Source s;
+    s.id = std::move(id);
+    s.kind = std::move(kind);
+    s.read = cd::file_reader(std::move(fr), leg);
+    return s;
 }
 
 } // namespace yuzu::certificates_ssh_openpgp

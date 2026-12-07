@@ -2123,3 +2123,68 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
     CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling("known_hosts").empty());
     CHECK(yuzu::certificates_ssh_openpgp::ssh_key_sibling(".pub").empty());
 }
+
+// ---- discover's machine key directories ----
+
+TEST_CASE("discover key directories: the machine tables are valid roots and the admit rules open only public material",
+          "[certificates_scan][ssh][openpgp][roots]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    using A = cd::Admit;
+    CHECK(scan::valid_root(k::kLinuxSshRoot));
+    CHECK(scan::valid_root(k::kMacosSshRoot));
+    CHECK(scan::valid_root(std::string(k::kMacosSshRoot)));
+    for (const auto root : k::kLinuxKeyringRoots)
+        CHECK(scan::valid_root(root));
+    CHECK(k::kLinuxKeyringRoots.size() == 3);
+    CHECK(k::kKeyDirDepth == 1);
+    // /etc/apt/keyrings is reached by /etc/apt at depth 1, so it is not a root of its own
+    CHECK(std::ranges::find(k::kLinuxKeyringRoots, std::string_view("/etc/apt/keyrings")) == k::kLinuxKeyringRoots.end());
+    // /etc is a link on macOS, and a link root is refused: the root is /private/etc/ssh
+    CHECK(k::kMacosSshRoot == "/private/etc/ssh");
+
+    for (const char* name : {"ssh_known_hosts", "ssh_host_ed25519_key.pub", "ssh_host_rsa_key-cert.pub", "SSH_KNOWN_HOSTS"})
+        CHECK(k::ssh_machine_dir_admit(name) == A::read);
+    for (const char* name : {"ssh_host_ed25519_key", "ssh_host_rsa_key", "authorized_keys", "known_hosts", "sshd_config", "ssh_config",
+                             "moduli", "ssh_host_rsa_key.pub.bak", ".pub"})
+        CHECK(k::ssh_machine_dir_admit(name) == A::skip);
+
+    for (const char* name : {"debian-archive.gpg", "ubuntu.pgp", "docker.asc", "RPM-GPG-KEY-fedora-40-primary", "RPM-GPG-KEY-redhat-release",
+                             "pubring.kbx", "trusted.GPG"})
+        CHECK(k::keyring_dir_admit(name) == A::read);
+    for (const char* name : {"secring.gpg", "SECRING.GPG", "sources.list", "docker.list", "random_seed", "trustdb.gpg~", "rpm-gpg-key-x", "notes.txt"})
+        CHECK(k::keyring_dir_admit(name) == A::skip);
+
+    // through the real source: a host private key, authorized_keys and sshd_config never reach the reader
+    FakeTree tree;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    tree.files["/etc/ssh/ssh_host_ed25519_key.pub"] = pub;
+    tree.files["/etc/ssh/ssh_known_hosts"] = "h.example.org " + pub;
+    tree.files["/etc/ssh/ssh_host_ed25519_key"] = "x";
+    tree.files["/etc/ssh/authorized_keys"] = pub;
+    tree.files["/etc/ssh/sshd_config"] = "PermitRootLogin no\n";
+    const Walked w = walk_all(k::key_dir_source("linux:ssh:/etc/ssh", "machine", "/etc/ssh", 1, k::ssh_machine_dir_admit, true, tree.leg()).read);
+    CHECK(w.items.size() == 2);
+    CHECK(tree.reads.size() == 2);
+    for (const auto& i : w.items) {
+        CHECK(i.occ.user.empty());
+        CHECK(i.occ.source_kind == "machine");
+    }
+    // the host public key says its private key is present, from the listing alone
+    const auto host = std::ranges::find_if(w.items, [](const cd::Item& i) { return i.occ.store_or_path.ends_with(".pub"); });
+    REQUIRE(host != w.items.end());
+    CHECK(prop_values(*host, "key.association") == std::vector<std::string>{"present"});
+    CHECK_FALSE(tree.reads.contains("/etc/ssh/ssh_host_ed25519_key"));
+
+    FakeTree keyrings;
+    keyrings.files["/etc/apt/trusted.gpg.d/a.gpg"] = text_of(sfx::kAlice.binary);
+    keyrings.files["/etc/apt/keyrings/b.asc"] = std::string(sfx::kBob.armored);
+    keyrings.files["/etc/apt/sources.list"] = "deb http://example.org stable main\n";
+    keyrings.files["/etc/apt/secring.gpg"] = text_of(sfx::kAlice.binary);
+    const Walked kr = walk_all(k::key_dir_source("linux:openpgp:/etc/apt", "trust", "/etc/apt", 1, k::keyring_dir_admit, false, keyrings.leg()).read);
+    CHECK(kr.items.size() == 2);
+    CHECK(keyrings.reads.size() == 2);
+    for (const auto& i : kr.items) {
+        CHECK(i.kind == sc::Kind::openpgp);
+        CHECK(i.occ.source_kind == "trust");
+    }
+}

@@ -7,6 +7,7 @@
 #if defined(__linux__)
 
 #include "certificates_file_leg.hpp"
+#include "certificates_ssh_openpgp.hpp"
 
 #include <network_fstype.hpp>
 #include <posix_secure_read.hpp>
@@ -84,6 +85,29 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
         add(root, false);
     for (const auto root : kP11KitRoots)
         add(root, true);
+
+    // The machine's SSH directory and the system OpenPGP keyrings, after the trust roots, on the same mounts and leg. A
+    // mount table that could not be read refuses them as it refuses the trust roots.
+    namespace ko = ::yuzu::certificates_ssh_openpgp;
+    const auto add_keys = [&](std::string id, std::string kind, std::string_view root, auto admit, bool ssh) {
+        if (!table_ok) {
+            Source s;
+            s.id = std::move(id);
+            s.kind = std::move(kind);
+            s.read = [](const std::string&, std::size_t, std::size_t) {
+                Chunk c;
+                c.ok = false;
+                c.failure = {"inaccessible", "read_failed"};
+                return c;
+            };
+            plan.push_back(std::move(s));
+        } else {
+            plan.push_back(ko::key_dir_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh, leg));
+        }
+    };
+    add_keys("linux:ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);
+    for (const auto root : ko::kLinuxKeyringRoots)
+        add_keys("linux:openpgp:" + std::string(root), "trust", root, ko::keyring_dir_admit, false);
     return plan;
 }
 
