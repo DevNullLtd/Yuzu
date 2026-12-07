@@ -5154,12 +5154,25 @@ public:
         // every known label combination of a closed-set label is initialised).
         metrics_.describe("yuzu_guardian_push_rule_excluded_total",
                           "Guardian rules excluded from a push, by reason (depth_exceeded, "
-                          "invalid_rule_id)",
+                          "invalid_rule_id, push_too_large)",
                           "counter");
         metrics_.counter("yuzu_guardian_push_rule_excluded_total",
                          {{"reason", "depth_exceeded"}});
         metrics_.counter("yuzu_guardian_push_rule_excluded_total",
                          {{"reason", "invalid_rule_id"}});
+        metrics_.counter("yuzu_guardian_push_rule_excluded_total",
+                         {{"reason", "push_too_large"}});
+        // An enabled rule delivered in a push that no agent can arm (no structured spec, or an
+        // unknown type or mismatched pair stored before authoring refused them). Delivery is
+        // unchanged; the series says how many such rows each push carried.
+        metrics_.describe("yuzu_guardian_push_rule_unarmable_total",
+                          "Enabled Guardian rules delivered in a push that no agent can arm, by "
+                          "reason (no_structured_spec, unarmable_spec)",
+                          "counter");
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "no_structured_spec"}});
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "unarmable_spec"}});
         // T12 (design doc §7): engine-credential overlap-pair rotation sweep.
         // Deliberately a bounded `reason` label set (currently one value,
         // "successor_unused") and NOT `event="security"` — this is an

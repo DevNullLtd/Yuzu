@@ -84,8 +84,8 @@ inline constexpr std::string_view kMgmtGroupWriteBodyShapeText =
 /// (400, no audit row).
 inline constexpr std::string_view kMgmtGroupUpdateFieldsText =
     "the body must name at least one of name, description, parent_id, membership_type and "
-    "scope_expression, and carry no other field than the read-only id, created_by, created_at "
-    "and updated_at";
+    "scope_expression, and carry no other field than the read-only id, created_by, created_at, "
+    "updated_at and members";
 
 /// Refusal text for a wrong-shaped add-member body (400, no audit row).
 inline constexpr std::string_view kMgmtGroupMemberBodyShapeText =

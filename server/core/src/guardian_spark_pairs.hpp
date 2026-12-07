@@ -56,10 +56,11 @@ struct GuardSparkAssertionPair {
     std::string_view assertion_type;
 };
 
-// The spark and assertion types an agent arms TOGETHER. Authoring does not check that an
-// assertion belongs to its spark (the schema catalog records no pairing either), and an agent
-// arms nothing for a mismatched pair, so the empty-rule-set guard (`push_row_has_armable_spec`)
-// requires the row's pair to be in this table (exact, case-sensitive). The table is the
+// The spark and assertion types an agent arms TOGETHER. Authoring (`derive_rule_spec`) refuses a
+// pair outside this table (SG-5; the schema catalog records no pairing), because an agent arms
+// nothing for a mismatched pair; a row stored before that change can still hold one, so the
+// empty-rule-set guard (`push_row_has_armable_spec`) also requires the row's pair to be in this
+// table (exact, case-sensitive). The table is the
 // INTERSECTION of what the agent's two arming backends accept, and today the two agree:
 //   - legacy guards, agents/core/src/guardian_engine.cpp `start_guard_for_rule_locked`:
 //     file-change takes file-exists or file-hash-equals, service-status-change takes

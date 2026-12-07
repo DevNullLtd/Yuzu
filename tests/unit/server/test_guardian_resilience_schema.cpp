@@ -757,7 +757,10 @@ json good_body(const std::string& assertion_type) {
                        {"max_bytes", 1024u}, {"settle_ms", 5}};
     else
         a["params"] = {{"service_name", "Spooler"}};
-    return {{"spark", {{"type", "registry-change"}, {"params", json::object()}}},
+    const char* spark = assertion_type == "registry-value-equals" ? "registry-change"
+                        : assertion_type.rfind("service-", 0) == 0 ? "service-status-change"
+                                                                    : "file-change";
+    return {{"spark", {{"type", spark}, {"params", json::object()}}},
             {"assertion", a},
             {"remediation", {{"type", "alert-only"}, {"params", json::object()}}}};
 }
@@ -924,4 +927,20 @@ TEST_CASE("derive_rule_spec: the derived structured spec is bounded",
     CHECK(msg.find("must total at most 65536 bytes") != std::string::npos);
     // The good body is nowhere near it.
     CHECK(derive_error(good_body("file-exists")) == "");
+}
+
+TEST_CASE("derive_rule_spec: a published spark with an assertion it does not arm with is refused",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    body["spark"]["type"] = "registry-change";
+    CHECK(derive_error(body) == "this spark type and assertion type cannot be armed together");
+    body["spark"]["type"] = "service-status-change";
+    CHECK(derive_error(body) == "this spark type and assertion type cannot be armed together");
+    // Every published pair is accepted.
+    for (const auto& pair : kKnownGuardPairs) {
+        auto ok = good_body(std::string(pair.assertion_type));
+        ok["spark"]["type"] = std::string(pair.spark_type);
+        INFO(pair.spark_type << " + " << pair.assertion_type);
+        CHECK(derive_error(ok) == "");
+    }
 }

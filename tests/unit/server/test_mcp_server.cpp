@@ -7642,6 +7642,58 @@ TEST_CASE("MCP Guardian: create_guardian_rule creates a legacy yaml_source rule,
     CHECK(get_data["yaml_source"] == "# legacy\n");
 }
 
+TEST_CASE("MCP Guardian: create_guardian_rule refuses an unresolvable scope, an over-long name and "
+          "an unarmable spark/assertion pair, and stores nothing",
+          "[pg][mcp][integration][guardian][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.start("");
+    int rpc_id = 400;
+    const auto create = [&](nlohmann::json args) {
+        args["rule_id"] = "sg5-" + std::to_string(++rpc_id);
+        if (!args.contains("name"))
+            args["name"] = "n";
+        if (!args.contains("yaml_source") && !args.contains("spark"))
+            args["yaml_source"] = "# legacy\n";
+        nlohmann::json req = {{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", rpc_id},
+                              {"params", {{"name", "create_guardian_rule"}, {"arguments", args}}}};
+        auto res = ts.call(req.dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto before = ts.audit_log.size();
+    int refusals = 0;
+    for (const auto& args : {nlohmann::json{{"scope_expr", "tag:env=prod"}},
+                             nlohmann::json{{"scope_expr", "ostyp != \"windows\""}},
+                             nlohmann::json{{"scope_expr", "NOT os == \"windows\""}},
+                             nlohmann::json{{"name", std::string(257, 'n')}},
+                             nlohmann::json{{"yaml_source", std::string(65537, 'y')}}}) {
+        INFO(args.dump().substr(0, 80));
+        auto b = create(args);
+        REQUIRE(b.contains("error"));
+        CHECK(b["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        ++refusals;
+    }
+    // A structured body whose assertion the spark does not arm with.
+    auto mismatch = create({{"spark", {{"type", "file-change"}, {"params", nlohmann::json::object()}}},
+                            {"assertion", {{"type", "service-running"}, {"params", {{"service_name", "x"}}}}}});
+    REQUIRE(mismatch.contains("error"));
+    CHECK(mismatch["error"]["message"] == "this spark type and assertion type cannot be armed together");
+    CHECK(ts.audit_log.size() == before + static_cast<std::size_t>(refusals) + 1);
+    for (std::size_t i = before; i < ts.audit_log.size(); ++i)
+        CHECK(ts.audit_log[i] == "guaranteed_state.rule.create|denied");
+    auto rules = store.list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+
+    // A well-formed scope is accepted.
+    auto ok = create({{"scope_expr", "tag:env == \"prod\" AND ostype != \"linux\""}});
+    CHECK_FALSE(ok.contains("error"));
+}
+
 // #4644: an update bumps the stored version by one, so a lenient read
 // that saturated an above-INT64_MAX `version` to INT64_MAX made the next bump a signed
 // overflow. Strict and bounded to 1..INT32_MAX instead.
@@ -35421,6 +35473,51 @@ TEST_CASE("MCP update_management_group: happy path renames a group",
     auto updated = store.get_group(*created);
     REQUIRE(updated.has_value());
     CHECK(updated->name == "New Name");
+}
+
+TEST_CASE("MCP update_management_group: a call naming no writable field, or an unknown one, is "
+          "refused and changes nothing; the approval and retry members are allowed",
+          "[mcp][pg][management_group][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Keep Name";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const auto call = [&](const std::string& extra) {
+        return ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":61,)"
+                       R"("params":{"name":"update_management_group","arguments":{"group_id":")" +
+                       *created + "\"" + extra + "}}}");
+    };
+    for (const char* extra : {"", R"(,"membership":"dynamic")", R"(,"name":"Renamed","nmae":"x")",
+                              R"(,"id":"echo")"}) {
+        INFO("extra: " << extra);
+        auto res = call(extra);
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == -32602);
+    }
+    auto unchanged = store.get_group(*created);
+    REQUIRE(unchanged.has_value());
+    CHECK(unchanged->name == "Keep Name");
+
+    // idempotency_key rides along on an approval-gated call and is not an unknown member.
+    auto ok = call(R"(,"name":"Renamed","idempotency_key":"k-1")");
+    REQUIRE(ok);
+    CHECK(nlohmann::json::parse(ok->body).contains("result"));
+    auto renamed = store.get_group(*created);
+    REQUIRE(renamed.has_value());
+    CHECK(renamed->name == "Renamed");
 }
 
 TEST_CASE("MCP update_management_group: RBAC denial (ManagementGroup:Write) blocks the call",

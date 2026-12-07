@@ -22,7 +22,7 @@
 ///     are validated by `derive_rule_spec` and the resilience validator.
 ///   - Messages are compile-time literals: no caller byte reaches a refusal, an audit detail or a log.
 
-#include "scope_engine.hpp"
+#include "guardian_rule_scope.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -96,9 +96,16 @@ inline constexpr std::size_t kRuleScopeExprMaxBytes = 2048;
 
 inline constexpr std::string_view kRuleSeverityText = "severity must be one of critical, high, medium, low";
 inline constexpr std::string_view kRuleOsTargetText = "os_target must be windows, linux, macos or empty";
+/// Longest `name` (bytes). The push builder copies it into every in-scope agent's push unchanged.
+inline constexpr std::size_t kRuleNameMaxBytes = 256;
+inline constexpr std::string_view kRuleNameText = "name must be at most 256 bytes";
+/// Longest rule id carried into an audit row's target (a longer one is cut; the refusal text and
+/// the store still see the whole value). The audit target index has a row-size limit.
+inline constexpr std::size_t kRuleAuditTargetMaxBytes = 256;
 inline constexpr std::string_view kRuleScopeExprText = "scope_expr must be at most 2048 bytes";
 inline constexpr std::string_view kRuleScopeExprInvalidText =
-    "scope_expr is not a valid scope expression";
+    "scope_expr is not a valid scope expression, or names an attribute the server does not "
+    "resolve";
 
 /// Longest `yaml_source` (bytes) and longest derived structured spec (bytes). One rule travels to
 /// every in-scope agent in a push whose gRPC message the agent receives under the 4 MiB default
@@ -135,10 +142,10 @@ inline constexpr std::string_view kRuleYamlSourceText = "yaml_source must be at 
 }
 
 /// An empty scope is the deliberate "every agent of the OS target" choice; a non-empty one must
-/// parse, or the rule is stored and never armed (the reconcile reads an unparseable scope as
-/// "not a member of anything").
+/// parse AND use only attributes a push resolves (`guardian_rule_scope.hpp`), or the rule is
+/// stored and never armed, or arms fleet-wide on a misspelt attribute under `!=` / `NOT`.
 [[nodiscard]] inline bool rule_scope_expr_parses(std::string_view v) {
-    return v.empty() || yuzu::scope::parse(v).has_value();
+    return rule_scope_expr_resolvable(v);
 }
 
 // ── The one check of a whole rule body ───────────────────────────────────────────────────────────
@@ -201,6 +208,8 @@ inline constexpr std::string_view kRuleIdMismatchText =
         const auto it = body.find(key);
         return it != body.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
     };
+    if (const auto* nm = str("name"); nm && nm->size() > kRuleNameMaxBytes)
+        return RuleBodyRefusal{"name", kRuleNameText, RuleBodyRefusalKind::Value};
     if (const auto* sv = str("severity"); sv && !rule_severity_ok(*sv))
         return RuleBodyRefusal{"severity", kRuleSeverityText, RuleBodyRefusalKind::Value};
     if (const auto* os = str("os_target"); os && !rule_os_target_ok(*os))

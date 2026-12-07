@@ -12278,3 +12278,32 @@ TEST_CASE("REST dex/devices/{id}/live: with RBAC off a service-scoped token is r
         CHECK_FALSE(has_live_row(h, kind));
     }
 }
+
+TEST_CASE("REST gs.rules: every create refusal names the rule by an id capped at 256 bytes",
+          "[pg][rest][guaranteed_state][create][validation][sg5]") {
+    RestGsHarness h;
+    const std::string huge(5000, 'x');
+    const std::size_t cap = 256;
+    // Four refusal sites: the body-shape check (a bad severity), the version bound, the
+    // invalid-rule_id / missing-name check, and an out-of-range enforcement path via a bad scope.
+    auto body = [&](const char* key, nlohmann::json value) {
+        auto j = nlohmann::json::parse(RestGsHarness::make_rule_body(huge, "n"));
+        j[key] = std::move(value);
+        return j.dump();
+    };
+    for (const std::string& b : {body("severity", "nope"), body("version", "x"),
+                                 body("scope_expr", "(("), RestGsHarness::make_rule_body(huge, "n")}) {
+        const auto before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", b);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == before + 1);
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().target_id.size() <= cap);
+        CHECK(h.audit_log.back().target_id.rfind("xxx", 0) == 0);
+    }
+    // Nothing was stored.
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+}

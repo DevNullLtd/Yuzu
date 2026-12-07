@@ -138,3 +138,34 @@ TEST_CASE("check_rule_body: scope_expr must parse, yaml_source is bounded, on ev
     REQUIRE(both.has_value());
     CHECK(both->message == kRuleScopeExprText);
 }
+
+TEST_CASE("check_rule_body: a scope that parses but names an unresolvable attribute is refused",
+          "[guardian][sg5][body_shape]") {
+    // `!=` and NOT invert the resolver's empty answer for an unknown attribute into "every agent",
+    // so these would arm fleet-wide if accepted.
+    for (const char* bad : {"ostyp != \"windows\"", "NOT os == \"windows\"", "os != \"linux\"",
+                            "from_result_set:abc", "hostname MATCHES \"(\"",
+                            "ostype == \"plan9\""}) {
+        INFO(bad);
+        const auto r = check_rule_body(json{{"scope_expr", bad}}, RuleBodyMode::Update);
+        REQUIRE(r.has_value());
+        CHECK(r->message == kRuleScopeExprInvalidText);
+    }
+    // Real attributes, a tag, a combination and a NOT over a real one pass.
+    for (const char* ok : {"ostype == \"windows\"", "tag:env == \"prod\" AND ostype != \"linux\"",
+                           "NOT tag:tier == \"x\"", "hostname MATCHES \"^web-\""}) {
+        INFO(ok);
+        CHECK_FALSE(check_rule_body(json{{"scope_expr", ok}}, RuleBodyMode::Update).has_value());
+    }
+}
+
+TEST_CASE("check_rule_body: name is bounded in bytes", "[guardian][sg5][body_shape]") {
+    CHECK_FALSE(check_rule_body(json{{"name", std::string(kRuleNameMaxBytes, 'n')}},
+                                RuleBodyMode::Update)
+                    .has_value());
+    const auto r =
+        check_rule_body(json{{"name", std::string(kRuleNameMaxBytes + 1, 'n')}}, RuleBodyMode::Create);
+    REQUIRE(r.has_value());
+    CHECK(r->field == "name");
+    CHECK(r->message == kRuleNameText);
+}

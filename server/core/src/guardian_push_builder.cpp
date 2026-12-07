@@ -212,8 +212,8 @@ bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row) {
         return false;
     // Both types must be ones the server publishes AND form a pair the agent arms together
     // (kKnownGuardPairs, exact match: a typo, a different case or a mismatched pair arms nothing).
-    // Authoring rejects an unknown assertion type only inside the `service-` family and does not
-    // check the pairing, so this is the only place either is caught before a push.
+    // Authoring refuses an unknown type or a mismatched pair (SG-5), but a row stored before that
+    // change can still hold one, so this is where a stored one is caught before a push.
     const auto typed_block = [&spec](const char* key) -> const std::string* {
         const auto it = spec.find(key);
         if (it == spec.end() || !it->is_object())
@@ -278,6 +278,43 @@ std::string platform_display_name(std::string_view agent_os) {
         return "Linux";
     return agent_os.empty() ? std::string{"unknown"} : std::string{agent_os};
 }
+
+// One push is one gRPC message, and the agent receives under the 4 MiB default (it sets no larger
+// limit). Each rule is bounded (64 KiB of structured spec), but nothing bounded their SUM, so about
+// sixty maximal rules in one scope made a push the agent could not take, and every agent in that
+// scope then received nothing from this push (SG-5 governance, G8-ch-1). The rules that do not fit
+// in the budget are left out, in order, from the END of the list, counted and logged, rather than
+// sending a push that is refused whole. The agent's own reaction to an over-limit message was
+// not measured.
+namespace {
+void enforce_push_byte_budget(::yuzu::guardian::v1::GuaranteedStatePush& push,
+                              ::yuzu::MetricsRegistry* metrics) {
+    if (push.ByteSizeLong() <= kGuardianPushByteBudget)
+        return;
+    std::vector<::yuzu::guardian::v1::GuaranteedStateRule> rules(push.rules().begin(),
+                                                                 push.rules().end());
+    push.clear_rules();
+    std::size_t used = push.ByteSizeLong();
+    std::size_t kept = 0;
+    for (const auto& r : rules) {
+        // A repeated message field costs its length plus a one-byte tag and a length varint of at
+        // most five bytes.
+        const std::size_t cost = r.ByteSizeLong() + 6;
+        if (used + cost > kGuardianPushByteBudget)
+            break;
+        used += cost;
+        *push.add_rules() = r;
+        ++kept;
+    }
+    const std::size_t dropped = rules.size() - kept;
+    if (metrics)
+        metrics->counter("yuzu_guardian_push_rule_excluded_total", {{"reason", "push_too_large"}})
+            .increment(static_cast<double>(dropped));
+    spdlog::error("Guardian push: {} of {} rules left out of this push because it would exceed the "
+                  "{}-byte budget; delete or shorten rules in this scope to restore delivery",
+                  dropped, rules.size(), kGuardianPushByteBudget);
+}
+} // namespace
 
 ::yuzu::guardian::v1::GuaranteedStatePush
 build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
@@ -369,6 +406,15 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
         r->set_name(row.name);
         r->set_version(static_cast<std::uint64_t>(row.version));
         r->set_enabled(row.enabled);
+        // An enabled rule in this push that no agent can arm (legacy yaml-only, an unknown type or a
+        // mismatched pair, usually stored before authoring refused them) is delivered as a header
+        // and does nothing. Counted so an operator can find the rules that look enforced and are
+        // not (SG-5 governance, G8-up-3); the rule itself is unchanged.
+        if (metrics && !push_row_has_armable_spec(row))
+            metrics
+                ->counter("yuzu_guardian_push_rule_unarmable_total",
+                          {{"reason", row.spec_json.empty() ? "no_structured_spec" : "unarmable_spec"}})
+                .increment();
 
         // Enforce-write denylist backstop (H1): a rule can reach enforce mode via
         // create, the REST metadata-only update, OR the dashboard mode toggle — the
@@ -401,6 +447,7 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
         if (spec.contains("remediation"))
             fill_block(r->mutable_remediation(), spec["remediation"]);
     }
+    enforce_push_byte_budget(push, metrics);
     return push;
 }
 

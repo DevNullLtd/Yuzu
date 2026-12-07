@@ -19416,6 +19416,11 @@ void RestApiV1::register_routes(
         }
         GuaranteedStateRuleRow row;
         row.rule_id = body.value("rule_id", "");
+        // Every audit row of this create names the rule by this capped token: the caller's id is not
+        // yet bounded by the charset check, and an over-long target loses the row (the audit index
+        // has a row-size limit).
+        const std::string audit_rid =
+            audit_token(std::string_view(row.rule_id).substr(0, guardian::kRuleAuditTargetMaxBytes));
         row.name = body.value("name", "");
         // ABSENT defaults to 1; a PRESENT version must be one JSON integer (a string, float,
         // bool, null or a value above INT64_MAX is nullopt: the old `body.value` threw on the
@@ -19430,7 +19435,7 @@ void RestApiV1::register_routes(
             res.set_content(detail::error_json_a4(400, "version must be an integer from 1 to 2147483647",
                                                   cid, "omit version (it defaults to 1) or send 1..2147483647"),
                             "application/json");
-            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_token(row.rule_id),
+            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_rid,
                      "version out of range");
             return;
         }
@@ -19451,7 +19456,7 @@ void RestApiV1::register_routes(
                             "application/json");
             // Audit the reject (sibling-parity with the update handler + the
             // invalid-JSON branch — leave a SIEM trail for a malformed/probe body).
-            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_token(row.rule_id),
+            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_rid,
                      "invalid enforcement_mode");
             return;
         }
@@ -19469,7 +19474,7 @@ void RestApiV1::register_routes(
             res.set_content(
                 detail::error_json_a4(400, spec.error->message, cid, spec.error->remediation),
                 "application/json");
-            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_token(row.rule_id),
+            audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState", audit_rid,
                      spec.error->message);
             return;
         }
@@ -19494,7 +19499,7 @@ void RestApiV1::register_routes(
                          "spark+assertion (or yaml_source)"),
                 "application/json");
             audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
-                     audit_token(row.rule_id), "invalid rule_id, missing name, or missing yaml_source");
+                     audit_rid, "invalid rule_id, missing name, or missing yaml_source");
             return;
         }
         row.created_by = session->username;

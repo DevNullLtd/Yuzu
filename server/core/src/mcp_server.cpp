@@ -21188,6 +21188,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 GuaranteedStateRuleRow row;
                 row.rule_id = param_str(args, "rule_id");
+                // Every audit row of this create names the rule by this capped token (see the REST create).
+                const std::string audit_rid = audit_token(std::string_view(row.rule_id).substr(
+                    0, ::yuzu::server::guardian::kRuleAuditTargetMaxBytes));
                 row.name = param_str(args, "name");
                 // Strict and bounded: an update bumps the stored version by one, so a
                 // caller-chosen value near INT64_MAX would overflow that increment. The
@@ -21225,7 +21228,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (row.enforcement_mode != "enforce" && row.enforcement_mode != "audit") {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied",
-                        "GuaranteedState", row.rule_id, "invalid enforcement_mode");
+                        "GuaranteedState", audit_rid, "invalid enforcement_mode");
                     // retry-hint-exempt: validation failure, not a store fault.
                     res.set_content(
                         error_response(id, kInvalidParams,
@@ -21242,7 +21245,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (spec.error) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied",
-                        "GuaranteedState", row.rule_id, spec.error->message);
+                        "GuaranteedState", audit_rid, spec.error->message);
                     // retry-hint-exempt: authoring validation failure, not a store fault.
                     res.set_content(error_response(id, kInvalidParams, spec.error->message),
                                     "application/json");
@@ -21259,7 +21262,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     (!spec.structured && row.yaml_source.empty())) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied",
-                        "GuaranteedState", row.rule_id,
+                        "GuaranteedState", audit_rid,
                         "invalid rule_id, missing name, or missing yaml_source");
                     // retry-hint-exempt: validation failure, not a store fault.
                     res.set_content(
@@ -21279,7 +21282,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!result) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied",
-                        "GuaranteedState", row.rule_id, result.error());
+                        "GuaranteedState", audit_rid, result.error());
                     // retry-hint-exempt: a UNIQUE conflict (duplicate rule_id/name) or a
                     // store-side validation error — a client-input error, not a transient
                     // store fault; mirrors REST's own 409/400 (never 503) for this branch.

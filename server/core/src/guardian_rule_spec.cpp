@@ -442,6 +442,16 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
         return out;
     }
 
+    // A published spark with a published assertion that it does not arm with is stored and never
+    // armed on either agent backend (kKnownGuardPairs). The text names no caller value.
+    if (!guard_spark_assertion_fit(spark_type, assertion_type)) {
+        out.error = ResilienceParamError{
+            "this spark type and assertion type cannot be armed together",
+            "pair registry-change with registry-value-equals, file-change with file-exists or "
+            "file-hash-equals, and service-status-change with service-running or service-stopped"};
+        return out;
+    }
+
     // Validate the assertion params against the published supported sets (H2), the
     // enforce-write dangerous-key denylist (H1, contract §6) and file-assertion
     // sanity (M1) before building the spec. Rejected → HTTP 400 (A4 envelope).

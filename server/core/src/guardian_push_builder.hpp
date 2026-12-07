@@ -30,6 +30,12 @@ class MetricsRegistry;
 // unit-testable without a live AgentRegistry or gRPC stream (M7).
 namespace yuzu::server::guardian {
 
+/// The most bytes one Guardian push may carry (3.5 MiB). The agent receives under the 4 MiB gRPC
+/// default; the margin covers the message header and the per-rule framing. Rules that do not fit
+/// are left out of the push (counted under `yuzu_guardian_push_rule_excluded_total{reason=
+/// "push_too_large"}`), never sent in a message the agent cannot take.
+inline constexpr std::size_t kGuardianPushByteBudget = 3 * 1024 * 1024 + 512 * 1024;
+
 // True iff a rule with os_target `target` should be enforced on an agent
 // reporting platform `agent_os`. Empty target = applies to all OSes. An empty
 // `agent_os` (unknown OS — e.g. a disconnect race or partial registration) also
