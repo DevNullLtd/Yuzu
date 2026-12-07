@@ -231,9 +231,9 @@ STRUCTURAL_VALUE_KEYS = ("repository", "image")
 # overrun self-tests retry a slow start), and a run lists the repository twice (RepositoryFiles
 # and the self-test's discover()), so under meson a hung listing ends as a bare meson timeout
 # (unittest prints errors at the end; measured: meson reports TIMEOUT, SIGTERM at 30 s, and no
-# message). Run directly, as Docs Lint
-# runs it, the hung call is named, twice. A listing takes milliseconds, so a call that needs
-# more than 20 s is itself the fault worth reporting. See the module docstring.
+# message). Run directly, as Docs Lint runs it, the hung call is named, twice. A listing takes
+# milliseconds, so a call that needs more than 20 s is itself the fault worth reporting. See the
+# module docstring.
 GIT_TIMEOUT = 20
 # After a timeout the child is killed, and its pipes are drained for at most this long: a
 # process the child started (on Windows as on POSIX) can hold them open after the kill.
@@ -967,14 +967,19 @@ class SelfTest(unittest.TestCase):
             "`image-publish.sh tag`; drop or rename the entry, or restore the call")
         cases["tag mover's refusal names the other image lists"] = (r + NEW_PUBLISH_JOB,
                                                                     "GATED_PUSH_JOBS. " + NEW_IMAGE_LISTS)
-        # Hard-coded, so dropping a clause from NEW_IMAGE_LISTS fails here: the case above pins only
-        # that the refusal carries the constant, whatever it says.
-        for clause in ("raise tests/test_image_publish.py's count of `image-publish.sh tag` calls",
-                       "tests/test_release_agent_only.py", "If its job runs before the release job",
-                       "the release job's `needs:` (no test checks", "GATE_REPORT_IMAGES and SBOM_BASES",
-                       "SBOM_EDIT_ORDER", "as docker-publish-agent-bundle does, it has none of those entries",
-                       "attach-bundle-gate-report"):
-            self.assertIn(clause, NEW_IMAGE_LISTS)
+        # Hard-coded in full, so any edit to NEW_IMAGE_LISTS must be repeated here: the case above
+        # pins only that the refusal carries the constant, whatever it says.
+        self.assertEqual(NEW_IMAGE_LISTS, (
+            "A new published image also needs these changes: raise tests/test_image_publish.py's count of "
+            "`image-publish.sh tag` calls, and check the hard-coded job lists in "
+            "tests/test_image_publish.py, tests/test_image_vuln_gate.py and "
+            "tests/test_release_agent_only.py. If its job runs before the release job, add the job to the "
+            "release job's `needs:` (no test checks that it names every publish job), and add entries to "
+            "scripts/check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES and to "
+            "tests/test_image_publish.py's SBOM_EDIT_ORDER. If its job lists the release job in its own "
+            "`needs:`, as docker-publish-agent-bundle does, it has none of those entries and cannot be in "
+            "the release job's `needs:`; a job like attach-bundle-gate-report attaches its gate report "
+            "instead"))
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
         self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
@@ -1324,10 +1329,11 @@ class SelfTest(unittest.TestCase):
         for timeout in (1, 5):
             procs.clear()
             start = time.monotonic()
+            # drain < timeout, so a run_bounded that swapped the two is caught by the elapsed check.
             with mock.patch.object(subprocess, "Popen", side_effect=spy), \
                     self.assertRaises(subprocess.TimeoutExpired) as cm:
                 run_bounded([py, "-c", "import sys, time; sys.stderr.write('waiting'); sys.stderr.flush(); "
-                             "time.sleep(60)"], timeout=timeout, drain=0.5)  # drain < timeout: a swap is seen
+                             "time.sleep(60)"], timeout=timeout, drain=0.5)
             elapsed = time.monotonic() - start
             self.assertGreaterEqual(elapsed, timeout, "the child was killed before its timeout")
             self.assertLess(elapsed, 30)
