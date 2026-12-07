@@ -35294,10 +35294,11 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
 // row-11 tripwire (`chain_kept_stale`) fires at most once per dependent. Sections (b) and (c), the
 // FORCED variants with one dependent: a periodic verification is parked on its worker (a complete
 // chain: it carries no chain), the tree is deleted (b) or T alone is renamed away (c) during the
-// park, the case waits until the target's own notification was consumed, then releases. The keep
-// check then trips EXACTLY once (the fire-converted periodic job carries no chain, so its commit
-// keeps the old one at a different held depth), and the chain is made complete again; the positive
-// control (the same park with no change) leaves the count untouched.
+// park, the case waits until the target's own notification was consumed, then releases, waits for
+// the released worker to finish (it must read the changed path first) and only then undoes the
+// change. The keep check then trips EXACTLY once (the fire-converted periodic job carries no
+// chain, so its commit keeps the old one at a different held depth), and the chain is made
+// complete again; the positive control (the same park with no change) leaves the count untouched.
 TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree above the watches "
           "converges, and a forced change trips the keep check once (#7877 R3 A-6b, W6)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -36859,8 +36860,8 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
     // verification of its own, which can decide Same legitimately BEFORE the rename: the path
     // still resolved then. Only a Same decided after this point reads the renamed path (#9746).
-    // The unnamed variant tolerates none: with no recorded name an event verification must strike
-    // and never decide Same at all, so a Same there is the regression itself.
+    // The unnamed variant tolerates none: before a name is recorded an event verification must
+    // strike (one ladder) and never decide Same, so a Same there is the regression itself.
     const auto same_before_rename = h.counters().chain_verify_same;
     REQUIRE(rig.rename_a_away() == ERROR_SUCCESS); // persistent: the path no longer resolves
     gate.release();
