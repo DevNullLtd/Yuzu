@@ -918,6 +918,37 @@ TEST_CASE("derive_rule_spec: an assertion type the server does not publish is re
         CHECK(derive_error(good_body(std::string(t))) == "");
 }
 
+TEST_CASE("derive_rule_spec: the generated yaml_source is bounded too",
+          "[guardian][sg5][nested]") {
+    // Deeply nested params: the compact spec_json is smaller than the two-space indented
+    // rendering, so a spec can sit under kRuleSpecMaxBytes and render over
+    // kRuleYamlSourceMaxBytes. Grow a flat pad until the first refusal: every accepted result
+    // must carry a yaml_source within its bound, and the refusal must come BEFORE the compact
+    // spec reaches its own bound (so the rendering check, not the spec check, refused it).
+    nlohmann::json nest = "leaf";
+    for (int i = 0; i < 30; ++i)
+        nest = nlohmann::json::array({std::move(nest)});
+    constexpr std::size_t kStep = 100;
+    std::size_t last_accepted_spec = 0;
+    bool refused = false;
+    for (std::size_t pad = kRuleSpecMaxBytes - 6000; pad < kRuleSpecMaxBytes + kStep; pad += kStep) {
+        auto body = good_body("file-exists");
+        body["spark"]["params"] = {{"note", nest}, {"pad", std::string(pad, 'a')}};
+        auto spec = derive_rule_spec(body, "n", 1, true, "audit");
+        if (spec.error) {
+            CHECK(spec.error->message.find("must total at most 65536 bytes") != std::string::npos);
+            refused = true;
+            break;
+        }
+        CHECK(spec.yaml_source.size() <= kRuleYamlSourceMaxBytes);
+        last_accepted_spec = spec.spec_json.size();
+    }
+    REQUIRE(refused);
+    REQUIRE(last_accepted_spec > 0);
+    // The next step's compact spec was still within its own bound: the rendering refused it.
+    CHECK(last_accepted_spec + kStep < kRuleSpecMaxBytes);
+}
+
 TEST_CASE("derive_rule_spec: the derived structured spec is bounded",
           "[guardian][sg5][nested]") {
     auto body = good_body("file-exists");

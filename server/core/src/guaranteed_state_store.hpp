@@ -455,9 +455,15 @@ public:
     ///
     /// `expected`, when given, is the row the caller read and built `row` from: the UPDATE then
     /// lands only while the stored rule still equals it in every column the update writes, and in
-    /// `created_at`, and otherwise answers a conflict (`kRuleModifiedSinceRead`) with nothing
-    /// written. The `created_at` comparison is what refuses a write over a rule that was deleted
-    /// and created again under the same `rule_id` (#8952 D-up-2); the content comparison refuses
+    /// `created_at`, and in its row token (`GuaranteedStateRuleRow::row_token`, the row's `xmin`
+    /// as read: every get_rule / list_rules row carries it), and otherwise answers a conflict
+    /// (`kRuleModifiedSinceRead`) with nothing written. The row token is what refuses a write over
+    /// a rule that was deleted and created again under the same `rule_id` (#8952 D-up-2), even
+    /// within one second and with identical content; `created_at` alone could not, at one-second
+    /// resolution. The token also changes on every update, so a write over a rule updated since
+    /// it was read is a conflict even when the update left every column as it was (measured on
+    /// PostgreSQL). It is a 32-bit transaction id, so it repeats only after about four billion
+    /// transactions. The content comparison refuses
     /// the lost update of two parallel edits, including an enable/disable that rewrites the whole
     /// row with the version unchanged (D-up-1). A missing rule is still `not found`. Without it
     /// the write is last-writer-wins. Every production writer (REST PUT, MCP update, dashboard

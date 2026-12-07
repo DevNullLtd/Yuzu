@@ -445,7 +445,7 @@ TEST_CASE("Settings group create: refusals decided without a write burn no audit
     }
     SECTION("hierarchy depth overflow") {
         std::string prev_id;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 5; ++i) {
             ManagementGroup g;
             g.name = "Chain " + std::to_string(i);
             g.membership_type = "static";
@@ -460,7 +460,7 @@ TEST_CASE("Settings group create: refusals decided without a write burn no audit
         CHECK(res->body.find("<span class=\"feedback-error\">maximum hierarchy depth (5) "
                              "exceeded</span>") != std::string::npos);
         CHECK(res->body.find("<img") == std::string::npos);
-        CHECK(h.group_names().size() == 6);
+        CHECK(h.group_names().size() == 5);
     }
     // Nothing was written: no management_group.create row of any result, and no hook call at all.
     CHECK(h.calls.empty());

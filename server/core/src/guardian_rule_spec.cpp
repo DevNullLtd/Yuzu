@@ -500,6 +500,16 @@ RuleSpecResult derive_rule_spec(const nlohmann::json& body, const std::string& n
     out.yaml_source =
         "# Guardian Guard (generated rendering — authoritative form is the structured spec)\n" +
         spec.dump(2) + "\n";
+    // The indented rendering is larger than the compact spec (whitespace per nesting level), so
+    // a spec under its own bound can render over the `yaml_source` bound: refused here, with the
+    // one text for both, so a stored `yaml_source` is never larger than the documented bound.
+    if (out.yaml_source.size() > kRuleYamlSourceMaxBytes) {
+        out = RuleSpecResult{};
+        out.error = ResilienceParamError{
+            "the structured spark, assertion and remediation blocks must total at most 65536 bytes",
+            "shorten the params"};
+        return out;
+    }
     return out;
 }
 

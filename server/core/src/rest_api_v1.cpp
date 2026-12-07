@@ -24,6 +24,7 @@
 #include "rbac_assignable_roles.hpp" // A2: kRbacAssignableRoles / is_rbac_assignable_role — closed 7-role set
 #include "rbac_assignable_principal.hpp" // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
+#include "guardian_rule_error.hpp" // guardian_rule_error_is_store_fault: REST, MCP and dashboard share it
 #include "mgmt_group_error.hpp" // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_delete_key.hpp" // mgmt_group_delete_audit_key: the delete audit detail, REST and Settings
 #include "mgmt_group_body_shape.hpp" // one body-shape check for the group REST routes (names the string fields)
@@ -19525,6 +19526,19 @@ void RestApiV1::register_routes(
 
         auto result = guaranteed_state_store->create_rule(row);
         if (!result) {
+            if (guardian_rule_error_is_store_fault(result.error())) {
+                spdlog::warn("guaranteed_state.rule.create store failure: {}",
+                             ::yuzu::log_key_token(result.error()));
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res, "Guardian rule store unavailable",
+                                     detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                         .remediation = "retry shortly"}),
+                    "application/json");
+                audit_fn(req, "guaranteed_state.rule.create", "denied", "GuaranteedState",
+                         row.rule_id, std::string(kGuardianTokenStoreError));
+                return;
+            }
             if (is_conflict_error(result.error())) {
                 res.status = 409;
                 res.set_content(detail::error_json_a4(409, strip_conflict_prefix(result.error()), cid,
@@ -19888,6 +19902,20 @@ void RestApiV1::register_routes(
                  // write only while the stored rule still equals it (#8952 D-up-1, D-up-2).
                  auto result = guaranteed_state_store->update_rule(updated, &existing_rule);
                  if (!result) {
+                     if (guardian_rule_error_is_store_fault(result.error())) {
+                         spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                                      ::yuzu::log_key_token(result.error()));
+                         res.status = 503;
+                         res.set_content(
+                             detail::a4_error(
+                                 res, "Guardian rule store unavailable",
+                                 detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"}),
+                             "application/json");
+                         audit_fn(req, "guaranteed_state.rule.update", "denied", "GuaranteedState",
+                                  id, std::string(kGuardianTokenStoreError));
+                         return;
+                     }
                      if (is_conflict_error(result.error())) {
                          const bool stale = strip_conflict_prefix(result.error()) ==
                                             GuaranteedStateStore::kRuleModifiedSinceRead;

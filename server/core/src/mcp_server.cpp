@@ -75,6 +75,7 @@
 #include "rbac_store.hpp"                 // rbac_enforcement_in_effect (#1717 fail-closed SLE gate)
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_body_shape.hpp"      // update-body field set (REST PUT, MCP update)
+#include "guardian_rule_error.hpp" // guardian_rule_error_is_store_fault
 #include "mgmt_group_error.hpp"            // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_limits.hpp"           // name / group id bounds and the clean-text rule (REST, MCP, Settings)
 #include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows (REST and MCP)
@@ -16500,6 +16501,23 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (new_membership_type) updated.membership_type = *std::move(new_membership_type);
                 if (new_scope_expression) updated.scope_expression = *std::move(new_scope_expression);
 
+                // The same clean-text rules as create and the REST twin: a NEW name and the
+                // parent id are held to them before any hierarchy read. A name the group
+                // already has is not re-checked, so a stored name this check would refuse (a
+                // direct database change) does not block updating the other fields.
+                if (updated.name != existing->name && !mgmt_group_name_ok(updated.name)) {
+                    mcp_audit("denied", "invalid_name");
+                    res.set_content(a4_error(kInvalidParams, kMgmtGroupNameInvalidText),
+                                    "application/json");
+                    return;
+                }
+                if (!mgmt_group_id_ok(updated.parent_id)) { // names no group
+                    mcp_audit("denied", "invalid_parent_id");
+                    res.set_content(a4_error(kInvalidParams, "parent group not found"),
+                                    "application/json");
+                    return;
+                }
+
                 if (group_id == ManagementGroupStore::kRootGroupId && !updated.parent_id.empty()) {
                     res.set_content(a4_error(kInvalidParams, "cannot re-parent root group"),
                                     "application/json");
@@ -21314,6 +21332,18 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 auto result = guaranteed_state_store->create_rule(row);
                 if (!result) {
+                    if (guardian_rule_error_is_store_fault(result.error())) {
+                        spdlog::warn("guaranteed_state.rule.create store failure: {}",
+                                     ::yuzu::log_key_token(result.error()));
+                        const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.rule.create", "denied",
+                            "GuaranteedState", audit_rid, std::string(kGuardianTokenStoreError));
+                        res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
+                                                 "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
+                                                 fault_audit_ok),
+                                        "application/json");
+                        return;
+                    }
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.create", "denied",
                         "GuaranteedState", audit_rid, result.error());
@@ -21570,6 +21600,18 @@ McpServer::HandlerFn McpServer::build_handler(
                 // is a conflict answered below as invalid params, never a silent overwrite.
                 auto result = guaranteed_state_store->update_rule(updated, &existing_rule);
                 if (!result) {
+                    if (guardian_rule_error_is_store_fault(result.error())) {
+                        spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                                     ::yuzu::log_key_token(result.error()));
+                        const bool fault_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.rule.update", "denied",
+                            "GuaranteedState", rule_id, std::string(kGuardianTokenStoreError));
+                        res.set_content(a4_error(kInternalError, "Guardian rule store unavailable",
+                                                 "retry shortly", mcp::kMcpStoreFaultRetryMs, {},
+                                                 fault_audit_ok),
+                                        "application/json");
+                        return;
+                    }
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied",
                         "GuaranteedState", rule_id, result.error());

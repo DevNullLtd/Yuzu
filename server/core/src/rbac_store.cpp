@@ -818,7 +818,7 @@ void RbacStore::seed_defaults() {
             spdlog::error("RbacStore: seed_defaults could not commit the grant {} {}:{}; the "
                           "commit was not confirmed (a lost answer may still have been "
                           "applied), so the grant may be missing until the next start: {}",
-                          role, type, op, PQerrorMessage(c));
+                          role, type, op, pg::query_failure_detail("COMMIT", PQerrorMessage(c)));
     };
 
     // Administrator: CRUD on everything + targeted Push + Attest + Rotate

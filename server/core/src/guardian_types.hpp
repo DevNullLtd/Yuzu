@@ -63,6 +63,12 @@ struct GuaranteedStateRuleRow {
     // principal; the store is a plain passthrough.
     std::string created_by;
     std::string updated_by;
+    // The row's Postgres `xmin` as read (text), set by the store's readers and never by a caller.
+    // It names the row version a caller read: an UPDATE or a delete-and-recreate gives the row a
+    // new one, whatever the wall clock says, so `GuaranteedStateStore::update_rule`'s `expected`
+    // comparison uses it as the incarnation token (a `created_at` second can repeat). Not
+    // persisted from this field and never serialised; empty on a row nobody read from the store.
+    std::string row_token;
 };
 
 /// Largest accepted Guard rule `version`. An update bumps the stored version by one and

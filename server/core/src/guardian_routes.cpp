@@ -5,6 +5,8 @@
 #include "guardian_routes.hpp"
 
 #include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
+#include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
+#include "mcp_retry.hpp"                // mcp::kMcpStoreFaultRetryMs
 
 #include "guaranteed_state_store.hpp"
 #include "guardian_runbook_pointer.hpp"
@@ -1161,6 +1163,15 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
     if (auto r = store_->update_rule(**rule, &read_rule); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
+                                                "guaranteed_state.rule.update", "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.update",
                                             "failure", "GuaranteedState", rule_id, r.error());
         return fail("Update failed: " + r.error());
@@ -1305,6 +1316,20 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
                                        rule_id, updated.name))
         return audit_unavailable(res);
     if (auto r = store_->update_rule(updated, &**found); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            res.status = 503;
+            res.set_content(
+                detail::a4_error(res, "Guardian rule store unavailable",
+                                 detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"}),
+                "application/json");
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return;
+        }
         const bool conflict = is_conflict_error(r.error());
         res.status = conflict ? 409 : 400;
         res.set_content(detail::a4_error(res, std::string(strip_conflict_prefix(r.error()))),
@@ -1467,8 +1492,14 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         row.updated_by = session->username;
     }
 
-    if (auto r = store_->create_rule(row); !r)
+    if (auto r = store_->create_rule(row); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.create store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
         return fail("Create failed: " + r.error());
+    }
 
     audit_fn_(req, "guaranteed_state.rule.create", "success", "GuaranteedState", row.rule_id,
               row.name + " (trigger=" + trigger + ", mode=" + row.enforcement_mode + ", action=" +

@@ -27,6 +27,7 @@
  */
 
 #include "guaranteed_state_store.hpp"
+#include "guardian_rule_error.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -1026,6 +1027,92 @@ TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a rule
     CHECK(stored.enabled);
 }
 
+// The incarnation is the row's xmin, not created_at: a delete and create inside one second, with
+// every compared column identical, repeats created_at and the content and must still be refused.
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a rule deleted and "
+          "created again in the same second with identical content",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("aba-same-1", "aba-same-name")));
+    const auto read = **store.get_rule("aba-same-1");
+    CHECK_FALSE(read.row_token.empty());
+
+    REQUIRE(store.delete_rule("aba-same-1").has_value());
+    auto again = make_rule("aba-same-1", "aba-same-name"); // same make_rule: same created_at
+    again.created_by = "another-operator";
+    REQUIRE(store.create_rule(again).has_value());
+    const auto recreated = **store.get_rule("aba-same-1");
+    // The two rows agree on every column the comparison reads except the token.
+    CHECK(recreated.created_at == read.created_at);
+    CHECK(recreated.version == read.version);
+    CHECK(recreated.spec_json == read.spec_json);
+    CHECK(recreated.row_token != read.row_token);
+
+    auto stale = read;
+    stale.enabled = false;
+    auto r = store.update_rule(stale, &read);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+    CHECK((**store.get_rule("aba-same-1")).enabled); // the new incarnation is untouched
+    // From a read of the new incarnation the same change lands.
+    auto retry = recreated;
+    retry.enabled = false;
+    CHECK(store.update_rule(retry, &recreated).has_value());
+}
+
+TEST_CASE("GuaranteedStateStore: a write that changes nothing still moves the row token, so a "
+          "stale read is refused",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("tok-1", "tok-name")));
+    const auto first = **store.get_rule("tok-1");
+    REQUIRE(store.update_rule(first, &first).has_value()); // identical row written back
+    const auto second = **store.get_rule("tok-1");
+    CHECK(second.row_token != first.row_token);
+    auto from_first = first;
+    from_first.enabled = false;
+    auto r = store.update_rule(from_first, &first);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+}
+
+// The store-fault classifier (guardian_rule_error.hpp) and the messages the store returns.
+TEST_CASE("guardian_rule_error_is_store_fault classifies the store's own messages",
+          "[guardian_rule_error][sg5]") {
+    CHECK(guardian_rule_error_is_store_fault("database not open"));
+    CHECK(guardian_rule_error_is_store_fault("no database connection: pool exhausted"));
+    CHECK(guardian_rule_error_is_store_fault(std::string(kGuardianPushProbeFault)));
+    // The push-size REFUSAL is the store's verdict on the request, a client error.
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        "the Guardian rule set would exceed the push size limit (3670016 bytes in total across "
+        "all rules): shorten or delete a rule first"));
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        std::string(kConflictPrefix) + std::string(GuaranteedStateStore::kRuleModifiedSinceRead)));
+    CHECK_FALSE(guardian_rule_error_is_store_fault("not found: rule_id 'x'"));
+    // Caller text echoed after a fixed prefix never reads as a fault.
+    CHECK_FALSE(guardian_rule_error_is_store_fault("rule name 'database not open' already exists"));
+    CHECK_FALSE(guardian_rule_error_is_store_fault(
+        std::string(kConflictPrefix) + "rule name 'no database connection: x' already exists"));
+}
+
+TEST_CASE("every store-fault message the classifier names is one the store returns",
+          "[guardian_rule_error][sg5]") {
+    namespace fs = std::filesystem;
+    std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / "guaranteed_state_store.cpp",
+                     std::ios::binary);
+    REQUIRE(in);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    CHECK(src.find("std::unexpected(\"database not open\")") != std::string::npos);
+    CHECK(src.find("std::unexpected(\"no database connection: \"") != std::string::npos);
+    CHECK(src.find("std::string(kGuardianPushProbeFault)") != std::string::npos);
+}
+
 TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-found, the name "
           "conflict and a legacy out-of-range version working",
           "[pg][guaranteed_state_store][rules][sg5]") {
@@ -1174,6 +1261,40 @@ TEST_CASE("the two Guardian push send sites serialize through serialize_push_bou
         CHECK(src.find("serialize_push_bounded(") != std::string::npos);
         CHECK(src.find("push.SerializeAsString()") == std::string::npos);
     }
+}
+
+// The same chokepoint, from the other side: no source file that handles a push serializes one
+// itself. A file counts as handling a push when it names the type or includes the builder header.
+// Only guardian_push_builder.cpp may call a Serialize* function, and only once (inside
+// serialize_push_bounded).
+TEST_CASE("no source file other than the push builder serializes a Guardian push directly",
+          "[guardian_push_builder][sg5]") {
+    namespace fs = std::filesystem;
+    const std::regex serialize{R"(\.Serialize(AsString|ToString|PartialToString|PartialAsString|ToArray|PartialToArray|ToOstream|ToCodedStream)\s*\()"};
+    std::size_t files_seen = 0;
+    for (const auto& entry : fs::directory_iterator(fs::path(YUZU_SERVER_SRC_DIR))) {
+        const auto ext = entry.path().extension();
+        if (!entry.is_regular_file() || (ext != ".cpp" && ext != ".hpp"))
+            continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        if (src.find("GuaranteedStatePush") == std::string::npos &&
+            src.find("guardian_push_builder.hpp") == std::string::npos)
+            continue;
+        ++files_seen;
+        const auto name = entry.path().filename().string();
+        const auto calls = static_cast<std::size_t>(
+            std::distance(std::sregex_iterator(src.begin(), src.end(), serialize),
+                          std::sregex_iterator()));
+        INFO(name << " serializes " << calls << " time(s)");
+        if (name == "guardian_push_builder.cpp")
+            CHECK(calls == 1);
+        else
+            CHECK(calls == 0);
+    }
+    CHECK(files_seen >= 3);
 }
 
 TEST_CASE("GuaranteedStateStore: delete removes row", "[pg][guaranteed_state_store][rules]") {

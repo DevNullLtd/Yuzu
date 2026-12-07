@@ -2,6 +2,7 @@
 
 #include <yuzu/audit_retention_rules.hpp>
 #include "guardian_generation_raise.hpp" // kMaxPolicyGenerationTarget
+#include "guardian_rule_error.hpp" // kGuardianPushProbeFault
 #include "guardian_pair_mode.hpp" // detail::kPairValueLimit (the one pair-range constant), the census decision set
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
@@ -955,8 +956,13 @@ std::optional<std::string> push_budget_refusal(PGconn* conn, const GuaranteedSta
         ") FILTER (WHERE rule_id = $1), 0)::bigint FROM "
         "guaranteed_state_store.guaranteed_state_rules";
     pg::PgResult r = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{row.rule_id});
-    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1)
-        return "push size check failed: " + std::string(PQerrorMessage(conn));
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1) {
+        // The cause stays in the log; the caller gets a fixed fault text (a store fault, not a
+        // verdict on its input: guardian_rule_error.hpp), never libpq text.
+        spdlog::warn("guardian: push size probe failed: {}",
+                     ::yuzu::log_key_token(PQerrorMessage(conn)));
+        return std::string(kGuardianPushProbeFault);
+    }
     const std::int64_t others = std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
     const std::int64_t current = std::strtoll(PQgetvalue(r.get(), 0, 1), nullptr, 10);
     const std::int64_t added = static_cast<std::int64_t>(rule_push_cost_bytes(row));
@@ -1056,8 +1062,10 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
         "AND (version = $3::bigint OR $3::bigint BETWEEN 1 AND $15::bigint)";
     if (expected != nullptr) {
         // Compare-and-set on the row the caller read: every column this UPDATE writes except
-        // the audit stamps, plus created_at (the incarnation: a rule deleted and created again
-        // under the same rule_id carries a new one). IS NOT DISTINCT FROM so a NULL column
+        // the audit stamps, plus created_at and the row's `xmin`. The `xmin` is the incarnation
+        // token: a rule deleted and created again under the same rule_id is a new row version
+        // whatever the wall clock says (created_at has one-second resolution, so a delete and
+        // create inside the same second repeats it). IS NOT DISTINCT FROM so a NULL column
         // compares equal to the empty text bound for it.
         update_sql +=
             " AND name IS NOT DISTINCT FROM $16 AND yaml_source IS NOT DISTINCT FROM $17"
@@ -1066,7 +1074,8 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
             " AND os_target IS NOT DISTINCT FROM $22 AND scope_expr IS NOT DISTINCT FROM $23"
             " AND spec_json IS NOT DISTINCT FROM $24 AND prerequisites IS NOT DISTINCT FROM $25"
             " AND created_at IS NOT DISTINCT FROM $26"
-            " AND signature IS NOT DISTINCT FROM decode($27::text,'hex')";
+            " AND signature IS NOT DISTINCT FROM decode($27::text,'hex')"
+            " AND xmin::text = $28";
         for (const std::string* v :
              {&expected->name, &expected->yaml_source}) {
             params.emplace_back(*v);
@@ -1082,6 +1091,7 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
         params.emplace_back(expected->signature.empty()
                                 ? std::nullopt
                                 : std::optional<std::string>(bytes_to_hex(expected->signature)));
+        params.emplace_back(expected->row_token);
     }
     update_sql += " RETURNING rule_id";
     pg::PgResult res = pg::exec_params(conn, update_sql.c_str(), params);
@@ -1420,7 +1430,7 @@ namespace {
 constexpr const char* kRuleCols =
     "rule_id, name, yaml_source, version, enabled, enforcement_mode, severity, os_target, "
     "scope_expr, encode(signature,'hex'), created_at, updated_at, created_by, updated_by, "
-    "spec_json, prerequisites";
+    "spec_json, prerequisites, xmin::text";
 
 GuaranteedStateRuleRow read_rule_row(PGresult* res, int i) {
     GuaranteedStateRuleRow r;
@@ -1441,6 +1451,7 @@ GuaranteedStateRuleRow read_rule_row(PGresult* res, int i) {
     r.updated_by = text_col(res, i, c++);
     r.spec_json = text_col(res, i, c++);
     r.prerequisites = text_col(res, i, c++);
+    r.row_token = text_col(res, i, c++);
     return r;
 }
 } // namespace

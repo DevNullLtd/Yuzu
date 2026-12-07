@@ -399,7 +399,7 @@ TEST_CASE("ManagementGroupStore: hierarchy depth limit", "[pg][management_group]
         if (result.has_value()) {
             prev_id = *result;
         } else {
-            CHECK(i >= 5); // Should fail at level 5 or later
+            CHECK(i == 5); // five levels below the root are allowed; the sixth is refused
             break;
         }
     }
@@ -1462,9 +1462,10 @@ TEST_CASE("ManagementGroupStore: validate_new_group refusals match create_group 
     missing_parent.parent_id = "does-not-exist";
     missing_parent.membership_type = "static";
 
-    // A chain of six groups (the deepest has five ancestors): a child below it exceeds the cap.
+    // A chain of five groups, the five levels below the root the manual allows (the deepest has
+    // four ancestors): a child below it exceeds the cap, as it does when re-parenting there.
     std::string prev_id;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 5; ++i) {
         ManagementGroup g;
         g.name = "Chain " + std::to_string(i);
         g.membership_type = "static";
@@ -1474,13 +1475,13 @@ TEST_CASE("ManagementGroupStore: validate_new_group refusals match create_group 
         prev_id = *r;
     }
     ManagementGroup too_deep;
-    too_deep.name = "Chain 6";
+    too_deep.name = "Chain 5";
     too_deep.parent_id = prev_id;
     too_deep.membership_type = "static";
 
     const auto after_chain = store.list_groups_checked();
     REQUIRE(after_chain.has_value());
-    REQUIRE(after_chain->size() == baseline->size() + 6);
+    REQUIRE(after_chain->size() == baseline->size() + 5);
 
     struct Case {
         const ManagementGroup* group;
