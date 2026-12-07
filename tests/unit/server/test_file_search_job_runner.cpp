@@ -220,6 +220,7 @@ public:
     int fence_reads{0};
     std::vector<std::pair<std::string, std::string>> errors; ///< on_job_error: job id, text
     std::vector<FileSearchJobRunner::JobEnd> ends;           ///< on_job_end, in order
+    std::vector<FileSearchJobRunner::TickReport> ticks;      ///< on_tick, in order
     std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
     std::int64_t mono{0};      ///< the monotonic clock: each reading advances it by `mono_step`
     std::int64_t mono_step{0}; ///< zero: the tick budget is never spent
@@ -294,6 +295,7 @@ public:
                 },
             .active_page_rows = page_rows,
             .on_job_end = [this](const FileSearchJobRunner::JobEnd& end) { ends.push_back(end); },
+            .on_tick = [this](const FileSearchJobRunner::TickReport& tick) { ticks.push_back(tick); },
         }};
     }
 
@@ -2061,4 +2063,72 @@ TEST_CASE("FileSearchJobRunner: an end that lost to another writer is reported a
     CHECK(fx.ends.front().status == "complete");
     CHECK_FALSE(fx.ends.front().applied);
     CHECK(fx.job(job).status == "cancelled");
+}
+
+// ── tick reports ────────────────────────────────────────────────────────────
+
+TEST_CASE("FileSearchJobRunner: a tick with no active job reports zero and reads neither clock",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    REQUIRE(fx.store->finish_job(job, "running", "cancelled", "", fx.now));
+    fx.clock_reads = 0;
+    fx.mono_reads = 0;
+
+    runner.tick();
+    REQUIRE(fx.ticks.size() == 1);
+    CHECK(fx.ticks.front().active_jobs == 0);
+    CHECK_FALSE(fx.ticks.front().duration_ms.has_value());
+    CHECK(fx.clock_reads == 0);
+    CHECK(fx.mono_reads == 0);
+}
+
+TEST_CASE("FileSearchJobRunner: a working tick reports the active count and its duration",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    fx.create(runner, agents(2, "a-"));
+    fx.now += 1;
+    fx.create(runner, agents(2, "b-"), "bob");
+
+    SECTION("the count and a duration") {
+        runner.tick();
+        REQUIRE(fx.ticks.size() == 1);
+        CHECK(fx.ticks.front().active_jobs == 2);
+        REQUIRE(fx.ticks.front().duration_ms.has_value());
+        CHECK(*fx.ticks.front().duration_ms == 0); // the fake monotonic clock does not advance
+    }
+    SECTION("the duration is the monotonic time the pass took") {
+        fx.mono_step = 7;
+        runner.tick();
+        REQUIRE(fx.ticks.size() == 1);
+        REQUIRE(fx.ticks.front().duration_ms.has_value());
+        CHECK(*fx.ticks.front().duration_ms > 0);
+        CHECK(*fx.ticks.front().duration_ms % 7 == 0);
+    }
+    SECTION("a count the store could not answer is nullopt, and the duration is still reported") {
+        // The jobs table goes away once the first slice is sent: the claim after it halts the pass,
+        // and the count that follows cannot be read.
+        fx.on_dispatch = [&](const Sent&) {
+            fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+            return delivered();
+        };
+        runner.tick();
+        REQUIRE(fx.ticks.size() == 1);
+        CHECK_FALSE(fx.ticks.front().active_jobs.has_value());
+        CHECK(fx.ticks.front().duration_ms.has_value());
+        fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    }
+}
+
+TEST_CASE("FileSearchJobRunner: a tick whose active jobs could not be read reports nothing",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    fx.create(runner, agents(2));
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    runner.tick();
+    CHECK(fx.ticks.empty());
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
 }

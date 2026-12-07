@@ -134,6 +134,15 @@ public:
         bool applied{false};
     };
 
+    /// What one tick reports about itself, once, when it ends.
+    struct TickReport {
+        /// Active jobs after the pass. nullopt = the store could not count them.
+        std::optional<int> active_jobs;
+        /// Monotonic milliseconds from the start of the pass (the start of the tick budget) to its
+        /// end. nullopt for a tick that had no job to work on.
+        std::optional<std::int64_t> duration_ms;
+    };
+
     struct Deps {
         FileSearchJobStore* store{nullptr};
         /// The creator's CURRENT dispatch identity, passed to `dispatch` unchanged.
@@ -173,6 +182,11 @@ public:
         /// Called once for every end the runner decides, after the store answered, with whether it
         /// was applied. Unset = ignored.
         std::function<void(const JobEnd&)> on_job_end;
+        /// Called when a tick ends. A tick with no active job reports 0 active jobs and no duration
+        /// and reads neither clock. A tick whose page of active jobs could not be read reports
+        /// nothing: it decided nothing. A tick that worked reports the count of active jobs it then
+        /// read and how long the pass took. Unset = ignored.
+        std::function<void(const TickReport&)> on_tick;
     };
 
     explicit FileSearchJobRunner(Deps deps);

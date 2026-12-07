@@ -2757,13 +2757,14 @@ public:
         // the series exist before the first fault.
         metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
                           "File search job store reads that could not answer (list_active, "
-                          "get_job_checked, list_devices, count_in_flight), by reason "
+                          "get_job_checked, list_devices, list_ready, list_trial_devices, "
+                          "all_devices_terminal, count_in_flight, count_active), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
                           "File search job store writes that could not run (create_job, "
-                          "claim_for_dispatch, revert_claim, advance_job, finish_job, "
-                          "record_answer, run_retention_prune), by reason "
+                          "claim_for_dispatch, revert_claim, advance_job, start_trial, "
+                          "finish_job, record_answer, run_retention_prune), by reason "
                           "(store_not_open/pool_acquire_timeout/"
                           "query_error); a guarded miss is not a degrade",
                           "counter");
@@ -21073,6 +21074,19 @@ private:
                           "job, a create is refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
+        // Active jobs as the last working tick counted them, and how long working ticks take.
+        // Pre-seeded so the series exist before the first job.
+        metrics_.describe("yuzu_file_search_job_active",
+                          "File search jobs in canary or running, as the leader's last tick that "
+                          "read the store counted them; 0 on a replica that is not the leader",
+                          "gauge");
+        metrics_.gauge("yuzu_file_search_job_active").set(0.0);
+        metrics_.describe("yuzu_file_search_job_tick_duration_seconds",
+                          "Wall time of a file search job tick that worked on at least one job, "
+                          "from the start of its budget to the end of its pass",
+                          "histogram");
+        metrics_.histogram("yuzu_file_search_job_tick_duration_seconds",
+                           yuzu::Histogram::seconds_buckets_60s());
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
@@ -21170,6 +21184,15 @@ private:
                                          end.reason.empty() ? "none" : ::yuzu::log_token(end.reason));
                         }
                     },
+                .on_tick =
+                    [this](const FileSearchJobRunner::TickReport& tick) {
+                        if (tick.active_jobs)
+                            metrics_.gauge("yuzu_file_search_job_active")
+                                .set(static_cast<double>(*tick.active_jobs));
+                        if (tick.duration_ms)
+                            metrics_.histogram("yuzu_file_search_job_tick_duration_seconds")
+                                .observe(static_cast<double>(*tick.duration_ms) / 1000.0);
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
@@ -21233,6 +21256,8 @@ private:
                         if (leader_gate_permits<background_job_class("file_search_job.tick")>(
                                 leader_elector_.get()))
                             file_search_job_runner_->tick();
+                        else // a demoted replica must not keep reporting the count it last saw
+                            metrics_.gauge("yuzu_file_search_job_active").set(0.0);
                     } catch (const std::exception& e) {
                         metrics_.counter("yuzu_file_search_job_tick_errors_total").increment();
                         spdlog::error(

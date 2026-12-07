@@ -111,6 +111,8 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.on_job_error = [](const std::string&, const std::string&) {};
     if (!d_.on_job_end)
         d_.on_job_end = [](const JobEnd&) {};
+    if (!d_.on_tick)
+        d_.on_tick = [](const TickReport&) {};
     if (!d_.mono_ms) {
         d_.mono_ms = [] {
             return static_cast<std::int64_t>(
@@ -236,28 +238,35 @@ void FileSearchJobRunner::tick() {
         if (!page)
             return;
     }
-    if (page->empty())
+    if (page->empty()) {
+        d_.on_tick({.active_jobs = 0, .duration_ms = std::nullopt});
         return;
+    }
     Pass pass;
     pass.now = d_.now_ms();
     // The budget counts from here, after the page read, so the first turn always has all of it.
     pass.started_mono = d_.mono_ms();
-    for (std::size_t i = 0; i < page->size(); ++i) {
-        FileSearchJobStore::JobRow& job = (*page)[i];
-        if (spent(pass))
-            return;
-        const bool whole = turn(job, pass);
-        // The point moves past a job whose turn ended whole. A turn that was cut leaves it, so
-        // that job is first at the next tick with the whole budget; unless it was already first
-        // in this one, when it is passed, so one job that cannot finish in a budget does not hold
-        // the others.
-        if (whole || i == 0)
-            resume_after_ = FileSearchJobStore::ActiveCursor{job.created_at_ms, job.job_id};
-        if (!whole)
-            return;
-    }
-    if (page->size() < static_cast<std::size_t>(page_rows))
-        resume_after_.reset(); // a short page walked to its end: begin again at the oldest
+    const auto walk = [&] {
+        for (std::size_t i = 0; i < page->size(); ++i) {
+            FileSearchJobStore::JobRow& job = (*page)[i];
+            if (spent(pass))
+                return;
+            const bool whole = turn(job, pass);
+            // The point moves past a job whose turn ended whole. A turn that was cut leaves it, so
+            // that job is first at the next tick with the whole budget; unless it was already first
+            // in this one, when it is passed, so one job that cannot finish in a budget does not
+            // hold the others.
+            if (whole || i == 0)
+                resume_after_ = FileSearchJobStore::ActiveCursor{job.created_at_ms, job.job_id};
+            if (!whole)
+                return;
+        }
+        if (page->size() < static_cast<std::size_t>(page_rows))
+            resume_after_.reset(); // a short page walked to its end: begin again at the oldest
+    };
+    walk();
+    d_.on_tick({.active_jobs = d_.store->count_active(),
+                .duration_ms = d_.mono_ms() - pass.started_mono});
 }
 
 bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {

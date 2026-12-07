@@ -235,6 +235,7 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK_FALSE(store.list_trial_devices("j").has_value());
     CHECK_FALSE(store.all_devices_terminal("j").has_value()); // a fault, never "not terminal"
     CHECK_FALSE(store.count_in_flight().has_value());
+    CHECK_FALSE(store.count_active().has_value()); // a fault, never "no active jobs"
     const auto claimed = store.claim_for_dispatch("j", "a", 0, "e", 1, {});
     REQUIRE_FALSE(claimed.has_value()); // a fault, never "not claimed"
     CHECK(claimed.error() == FileSearchJobStore::StoreReadError::store_not_open);
@@ -267,8 +268,9 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.list_trial_devices("j");
     (void)store.all_devices_terminal("j");
     (void)store.count_in_flight();
+    (void)store.count_active();
     (void)store.get_job_checked("j", "alice");
-    CHECK(reads("store_not_open") == 7.0);
+    CHECK(reads("store_not_open") == 8.0);
 
     (void)store.create_job(make_job("j"), {"a"}, {});
     (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
@@ -718,6 +720,40 @@ TEST_CASE("FileSearchJobStore: a device read that cannot run is nullopt and coun
     CHECK(all->size() == 2);
     CHECK(fx.store().count_in_flight() == 0);
     CHECK(query_errors() == 4.0);
+}
+
+TEST_CASE("FileSearchJobStore: count_active counts the canary and running jobs only, and a fault is "
+          "nullopt",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    CHECK(fx.store().count_active() == 0);
+
+    start_job(fx, "running-1", {"a"}, 1000);
+    start_job(fx, "running-2", {"a"}, 1001);
+    create(fx, "canary-1", {"a", "b", "c", "d", "e", "f"}); // make_job's default status is canary
+    REQUIRE(fx.scalar("SELECT status FROM file_search_job_store.jobs WHERE job_id = 'canary-1'") ==
+            "canary");
+    CHECK(fx.store().count_active() == 3);
+
+    end_job(fx, "running-2", 2000);
+    CHECK(fx.store().count_active() == 2);
+    REQUIRE(fx.store().finish_job("running-1", "running", "complete", "", 2001));
+    CHECK(fx.store().count_active() == 1);
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    CHECK_FALSE(fx.store().count_active().has_value());
+    CHECK(query_errors() == 1.0);
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.store().count_active() == 1);
+    CHECK(query_errors() == 1.0);
 }
 
 TEST_CASE("FileSearchJobStore: the ready read is served by the pending index with no sort",

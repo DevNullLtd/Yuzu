@@ -220,6 +220,10 @@ public:
     /// Devices in `in_flight` across all jobs; nullopt = the store could not be read.
     [[nodiscard]] std::optional<int> count_in_flight();
 
+    /// Jobs in `canary` or `running`: one count over the rows of `jobs_active_idx`. nullopt = the
+    /// store could not be read, which is NOT "no active jobs".
+    [[nodiscard]] std::optional<int> count_active();
+
     /// pending -> in_flight, once: only at `expected_slices`, while the job is
     /// active and the fence holds. Adds one to `slices` and returns the claimed
     /// row. An engaged empty optional is a guarded miss (not claimed, so do not

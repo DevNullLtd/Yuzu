@@ -491,6 +491,25 @@ std::optional<int> FileSearchJobStore::count_in_flight() {
     return to_int(PQgetvalue(res.get(), 0, 0));
 }
 
+std::optional<int> FileSearchJobStore::count_active() {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::nullopt;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::nullopt;
+    }
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT count(*) FROM file_search_job_store.jobs WHERE status IN ('canary','running')",
+        std::vector<std::string>{});
+    if (!changed(Dir::read, "count_active", res))
+        return std::nullopt;
+    return to_int(PQgetvalue(res.get(), 0, 0));
+}
+
 std::expected<std::optional<FileSearchJobStore::DeviceRow>, FileSearchJobStore::StoreReadError>
 FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::string& agent_id,
                                        int expected_slices, const std::string& execution_id,
