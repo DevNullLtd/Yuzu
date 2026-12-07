@@ -433,7 +433,8 @@ TEST_CASE("cert_keybox: truncation: the parity fixture cut at every octet gives 
     const Bytes file = bytes_of(fx::kKeyboxTwoKeys.binary);
     const auto whole = split(file);
     REQUIRE(whole.certs.size() == 2);
-    const std::set<std::string> known(ids(whole).begin(), ids(whole).end());
+    const auto whole_ids = ids(whole);
+    const std::set<std::string> known(whole_ids.begin(), whole_ids.end());
     std::set<std::size_t> boundaries;
     for (const auto& blob : fx::kKeyboxTwoKeys.blobs)
         boundaries.insert(blob.offset);
