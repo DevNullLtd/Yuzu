@@ -612,21 +612,28 @@ enum class AccountRemoval {
 /// identity in the window), never a second revoke path. A non-persisted sweep is loud, exactly
 /// like the first: 500 + audit `partial`. The account IS already removed, but a retry of a
 /// PUT/PATCH `active:false` or a DELETE converges: the already-inactive branch of each runs this
-/// same sweep again (`converge_inactive_sweep_or_respond`). `revoked_out`, when given, receives
-/// the count this sweep revoked.
+/// same sweep again (`converge_inactive_sweep_or_respond`). `principals` is IN/OUT: the union the
+/// sweep ran over is left in it (also on Refused), so every caller's erasure hook and owner flag
+/// see an identity a first-ever login linked in the window. `counts_out`, when given, receives
+/// what this sweep revoked (tokens and sessions).
+struct PostRemovalSweepCounts {
+    std::size_t tokens{0};
+    std::size_t sessions{0};
+};
+
 AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthManager* auth_mgr,
                                              AuditStore* audit_store, const httplib::Request& req,
                                              httplib::Response& res, const std::string& username,
                                              const std::string& scim_id,
                                              const std::string& failure_audit_action,
-                                             const std::vector<std::string>& principals,
+                                             std::vector<std::string>& principals,
                                              std::string& revoke_detail,
-                                             std::size_t* revoked_out = nullptr) {
+                                             PostRemovalSweepCounts* counts_out = nullptr) {
     // Re-resolve the link set NOW and sweep the union: a first-ever SSO login can link a new
     // identity (and mint its session) between the first resolution and the mirror going
     // inactive, because the link forms while the resource still reads active. An unreadable
     // link set is never "nothing new": the sweep reports not persisted.
-    std::vector<std::string> swept = principals;
+    std::vector<std::string>& swept = principals;
     bool link_set_known = true;
     if (ctx.scim_store) {
         if (auto fresh = resolve_deprovision_principals(*ctx.scim_store, scim_id, username)) {
@@ -654,9 +661,10 @@ AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::Au
         sweep.api_tokens_persisted = false;
         sweep.sessions_persisted = false;
     }
-    revoke_detail += " post_removal_tokens_revoked=" + std::to_string(sweep.api_tokens_revoked);
-    if (revoked_out)
-        *revoked_out = sweep.api_tokens_revoked;
+    revoke_detail += " post_removal_tokens_revoked=" + std::to_string(sweep.api_tokens_revoked) +
+                     " post_removal_sessions_revoked=" + std::to_string(sweep.sessions_revoked);
+    if (counts_out)
+        *counts_out = {sweep.api_tokens_revoked, sweep.sessions_revoked};
     if (sweep.all_persisted())
         return AccountRemoval::Done;
     spdlog::error("ScimRoutes: the post-removal credential sweep did not persist (api_tokens={}, "
@@ -1897,10 +1905,12 @@ bool revoke_linked_credentials_or_fail(ScimStore* scim_store, ApiTokenStore* tok
 /// resource and an `active:false` replay that finds it genuinely inactive. The slug plus every
 /// linked `oidc:`/`saml:` principal, read through the same resolver the revoke uses, but for
 /// ERASURE ONLY: no revoke runs here and nothing here feeds the ADR-2001 chokepoint's decision.
-/// A failed link read (or an exception) degrades to the slug alone (the erasure is best-effort;
-/// the request's own outcome never depends on it) - but never silently (R2-1): it warns, without
-/// naming the principal, and sets `link_read_failed` so the caller reports
-/// `kErasureLinkReadFailed` when the erasure runs. Never throws.
+/// A failed link read (or an exception) degrades to the slug alone or an empty set (the erasure
+/// is best-effort; the request's own outcome never depends on it) - but never silently (R2-1): it
+/// warns, without naming the principal, and sets `link_read_failed` so the caller reports
+/// `kErasureLinkReadFailed` when the erasure runs. Only `run_inactive_erasure` (the PUT/PATCH
+/// replay) uses it, and it unions the result with the set the replay's sweep already resolved.
+/// Never throws.
 std::vector<std::string> inactive_erasure_principals(ScimStore* scim_store,
                                                      const ScimResource& resource,
                                                      bool& link_read_failed) noexcept {
@@ -1918,21 +1928,26 @@ std::vector<std::string> inactive_erasure_principals(ScimStore* scim_store,
         link_read_failed = true;
         spdlog::warn("ScimRoutes: reading the linked identities of an inactive SCIM user for the "
                      "layout erasure threw; erasing the slug alone");
-        // The DELETE caller falls back to the slug on an empty set; the PUT/PATCH replay
-        // re-tries the allocation through run_inactive_erasure.
+        // run_inactive_erasure unions this with the replay sweep's set and falls back to the
+        // slug if that is empty too.
         return {};
     }
 }
 
 /// The best-effort erasure of an already-inactive user (an `active:false` replay): the hook over
-/// the resolved set (the slug alone when the read failed or threw), then the degrade report.
-/// Never throws; never changes the response.
+/// the union of `swept` (the set the replay's sweep covered) and a fresh link read (`swept` alone
+/// when that read failed or threw), then the degrade report. Never throws; never changes the
+/// response.
 void run_inactive_erasure(ScimStore* scim_store, const ScimResource& resource,
+                          const std::vector<std::string>& swept,
                           const DeprovisionedFn& on_deprovisioned,
                           const ErasureDegradedFn& on_erasure_degraded) noexcept {
     bool link_read_failed = false;
     auto principals = inactive_erasure_principals(scim_store, resource, link_read_failed);
     try {
+        for (const auto& p : swept)
+            if (std::find(principals.begin(), principals.end(), p) == principals.end())
+                principals.push_back(p);
         if (principals.empty())
             principals.push_back(resource.username);
     } catch (...) {
@@ -1951,7 +1966,8 @@ void run_inactive_erasure(ScimStore* scim_store, const ScimResource& resource,
 /// an unreadable link population is never "no links"). Returns true when the sweep persisted
 /// (`principals_out` then holds the resolved set); false when a response (500) has been sent and
 /// audited, in which case the caller stops and the retry loop continues. Writes an audit row
-/// (`success`) only when the sweep actually revoked something: a clean replay stays a no-op.
+/// (`success`) only when the sweep revoked a token or a session or found a new principal: a clean
+/// replay writes none. Both that row and a replay `partial` row carry `inactive_replay_sweep=true`.
 bool converge_inactive_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthManager* auth_mgr,
                                         AuditStore* audit_store, const httplib::Request& req,
                                         httplib::Response& res, const ScimResource& resource,
@@ -1968,15 +1984,15 @@ bool converge_inactive_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthMan
               "identity_link_resolution_failed");
         return false;
     }
-    std::string detail;
-    std::size_t revoked = 0;
+    std::string detail = "inactive_replay_sweep=true";
+    PostRemovalSweepCounts counts;
+    const std::size_t known = principals->size();
     if (post_removal_sweep_or_respond(ctx, auth_mgr, audit_store, req, res, resource.username,
                                       resource.scim_id, audit_action, *principals, detail,
-                                      &revoked) == AccountRemoval::Refused)
+                                      &counts) == AccountRemoval::Refused)
         return false;
-    if (revoked > 0)
-        audit(auth_mgr, audit_store, req, audit_action, "success", resource.scim_id,
-              "inactive_replay_sweep=true" + detail);
+    if (counts.tokens > 0 || counts.sessions > 0 || principals->size() > known)
+        audit(auth_mgr, audit_store, req, audit_action, "success", resource.scim_id, detail);
     principals_out = std::move(*principals);
     return true;
 }
@@ -3084,7 +3100,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                             record_request(auth_mgr, "replace", res.status);
                             return;
                         }
-                        run_inactive_erasure(scim_store, *resource, on_deprovisioned,
+                        run_inactive_erasure(scim_store, *resource, swept, on_deprovisioned,
                                              on_erasure_degraded);
                     }
                 }
@@ -3277,7 +3293,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                   record_request(auth_mgr, "patch", res.status);
                                   return;
                               }
-                              run_inactive_erasure(scim_store, *resource, on_deprovisioned,
+                              run_inactive_erasure(scim_store, *resource, swept, on_deprovisioned,
                                                    on_erasure_degraded);
                           }
                       }
@@ -3471,13 +3487,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                    // retries) from "the mapping row is already gone" (false
                    // — a concurrent/duplicate DELETE beat us to it; UP-N4/
                    // FIX-4: that is idempotent SUCCESS, not a failure — the
-                   // account is deleted either way). Retry safety for the
-                   // resource->active branch above comes from the handler's
-                   // own re-fetch-and-skip (a retry sees resource->active ==
-                   // false and takes the already-deactivated branch instead
-                   // of re-calling remove_user), not from remove_user()
-                   // itself being a true no-op — see deactivate()'s
-                   // M-ATOMICITY comment for why that distinction matters.
+                   // account is deleted either way). The resource->active
+                   // branch above never calls set_active(false), so after a
+                   // failure here the mirror still reads active while the
+                   // account is already deactivated: a retry meets
+                   // `deprovision_role_ok`'s 404 and does NOT converge or
+                   // re-sweep (a documented residual, the same as a failed
+                   // set_active in deactivate(); the operator deletes any
+                   // leftover token by id).
                    auto delete_result = scim_store->delete_by_scim_id(id);
                    if (!delete_result.has_value()) {
                        spdlog::error("ScimRoutes: ScimStore::delete_by_scim_id failed for "
@@ -3514,7 +3531,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                    }
                    // Set-and-proceed (UP-N2) — see the matching comment in
                    // `deactivate()`. `revoke_detail` is empty for the
-                   // already-inactive branch (no fresh revoke ran there).
+                   // already-inactive branch: its sweep detail went to the
+                   // `inactive_replay_sweep=true` row written by
+                   // `converge_inactive_sweep_or_respond`, so such a DELETE
+                   // can write two `scim.user.deleted` success rows.
                    audit(auth_mgr, audit_store, req, "scim.user.deleted", "success", id,
                         revoke_detail);
                    // Detective control (PR 4.3, engine principals): flag

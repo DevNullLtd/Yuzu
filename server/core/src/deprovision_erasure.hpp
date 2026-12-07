@@ -12,10 +12,10 @@
 ///
 /// DELIBERATELY OUTSIDE the ADR-2001 revoke chokepoint (`deprovision_revoke.{hpp,cpp}`): the
 /// hook is a best-effort side effect and can NEVER change a revoke or deprovision outcome. It
-/// runs after the seam has already committed (and never on a refused or failed deprovision), it
-/// returns nothing, it never throws (an exception is caught and logged here), and whatever the
-/// callback does on failure it does by logging at warn and counting - never by failing the
-/// request. A seam with no hook wired (tests, a server without the consuming store) skips it.
+/// runs after the seam has already committed (never on a refused deprovision; it also runs after
+/// a post-commit partial 500, where the account is already down), it returns nothing, it never
+/// throws (an exception is caught and logged here), and whatever the callback does on failure it
+/// does by logging at warn and counting - never by failing the request. A seam with no hook wired (tests, a server without the consuming store) skips it.
 ///
 /// The callback must never log a principal at info or above (a principal is a username or an
 /// IdP identifier - personal data).

@@ -29,7 +29,8 @@ CHECK 4 (the recheck is under the lock). In `create_token_impl` and `rotate_toke
   `lock_principal_read_committed(` call (the pin-and-lock helper) precedes the first
   `recheck_bearer_caller(` call, which precedes the INSERT.
 CHECK 7 (every principal lock goes through the pin). In api_token_store.cpp the only
-  `pg_advisory_xact_lock(hashtext(` is inside `lock_principal_read_committed`, which runs
+  `pg_advisory_xact_lock(hashtext(` (and `pg_try_advisory_xact_lock(hashtext(`) is inside
+  `lock_principal_read_committed`, which runs
   `pin_read_committed(` (`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`) BEFORE the lock, and the
   helper is called from at least 8 sites (mint, rotate, token and engine confirm, engine rotate,
   the pair resolution after a revoke, the sweep re-assert, `revoke_for_principal`): a bare lock
@@ -259,9 +260,9 @@ def check(read=_read_disk, files=None) -> list[str]:
             fails.append("CHECK 7: pin_read_committed must run SET TRANSACTION ISOLATION LEVEL "
                          "READ COMMITTED")
         rest = store.replace(helper, "", 1)
-        bare = len(re.findall(r"pg_advisory_xact_lock\s*\(\s*hashtext\s*\(", rest))
+        bare = len(re.findall(r"pg_(?:try_)?advisory_xact_lock\s*\(\s*hashtext\s*\(", rest))
         if bare:
-            fails.append(f"CHECK 7: {bare} bare pg_advisory_xact_lock(hashtext( outside "
+            fails.append(f"CHECK 7: {bare} bare pg_[try_]advisory_xact_lock(hashtext( outside "
                          "lock_principal_read_committed; take the principal lock through the helper")
         # The definition's own head ("PrincipalLock lock_principal_read_committed(") is not a call.
         calls = len(re.findall(r"(?<!PrincipalLock )\block_principal_read_committed\s*\(", rest))
@@ -329,6 +330,8 @@ def _selftest() -> list[str]:
          "CHECK 4"),
         ("a bare principal advisory lock outside the helper", STORE_CPP,
          lambda s: s + '\nvoid x(){ exec("SELECT pg_advisory_xact_lock(hashtext($1))"); }\n', "CHECK 7"),
+        ("a bare TRY principal advisory lock outside the helper", STORE_CPP,
+         lambda s: s + '\nvoid x(){ exec("SELECT pg_try_advisory_xact_lock(hashtext($1))"); }\n', "CHECK 7"),
         ("the helper stops pinning READ COMMITTED before the lock", STORE_CPP,
          lambda s: s.replace("if (!pin_read_committed(conn))", "if (false)", 1), "CHECK 7"),
         ("the pin stops being READ COMMITTED", STORE_CPP,

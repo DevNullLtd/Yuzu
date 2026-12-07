@@ -1103,12 +1103,16 @@ Stated plainly, this does not cover:
   time once the account is removed and the SCIM resource is deactivated or
   deleted, which also revokes a token minted in that
   window by a session that was still cached. A second sweep that does not
-  persist answers `500`; retrying the deprovision request runs it again. A
-  mint that lands after that
-  second sweep, inside the same cache bound, is the residual: if a
-  deprovision completed with another error, revoke the principal's remaining
-  tokens after the window has passed (an administrator can revoke any token by
-  id with `DELETE /api/v1/tokens/{token_id}`).
+  persist answers `500`. Retrying a `PATCH`/`PUT` `active:false`, or a `DELETE`
+  of an already-deactivated user, runs it again until it persists; a `DELETE`
+  of an active user (the retry answers `404`), a `POST /Users` with
+  `active:false` (the retry answers `409`) and a failed account deactivation do
+  not converge. A mint that lands after that second sweep, inside the same
+  cache bound, is the residual. In every case that does not converge, an
+  administrator deletes each leftover token by id with
+  `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
+  API-tokens list); apart from a deprovision itself, no call revokes another
+  principal's tokens in one step.
 - Engine credential mint and rotate are not covered by these checks.
 - An identity-provider offboarding that is not delivered to Yuzu as a SCIM
   deprovision is not detected.

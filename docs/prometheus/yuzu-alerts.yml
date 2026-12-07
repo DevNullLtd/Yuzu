@@ -7234,9 +7234,10 @@ groups:
             with it fixed); pool_acquire_timeout and query_error correlate with
             yuzu_pg_* saturation or outage; outcome_unknown means the connection was
             lost after the DELETE was sent (the row may or may not be gone - check);
-            link_read_failed means an already-inactive SCIM user's linked oidc:/saml:
-            identities could not be read, so only the user name's row was erased (a
-            linked principal's row may remain - check).
+            link_read_failed means a second read of an already-inactive SCIM user's linked
+            oidc:/saml: identities failed on a PUT/PATCH active:false replay after the
+            sweep's own read succeeded, so only the identities the sweep resolved were
+            erased (an identity linked since may keep its row - check).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/crypto.md#deprovision-erasure"
       - alert: YuzuMgmtGroupReadDegraded
         # A CONFINEMENT-feeding management-group read (ancestors / descendants /
