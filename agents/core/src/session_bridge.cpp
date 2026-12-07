@@ -1163,7 +1163,7 @@ bool SessionBridge::Impl::try_commit_locked(OpenRecord& o, std::size_t member,
     stream::StagedRun staged = run.commit->run;
     if (!stream::commit_final(candidate.members[member], run.commit->outcome, std::move(staged),
                               now_w)) {
-        // The member is no longer pending (cancelled meanwhile): the rows are dropped and counted.
+        // The member was cancelled meanwhile and is not pending: the rows are dropped and counted.
         count(BridgeEvent::row_dropped, run.commit->run.rows.size());
         run.commit.reset();
         return false;
@@ -1363,7 +1363,7 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         }
         const auto known = descriptors.find(o.rec.plugin);
         if (known == descriptors.end()) {
-            // The plugin is gone (or no longer has this collector): it stays pending, not spinning.
+            // The plugin is gone (or lacks this collector): it stays pending, not spinning.
             ++m.attempts;
             m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);
             return false;
@@ -1802,7 +1802,7 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
             o.dirty = false;
             for (std::size_t i = 0; i < o.runs.size(); ++i) {
                 MemberRun& run = o.runs[i];
-                if (run.commit) { // stored with the cancel, or its member is no longer pending
+                if (run.commit) { // stored with the cancel, or its member is not pending
                     if (!folded[i])
                         count(BridgeEvent::row_dropped, run.commit->run.rows.size());
                     run.commit.reset();
@@ -1851,6 +1851,7 @@ SessionBridge::SessionBridge(std::vector<BridgePlugin> plugins,
         metrics.counter(std::string{kBridgeEventsMetric}, {{"event", std::string{name}}});
     if (impl_->env.store_reset)
         spdlog::warn("session bridge: the agent's store was moved aside and started empty at this "
+                     // cutover-ok: a store reset at this agent start, not an earlier build
                      "start; surveys stored before it are no longer on this device");
     wire::Hello hello;
     for (const auto& plugin : plugins) {

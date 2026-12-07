@@ -764,7 +764,7 @@ inline void close_at_window_end(Member& m, std::int64_t now) {
     return n;
 }
 
-// ── Reconcile: what to do now ────────────────────────────────────────────────
+// ── Reconcile: the next step for each member ─────────────────────────────────
 
 /// What the bridge knows about a member that is not in the record.
 struct MemberRuntime {

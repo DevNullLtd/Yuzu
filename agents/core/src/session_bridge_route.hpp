@@ -49,7 +49,7 @@ struct SessionDeclarations {
     std::span<const char* const> storage_keys;
 };
 
-/// The session tables of a descriptor, empty below ABI v5: an older descriptor ends before these
+/// The session tables of a descriptor, empty below ABI v5: an ABI 1-4 descriptor ends before these
 /// fields, so they are never read. Each table is cut one past its limit, so a walk stays bounded
 /// and validate_session_declarations() still sees that it was too long.
 [[nodiscard]] inline SessionDeclarations session_declarations(const YuzuPluginDescriptor* desc) {

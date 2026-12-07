@@ -335,7 +335,7 @@ void on_dpi_changed(FormState& st, UINT new_dpi, const RECT& suggested) {
     FontOwner fresh{make_font(new_dpi)};
     if (!fresh)
         return; // keep the old font and layout: wrong size is better than no form
-    st.font.swap(fresh); // `fresh` now holds the old font and deletes it when this function ends,
+    st.font.swap(fresh); // `fresh` holds the old font after the swap and deletes it at return,
                          // after every control has been given the new one
     for (const HWND control : st.controls)
         ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(st.font.get()), FALSE);

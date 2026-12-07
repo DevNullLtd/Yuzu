@@ -10,8 +10,8 @@
 /// @file plugin_action_catalogue_interaction.hpp
 /// One fragment of the command capability catalogue: the `interaction` plugin's seven actions
 /// (`agents/plugins/interaction/src/interaction_plugin.cpp`). Classified by reading the
-/// implementation. The five dialog and do-not-disturb rows moved here unchanged from
-/// `plugin_action_catalogue_d.hpp`, except that each now also carries the stored-row read tier.
+/// implementation. Every row carries the stored-row read tier, and no `interaction` row is in
+/// `plugin_action_catalogue_d.hpp`.
 ///
 /// DISPATCH: `notify`, `message_box`, `input`, `survey` and `set_dnd` produce a visible or
 /// persisted device-facing effect (a dialog on screen, a toggled do-not-disturb flag), so they are
