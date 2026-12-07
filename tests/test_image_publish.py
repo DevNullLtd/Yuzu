@@ -69,6 +69,7 @@ RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 SCRIPTS = ["image-publish.sh", "image-identity.sh"]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_image_vuln_gate as tivg  # noqa: E402  (GH stub, attach block)
+import test_metadata_action_flavor as flavor  # noqa: E402  (its publish-job lists, #9726)
 
 OWNER_REPO = "ghcr.io/o"
 SCANNED = ["sha256:" + "1" * 64, "sha256:" + "2" * 64]
@@ -1027,7 +1028,7 @@ SBOM_EDIT_ORDER = {
 }
 # The jobs whose SBOM gets the yuzu-server component added (#9726: derived, not typed again).
 AUGMENTED_JOBS = [job for job, order in SBOM_EDIT_ORDER.items() if "augment" in order]
-TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
+TAG_MOVER = tivg.TAG_MOVER  # one definition (its limits are stated there)
 
 
 def release_tag_jobs(text):
@@ -1091,6 +1092,14 @@ class SbomEditOrder(unittest.TestCase):
         self.assertTrue(before)
         self.assertEqual(set(SBOM_EDIT_ORDER), before)
         self.assertTrue(AUGMENTED_JOBS)
+
+    def test_the_flavor_lints_publish_jobs_are_the_gated_jobs(self):
+        # C-9726-1: the flavor lint's own lists of tag-moving jobs must be GATED_PUSH_JOBS's
+        # release.yml jobs, not equal only because two regexes happen to agree.
+        self.assertEqual(sorted(flavor.PUBLISH_JOBS + flavor.HAND_TAGGED_JOBS),
+                         sorted(j for wf, j in tivg.GATED_PUSH_JOBS if wf == "release.yml"))
+        self.assertEqual(len(set(flavor.PUBLISH_JOBS + flavor.HAND_TAGGED_JOBS)),
+                         len(flavor.PUBLISH_JOBS + flavor.HAND_TAGGED_JOBS))
 
     def test_reorders_are_refused(self):
         text = RELEASE.read_text(encoding="utf-8")

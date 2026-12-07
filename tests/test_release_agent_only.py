@@ -58,6 +58,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# The release publish-job readers (jobs_of, job_needs, job_if, TAG_MOVER, GATED_PUSH_JOBS) live in
+# test_image_vuln_gate.py, which needs only the standard library; -I drops this directory from
+# sys.path, so it is put back for the import.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_image_vuln_gate as tivg  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 CHECK = ROOT / "scripts" / "check-release-artifacts.sh"
@@ -281,25 +287,23 @@ def problems(release: str, check: str, bundle: str) -> list:
 
     # 4b. docker-publish waits for the agent builds, so a failed Windows/macOS
     # packaging step cannot leave pushed images with no GitHub Release (UP-12).
-    # The publish jobs are every job that moves release tags and does not itself
-    # wait for the release job (#9726: found in release.yml, not typed here).
-    pubs = []
-    for name in re.findall(r"^  ([a-z0-9-]+):\n", release, re.M):
-        body = job_block(release, name)
-        m = re.search(r"^    needs:\s*\[([^\]]*)\]", body, re.M)
-        needs = {n.strip() for n in m.group(1).split(",")} if m else set()
-        if re.search(r"\bimage-publish\.sh[\"']?\s+tag\b", code_lines(body)) and "release" not in needs:
-            pubs.append(name)
+    # The publish jobs are every GATED_PUSH_JOBS job and every job whose text spells
+    # `image-publish.sh tag`, that does not itself wait for the release job (#9726: found in
+    # release.yml, not typed here). Membership of GATED_PUSH_JOBS catches a gated job whose tag call
+    # goes through a variable; the call catches a new job not yet listed. `needs:` is read in any
+    # YAML form and the job keys as jobs_of() reads them (a trailing comment on the key is allowed).
+    jobs = tivg.jobs_of(release)
+    gated = {j for wf, j in tivg.GATED_PUSH_JOBS if wf == "release.yml"}
+    pubs = sorted(j for j, b in jobs.items()
+                  if (j in gated or tivg.TAG_MOVER.search(b)) and "release" not in tivg.job_needs(b))
     if not pubs:
         found.append("release.yml: no job before the release job runs `image-publish.sh tag`")
     for pub in pubs:
-        dp = job_block(release, pub)
-        m = re.search(r"^    needs:\s*\[([^\]]*)\]", dp, re.M)
-        dp_needs = {n.strip() for n in m.group(1).split(",")} if m else set()
+        dp_needs = tivg.job_needs(jobs[pub])
         for dep in ("build-linux", "build-gateway", "build-windows", "build-macos"):
             if dep not in dp_needs:
                 found.append(f"{pub} does not need {dep} (needs: {sorted(dp_needs)})")
-        if re.search(r"^    if:", dp, re.M):
+        if tivg.job_if(jobs[pub]) is not None:
             found.append(f"{pub} has a job-level if: (a skipped needed job would skip it silently)")
 
     # 5. The bundle script requests and prefers the current names.
@@ -334,6 +338,13 @@ class ReleaseAgentOnly(unittest.TestCase):
 
     def test_source_is_clean(self):
         self.assertEqual(problems(self.release, self.check, self.bundle), [])
+
+    def test_block_form_needs_on_the_bundle_is_not_a_publish_job(self):
+        # hp-9726-2: the bundle job waits for the release job in any `needs:` form.
+        old = "needs: [release-guard, release]"
+        self.assertEqual(self.release.count(old), 1)
+        release = self.release.replace(old, "needs:\n      - release-guard\n      - release")
+        self.assertEqual(problems(release, self.check, self.bundle), [])
 
     def test_mutations_are_caught(self):
         mutations = {
@@ -408,11 +419,25 @@ class ReleaseAgentOnly(unittest.TestCase):
             "bundle prefers old name": ("bundle", "WIN_ZIP=\"$(pick 'yuzu-agent-windows-x64.zip')\"; [ -n \"$WIN_ZIP\" ] || WIN_ZIP=\"$(pick 'yuzu-windows-x64.zip')\"",
                                         "WIN_ZIP=\"$(pick 'yuzu-windows-x64.zip')\"; [ -n \"$WIN_ZIP\" ] || WIN_ZIP=\"$(pick 'yuzu-agent-windows-x64.zip')\""),
         }
+        # #9726 governance (sec-9726-3, UP-5): a gated job whose tag call goes through a variable,
+        # a job key with a trailing comment, and `needs:` in block form are all still read.
+        pg_needs = 'name: "Publish postgres image"\n    needs: [release-guard, build-linux, build-gateway, build-windows, build-macos]'
+        pg_tag = 'exec scripts/ci/image-publish.sh tag "$RUNNER_TEMP/image-vuln-gate" "$NAME" "$GITHUB_RUN_ATTEMPT" "$REF" "${tags[@]}"'
+        mutations["postgres tags through a variable and stops waiting for windows"] = ("release", pg_needs, pg_needs.replace(" build-windows,", ""))
+        mutations["postgres needs: in block form, missing windows"] = ("release", pg_needs, 'name: "Publish postgres image"\n    needs:\n      - release-guard\n      - build-linux\n      - build-gateway\n      - build-macos')
+        mutations["a new commented-key publish job that does not wait for the builds"] = ("release", "\n  release:\n", "\n  docker-publish-new:  # new\n    needs: [release-guard]\n    runs-on: ubuntu-24.04\n    steps:\n      - run: exec scripts/ci/image-publish.sh tag \"$D\" \"$NAME\" 1\n\n  release:\n")
+        variable_tag = {"postgres tags through a variable and stops waiting for windows"}
         for name, (which, old, new) in mutations.items():
             with self.subTest(mutation=name):
                 srcs = {"release": self.release, "check": self.check, "bundle": self.bundle}
                 self.assertIn(old, srcs[which], f"mutation anchor for {name!r} not found")
                 srcs[which] = srcs[which].replace(old, new, 1)
+                if name in variable_tag:
+                    pg = srcs["release"].index('name: "Publish postgres image"')
+                    at = srcs["release"].index(pg_tag, pg)
+                    srcs["release"] = (srcs["release"][:at] + 'P=scripts/ci/image-publish.sh; exec "$P" tag'
+                                       + srcs["release"][at + len("exec scripts/ci/image-publish.sh tag"):])
+                    self.assertNotRegex(tivg.jobs_of(srcs["release"])["docker-publish-postgres"], tivg.TAG_MOVER)
                 self.assertNotEqual(problems(srcs["release"], srcs["check"], srcs["bundle"]), [],
                                     f"{name!r} was not caught")
 
