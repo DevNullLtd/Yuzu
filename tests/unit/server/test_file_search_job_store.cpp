@@ -391,7 +391,7 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
     JobPg fx;
     create(fx, "j1", {"a"});
     CHECK(fx.scalar("SELECT version FROM public.schema_meta "
-                    "WHERE store = 'file_search_job_store'") == "5");
+                    "WHERE store = 'file_search_job_store'") == "6");
     CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
                     "WHERE job_id = 'j1'") == "0");
     CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
