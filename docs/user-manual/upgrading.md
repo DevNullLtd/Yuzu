@@ -62,9 +62,11 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## Behaviour change: the gateway's binary and ETS allocators use the VM default (2026-12-07)
 
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
 - **What changed:** the release `vm.args` (`gateway/config/vm.args.src`) no longer sets `+MBas aobf` and `+MEas aobf`, so the binary and ETS allocators use the Erlang VM's default strategy. After a reconnect storm the gateway gives back more of the memory those allocators grew; at 5,000 agents on the test host, memory two minutes after the storm was level with its pre-storm level instead of about 10% above it. The figures come from one host and a development build; read "What a pass cannot return" in the [Gateway guide](gateway.md) before using them.
 - **What you need to do:** nothing on a standard image or package. A `VMARGS_PATH` override file keeps whatever it sets; delete any `+MBas aobf` and `+MEas aobf` lines from it to adopt this change.
-- **Not breaking:** no configuration key or interface changes; to roll back, re-add the two lines through a `VMARGS_PATH` file.
+- **Not breaking:** no configuration key or interface changes. To roll back, start the gateway from a `VMARGS_PATH` file that is a full copy of this release's `vm.args.src` with the two lines added: the file replaces the whole `vm.args`, so a file holding only those two lines would drop every other flag. Follow "Running without a flag" in the [Gateway guide](gateway.md) and the `VMARGS_PATH` bullet in the next section (cookie and file permissions).
 
 ## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
 

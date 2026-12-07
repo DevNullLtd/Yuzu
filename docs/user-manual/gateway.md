@@ -1554,21 +1554,22 @@ two flags also switch off the VM's carrier abandoning (and with it `+Muacful` fo
 two allocators), which is the likely reason the binary and ETS carriers the storm grew
 were kept: the comparison below changed the strategy and carrier abandoning together, so
 their effects were not measured apart. They are removed from this release's `vm.args`
-(`+MBlmbcs 512` stays). Compared with the scale suite's `idle_memory` case (`docs/testing/gateway-scale-tests.md`),
-extended by a development harness with a full drop and reconnect that is not yet in this
-release, at 5,000 TLS agents, three runs each on one Linux host
-with a development build using the kTLS transport (2026-12-06), memory two minutes
-after the agents were back was about 10% above its pre-storm level with the two flags
-and level with it (about 0%) without them; ETS carriers kept after the storm fell from
-about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change measurably,
-and idle CPU stayed within run-to-run spread. At 20,000 agents the post-storm figure
-could not be judged, because the pre-storm level was still rising in every run; ETS
-carriers kept after the storm were again much lower without the flags (about 38 MiB
-against about 524 MiB). Peak memory during the storm was not higher without the flags at
-5,000 agents (about 2.4 GiB against 2.5 GiB all-in) and within run-to-run spread at 20,000
-(about 7.9 GiB with them, 8.1 GiB without). Not measured: the release's own TLS transport (not kTLS), the
-Alpine (musl) image, and command fan-out bursts. These are single-host figures, not
-sizing figures: keep sizing for the post-storm level and check it with a reconnect drill.
+(`+MBlmbcs 512` stays). The comparison used the scale suite's `idle_memory` case
+(`docs/testing/gateway-scale-tests.md`), extended with a full drop and reconnect by a
+development harness that is not in this release, at 5,000 TLS agents, three runs each on
+one Linux host with a development build using the kTLS transport (2026-12-06). Memory
+two minutes after the agents were back was about 10% above its pre-storm level with the
+two flags and level with it (about 0%) without them; ETS carriers kept after the storm
+fell from about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change
+measurably, and idle CPU stayed within run-to-run spread. At 20,000 agents the
+post-storm figure could not be judged, because the pre-storm level was still rising in
+every run; ETS carriers kept after the storm were again much lower without the flags
+(about 38 MiB against about 524 MiB). Peak memory during the storm was not higher
+without the flags at 5,000 agents (about 2.4 GiB against 2.5 GiB all-in) and within
+run-to-run spread at 20,000 (about 7.8 GiB with them, 7.9 GiB without). Not measured:
+the release's own TLS transport (not kTLS), the Alpine (musl) image, and command fan-out
+bursts. These are single-host figures, not sizing figures: keep sizing for the
+post-storm level and check it with a reconnect drill.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
