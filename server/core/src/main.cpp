@@ -810,6 +810,12 @@ int main(int argc, char* argv[]) {
                  "/fragments/viz/fleet/topology); both return 503")
         ->envname("YUZU_VIZ_DISABLE");
 
+    // File search job retention: on by default, this turns the prune off.
+    app.add_flag("--file-search-job-retention-disable", cfg.file_search_job_retention_disable,
+                 "Do not prune file search job rows (a settled device's results are deleted 90 "
+                 "days after it settled); the rows are then kept indefinitely")
+        ->envname("YUZU_FILE_SEARCH_JOB_RETENTION_DISABLE");
+
     // Product pack signature enforcement (#802 / W7.4)
     app.add_flag("--allow-unsigned-packs", cfg.allow_unsigned_packs,
                  "Accept product packs without an Ed25519 signature at install time. "
