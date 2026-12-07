@@ -4313,6 +4313,44 @@ std::string read_write_generation_raw(PgPool& pool) {
 }
 } // namespace
 
+// #8952 A-up-3a: the Decommission carry-forward DELETE removes a grant a warm
+// peer may have cached as ALLOW, so it must advance write_generation in the
+// same transaction; a boot with nothing to carry forward must not.
+TEST_CASE("RbacStore: the Decommission carry-forward that deletes a grant advances "
+          "write_generation once, and a later boot does not",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    REQUIRE(role_grants(store, "ITServiceOwner", "Decommission", "Delete"));
+    REQUIRE(store.remove_permission("ITServiceOwner", "SoftwareLicensing", "Delete").has_value());
+
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_denies(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    const auto after_carry = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    CHECK(after_carry == before + 1);
+
+    {
+        RbacStore again{rbac_pool_fx_};
+        REQUIRE(again.is_open());
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == after_carry);
+}
+
+TEST_CASE("RbacStore: a boot with no revoked conjunct grant leaves write_generation alone",
+          "[rbac_store][pg][sg5]") {
+    RBAC_STORE(store);
+    const auto before = std::stoull(read_write_generation_raw(rbac_pool_fx_));
+    {
+        RbacStore reopened{rbac_pool_fx_};
+        REQUIRE(reopened.is_open());
+        CHECK(role_grants(reopened, "ITServiceOwner", "Decommission", "Delete"));
+    }
+    CHECK(std::stoull(read_write_generation_raw(rbac_pool_fx_)) == before);
+}
+
 TEST_CASE("RbacStore: set_rbac_enforcement(true) refuses when the caller holds no "
           "authenticatable Administrator grant (fresh store) — flag unchanged, no generation "
           "bump",
