@@ -434,12 +434,15 @@ figure and its scope). The largest real directory on each host, a cold cache and
 the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
 16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
 reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
-plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives` and `GetDriveTypeW` once
-per letter, the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
+plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
+per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus cost was measured once, on one local Windows host with real-time protection on (0.07 of one core over a walk of 452 seconds; the
-host excludes most Yuzu and build paths from Defender, so the figure understates a host with no exclusions). Disk load, the Windows 11 lab VMs,
-macOS as the root daemon and the RHEL family are not yet measured.
+host excludes the Yuzu and build paths from Defender, so the figure understates a host with no exclusions). The measured full walks of the README's
+Privileges table each used a device-side `subject=` filter, an in-process slice driver (no server, no approval, no round trip) and a raised capture cap
+(10 MiB on Linux and Windows, 16 MiB on macOS; the stock 2 MiB cap truncates a slice); their peak memory is the driver process's peak, and their
+"rows" are slice rows, not a server's stored rows. Disk load, the Windows 11 lab VMs, macOS as the root daemon, the RHEL family and a two-slice walk by an approved non-administrator over raw MCP under one approval, reassembled from the server's stored rows, and a real agent restart answering `bad_cursor` are not
+yet measured.
 
 ## Consequences
 
