@@ -120,8 +120,7 @@ metadata:
     cannot reach a desktop
     session (it runs as a GUI-less root LaunchDaemon, or the user is not
     logged in), it reports `status|not_reachable` instead of a fabricated
-    button — earlier agents (interaction plugin < 0.3.0) wrongly reported
-    `response|ok` for an undelivered dialog.
+    button.
   tags: [interaction, dialog, user]
 
 spec:
