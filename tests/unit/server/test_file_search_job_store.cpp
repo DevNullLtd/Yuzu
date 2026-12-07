@@ -8,6 +8,7 @@
 // that schema too and each fixture mints a real epoch on a live elector
 // (test_command_outbox_store.cpp's shape).
 
+#include "file_search_job_rules.hpp"
 #include "file_search_job_store.hpp"
 #include "leader_elector.hpp"
 
@@ -34,6 +35,7 @@
 #include <vector>
 
 using yuzu::server::FileSearchJobStore;
+using yuzu::server::file_search_job::kMaxMatchRowBytes;
 using yuzu::server::LeaderElector;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
@@ -162,6 +164,60 @@ std::string match_count(JobPg& fx, const std::string& job_id, const std::string&
                      job_id + "' AND agent_id = '" + agent + "'");
 }
 
+constexpr std::int64_t kDayMs = 86'400'000;
+
+// One read of the database clock, the clock the prune's cutoff comes from.
+std::int64_t db_now_ms(JobPg& fx) {
+    return std::stoll(fx.scalar("SELECT (EXTRACT(EPOCH FROM now())*1000)::bigint"));
+}
+
+// A running job created at `created`, one pending device per agent.
+void start_job(JobPg& fx, const std::string& job_id, const std::vector<std::string>& agents,
+               std::int64_t created) {
+    auto job = make_job(job_id);
+    job.status = "running";
+    job.confirmed = true;
+    job.created_at_ms = created;
+    REQUIRE(fx.store().create_job(job, agents, {}) == CreateResult::created);
+}
+
+// The device answered `done`, stamped `at`, with `rows` as its stored matches.
+void settle(JobPg& fx, const std::string& job_id, const std::string& agent, std::int64_t at,
+            const std::vector<std::string>& rows = {}) {
+    REQUIRE(claim(fx, job_id, agent, 0, "x-" + agent).has_value());
+    REQUIRE(fx.store()
+                .record_answer(job_id, agent, "x-" + agent, answer("done"), rows, at)
+                .applied);
+}
+
+// The job ended at `at`: every device still pending becomes `unknown`, stamped `at`.
+void end_job(JobPg& fx, const std::string& job_id, std::int64_t at,
+             const std::string& to = "cancelled") {
+    REQUIRE(fx.store().finish_job(job_id, "running", to, "r", at));
+}
+
+std::string count_of(JobPg& fx, const char* table) {
+    return fx.scalar(std::string("SELECT count(*) FROM file_search_job_store.") + table);
+}
+
+std::string job_rows(JobPg& fx, const std::string& job_id) {
+    return fx.scalar("SELECT count(*) FROM file_search_job_store.jobs WHERE job_id = '" + job_id +
+                     "'");
+}
+
+std::string device_rows(JobPg& fx, const std::string& job_id) {
+    return fx.scalar("SELECT count(*) FROM file_search_job_store.job_device WHERE job_id = '" +
+                     job_id + "'");
+}
+
+// A store that holds the prune's survivor (a device settled a day ago) and has had its
+// bootstrap pass, so the next pass is the first that may delete. The bootstrap pass declines when
+// something is expired and deletes nothing.
+void bootstrap(JobPg& fx, std::int64_t now) {
+    start_job(fx, "survivor", {"s"}, now - kDayMs);
+    settle(fx, "survivor", "s", now - kDayMs);
+}
+
 } // namespace
 
 TEST_CASE("FileSearchJobStore is not open on an unreachable database",
@@ -222,6 +278,8 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     (void)store.finish_job("j", "running", "failed", "x", 1);
     (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", "", 0}, {}, 1);
     CHECK(writes("store_not_open") == 7.0);
+    CHECK(store.run_retention_prune() == -1);
+    CHECK(writes("store_not_open") == 8.0);
 
     // Neither direction counted the other's reason.
     CHECK(reads("query_error") == 0.0);
@@ -329,12 +387,28 @@ TEST_CASE("FileSearchJobStore migration 2 adds the busy count and an unset trial
     JobPg fx;
     create(fx, "j1", {"a"});
     CHECK(fx.scalar("SELECT version FROM public.schema_meta "
-                    "WHERE store = 'file_search_job_store'") == "2");
+                    "WHERE store = 'file_search_job_store'") == "5");
     CHECK(fx.scalar("SELECT busy FROM file_search_job_store.job_device "
                     "WHERE job_id = 'j1'") == "0");
     CHECK(fx.scalar("SELECT is_nullable FROM information_schema.columns "
                     "WHERE table_schema = 'file_search_job_store' AND table_name = 'jobs' "
                     "AND column_name = 'canary_deadline_ms'") == "YES");
+}
+
+TEST_CASE("FileSearchJobStore migrations 3 to 5 bound a match row, keep no md5 column, "
+          "prepare the prune",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    CHECK(fx.scalar("SELECT count(*) FROM information_schema.columns "
+                    "WHERE table_schema = 'file_search_job_store' AND table_name = 'job_match' "
+                    "AND column_name = 'row_md5'") == "0");
+    CHECK(fx.scalar("SELECT to_regclass('file_search_job_store.retention_meta') IS NOT NULL") ==
+          "t");
+    CHECK(fx.scalar("SELECT count(*) FROM pg_indexes WHERE schemaname = 'file_search_job_store' "
+                    "AND indexname = 'job_device_settled_idx'") == "1");
+    CHECK(fx.scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'job_match_row_bytes'")
+              .find(std::to_string(kMaxMatchRowBytes)) != std::string::npos);
 }
 
 TEST_CASE("FileSearchJobStore list_active pages the jobs and resumes after a cursor",
@@ -776,6 +850,211 @@ TEST_CASE("FileSearchJobStore compares whole match rows, whatever their size",
     REQUIRE(again.applied);
     CHECK(again.matches == 2);
     CHECK(again.state == "done");
+}
+
+TEST_CASE("FileSearchJobStore refuses a match row over the byte bound and stores one at it",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    create(fx, "j1", {"a"});
+    REQUIRE(claim(fx, "j1", "a", 0, "x1").has_value());
+
+    const std::string at_bound = "match|" + std::string(kMaxMatchRowBytes - 6, 'x');
+    const std::string over = at_bound + "x";
+    REQUIRE(at_bound.size() == kMaxMatchRowBytes);
+
+    // Refused whole: not applied, not a store failure, nothing stored, the device still waiting.
+    const auto refused =
+        fx.store().record_answer("j1", "a", "x1", answer("done"), {"match|small", over}, 1900);
+    CHECK_FALSE(refused.applied);
+    CHECK_FALSE(refused.failed);
+    CHECK(match_count(fx, "j1", "a") == "0");
+    CHECK(device(fx, "j1", "a").state == "in_flight");
+    for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+        CHECK(metrics
+                  .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                           {{"reason", reason}})
+                  .value() == 0.0);
+
+    const auto kept = fx.store().record_answer("j1", "a", "x1", answer("done"), {at_bound}, 1900);
+    REQUIRE(kept.applied);
+    CHECK(kept.matches == 1);
+    CHECK(fx.scalar("SELECT octet_length(\"row\") FROM file_search_job_store.job_match") ==
+          std::to_string(kMaxMatchRowBytes));
+}
+
+TEST_CASE("FileSearchJobStore prune: the first pass over data declines, the next deletes",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    start_job(fx, "old", {"a", "b"}, now - 200 * kDayMs);
+    settle(fx, "old", "a", now - 91 * kDayMs, {"match|1", "match|2"});
+    settle(fx, "old", "b", now - 89 * kDayMs, {"match|3", "match|4"});
+
+    // No anchor and something expired: the guard declines once and deletes nothing.
+    CHECK(fx.store().run_retention_prune() == 0);
+    CHECK(count_of(fx, "job_device") == "3");
+    CHECK(count_of(fx, "job_match") == "4");
+
+    // The device settled 91 days ago goes with its match rows; the one settled 89 days ago stays.
+    CHECK(fx.store().run_retention_prune() == 1);
+    CHECK(device_rows(fx, "old") == "1");
+    CHECK(match_count(fx, "old", "a") == "0");
+    CHECK(match_count(fx, "old", "b") == "2");
+    CHECK(count_of(fx, "job_match") == "2");
+    CHECK(fx.store().run_retention_prune() == 0); // nothing left to expire
+    for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
+        CHECK(metrics
+                  .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                           {{"reason", reason}})
+                  .value() == 0.0);
+}
+
+TEST_CASE("FileSearchJobStore prune: a terminal job row goes with its last device row",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    // All devices settled long ago: the job row leaves in the pass that deletes its last device.
+    start_job(fx, "gone", {"a"}, now - 200 * kDayMs);
+    end_job(fx, "gone", now - 91 * kDayMs);
+    // One device is still inside the window: the job row stays until it goes too.
+    start_job(fx, "stays", {"b", "c"}, now - 200 * kDayMs);
+    settle(fx, "stays", "b", now - 91 * kDayMs);
+    settle(fx, "stays", "c", now - 89 * kDayMs);
+    end_job(fx, "stays", now - 88 * kDayMs, "complete");
+
+    CHECK(fx.store().run_retention_prune() == 0);
+    CHECK(fx.store().run_retention_prune() == 2);
+    CHECK(job_rows(fx, "gone") == "0");
+    CHECK(job_rows(fx, "stays") == "1");
+    CHECK(device_rows(fx, "stays") == "1");
+    CHECK(job_rows(fx, "survivor") == "1");
+}
+
+TEST_CASE("FileSearchJobStore prune: a pending or in-flight device and an active job stay",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    start_job(fx, "act", {"p", "f", "s"}, now - 200 * kDayMs);
+    REQUIRE(claim(fx, "act", "f", 0, "xf").has_value());
+    settle(fx, "act", "s", now - 91 * kDayMs, {"match|1"});
+
+    CHECK(fx.store().run_retention_prune() == 0);
+    // The settled row of an active job is deleted (the recorded residual); the pending and the
+    // in-flight row, both stamped long ago, and the job row are not.
+    CHECK(fx.store().run_retention_prune() == 1);
+    CHECK(device_rows(fx, "act") == "2");
+    CHECK(device(fx, "act", "p").state == "pending");
+    CHECK(device(fx, "act", "f").state == "in_flight");
+    CHECK(job_rows(fx, "act") == "1");
+    CHECK(count_of(fx, "job_match") == "0");
+}
+
+TEST_CASE("FileSearchJobStore prune: a job row left without device rows leaves on an idle store",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    // Three running jobs each lose their only device row in one pass, and keep their job rows.
+    start_job(fx, "a", {"d"}, now - 200 * kDayMs);
+    start_job(fx, "c", {"d"}, now - 89 * kDayMs);
+    start_job(fx, "d", {"d"}, now - 200 * kDayMs);
+    for (const char* id : {"a", "c", "d"})
+        settle(fx, id, "d", now - 91 * kDayMs);
+    CHECK(fx.store().run_retention_prune() == 0);
+    CHECK(fx.store().run_retention_prune() == 3);
+    for (const char* id : {"a", "c", "d"}) {
+        CHECK(device_rows(fx, id) == "0");
+        CHECK(job_rows(fx, id) == "1");
+    }
+
+    // Jobs a and c end afterwards; d does not. No device row is expired now, and the next pass
+    // still removes the old terminal job row, not the recent one and not the active one.
+    end_job(fx, "a", now - kDayMs, "complete");
+    end_job(fx, "c", now - kDayMs, "complete");
+    CHECK(fx.store().run_retention_prune() == 0);
+    CHECK(job_rows(fx, "a") == "0");
+    CHECK(job_rows(fx, "c") == "1");
+    CHECK(job_rows(fx, "d") == "1");
+    CHECK(job_rows(fx, "survivor") == "1");
+}
+
+TEST_CASE("FileSearchJobStore prune: a pass deletes at most its cap of device rows",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    constexpr int kExpired = FileSearchJobStore::kPruneCapPerPass + 1;
+    start_job(fx, "big", numbered("a", kExpired), now - 200 * kDayMs);
+    end_job(fx, "big", now - 91 * kDayMs);
+
+    CHECK(fx.store().run_retention_prune() == 0);
+    CHECK(fx.store().run_retention_prune() == FileSearchJobStore::kPruneCapPerPass);
+    CHECK(job_rows(fx, "big") == "1"); // one device row is left
+    CHECK(fx.store().run_retention_prune() == 1);
+    CHECK(job_rows(fx, "big") == "0");
+    CHECK(device_rows(fx, "big") == "0");
+}
+
+TEST_CASE("FileSearchJobStore prune: a refused job delete undoes the pass and lowers the next",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const std::int64_t now = db_now_ms(fx);
+    bootstrap(fx, now);
+    CHECK(FileSearchJobStore::kPruneCapFloor == 10);
+    // One ended job with 25 expired device rows, one of them holding two match rows.
+    std::vector<std::string> agents = numbered("a", 25);
+    start_job(fx, "j", agents, now - 200 * kDayMs);
+    settle(fx, "j", agents.front(), now - 91 * kDayMs, {"match|1", "match|2"});
+    end_job(fx, "j", now - 91 * kDayMs);
+    CHECK(fx.store().run_retention_prune() == 0);
+
+    fx.exec("CREATE FUNCTION file_search_job_store.refuse() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'refused'; END $$; "
+            "CREATE TRIGGER refuse BEFORE DELETE ON file_search_job_store.jobs "
+            "FOR EACH ROW EXECUTE FUNCTION file_search_job_store.refuse()");
+    const auto query_errors = [&] {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total",
+                     {{"reason", "query_error"}})
+            .value();
+    };
+    // The job statement fails, so the device delete and the cascade are undone with it.
+    CHECK(fx.store().run_retention_prune() == -1);
+    CHECK(query_errors() == 1.0);
+    CHECK(device_rows(fx, "j") == "25");
+    CHECK(match_count(fx, "j", agents.front()) == "2");
+    CHECK(job_rows(fx, "j") == "1");
+
+    // The next pass is the smallest, then each completed pass doubles it.
+    fx.exec("DROP TRIGGER refuse ON file_search_job_store.jobs");
+    CHECK(fx.store().run_retention_prune() == FileSearchJobStore::kPruneCapFloor);
+    CHECK(job_rows(fx, "j") == "1");
+    CHECK(fx.store().run_retention_prune() == 15);
+    CHECK(job_rows(fx, "j") == "0");
+    CHECK(match_count(fx, "j", agents.front()) == "0");
+    CHECK(query_errors() == 1.0);
+}
+
+TEST_CASE("FileSearchJobStore prune: the settle index serves the prune's probe",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"a", "b"});
+    // As the guard's probe spells it. The planner switches are off so the plan shows which index
+    // the statement can use, whatever the planner would choose on a two-row table.
+    const std::string plan = fx.scalar(
+        "SET enable_seqscan = off; SET enable_bitmapscan = off; "
+        "EXPLAIN (FORMAT JSON) SELECT 1 FROM file_search_job_store.job_device WHERE " +
+        std::string(FileSearchJobStore::kSettledAtExpr) + " < 0");
+    CHECK(plan.find("job_device_settled_idx") != std::string::npos);
 }
 
 TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
