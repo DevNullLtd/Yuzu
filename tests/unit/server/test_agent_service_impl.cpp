@@ -272,7 +272,7 @@ TEST_CASE("record_command_dispatch: an empty execution_id never erases a recorde
 }
 
 // #9163: the wrapper threads the dispatch owner to the record, the owner stamped the way
-// `ServerImpl::derive_dispatch_caller` stamps it (`record_owner_of(execution_owner_key(session))`)
+// `ServerImpl::derive_dispatch_caller` stamps it (`stamp_record_owner`, #9703)
 // binds a poll only for the session that dispatched, and a different owner on the same id changes
 // nothing.
 TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own session, and a "
@@ -291,7 +291,9 @@ TEST_CASE("record_command_dispatch: the owner is recorded, binds only its own se
     svc_token.username = "mina";
     svc_token.token_scope_service = "A";
     const auto stamp = [](const yuzu::server::auth::Session& s) {
-        return yuzu::server::record_owner_of(yuzu::server::execution_owner_key(s));
+        yuzu::server::DispatchCaller c;
+        yuzu::server::stamp_record_owner(c, s);
+        return c.record_owner;
     };
 
     SECTION("an operator dispatch records the owner and only that operator owns the record") {
