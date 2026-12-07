@@ -13,6 +13,7 @@
 #include "secure_random.hpp"
 
 #include <yuzu/audit_retention_rules.hpp>
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
@@ -674,6 +675,14 @@ const std::vector<pg::PgMigration>& migrations() {
         // metadata-only ADD COLUMN, no table rewrite.
         {12,
          "ALTER TABLE command_execution ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';"},
+        // v13 (#9163): the OWNER the server recorded for the dispatch, beside the plugin (v6) and
+        // the action (v12): the opaque `execution_owner_key` of the operator session that
+        // dispatched it. Rows written before this migration, and every dispatch recorded without an
+        // owner (system, scheduler, hand-built callers), read '', which owns nothing: a reader
+        // that binds a poll to an owner never admits it. Constant default: a metadata-only ADD
+        // COLUMN, no table rewrite.
+        {13,
+         "ALTER TABLE command_execution ADD COLUMN IF NOT EXISTS owner_key TEXT NOT NULL DEFAULT '';"},
     };
     return kMigrations;
 }
@@ -3057,7 +3066,10 @@ std::optional<std::int64_t> parse_reap_i64(const std::string& val) {
 bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin, const std::string& action,
                                                const std::string& execution_id,
-                                               std::optional<std::chrono::milliseconds> lease_timeout) {
+                                               std::optional<std::chrono::milliseconds> lease_timeout,
+                                               const std::string& owner_key, bool* owner_conflict) {
+    if (owner_conflict)
+        *owner_conflict = false;
     if (!open_)
         return false;
     // A record without a plugin is not a provenance record (the reader treats one as absent), and
@@ -3100,8 +3112,16 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     // sweep runs, silently dropping the exact provenance this table exists to carry. Matches
     // session_store's DB-clock-authority precedent (#3715).
     //
-    // ON CONFLICT: the PLUGIN and the ACTION are deliberately NOT updated (first writer wins; see
-    // the declaration).
+    // ON CONFLICT: the PLUGIN, the ACTION and the OWNER are deliberately NOT updated (first writer
+    // wins; see the declaration).
+    //
+    // Owner conflict (#9163): the DO UPDATE carries a WHERE that refuses the update when the stored
+    // owner and the incoming owner are BOTH non-empty and DIFFERENT. A refused update touches
+    // nothing (not created_at, not execution_id) and returns no row, which is how this function
+    // tells a conflict from a write. It is ONE statement on purpose: ON CONFLICT DO UPDATE locks
+    // the conflicting row and evaluates the WHERE against its latest committed version, so two
+    // racing writers cannot both pass the guard. A pre-read of the owner in a separate statement
+    // would leave a window between the read and the write. RETURNING makes the result TUPLES_OK.
     //
     // #3678: the same statement advances `dispatch_seq` (no extra round trip on this synchronous
     // pre-RPC path). It is consumed on a conflicting re-record too, which only over-counts: a
@@ -3110,15 +3130,32 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO execution_tracker.command_execution "
-        "(command_id, plugin, action, execution_id, created_at) "
-        "SELECT $1::text, $2::text, $3::text, $4::text, extract(epoch FROM now())::bigint "
+        "(command_id, plugin, action, execution_id, owner_key, created_at) "
+        "SELECT $1::text, $2::text, $3::text, $4::text, $5::text, "
+        "extract(epoch FROM now())::bigint "
         "FROM (SELECT nextval('execution_tracker.dispatch_seq')) AS seq WHERE true "
         "ON CONFLICT (command_id) DO UPDATE SET "
         "execution_id = CASE WHEN EXCLUDED.execution_id = '' "
         "THEN execution_tracker.command_execution.execution_id ELSE EXCLUDED.execution_id END, "
-        "created_at = EXCLUDED.created_at",
-        std::vector<std::string>{command_id, plugin, action, execution_id});
-    if (res.status() != PGRES_COMMAND_OK) {
+        "created_at = EXCLUDED.created_at "
+        "WHERE execution_tracker.command_execution.owner_key = '' OR EXCLUDED.owner_key = '' "
+        "OR execution_tracker.command_execution.owner_key = EXCLUDED.owner_key "
+        "RETURNING 1",
+        std::vector<std::string>{command_id, plugin, action, execution_id, owner_key});
+    if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 0) {
+        // The guard refused the update: the id is already recorded for a different owner. Nothing
+        // was changed. The owner string is never logged (it is a username).
+        if (owner_conflict)
+            *owner_conflict = true;
+        if (record_failure_throttle.should_warn("record_command_dispatch_owner_conflict"))
+            spdlog::error("ExecutionTracker::record_command_dispatch: command_id={} is already "
+                          "recorded for a different owner; the record was left unchanged and this "
+                          "write was refused (first of a series; at most one log per 60 s per "
+                          "cause)",
+                          ::yuzu::log_id_token(command_id));
+        return false;
+    }
+    if (res.status() != PGRES_TUPLES_OK) {
         if (record_failure_throttle.should_warn("record_command_dispatch_write_failed"))
             spdlog::error("ExecutionTracker::record_command_dispatch: write failed for "
                           "command_id={} - this command's responses will be labelled unverified "
@@ -3168,7 +3205,7 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT plugin, execution_id, action FROM execution_tracker.command_execution "
+        "SELECT plugin, execution_id, action, owner_key FROM execution_tracker.command_execution "
         "WHERE command_id = $1",
         std::vector<std::string>{command_id});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -3179,7 +3216,7 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     if (PQntuples(res.get()) == 0)
         return std::nullopt; // genuine miss -- a forged or never-issued id, or a reaped record
     return CommandRecord{col_str(res.get(), 0, 0), col_str(res.get(), 0, 1),
-                         col_str(res.get(), 0, 2)};
+                         col_str(res.get(), 0, 2), col_str(res.get(), 0, 3)};
 }
 
 std::expected<CommandExecutionReapOutcome, std::string>

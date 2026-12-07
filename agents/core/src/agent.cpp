@@ -1778,13 +1778,21 @@ public:
                                                ? "; the configured value was raised to the floor"
                                                : "";
                         spdlog::info("SparkEngine: Registry path verification: every {} ms "
-                                     "(opt-in; floor {} ms){}; each check re-opens every watched "
+                                     "(opt-in; floor {} ms){}; not enabled in any shipped agent "
+                                     "today: no Registry spark watch is armed, so this setting "
+                                     "currently changes nothing; each check re-opens every watched "
                                      "Registry key, duplicates the held handle and reads canonical "
                                      "names, and every establishment, re-arm and retry of a "
                                      "non-root Target watch whose first name read succeeds opens "
-                                     "the key a second time to confirm its name; on an audited "
-                                     "key these write Security-log events (see docs/user-manual/"
-                                     "guaranteed-state.md)",
+                                     "the key a second time to confirm its name; the interval "
+                                     "also arms the ancestor event chain (not for HKCR watches "
+                                     "or root keys), which opens up to K-1 ancestors (K path "
+                                     "components) at every establishment, re-arm, retry, event "
+                                     "verification and fire of the watched key and at the "
+                                     "periodic check of an Ancestor-mode or partial-chain watch "
+                                     "(not measured, and with no switch of its own); on an "
+                                     "audited key these write Security-log events (see "
+                                     "docs/user-manual/guaranteed-state.md)",
                                      registry_path_verify.count(), floor_ms, note);
 #else
                         spdlog::info("SparkEngine: Registry path verification: every {} ms "

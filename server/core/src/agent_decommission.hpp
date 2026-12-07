@@ -45,15 +45,18 @@
 /// `device_estate_render.cpp` and `static/yuzu-estate.js`: no test pins it.
 ///
 /// ACCOUNTABLE, aggregated. Each per-store `delete_agent` now RETURNS a bool
-/// status: true iff the delete actually committed, false on a transient failure
+/// status: true iff the delete was confirmed committed, false when it was not
 /// (a PG lease it cannot acquire in time, a rolled-back transaction, a SQL
-/// error). This cascade attempts EVERY registered store even when an earlier one
+/// error, or a COMMIT that was never acknowledged, whose outcome is unknown: the
+/// rows may be gone). This cascade attempts EVERY registered store even when an earlier one
 /// throws or reports failure, aggregates the outcomes, and returns a structured
 /// result the caller can audit (which stores were deleted / skipped / failed).
-/// A store that returns false — a delete that did NOT happen — is recorded
-/// `Failed`, never `Deleted`, so a `DecommissionResult` can never claim erasure
-/// that a silently-rolled-back DELETE did not achieve (the ADR-0024 Decision 11
-/// Art.17 evidence must be truthful).
+/// A store that returns false (a delete that is not confirmed committed) is
+/// recorded `Failed`, never `Deleted`, so a `DecommissionResult` can never claim
+/// erasure that a silently-rolled-back DELETE did not achieve (the ADR-0024
+/// Decision 11 Art.17 evidence must be truthful). `Failed` is "not confirmed",
+/// not "nothing happened": the cascade is idempotent, so re-issuing it is the
+/// retry.
 ///
 /// LEASE DISCIPLINE (ADR-0012). Each `delete_agent` acquires and releases its
 /// OWN lease/lock inside the call and returns before the cascade moves on, so
@@ -92,11 +95,13 @@ enum class DecommissionOutcome {
              ///< merely "invoked".
     Skipped, ///< the store was not configured on this deployment (null pointer).
     Failed,  ///< delete_agent reported failure (returned false — e.g. a transient
-             ///< PG outage rolled the DELETE back) OR threw before reporting.
-             ///< The delete did NOT commit, except for a store that documents
-             ///< otherwise (the membership store reports a committed delete as
-             ///< `Deleted` even if its evidence could not be built); every OTHER
-             ///< store was still attempted.
+             ///< PG outage rolled the DELETE back, or a COMMIT that was never
+             ///< acknowledged) OR threw before reporting. The delete is NOT
+             ///< CONFIRMED committed: it was rolled back, except where the COMMIT
+             ///< was not acknowledged and the rows may be gone. A store that
+             ///< documents otherwise says so (the membership store reports a
+             ///< confirmed delete as `Deleted` even if its evidence could not be
+             ///< built); every OTHER store was still attempted.
 };
 
 /// `<n>:<id>,<id>,...` evidence text for the groups a decommission removed an agent from: the ids
@@ -105,9 +110,10 @@ enum class DecommissionOutcome {
 inline constexpr std::size_t kMaxGroupEvidenceIds = 100;
 [[nodiscard]] std::string format_group_evidence(std::vector<std::string> group_ids);
 /// Like `format_group_evidence`, for a store that knows how many groups it removed (`group_count`)
-/// but may have been unable to copy the ids (`group_ids.size() != group_count`, out of memory after
-/// the delete committed). Complete ids format as above; incomplete ones give `<group_count>:unrecorded`,
-/// so the audit row never claims a group set it does not have. Pure.
+/// and defensively checks that it also has every id (`group_ids.size() != group_count`). The
+/// membership store builds the ids inside its transaction, so a mismatch is not expected; the
+/// check stays as a guard. Complete ids format as above; incomplete ones give
+/// `<group_count>:unrecorded`, so the audit row never claims a group set it does not have. Pure.
 [[nodiscard]] std::string format_group_evidence(std::vector<std::string> group_ids,
                                                 std::size_t group_count);
 
@@ -124,8 +130,10 @@ struct DecommissionStoreResult {
     /// Distinct from a PostgreSQL fault so the operator is not sent to look for one.
     bool write_paused{false};
     /// Optional evidence the store reports about what it removed (empty = none, or, after a
-    /// committed delete, lost: the last-resort fallback when even `<n>:unrecorded` could not be built). Recorded in the
-    /// outcome audit row next to the outcome; today only `management_group_memberships` sets it, to
+    /// committed delete, lost: the last-resort fallback when even `<n>:unrecorded` could not be built).
+    /// `<n>:unrecorded` itself is defensive: reached only if the ids and the count disagree
+    /// (not expected) or building the evidence text throws after the commit (out of memory).
+    /// Recorded in the outcome audit row next to the outcome; today only `management_group_memberships` sets it, to
     /// `<n>:<group id>,<group id>,...` or `<n>:unrecorded` (see `format_group_evidence`).
     std::string detail{};
 };
@@ -140,8 +148,9 @@ struct DecommissionResult {
     std::size_t failed{0};
 
     /// True iff no registered store's delete FAILED. Now that each `delete_agent`
-    /// reports its commit status, a configured store whose delete did not commit
-    /// (a transient PG failure that rolls the DELETE back, or a throw) counts as
+    /// reports its commit status, a configured store whose delete is not confirmed
+    /// committed (a transient PG failure that rolls the DELETE back, an
+    /// unacknowledged COMMIT, or a throw) counts as
     /// `failed` and flips `ok()` to false — so for a decommission that did real
     /// work (`deleted > 0`), `ok()` means "erasure confirmed, store by store, of what
     /// each configured store deletes", not merely "no exception".
@@ -198,7 +207,7 @@ public:
     /// inject a store that throws, or returns false, or a null/unconfigured
     /// target) and as the forward-compat seam for a per-agent store not yet
     /// modelled by AgentDecommissionStores. The `deleter` returns true iff the
-    /// delete committed; a false return is recorded `Failed`. A null `deleter`
+    /// delete was confirmed committed; a false return is recorded `Failed`. A null `deleter`
     /// is registered as an always-Skipped target.
     void add_store(std::string name, std::function<bool(std::string_view)> deleter);
 
@@ -210,7 +219,7 @@ public:
 
     /// Fan `delete_agent(agent_id)` across every registered store. Best-effort:
     /// attempts every store even if one throws OR reports failure (a delete that
-    /// did not commit). Returns the per-store outcomes.
+    /// is not confirmed committed). Returns the per-store outcomes.
     /// An empty `agent_id` is a no-op that logs and reports every target Skipped
     /// (mirrors each store's own empty-id guard; a `WHERE agent_id = ''` DELETE
     /// would be a footgun, never a fleet wipe).
