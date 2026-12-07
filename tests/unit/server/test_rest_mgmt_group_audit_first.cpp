@@ -1395,6 +1395,24 @@ TEST_CASE("the store's duplicate-name answer is exactly kMgmtGroupNameConflict",
     CHECK(create_failure_token(again.error()) == "name_conflict");
 }
 
+TEST_CASE("the store's changed-since-read answer is exactly kMgmtGroupModifiedSinceRead",
+          "[pg][mgmt_group][mgmt-audit-first][mgmt_group_error][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "pin-conflict");
+    const ManagementGroup read = stored_group(h, gid);
+    ManagementGroup first = read;
+    first.description = "first";
+    REQUIRE(h.mgmt_bundle->update_group(first).has_value());
+    ManagementGroup second = read;
+    second.description = "second";
+    auto r = h.mgmt_bundle->update_group(second, &read);
+    REQUIRE_FALSE(r.has_value());
+    // A rewording in management_group_store.cpp would turn the 409 into a 400 on REST and drop the
+    // `conflict` audit token: this pins the constant to the store's literal.
+    CHECK(r.error() == kMgmtGroupModifiedSinceRead);
+    CHECK(create_failure_token(r.error()) == "conflict");
+}
+
 TEST_CASE("validate_new_group: a parent read that FAILED is a store fault, not parent group not "
           "found; a confirmed-absent parent still is",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
@@ -2494,6 +2512,34 @@ TEST_CASE("PUT /management-groups/{id}: a group removed between the read and the
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].detail == "group_not_found description=changed name=update-raced");
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a group changed by another writer between the read and the "
+          "update is a 409 with a conflict failure row, and the other change survives",
+          "[pg][rest][mgmt_group][mgmt-audit-first][sg5]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-conflict");
+    h.after_attempted_hook = [&h, gid] {
+        ManagementGroup other = stored_group(h, gid);
+        other.description = "written by the other request";
+        CHECK(h.mgmt_bundle->update_group(other).has_value());
+    };
+
+    auto res = h.update_group(gid, R"({"scope_expression":"ostype == \"linux\""})");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find(std::string(kMgmtGroupModifiedSinceRead)) != std::string::npos);
+    const auto stored = stored_group(h, gid);
+    CHECK(stored.description == "written by the other request"); // not reverted
+    CHECK(stored.scope_expression.empty());                      // this request wrote nothing
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail.starts_with("conflict "));
     CHECK(h.audit_count(kUpdate, "success") == 0);
 }
 

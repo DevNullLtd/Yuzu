@@ -1147,6 +1147,9 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
     if (!*rule)
         return fail("No such Guard: " + rule_id);
 
+    // The row as read: the store lands the rewrite below only while the stored rule still equals
+    // it, so a parallel edit is refused instead of reverted by this whole-row write (#8952 D-up-1).
+    const GuaranteedStateRuleRow read_rule = **rule;
     (*rule)->enabled = enabled;
     // ADR-0033 §9: no audit row, no mutation. Disabling an enforcing Guard is the most
     // security-relevant change here, so it must not be the unaudited route around the
@@ -1157,7 +1160,7 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                        "success", "GuaranteedState", rule_id, audit_detail))
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
-    if (auto r = store_->update_rule(**rule); !r) {
+    if (auto r = store_->update_rule(**rule, &read_rule); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.update",
                                             "failure", "GuaranteedState", rule_id, r.error());
         return fail("Update failed: " + r.error());
@@ -1301,7 +1304,7 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (!detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "success", "GuaranteedState",
                                        rule_id, updated.name))
         return audit_unavailable(res);
-    if (auto r = store_->update_rule(updated); !r) {
+    if (auto r = store_->update_rule(updated, &**found); !r) {
         const bool conflict = is_conflict_error(r.error());
         res.status = conflict ? 409 : 400;
         res.set_content(detail::a4_error(res, std::string(strip_conflict_prefix(r.error()))),
@@ -1310,7 +1313,6 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
                                             rule_id, r.error());
         return;
     }
-    // Last write wins: no concurrency check (#4303), same as the REST PUT.
     res.set_content(nlohmann::json{{"updated", true}, {"version", updated.version}}.dump(),
                     "application/json");
 }

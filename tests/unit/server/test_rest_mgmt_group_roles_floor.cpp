@@ -1467,6 +1467,7 @@ TEST_CASE("mgmt_group_error: every std::unexpected literal in management_group_s
         "cannot delete root group",
         "engine principals cannot hold scoped role assignments in this release",
         "a group with that name already exists",
+        "group changed since it was read; read it again and retry",
         "this role cannot be assigned at management-group scope",
     };
     // Faults of the read paths (get_assignments_for_principal, get_member_agents_in_subtrees),

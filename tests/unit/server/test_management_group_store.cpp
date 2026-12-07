@@ -239,6 +239,96 @@ TEST_CASE("ManagementGroupStore: update_group on missing id reports not found",
     CHECK(r.error().find("not found") != std::string::npos);
 }
 
+// #8952 B-up-2: update_group with `expected` is a compare-and-set on the row the caller read.
+TEST_CASE("ManagementGroupStore: update_group with an expected row refuses a write over a changed "
+          "row and lands over an unchanged one",
+          "[pg][management_group][crud][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    ManagementGroup g;
+    g.name = "cas-group";
+    g.membership_type = "dynamic";
+    g.scope_expression = R"(ostype == "linux")";
+    auto id = store.create_group(g);
+    REQUIRE(id.has_value());
+    const ManagementGroup read = *store.get_group(*id); // what both writers read
+
+    // Writer 1 changes the scope; writer 2 (stale) changes only the description.
+    ManagementGroup w1 = read;
+    w1.scope_expression = R"(ostype == "windows")";
+    REQUIRE(store.update_group(w1, &read).has_value());
+
+    ManagementGroup w2 = read;
+    w2.description = "late description";
+    auto lost = store.update_group(w2, &read);
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(lost.error() == kMgmtGroupModifiedSinceRead);
+    CHECK(create_failure_token(lost.error()) == "conflict");
+    CHECK_FALSE(mgmt_group_error_is_store_fault(lost.error()));
+    auto stored = store.get_group(*id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->scope_expression == R"(ostype == "windows")"); // writer 1 survived
+    CHECK(stored->description.empty());                          // writer 2 wrote nothing
+
+    // Re-reading and retrying lands.
+    const ManagementGroup fresh = *store.get_group(*id);
+    ManagementGroup retry = fresh;
+    retry.description = "late description";
+    REQUIRE(store.update_group(retry, &fresh).has_value());
+    CHECK(store.get_group(*id)->description == "late description");
+}
+
+TEST_CASE("ManagementGroupStore: update_group with an expected row compares a parent and an "
+          "empty scope NULL-safely, and a missing group is still not found",
+          "[pg][management_group][crud][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    ManagementGroup parent;
+    parent.name = "cas-parent";
+    parent.membership_type = "static";
+    const auto pid = store.create_group(parent);
+    REQUIRE(pid.has_value());
+    ManagementGroup child;
+    child.name = "cas-child";
+    child.membership_type = "static";
+    child.parent_id = *pid; // empty scope_expression is stored as NULL
+    const auto cid = store.create_group(child);
+    REQUIRE(cid.has_value());
+
+    const ManagementGroup read = *store.get_group(*cid);
+    ManagementGroup next = read;
+    next.description = "edited";
+    CHECK(store.update_group(next, &read).has_value()); // parent set, scope NULL: equal
+
+    // The same stale `read` again: the description moved, so refused.
+    auto again = store.update_group(next, &read);
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error() == kMgmtGroupModifiedSinceRead);
+
+    // A re-parent (the transaction path) is refused the same way, nothing moved.
+    ManagementGroup other;
+    other.name = "cas-other-parent";
+    other.membership_type = "static";
+    const auto oid = store.create_group(other);
+    REQUIRE(oid.has_value());
+    ManagementGroup moved = read;
+    moved.parent_id = *oid;
+    auto stale_move = store.update_group(moved, &read);
+    REQUIRE_FALSE(stale_move.has_value());
+    CHECK(stale_move.error() == kMgmtGroupModifiedSinceRead);
+    CHECK(store.get_group(*cid)->parent_id == *pid);
+
+    ManagementGroup ghost = read;
+    ghost.id = "aaaaaaaaaaaa";
+    auto missing = store.update_group(ghost, &read);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error() == "group not found");
+}
+
 TEST_CASE("ManagementGroupStore: delete group", "[pg][management_group][crud]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};

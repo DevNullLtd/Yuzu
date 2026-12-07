@@ -981,7 +981,8 @@ GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
 }
 
 std::expected<void, std::string>
-GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
+GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
+                                  const GuaranteedStateRuleRow* expected) {
     if (!open_)
         return std::unexpected("database not open");
     // The range is enforced on a version CHANGE only. A row stored before the bound existed (or
@@ -995,22 +996,52 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
         return std::unexpected("no database connection: " + pool_.last_error());
     PGconn* conn = lease.get();
 
-    pg::PgResult res = pg::exec_params(
-        conn,
+    std::vector<std::optional<std::string>> params{
+        row.name, row.yaml_source, std::to_string(row.version),
+        std::string(row.enabled ? "true" : "false"), row.enforcement_mode, row.severity,
+        row.os_target, row.scope_expr,
+        row.signature.empty() ? std::nullopt
+                              : std::optional<std::string>(bytes_to_hex(row.signature)),
+        row.updated_at, row.updated_by, row.spec_json, row.prerequisites, row.rule_id,
+        std::to_string(kMaxRuleVersion)};
+    std::string update_sql =
         "UPDATE guaranteed_state_store.guaranteed_state_rules SET "
         "name = $1, yaml_source = $2, version = $3::bigint, enabled = $4::boolean, "
         "enforcement_mode = $5, severity = $6, os_target = $7, scope_expr = $8, "
         "signature = decode($9,'hex'), updated_at = $10, updated_by = $11, spec_json = $12, "
         "prerequisites = $13 WHERE rule_id = $14 "
-        "AND (version = $3::bigint OR $3::bigint BETWEEN 1 AND $15::bigint) RETURNING rule_id",
-        std::vector<std::optional<std::string>>{
-            row.name, row.yaml_source, std::to_string(row.version),
-            std::string(row.enabled ? "true" : "false"), row.enforcement_mode, row.severity,
-            row.os_target, row.scope_expr,
-            row.signature.empty() ? std::nullopt
-                                  : std::optional<std::string>(bytes_to_hex(row.signature)),
-            row.updated_at, row.updated_by, row.spec_json, row.prerequisites, row.rule_id,
-            std::to_string(kMaxRuleVersion)});
+        "AND (version = $3::bigint OR $3::bigint BETWEEN 1 AND $15::bigint)";
+    if (expected != nullptr) {
+        // Compare-and-set on the row the caller read: every column this UPDATE writes except
+        // the audit stamps, plus created_at (the incarnation: a rule deleted and created again
+        // under the same rule_id carries a new one). IS NOT DISTINCT FROM so a NULL column
+        // compares equal to the empty text bound for it.
+        update_sql +=
+            " AND name IS NOT DISTINCT FROM $16 AND yaml_source IS NOT DISTINCT FROM $17"
+            " AND version = $18::bigint AND enabled = $19::boolean"
+            " AND enforcement_mode IS NOT DISTINCT FROM $20 AND severity IS NOT DISTINCT FROM $21"
+            " AND os_target IS NOT DISTINCT FROM $22 AND scope_expr IS NOT DISTINCT FROM $23"
+            " AND spec_json IS NOT DISTINCT FROM $24 AND prerequisites IS NOT DISTINCT FROM $25"
+            " AND created_at IS NOT DISTINCT FROM $26"
+            " AND signature IS NOT DISTINCT FROM decode($27::text,'hex')";
+        for (const std::string* v :
+             {&expected->name, &expected->yaml_source}) {
+            params.emplace_back(*v);
+        }
+        params.emplace_back(std::to_string(expected->version));
+        params.emplace_back(std::string(expected->enabled ? "true" : "false"));
+        for (const std::string* v :
+             {&expected->enforcement_mode, &expected->severity, &expected->os_target,
+              &expected->scope_expr, &expected->spec_json, &expected->prerequisites,
+              &expected->created_at}) {
+            params.emplace_back(*v);
+        }
+        params.emplace_back(expected->signature.empty()
+                                ? std::nullopt
+                                : std::optional<std::string>(bytes_to_hex(expected->signature)));
+    }
+    update_sql += " RETURNING rule_id";
+    pg::PgResult res = pg::exec_params(conn, update_sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK) {
         const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
         const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
@@ -1019,8 +1050,9 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
         return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
     }
     if (PQntuples(res.get()) == 0) {
-        // Zero rows is either "no such rule" or "the version predicate refused the change".
-        if (!rule_version_in_range(row.version)) {
+        // Zero rows is "no such rule", "the version predicate refused the change" or, with
+        // `expected`, "the rule changed since it was read".
+        if (expected != nullptr || !rule_version_in_range(row.version)) {
             pg::PgResult exists = pg::exec_params(
                 conn,
                 "SELECT 1 FROM guaranteed_state_store.guaranteed_state_rules WHERE rule_id = $1",
@@ -1030,9 +1062,12 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
             if (exists.status() != PGRES_TUPLES_OK)
                 return std::unexpected("update failed: " +
                                        std::string(PQresultErrorMessage(exists.get())));
-            if (PQntuples(exists.get()) > 0)
-                return std::unexpected("rule version out of range (1.." +
-                                       std::to_string(kMaxRuleVersion) + ")");
+            if (PQntuples(exists.get()) > 0) {
+                if (!rule_version_in_range(row.version))
+                    return std::unexpected("rule version out of range (1.." +
+                                           std::to_string(kMaxRuleVersion) + ")");
+                return std::unexpected(format_conflict(std::string(kRuleModifiedSinceRead)));
+            }
         }
         return std::unexpected("not found: rule_id '" + row.rule_id + "'");
     }

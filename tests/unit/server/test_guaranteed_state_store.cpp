@@ -46,11 +46,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
+#include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -953,6 +957,152 @@ TEST_CASE("GuaranteedStateStore: update of unknown rule returns error",
     REQUIRE_FALSE(r.has_value());
     CHECK_FALSE(is_conflict_error(r.error()));
     CHECK(r.error().find("not found") != std::string::npos);
+}
+
+// #8952 D-up-1 / D-up-2: update_rule with `expected` is a compare-and-set on the row the caller
+// read, so two read-merge-write updates cannot revert each other and a write cannot land on a rule
+// that was deleted and created again under the same rule_id.
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a parallel edit and "
+          "lands over an unchanged row",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("cas-1", "cas-name")));
+    const auto read = **store.get_rule("cas-1"); // what both writers read
+
+    // Writer 1 narrows the scope (an edit: version + 1).
+    auto narrow = read;
+    narrow.scope_expr = "tag:pilot";
+    narrow.version = read.version + 1;
+    REQUIRE(store.update_rule(narrow, &read).has_value());
+
+    // Writer 2, from the same stale read, re-enables the rule: a whole-row rewrite with the
+    // version UNCHANGED (the dashboard enable/disable shape). It would have undone the narrowing.
+    auto toggle = read;
+    toggle.enabled = false;
+    auto lost = store.update_rule(toggle, &read);
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(is_conflict_error(lost.error()));
+    CHECK(strip_conflict_prefix(lost.error()) == GuaranteedStateStore::kRuleModifiedSinceRead);
+    const auto stored = **store.get_rule("cas-1");
+    CHECK(stored.scope_expr == "tag:pilot"); // writer 1 survived
+    CHECK(stored.enabled);                   // writer 2 wrote nothing
+    CHECK(stored.version == read.version + 1);
+
+    // From a fresh read the same change lands.
+    const auto fresh = **store.get_rule("cas-1");
+    auto retry = fresh;
+    retry.enabled = false;
+    REQUIRE(store.update_rule(retry, &fresh).has_value());
+    CHECK_FALSE((**store.get_rule("cas-1")).enabled);
+}
+
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row refuses a rule deleted and "
+          "created again under the same rule_id",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.create_rule(make_rule("aba-1", "aba-name")));
+    const auto read = **store.get_rule("aba-1");
+
+    // Delete, then create the same rule_id again, same version, another mode and spec.
+    REQUIRE(store.delete_rule("aba-1").has_value());
+    auto again = make_rule("aba-1", "aba-name");
+    again.enforcement_mode = "audit";
+    again.spec_json = R"({"recreated":true})";
+    again.created_at = "2026-04-19T12:00:05Z";
+    REQUIRE(store.create_rule(again).has_value());
+
+    auto stale = read;
+    stale.enabled = false; // the stale writer's change, carrying the OLD mode and spec
+    auto r = store.update_rule(stale, &read);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_conflict_error(r.error()));
+    const auto stored = **store.get_rule("aba-1");
+    CHECK(stored.enforcement_mode == "audit"); // no silent mode flip
+    CHECK(stored.spec_json == R"({"recreated":true})");
+    CHECK(stored.enabled);
+}
+
+TEST_CASE("GuaranteedStateStore: update_rule with an expected row keeps not-found, the name "
+          "conflict and a legacy out-of-range version working",
+          "[pg][guaranteed_state_store][rules][sg5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+
+    auto ghost = make_rule("cas-ghost", "cas-ghost-name");
+    auto missing = store.update_rule(ghost, &ghost);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_FALSE(is_conflict_error(missing.error()));
+    CHECK(missing.error().find("not found") != std::string::npos);
+
+    REQUIRE(store.create_rule(make_rule("cas-a", "cas-a-name")));
+    REQUIRE(store.create_rule(make_rule("cas-b", "cas-b-name")));
+    const auto b = **store.get_rule("cas-b");
+    auto dup = b;
+    dup.name = "cas-a-name";
+    auto name_conflict = store.update_rule(dup, &b);
+    REQUIRE_FALSE(name_conflict.has_value());
+    CHECK(is_conflict_error(name_conflict.error()));
+    CHECK(strip_conflict_prefix(name_conflict.error()) != GuaranteedStateStore::kRuleModifiedSinceRead);
+
+    // A stored version outside the range stays disable-able when the row round-trips unchanged.
+    exec_sql(db.dsn(), "UPDATE guaranteed_state_store.guaranteed_state_rules SET version = 0 "
+                       "WHERE rule_id = 'cas-a'");
+    const auto legacy = **store.get_rule("cas-a");
+    REQUIRE(legacy.version == 0);
+    auto disabled = legacy;
+    disabled.enabled = false;
+    CHECK(store.update_rule(disabled, &legacy).has_value());
+}
+
+// Tripwire (best effort, lexical): the store's update writers are compare-and-set only when a
+// caller passes the row it read, so a NEW production caller that omits it silently restores
+// last-writer-wins (#8952 D-up-1, D-up-2, B-up-2). Every `update_rule(` / `update_group(` call in
+// the production routes must carry a second argument.
+TEST_CASE("every production update_rule and update_group call passes the row it read",
+          "[guaranteed_state_store][management_group][sg5]") {
+    namespace fs = std::filesystem;
+    struct Site {
+        const char* file;
+        const char* call;
+        std::size_t min_calls;
+    };
+    for (const Site& site : {Site{"rest_api_v1.cpp", "update_rule(", 1},
+                             Site{"mcp_server.cpp", "update_rule(", 1},
+                             Site{"guardian_routes.cpp", "update_rule(", 2},
+                             Site{"rest_api_v1.cpp", "update_group(", 1},
+                             Site{"mcp_server.cpp", "update_group(", 1}}) {
+        INFO(site.file << " " << site.call);
+        std::ifstream in(fs::path(YUZU_SERVER_SRC_DIR) / site.file, std::ios::binary);
+        REQUIRE(in);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string src = ss.str();
+        std::size_t calls = 0, pos = 0;
+        while ((pos = src.find(std::string("->") + site.call, pos)) != std::string::npos ||
+               (pos = src.find(std::string("store_->") + site.call, pos)) != std::string::npos) {
+            const std::size_t open = src.find('(', pos);
+            int depth = 0;
+            std::size_t i = open;
+            bool top_level_comma = false;
+            for (; i < src.size(); ++i) {
+                if (src[i] == '(')
+                    ++depth;
+                else if (src[i] == ')' && --depth == 0)
+                    break;
+                else if (src[i] == ',' && depth == 1)
+                    top_level_comma = true;
+            }
+            ++calls;
+            CHECK(top_level_comma);
+            pos = i;
+        }
+        CHECK(calls >= site.min_calls);
+    }
 }
 
 TEST_CASE("GuaranteedStateStore: delete removes row", "[pg][guaranteed_state_store][rules]") {

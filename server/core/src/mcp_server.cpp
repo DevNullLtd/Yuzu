@@ -2111,8 +2111,10 @@ static const ToolDef kTools[] = {
      "different Watch/Enforce posture instead. Omitting all of spark/assertion/remediation "
      "keeps the existing structured spec and applies only the supplied metadata fields "
      "(name/enabled/severity/os_target/scope_expr/yaml_source). version is bumped "
-     "server-side, not caller-supplied — but there is no optimistic-concurrency check "
-     "against a concurrent writer today (last write wins silently, tracked #4303). "
+     "server-side, not caller-supplied. The write lands only while the stored rule still "
+     "equals the row this call read: a rule changed by another request in between is "
+     "invalid params (rule changed since it was read; read it again and retry) with "
+     "nothing written. There is no client-supplied precondition (tracked #4303). "
      "Marked Destructive but NOT currently approval-gated despite that (tracked #4305) — "
      "do not assume a confirmation step exists. Fleet-wide; requires GuaranteedState:Write, "
      "denied outright to a service-scoped API token. REST's twin applies an MFA step-up "
@@ -16578,7 +16580,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
-                auto result = mgmt_store->update_group(updated);
+                // `existing` is the row `updated` was merged from; the store refuses the write
+                // (kMgmtGroupModifiedSinceRead, a client-error answer below) when the stored row
+                // has changed since, instead of reverting the other change (#8952 B-up-2).
+                auto result = mgmt_store->update_group(updated, &*existing);
                 if (!result) {
                     // The attempted row is stored, so it gets an outcome with a FIXED token.
                     const bool gone = result.error() == "group not found";
@@ -21560,7 +21565,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 updated.updated_at = utc_now_iso();
                 updated.updated_by = session->username;
 
-                auto result = guaranteed_state_store->update_rule(updated);
+                // `existing_rule` is the row `updated` was merged from: the store lands the write
+                // only while the stored rule still equals it (#8952 D-up-1, D-up-2); a stale read
+                // is a conflict answered below as invalid params, never a silent overwrite.
+                auto result = guaranteed_state_store->update_rule(updated, &existing_rule);
                 if (!result) {
                     (void)yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.rule.update", "denied",
