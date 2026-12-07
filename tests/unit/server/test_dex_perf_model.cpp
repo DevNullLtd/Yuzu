@@ -17,6 +17,7 @@
 #include "dex_perf_model.hpp"
 #include "dex_perf_rules.hpp"
 #include "dex_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
 #include "guaranteed_state_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "rest_api_v1.hpp"
@@ -1076,8 +1077,12 @@ TEST_CASE("REST /dex/perf/*: no provider wired → 503", "[dex][perf][rest]") {
 
 TEST_CASE("procperf routes: own audit verb, Execute gate, result narrowing",
           "[dex][perf][procperf][routes]") {
+    // #9163: the result poll binds the dispatch record AND its owner, so the poller is a named
+    // operator who dispatched the canned command id.
     auto okAuth = [](const httplib::Request&, httplib::Response&) {
-        return std::optional<auth::Session>(auth::Session{});
+        auth::Session s;
+        s.username = "alice";
+        return std::optional<auth::Session>(std::move(s));
     };
     auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
                      const std::string&) { return true; };
@@ -1099,8 +1104,9 @@ TEST_CASE("procperf routes: own audit verb, Execute gate, result narrowing",
     };
     std::string dispatched_sql;
     DexRoutes::DispatchFn dispatch =
-        [&](const std::string&, const std::string&, const std::vector<std::string>&,
-            const std::string&, const std::unordered_map<std::string, std::string>& params)
+        [&](const yuzu::server::auth::Session&, const std::string&, const std::string&,
+            const std::vector<std::string>&, const std::string&,
+            const std::unordered_map<std::string, std::string>& params)
         -> yuzu::server::ConfinedDispatchOutcome {
         auto it = params.find("sql");
         dispatched_sql = it != params.end() ? it->second : "";
@@ -1160,6 +1166,16 @@ TEST_CASE("procperf routes: own audit verb, Execute gate, result narrowing",
         yuzu::server::test::TestRouteSink sink;
         DexRoutes routes;
         routes.register_routes(sink, okAuth, okPerm, nullptr, fleet, audit, dispatch, responses);
+        routes.set_command_record_fn(
+            [](const std::string& id, std::string*) -> std::optional<CommandRecord> {
+                if (id != "echo-abc123")
+                    return std::nullopt;
+                return CommandRecord{.plugin = "echo", .execution_id = "", .action = "sql",
+                                     .owner_key = "alice"};
+            });
+        routes.set_record_owner_admits_fn([](const auth::Session& s, const CommandRecord& r) {
+            return execution_owner_key(s).owns(r);
+        });
         auto ok = sink.Get(
             "/fragments/dex/device/procperf/result?command_id=echo-abc123&agent_id=WS-1&window=7d");
         REQUIRE(ok);

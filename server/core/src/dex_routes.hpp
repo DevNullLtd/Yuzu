@@ -34,7 +34,9 @@
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4 (sixth family): the public in-process DEX app-perf-over-time API seam (#4626)
 #include "dex_perf_model.hpp"
 #include "dex_types.hpp" // ADR-0031 WS-A4: DexFleet/DexSignalGroup + DEX leaf value types (pure)
+#include "live_outcome.hpp" // live::PollRecordDegradeFn: the degraded-lookup counter's callback type
 #include "refusal_log_throttle.hpp" // bounds the Apps route's repeated error lines
+#include "response_provenance.hpp" // CommandRecordLookupFn, SessionRecordOwnerAdmitsFn (#9163)
 #include "dex_window.hpp" // ADR-0031 WS-A4: dex_window_to_days/dex_iso_since/dex_normalize_os_filter (pure)
 // `dex_read_builders.hpp` (`dex_device_score` + the `build_dex_*_model` builders)
 // is DELIBERATELY NOT included here (ADR-0031 WS-A4 PR-1 F1 fix, Fable review
@@ -362,6 +364,25 @@ public:
     /// tests/test_dex_apps_wiring_lexical.py: server.cpp must hand this route its DexApi.
     void set_dex_api(std::shared_ptr<const DexApi> api) { dex_api_ = std::move(api); }
 
+    /// The three seams that bind the perf and procperf RESULT polls to the server's own dispatch
+    /// record (#9163), wired by server.cpp with the SAME shared objects the Echo tree and the
+    /// Hardware Actions poll get. A poll reads stored rows only when the record for its command id
+    /// names plugin `echo` and action `sql` AND is owned by the polling session
+    /// (`decide_poll_record_bind` under `RequireOwner`). A miss, a mismatch, an owner refusal, a
+    /// degraded lookup and an UNWIRED seam all render exactly as pending, with no stored row read
+    /// (fail CLOSED: an unset lookup or owner closure means no poll ever renders). Only a lookup
+    /// DEGRADE is counted, on the surface `dex_perf` (`set_poll_record_degrade_fn`); a miss or a
+    /// refusal is never counted, so nothing signals which command ids exist. Setters, not
+    /// `register_routes` parameters, to keep every existing call site unchanged; set once before
+    /// the listener starts, read unsynchronised per request.
+    void set_command_record_fn(CommandRecordLookupFn fn) { command_record_fn_ = std::move(fn); }
+    void set_record_owner_admits_fn(SessionRecordOwnerAdmitsFn fn) {
+        record_owner_admits_fn_ = std::move(fn);
+    }
+    void set_poll_record_degrade_fn(live::PollRecordDegradeFn fn) {
+        poll_record_degrade_fn_ = std::move(fn);
+    }
+
     /// Register the DEX routes. The page shell is auth-only static chrome; the
     /// data-bearing fragments gate on GuaranteedState:Read (same securable as the
     /// Guardian read surface — a dedicated DEX:Read perm is deferred). `store` may
@@ -404,6 +425,15 @@ private:
                                             const std::string& audit_detail,
                                             const std::string& target_type = "GuaranteedState") const;
 
+    /// True iff the perf/procperf result poll for `command_id` may read stored rows: the dispatch
+    /// record names plugin `echo` and action `sql` and the polling `session` owns it
+    /// (`decide_poll_record_bind` under `RequireOwner`; the helper refuses an empty or malformed
+    /// id, an unwired lookup and an unwired owner closure with no lookup). Counts a lookup
+    /// DEGRADE (only) on `dex_perf`. A poll handler does ONE lookup, so a degrade is counted once
+    /// per poll.
+    [[nodiscard]] bool poll_binds_(const auth::Session& session,
+                                   const std::string& command_id) const;
+
     AuthFn auth_fn_;
     PermFn perm_fn_;
     ScopedPermFn scoped_perm_fn_;
@@ -418,6 +448,9 @@ private:
     RefusalLogThrottle apps_error_log_; ///< one error line per interval for the Apps route
     GroupListFn group_list_fn_;
     FleetReadFn fleet_read_fn_;
+    CommandRecordLookupFn command_record_fn_;           // see set_command_record_fn
+    SessionRecordOwnerAdmitsFn record_owner_admits_fn_; // see set_record_owner_admits_fn
+    live::PollRecordDegradeFn poll_record_degrade_fn_;  // see set_poll_record_degrade_fn
 };
 
 } // namespace yuzu::server
