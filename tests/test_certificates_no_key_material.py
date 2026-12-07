@@ -468,7 +468,7 @@ def sniff_findings(name: str, src: str) -> list[str]:
     header, banned = SNIFF_FUNCTIONS[name]
     code = lexh.lex(src, keep_strings=False)
     if not header.search(code):
-        return [f"{name}: the sniff function is gone (the gate would pass over nothing: update it)"]
+        return [f"{name}: the sniff function is missing (the gate would pass over nothing: update it)"]
     body = _function_body(code, header)
     return [f"{name}: the content sniff names {m.group(0)} (the sniff reads text and decodes nothing)"
             for m in banned.finditer(body)]
@@ -491,13 +491,13 @@ def wipe_findings(name: str, src: str) -> list[str]:
     code = re.sub(r"\s+", " ", lexh.lex(src, keep_strings=False))
     start, end = PROCESS_START.search(code), PROCESS_END.search(code)
     if not start or not end or end.start() < start.end():
-        return [f"{name}: file_reader's process is gone (the gate would pass over nothing: update it)"]
+        return [f"{name}: file_reader's process is missing (the gate would pass over nothing: update it)"]
     body = code[start.end():end.start()]
     out = []
     for read, guard, refusal in WIPE_ORDER:
         r, g, f = body.find(read), body.find(guard), body.find(refusal)
         if r < 0 or g < 0 or f < 0:
-            out.append(f"{name}: process no longer holds `{read}`, `{guard}` and `{refusal}` (update this gate)")
+            out.append(f"{name}: process does not hold `{read}`, `{guard}` and `{refusal}` (update this gate)")
         elif body.count(guard) != 1 or not r < g < f:
             out.append(f"{name}: `{guard}` must be declared after `{read}` and before the refusal `{refusal}`, "
                        "so a refused file's bytes are wiped on that return")
