@@ -380,8 +380,12 @@ metadata:
     extension, every name and subject alternative name, and the exact encoded bytes), where it was
     found (store, path or keychain, user) and what the device itself says about it (store
     properties, labels, trust settings, and whether a private key is associated, from the store's
-    own metadata). No private key is opened and no key material is returned. Read-only: nothing is
-    changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
+    own metadata). It also reports SSH public keys and SSH certificates (kinds ssh_key and ssh_cert)
+    and OpenPGP public keys (kind openpgp) from the machine's SSH directory and, on Linux, the
+    system keyring directories: the kind column says which, and a where filter on ssh.principal or
+    openpgp.user_id returns only the matching objects. A key comment, an option value and a known_hosts
+    host name are never reported. No private key is opened and no key material is returned. Read-only:
+    nothing is changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
     its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
     a certificate, without a gap; the
@@ -391,9 +395,10 @@ metadata:
     not loaded is read (no hive is mounted and no file of the profile is opened), and each such
     profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
     Linux, the distribution trust directories and
-    p11-kit source files; macOS, the System and root keychains, the keychains of the system and common domain
+    p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
     search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
-    system and admin domains. Filters run on the device (source_kinds, where and sixteen convenience
+    system and admin domains, and /private/etc/ssh; Windows also reads the SSH directory under
+    ProgramData. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
     of the previous slice until a slice answers without one. Every answer ends with one discover
@@ -403,8 +408,8 @@ metadata:
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
-    Certificate subjects and store paths can name people and machines; the answer is personal data
-    to the extent they do.
+    Certificate subjects, SSH principals and OpenPGP user ids (names and e-mail addresses) and store
+    paths can name people and machines; the answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
 
 spec:
@@ -440,7 +445,8 @@ spec:
           property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
           name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
           win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
-          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches. At most 16
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches
+          (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16
           predicates in all, counting the convenience parameters. A refused filter answers invalid
           with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
           bad_escape, bad_value, operator_not_for_type, where_too_long).
@@ -593,7 +599,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key or openpgp). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -908,7 +914,8 @@ metadata:
     occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read and
     gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
-    certificate subjects can name people and machines; the answer is personal data to the extent they do.
+    certificate subjects, SSH principals and OpenPGP user ids can name people and machines; the
+    answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
 
 spec:
@@ -944,7 +951,8 @@ spec:
           property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
           name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
           win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
-          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches. At most 16
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches
+          (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16
           predicates in all, counting the convenience parameters. A refused filter answers invalid
           with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
           bad_escape, bad_value, operator_not_for_type, where_too_long).
@@ -1098,7 +1106,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key or openpgp). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust or file). discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
