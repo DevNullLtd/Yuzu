@@ -2087,6 +2087,15 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
         REQUIRE(w.items.size() == 1);
         CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
     }
+    { // a directory of that name is not the key file: unknown
+        FakeTree tree;
+        tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
+        tree.files["/home/alice/.ssh/id_ed25519/inner.txt"] = "x";
+        own(tree, "/home/alice/.ssh/id_ed25519.pub");
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg()).read);
+        REQUIRE(w.items.size() == 1);
+        CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
+    }
     { // a certificate file names its key by dropping `-cert.pub`
         FakeTree tree;
         tree.files["/home/alice/.ssh/id_x-cert.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";
