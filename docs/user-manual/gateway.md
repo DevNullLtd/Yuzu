@@ -1562,7 +1562,9 @@ about 117 MiB to about 20 MiB. Idle memory and reconnect time did not change mea
 and idle CPU stayed within run-to-run spread. At 20,000 agents the post-storm figure
 could not be judged, because the pre-storm level was still rising in every run; ETS
 carriers kept after the storm were again much lower without the flags (about 38 MiB
-against about 524 MiB). Not measured: the release's own TLS transport (not kTLS), the
+against about 524 MiB). Peak memory during the storm was not higher without the flags at
+5,000 agents (about 2.4 GiB against 2.5 GiB all-in) and within run-to-run spread at 20,000
+(about 7.9 GiB with them, 8.1 GiB without). Not measured: the release's own TLS transport (not kTLS), the
 Alpine (musl) image, and command fan-out bursts. These are single-host figures, not
 sizing figures: keep sizing for the post-storm level and check it with a reconnect drill.
 
