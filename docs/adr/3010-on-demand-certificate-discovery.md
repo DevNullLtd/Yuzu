@@ -261,7 +261,7 @@ user) is scanned with the candidates a scan that names no reference tries and ne
 PKCS#12 there is tried with none, the empty password and Java's default, a JKS, JCEKS or BKS with the empty password
 and Java's default, and no row from such a root says `operator_password`. The row says which opened it (`ks.opened_with`:
 `operator_password`, `no_password`, `empty_password`, `default_password` or `not_verified`) and never says the
-password. Because the delivered secret is tried first, a keystore it opens does not say whether another candidate
+password. Because the delivered secret is tried first on a machine root, a keystore it opens there does not say whether another candidate
 would also have opened it. A password is tried on offline keystore files only, never on a keychain, token, smart card
 or HSM, and every key derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones
 D10d states; a JKS or JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row
