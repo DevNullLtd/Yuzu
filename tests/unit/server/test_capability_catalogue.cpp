@@ -893,7 +893,7 @@ TEST_CASE("capability catalogue: every row with a secret_param is well formed, a
 
 /// ADR-3011 D5 for `certificates.scan`: the one keystore password is a delivered secret named by
 /// `keystore_secret_ref`. The row keeps its gate, base securable and operation, and a dispatch that names the
-/// reference is judged under PluginSecret:Read; one that does not is the Security:Read it always was.
+/// reference is judged under PluginSecret:Read; one that does not is judged under Security:Read.
 TEST_CASE("capability catalogue: certificates.scan takes its keystore password as a delivered secret, and only it and "
           "example.secret_check do",
           "[server][dispatch][capability][dispatch_secrets]") {

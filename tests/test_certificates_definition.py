@@ -714,9 +714,9 @@ class CertificatesScanDefinition(unittest.TestCase):
                        "PUT /api/v1/plugin-config/certificates/<key>/secret", "never a value"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, scan)
-        for stale in ("No password parameter exists", "no secret is fetched", "later change on the secret plane"):
-            with self.subTest(stale=stale):
-                self.assertNotIn(stale, scan)
+        for forbidden in ("No password parameter exists", "no secret is fetched", "later change on the secret plane"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, scan)
 
 
 class CertificatesReadmeKeyTable(unittest.TestCase):
