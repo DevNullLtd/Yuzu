@@ -1955,10 +1955,13 @@ public:
 /// request (a SET-RETURNING function in a FROM clause runs once per query, so one read is one
 /// call). RAII, like `SamlLinksFault`. A PUT/PATCH replay of an already-deactivated user reads the
 /// link set three times: the converge read, the second sweep's re-resolution, and the erasure
-/// seam's own read.
+/// seam's own read. `on_nth` is the plpgsql statement run on that read in place of the raise
+/// (e.g. an INSERT of an OIDC link, which lands after the OIDC half of that read has already
+/// answered, so the NEXT read is the first to see it).
 class SamlLinkNthReadFault : public yuzu::test::SqlFault {
 public:
-    SamlLinkNthReadFault(yuzu::server::pg::PgPool& pool, int nth)
+    SamlLinkNthReadFault(yuzu::server::pg::PgPool& pool, int nth,
+                         const std::string& on_nth = "RAISE EXCEPTION 'yuzu_test_saml_read';")
         : SqlFault(
               pool,
               "DO $do$ BEGIN "
@@ -1967,8 +1970,8 @@ public:
               "CREATE SEQUENCE public.yuzu_test_saml_read_seq; "
               "EXECUTE $f$CREATE FUNCTION public.yuzu_test_saml_links() "
               "RETURNS SETOF scim_store.saml_identity_links_real LANGUAGE plpgsql AS $b$ BEGIN "
-              "IF nextval('public.yuzu_test_saml_read_seq') = " + std::to_string(nth) + " THEN "
-              "RAISE EXCEPTION 'yuzu_test_saml_read'; END IF; "
+              "IF nextval('public.yuzu_test_saml_read_seq') = " + std::to_string(nth) + " THEN " +
+              on_nth + " END IF; "
               "RETURN QUERY SELECT * FROM scim_store.saml_identity_links_real; END $b$$f$; "
               "EXECUTE $f$CREATE VIEW scim_store.saml_identity_links AS "
               "SELECT * FROM public.yuzu_test_saml_links()$f$; "
@@ -2969,6 +2972,62 @@ TEST_CASE("ScimRoutes: erasure hook - a link read that fails only at the erasure
     REQUIRE(h.calls.size() == 1);
     CHECK(h.calls[0] == std::vector<std::string>{"gale", oidc_principal});
     CHECK(h.degraded == std::vector<std::string>{std::string(kErasureLinkReadFailed)});
+}
+
+TEST_CASE("ScimRoutes: a replay whose second link read finds a new identity but revokes nothing "
+          "still writes its success row and erases the new identity (G8C-QE-1)",
+          "[pg][scim][routes][adr2001][deprovision][issuance]") {
+    // The user is already deactivated with nothing left to revoke. An OIDC link forms between the
+    // replay's first link read (the converge read) and its second (the sweep's re-resolution):
+    // zero tokens, zero sessions, one new principal. The row must still be written (the union
+    // grew) and carry no revoked-count other than zero.
+    Fixture f;
+    HookedScim h{f};
+    const auto id = json::parse(f.post("/scim/v2/Users", {{"userName", "hana"}})->body)["id"]
+                        .get<std::string>();
+    const std::string iss = "https://idp.example.com/";
+    const std::string oidc_principal = oidc::oidc_principal_id(iss, "sub-hana-1");
+    REQUIRE(f.patch("/scim/v2/Users/" + id, kDeactivate)->status == 200); // un-hooked routes
+    const std::string insert_link =
+        "INSERT INTO scim_store.identity_links (iss, sub, scim_id, linked_at) VALUES ('" + iss +
+        "', 'sub-hana-1', '" + id + "', 1);";
+
+    std::string action = "scim.user.deactivated";
+    std::string method = "PATCH";
+    std::string body = kDeactivate.dump();
+    int expected_status = 200;
+    SECTION("PATCH replay") {}
+    SECTION("PUT replay") {
+        method = "PUT";
+        body = json{{"userName", "hana"}, {"active", false}}.dump();
+    }
+    SECTION("DELETE of the already-inactive user") {
+        method = "DELETE";
+        body.clear();
+        action = "scim.user.deleted";
+        expected_status = 204;
+    }
+    SamlLinkNthReadFault fault{f.auth_db.pool(), 1, insert_link};
+    fault.arm();
+    auto res = h.send(f, method, "/scim/v2/Users/" + id, body);
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == expected_status);
+    const auto rows = audit_rows(f, action, id);
+    bool replay_row = false; // the first deactivation's row carries no `inactive_replay_sweep`
+    for (const auto& row : rows) {
+        const auto& d = row.detail;
+        if (d.find("inactive_replay_sweep=true") != std::string::npos &&
+            d.find("post_removal_new_principals=1") != std::string::npos &&
+            d.find("post_removal_tokens_revoked=0") != std::string::npos &&
+            d.find("post_removal_sessions_revoked=0") != std::string::npos) {
+            replay_row = true;
+            CHECK(row.result == "success");
+        }
+    }
+    CHECK(replay_row);
+    REQUIRE(h.calls.size() == 1);
+    CHECK(std::ranges::find(h.calls[0], oidc_principal) != h.calls[0].end());
 }
 
 TEST_CASE("ScimRoutes: erasure hook - a throwing hook never changes the deprovision's answer, and "
