@@ -1224,7 +1224,7 @@ Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::
     env.key.fill(0x42);
     env.slice_bytes = slice_bytes;
     env.tail_reserve = tail_reserve;
-    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
         return yuzu::certificates_x509::decode_x509(der, as_of);
     };
     Slice out;

@@ -152,6 +152,7 @@ struct SourceStatus {
 /// sits, and the position from which a re-read yields it first.
 struct Item {
     std::string id;
+    sc::Kind kind{sc::Kind::x509}; ///< the decoder of the object's bytes
     std::vector<unsigned char> bytes;
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
@@ -545,6 +546,7 @@ inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
     std::vector<unsigned char> der;
+    sc::Kind kind{sc::Kind::x509}; ///< which decoder reads `der`
     /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
     /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
     std::optional<std::uint64_t> offset{0};
@@ -894,6 +896,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             FileObject& o = found->parsed.objects[k];
             Item item;
             item.id = sc::object_id({o.der.data(), o.der.size()});
+            item.kind = o.kind;
             item.der_len = o.der.size();
             item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
@@ -1108,7 +1111,8 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 // ---- one slice ----
 
-using DecodeFn = std::function<sc::ObjectRecord(std::span<const unsigned char>, std::optional<std::int64_t>)>;
+using DecodeFn =
+    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>)>;
 using RowWriter = std::function<void(std::string_view)>;
 
 struct SliceEnv {
@@ -1117,7 +1121,7 @@ struct SliceEnv {
     st::Key key{};
     std::function<bool()> device_busy; ///< empty: never busy
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
-    DecodeFn decode;                   ///< decode_x509 in production
+    DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
     std::size_t slice_bytes = sc::kSliceBytes;
     std::size_t tail_reserve = sc::kTailReserve;
     std::size_t chunk_items = kChunkItems;
@@ -1292,13 +1296,14 @@ struct SourceRun {
                         sc::ObjectRecord rec;
                         if (item.over_object_bound) {
                             rec.id = item.id;
+                            rec.kind = item.kind;
                             rec.decode = sc::DecodeStatus::skipped;
                             rec.notes.push_back("over_object_bound");
                             if (run.status.state == "complete")
                                 run.status = {"partial", "over_object_bound"};
                             ++gaps;
                         } else {
-                            rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
+                            rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of);
                             if (!rec.walked_as_certificate) {
                                 // framed as a certificate by a label or a store, but neither reader reads it as one
                                 // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none

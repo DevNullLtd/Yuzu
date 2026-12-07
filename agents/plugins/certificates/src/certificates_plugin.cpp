@@ -126,6 +126,7 @@ using namespace yuzu::certificates_linux;
 #include "certificates_discover.hpp"
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
+#include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
 #include <openssl/rand.h>
@@ -2331,9 +2332,7 @@ int run_slice_action(yuzu::CommandContext& ctx, yuzu::Params params, bool scan) 
     env.key = discover_key(); // a draw that failed at init is tried again here
     env.device_busy = [] { return discover_device_busy(); };
     env.stop = platform.stop;
-    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(der, as_of);
-    };
+    env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
