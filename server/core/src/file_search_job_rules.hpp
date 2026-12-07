@@ -181,6 +181,54 @@ enum class CreateDecision { ok, empty_targets, confirmation_required };
     return CreateDecision::ok;
 }
 
+// ---- the job's spec ----
+
+/// The longest root and pattern a job may carry. They mirror the plugin's own ceilings
+/// (kMaxRootBytes, agents/plugins/file_search/src/file_search_rows.hpp; kMaxPatternBytes,
+/// agents/shared/file_search_query.hpp), which the server cannot include: a job is refused here, once,
+/// and not after one slice has been sent to every device. Pinned by literals in the rules test.
+inline constexpr std::size_t kMaxRootBytes = 4'096;
+inline constexpr std::size_t kMaxPatternBytes = 128;
+
+enum class SpecDecision { ok, invalid_root, invalid_pattern, invalid_kinds };
+
+[[nodiscard]] constexpr std::string_view to_token(SpecDecision d) noexcept {
+    switch (d) {
+    case SpecDecision::ok:
+        return "ok";
+    case SpecDecision::invalid_root:
+        return "invalid_root";
+    case SpecDecision::invalid_pattern:
+        return "invalid_pattern";
+    case SpecDecision::invalid_kinds:
+        return "invalid_kinds";
+    }
+    return {};
+}
+
+/// A text the job stores and every slice repeats: no byte below 0x20 (so no NUL) and no 0x7F.
+[[nodiscard]] constexpr bool is_plain_spec_text(std::string_view text) noexcept {
+    return std::ranges::none_of(text, [](char c) {
+        const auto b = static_cast<unsigned char>(c);
+        return b < 0x20 || b == 0x7F;
+    });
+}
+
+/// The shape of a job's root, pattern and kinds, judged before anything is stored or asked. The
+/// agent stays the authority for the full grammar of each: only what the server must hold to is
+/// decided here. A root and a pattern are non-empty, within their caps and plain text; kinds is
+/// exactly one of the plugin's tokens, or empty (files).
+[[nodiscard]] constexpr SpecDecision validate_spec(std::string_view root, std::string_view pattern,
+                                                   std::string_view kinds) noexcept {
+    if (root.empty() || root.size() > kMaxRootBytes || !is_plain_spec_text(root))
+        return SpecDecision::invalid_root;
+    if (pattern.empty() || pattern.size() > kMaxPatternBytes || !is_plain_spec_text(pattern))
+        return SpecDecision::invalid_pattern;
+    if (!kinds.empty() && kinds != "files" && kinds != "directories" && kinds != "both")
+        return SpecDecision::invalid_kinds;
+    return SpecDecision::ok;
+}
+
 /// The trial cohort: the first kCanaryDevices of the normalized (sorted) ids.
 [[nodiscard]] inline std::vector<std::string>
 canary_cohort(std::span<const std::string> sorted_ids) {

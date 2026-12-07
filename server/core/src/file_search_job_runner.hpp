@@ -161,9 +161,11 @@ public:
 
     explicit FileSearchJobRunner(Deps deps);
 
-    /// The job id, or a refusal token: `empty_targets`,
+    /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
+    /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
     /// `forensics_read_required`, `confirmation_required`, or `unavailable` (the
-    /// only retryable one). A refusal stores nothing and dispatches nothing.
+    /// only retryable one). A refusal stores nothing and dispatches nothing. The shape of the
+    /// request is judged first and asks no authority.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` does not check
     /// that the creator is an administrator: `tick` ends the job of a creator who is not one.
     [[nodiscard]] std::expected<std::string, std::string>

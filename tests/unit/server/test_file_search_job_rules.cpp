@@ -567,3 +567,47 @@ TEST_CASE("an answered device is told from the stored columns and never forgotte
     capped.state = DeviceState::capped; // the store's decision, from rows the device returned
     CHECK(has_answered(capped));
 }
+
+TEST_CASE("validate_spec accepts the plugin's kinds tokens and an empty kinds, and refuses any other",
+          "[file_search_job]") {
+    for (const std::string_view kinds : {"", "files", "directories", "both"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::ok);
+    for (const std::string_view kinds : {"file", "Files", "all", " files", "files ", "directories,files"})
+        CHECK(validate_spec("/srv", "*.log", kinds) == SpecDecision::invalid_kinds);
+}
+
+TEST_CASE("validate_spec bounds the root: non-empty, at most 4,096 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxRootBytes == 4096);
+    CHECK(validate_spec("", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string(4096, 'a'), "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(4097, 'a'), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec(std::string("/sr\0v", 5), "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x1f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\x7f" "v", "*.log", "") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/sr\nv", "*.log", "") == SpecDecision::invalid_root);
+    // UTF-8 bytes (all above 0x7F) are plain text; the byte count is what the cap measures.
+    CHECK(validate_spec("/srv/caf\xc3\xa9", "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec(std::string(2049, '\xc3') + std::string(2048, 'a'), "*.log", "") ==
+          SpecDecision::invalid_root);
+}
+
+TEST_CASE("validate_spec bounds the pattern: non-empty, at most 128 bytes, plain text",
+          "[file_search_job]") {
+    CHECK(kMaxPatternBytes == 128);
+    CHECK(validate_spec("/srv", "", "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string(128, 'a'), "") == SpecDecision::ok);
+    CHECK(validate_spec("/srv", std::string(129, 'a'), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", std::string("*.l\0g", 5), "") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.l\x01g", "") == SpecDecision::invalid_pattern);
+}
+
+TEST_CASE("validate_spec names the first defect in the order root, pattern, kinds",
+          "[file_search_job]") {
+    CHECK(validate_spec("", "", "nope") == SpecDecision::invalid_root);
+    CHECK(validate_spec("/srv", "", "nope") == SpecDecision::invalid_pattern);
+    CHECK(validate_spec("/srv", "*.log", "nope") == SpecDecision::invalid_kinds);
+    CHECK(to_token(SpecDecision::invalid_root) == "invalid_root");
+    CHECK(to_token(SpecDecision::invalid_pattern) == "invalid_pattern");
+    CHECK(to_token(SpecDecision::invalid_kinds) == "invalid_kinds");
+}

@@ -4,6 +4,8 @@
 #include "response_store.hpp"
 #include "secure_random.hpp"
 
+#include <yuzu/server/auth.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <exception>
@@ -121,7 +123,15 @@ std::expected<std::string, std::string>
 FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
                             const std::string& creator) {
     const auto refuse = [](std::string_view token) { return std::unexpected(std::string(token)); };
+    // The shape of the request first: a refusal stores nothing and asks no authority.
+    if (const fsj::SpecDecision shape = fsj::validate_spec(spec.root, spec.pattern, spec.kinds);
+        shape != fsj::SpecDecision::ok)
+        return refuse(fsj::to_token(shape));
     const std::vector<std::string> ids = fsj::normalize_targets(std::move(targets));
+    // Every target id reaches an audit row and a log line: one that cannot be written safely is
+    // refused here, whole, and none of the others is used.
+    if (!std::ranges::all_of(ids, [](const std::string& id) { return auth::agent_id_is_audit_safe(id); }))
+        return refuse("invalid_targets");
     const fsj::CreateDecision decision = fsj::decide_create(ids.size(), confirm);
     if (decision == fsj::CreateDecision::empty_targets)
         return refuse(fsj::to_token(decision));

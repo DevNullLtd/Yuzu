@@ -18,6 +18,8 @@
 #include "../test_helpers.hpp"
 #include "test_forensics_tier_fixture.hpp"
 
+#include <yuzu/server/auth.hpp>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/metrics.hpp>
@@ -415,6 +417,37 @@ TEST_CASE("FileSearchJobRunner create refuses in order: targets, entitlement, co
     CHECK(dispatches == 0);
 }
 
+TEST_CASE("FileSearchJobRunner create judges the request's shape first and asks no authority",
+          "[file_search_job]") {
+    int resolver_calls = 0;
+    FileSearchJobRunner runner{FileSearchJobRunner::Deps{
+        .forensics_for =
+            [&](const std::string&) {
+                ++resolver_calls;
+                return granted();
+            },
+    }};
+    const auto refusal = [&](FileSearchJobRunner::JobSpec shape, std::vector<std::string> ids) {
+        const auto made = runner.create(shape, std::move(ids), true, "alice");
+        return made ? std::string("(created)") : made.error();
+    };
+
+    CHECK(refusal({"", "*.log", "files"}, agents(1)) == "invalid_root");
+    CHECK(refusal({"/srv", "", "files"}, agents(1)) == "invalid_pattern");
+    CHECK(refusal({"/srv", "*.log", "nope"}, agents(1)) == "invalid_kinds");
+    // The shape comes before the targets: a bad spec with no targets is the spec's refusal.
+    CHECK(refusal({"", "*.log", "files"}, {}) == "invalid_root");
+
+    // One id that cannot be written safely refuses the whole request, whatever the others are.
+    CHECK(refusal(spec(), {"agent-1", std::string("agent-\x01")}) == "invalid_targets");
+    CHECK(refusal(spec(), {"agent-1", "agent-2\n"}) == "invalid_targets");
+    CHECK(refusal(spec(), {"agent-1", std::string(yuzu::server::auth::kMaxAgentIdLength + 1, 'a')}) ==
+          "invalid_targets");
+    // An empty id is dropped, as before; what is left is judged.
+    CHECK(refusal(spec(), {"", ""}) == "empty_targets");
+    CHECK(resolver_calls == 0);
+}
+
 TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
           "[file_search_job]") {
     // A socket directory that does not exist: the connect fails at once, with no network.
@@ -429,6 +462,22 @@ TEST_CASE("read_slice_chunks reports an unreadable response store as nullopt",
 }
 
 // ── creation ────────────────────────────────────────────────────────────────
+
+TEST_CASE("FileSearchJobRunner create stores nothing for a request whose shape is refused",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto refused = runner.create({"/srv", std::string(129, 'a'), "files"}, agents(3), false, "alice");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == "invalid_pattern");
+    const auto unsafe = runner.create(spec(), {"agent-1", "agent-\x7f"}, false, "alice");
+    REQUIRE_FALSE(unsafe.has_value());
+    CHECK(unsafe.error() == "invalid_targets");
+    CHECK(fx.store->list_active().value().empty());
+    CHECK(fx.resolver_asked.empty());
+    CHECK(fx.admin_asked.empty());
+    CHECK(fx.sent.empty());
+}
 
 TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it needs",
           "[pg][file_search_job]") {
