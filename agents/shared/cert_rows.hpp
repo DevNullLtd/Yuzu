@@ -275,7 +275,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"openpgp.key.alg", FieldType::text, KeyWhere::field, "public key algorithm name"},
     {"openpgp.key.bits", FieldType::integer, KeyWhere::field, "key size in bits"},
     {"openpgp.key.curve", FieldType::text, KeyWhere::field, "elliptic curve name, or the OID in hex when unnamed"},
-    {"openpgp.user_id", FieldType::text, KeyWhere::field, "a user id (a name and an e-mail address as the key's owner wrote them)"},
+    {"openpgp.user_id", FieldType::text, KeyWhere::field, "a user id (a name and an e-mail address as the key's owner wrote them; a keyring also holds other people's)"},
     {"openpgp.usage", FieldType::text, KeyWhere::field, "a usage the primary key's self-signature claims: certify, sign, encrypt or authenticate"},
     {"openpgp.revoked", FieldType::boolean, KeyWhere::field, "a revocation self-signature of the primary key is present"},
     {"openpgp.self_sig.hash_alg", FieldType::text, KeyWhere::field, "hash algorithm of the self-signature the expiry and usage come from"},
