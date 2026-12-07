@@ -2074,8 +2074,9 @@ TEST_CASE("session bridge: a survey row removed outside the bridge reads as not 
           "[session_bridge][stream][load]") {
     g_clock_offset = 0;
     const std::int64_t now = test_wall();
-    const std::string gone = std::string(31, '0') + "7", again = std::string(31, '0') + "8",
-                      replayed = std::string(31, '0') + "9";
+    // Ids the test's counting id source (0000...0001, 0000...0002, ...) cannot reach in this process.
+    const std::string gone = std::string(31, 'f') + "7", again = std::string(31, 'f') + "8",
+                      replayed = std::string(31, 'f') + "9";
     Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
                   put_survey(store, gone, "cmd-gone", now - 3600, true);
                   put_survey(store, again, "cmd-again", now - 3600, true);
