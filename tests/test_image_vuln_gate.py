@@ -3385,14 +3385,17 @@ TAG_MOVER = re.compile(r"\bimage-publish\.sh[\"']?\s+tag\b")
 # needs a reviewed change to this check. What this does NOT see, disclosed rather than matched (the
 # #9273 owner ruling, issue comment 7463947808): a tool reached through a variable (`$CRANE tag`) or
 # through a wrapper script or a local action (only the job's own text is read: image-publish.sh is
-# itself such a script); and a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
+# itself such a script); a release tag pushed by an ordinary push from a NOT_RELEASE_IMAGES job
 # (`docker tag` then `docker push`, or build-push-action with that tag): the push-marker test only
 # requires such a job to be listed, and its NOT_RELEASE_IMAGES rationale is the review point (the
-# routed row: the hand push paths bypass the gate, never add another).
+# routed row: the hand push paths bypass the gate, never add another); and a raw registry API write
+# (curl or `gh api` to a /v2/.../manifests/ URL), which no push marker matches either. It matches
+# more than it must (a step name or URL naming one of the tools, `imagetools <flag> inspect`), which
+# fails closed.
 RETAG = re.compile(
     r"\b(?:crane|skopeo|oras|regctl)\b"
     r"|\bimagetools\b(?!\s+inspect\b)"
-    r"|\bcosign\s+copy\b"
+    r"|\bcosign\s+(?:-\S+\s+)*copy\b"
 )
 CHECK_RELEASE_ARTIFACTS = ROOT / "scripts" / "check-release-artifacts.sh"
 
@@ -3494,8 +3497,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
     variable, a wrapper or an action is not seen: see TAG_MOVER); that the release job needs every
     gated job that runs before it; that every gated job that runs after it has a job that waits
     for it, has the job-level `if:` that runs it when that job did not skip, names that job's
-    gate-report download and runs `gh release upload` as a command (a job that only echoes those
-    strings is not told apart);
+    gate-report download and has a line that starts with `gh release upload` (after `- run:` or
+    environment assignments; a job that only echoes those strings is not told apart);
     that no two gated jobs (or matrix legs) gate the same image name; and that
     check-release-artifacts.sh's GATE_REPORT_IMAGES and SBOM_BASES name exactly the images the
     earlier jobs gate, and PUBLISHED (which drives pre-release.yml's post-release scan check)
@@ -3543,7 +3546,8 @@ def publish_job_list_errors(workflows, release_text, check_text, gated_push_jobs
         cond = attach_if.format(job=job)
 
         def attaches(body):
-            return (job_if(body) == cond and re.search(r"^\s*(?:run:\s*)?gh release upload\b", body, re.M)
+            return (job_if(body) == cond and re.search(r"^\s*(?:-\s+)?(?:run:\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh release upload\b",
+                                                   body, re.M)
                     and bool(names)
                     and all(f"{n}-image-vuln-gate-attempt-" in body for n in names))
         attach = [j for j, b in jobs.items()
@@ -4088,10 +4092,13 @@ class WorkflowWiring(unittest.TestCase):
                 want="docker-publish names a registry retag tool itself (`imagetools`)",
                 rel=rel.replace(signed, 'run: |\n          docker buildx imagetools \\\n            create -t a:1 "$REF"\n'
                                         '      - ' + signed, 1)),
+            "cosign with a flag before copy": dict(
+                want="attach-bundle-gate-report names a registry retag tool itself (`cosign --verbose copy`)",
+                rel=rel.replace(upload, upload + '; cosign --verbose copy "$REF" a:1')),
             "crane with a global flag and another subcommand": dict(
                 want="attach-bundle-gate-report names a registry retag tool itself (`crane`)",
                 rel=rel.replace(upload, upload + '; crane --insecure flatten "$REF"')),
-            "the attach job's upload only in a trailing comment": dict(
+            "the attach job's upload removed, its trailing comment kept": dict(
                 want="downloads its gate report", rel=rel.replace(upload, "true")),
             "a name that only mentions the tag call": dict(
                 want="a mention in a step name or an echo counts",
