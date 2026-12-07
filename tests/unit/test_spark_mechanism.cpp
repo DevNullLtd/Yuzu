@@ -30941,8 +30941,19 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     REQUIRE(eventually(
         [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
-    // The launch counter is bumped just after the worker is counted active: wait for it.
-    CHECK(eventually([&] { return h.counters().verify_launched >= 2; }, kDeafBound));
+    // The launch counter is bumped just after the worker is counted active: wait for it. The chain
+    // is seeded on and the Ancestor watch holds node 1 (HKCU\Software), which every concurrent
+    // registry writer shares: a signal there earns an EVENT verification for that watch, staged
+    // in the same visit as its periodic one and serving both. It takes a verify slot all the
+    // same, but is counted in `chain_verify_launched` and never in `verify_launched`, so the two
+    // parked workers above read as one periodic launch (#9746). Both counters are launch
+    // milestones of the same kind, so the barrier waits on their sum.
+    CHECK(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.verify_launched + c.chain_verify_launched >= 2;
+        },
+        kDeafBound));
     CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
     SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {

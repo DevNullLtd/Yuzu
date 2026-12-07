@@ -598,7 +598,12 @@ TEST_CASE("#3953 item 2: a send crossing the threshold DURING one bounded wait i
 
 TEST_CASE("#3953 item 2: a mismatched orphan stalled past the threshold is counted too",
           "[spark][guardian][send_executor][chaos]") {
-    GuardianOutboxSendExecutor exec{50ms};
+    // Threshold is 300ms, not 50ms (#9746): B's own send is trivial, but B is launched on a
+    // fresh detached thread and its launch-to-completion time is judged against the same
+    // threshold. On a loaded Windows runner that thread start took 50ms or more, B was counted
+    // as a second stall, and `send_stall_count() == 1` read 2. 300ms is the margin the
+    // same-entry stall test above already uses for the same reason.
+    GuardianOutboxSendExecutor exec{300ms};
     StallingSend send_a;
     auto entry_a = lifecycle_entry("event-a");
     auto entry_b = lifecycle_entry("event-b");
@@ -645,7 +650,11 @@ TEST_CASE("#3953 item 2 follow-up: an orphan that crosses the stall threshold on
     // rather than only reading a stall_logged flag that a "still running" poll never
     // had the chance to set (governance Gate 6 sre finding: on today's code this
     // orphan is silently, unboundedly undercounted).
-    GuardianOutboxSendExecutor exec{50ms};
+    // Threshold is 300ms, not 50ms (#9746): B is launched on a fresh detached thread and its
+    // launch-to-completion time is judged against the same threshold, so on a loaded Windows
+    // runner a thread start of 50ms or more counted B as a second stall (`== 1` read 2). The
+    // sleep below keeps the same 80ms margin over the threshold that the 50ms version had.
+    GuardianOutboxSendExecutor exec{300ms};
     StallingSend send_a;
     auto entry_a = lifecycle_entry("event-a");
     auto entry_b = lifecycle_entry("event-b");
@@ -654,9 +663,9 @@ TEST_CASE("#3953 item 2 follow-up: an orphan that crosses the stall threshold on
     CHECK_FALSE(first.has_value());
     REQUIRE(spin_until([&] { return send_a.invocations() >= 1; }));
 
-    // Cross the 50ms threshold with NO interim offer() call on any entry - the
+    // Cross the 300ms threshold with NO interim offer() call on any entry - the
     // mismatch branch's own check_stall_locked() must never fire for this orphan.
-    std::this_thread::sleep_for(80ms);
+    std::this_thread::sleep_for(380ms);
     send_a.release();
     // Wait for A's worker to fully finish and tear down WITHOUT ever calling offer()
     // again, which would itself exercise the branch under test.
