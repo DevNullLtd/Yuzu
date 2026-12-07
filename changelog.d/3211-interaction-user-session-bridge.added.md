@@ -31,12 +31,12 @@
   the survey's dispatch, which reaches every device it was sent to, so one read or one cancel covers a
   fleet). A device that holds no such survey answers `state|not_found` and succeeds. `survey_cancel`
   needs `Infrastructure` Write and no approval; it closes the forms and keeps the answers already
-  collected until the 30-day purge. `session_user` (a single account) and `answer_window_minutes` are now
+  collected until the 30-day purge. `session_user` (a single account) and `answer_window_minutes` are
   declared parameters of the dialog and survey definitions.
 - **User-session helper in the Windows installer.** The installer and the release zip ship
   `yuzu-session-helper.exe` (signed with the agent), register the `YuzuSessionHelper` scheduled task
   after the service (`yuzu-agent --register-session-task`), end any running helper before it replaces
-  files, and remove the task on uninstall. A repository check now refuses a plugin that enters a user's
+  files, and remove the task on uninstall. A repository check refuses a plugin that enters a user's
   session, takes a user's token or creates a raw Unix-domain socket outside the bridge's own files.
 - **A plain-English overview of user sessions (docs).** `docs/user-session-overview.md` tells
   operators, support staff and product owners how the user-session bridge is used: what the person at
