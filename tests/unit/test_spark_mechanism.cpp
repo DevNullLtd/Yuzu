@@ -32604,8 +32604,8 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
 //     ClassKeyRig); nothing renames or deletes HKCU\Software or HKCU\Software\Yuzu;
 //   - the chain registers HKCU\Software (node 1), which every other watch of the host shares: an
 //     exact count is asserted only where a shared node cannot feed it (the per-watch node count
-//     and cause); the hook invocation counts, the open counts and the install counts are ARM counts,
-//     which a shared signal feeds by earning a re-arm, so they are exact only through
+//     and cause); the hook invocation counts, the open counts and the install counts are ARM
+//     counts, which a shared signal feeds by earning a re-arm, so they are exact only through
 //     `chain_exact_if_quiet` or a `chain_signals` guard (#9972); `chain_signals` and
 //     `chain_callbacks_entered` are lower bounds, or exact zero only for a watch with no node;
 //   - the per-site open counters are CUT (plan ruling 1): the tests count INVOCATIONS of
@@ -32831,7 +32831,8 @@ void check_establishment_stands(RegVerifyHarness& h) {
 /// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
 /// "Randomness seeded to" line), so that case is not last. Catch2's skipped total counts only the
 /// SKIP outcomes (`chain_inconclusive_skip`); an exact-count gap (`chain_exact_counts_skipped`, and
-/// every `chain_exact_if_quiet` skip) is a WARN that this tally counts but the summary does not.
+/// every `chain_exact_if_quiet` skip) is a WARN (a FAIL_CHECK under YUZU_R3_REQUIRE_QUIET) that this
+/// tally counts but the summary's skipped total does not.
 std::atomic<int> g_chain_inconclusive{0};
 
 /// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
@@ -32854,10 +32855,10 @@ void chain_inconclusive_skip(const std::string& why) {
 }
 
 /// Waits one quiet window of `window` and answers whether the chain saw no signal since `since`
-/// (the signal count read BEFORE the case's mutation, or 0 = since the mechanism was created when the
-/// case's own mutation signals no chain node (#9972: a signal counted before the mutation earns an
-/// event verification that lands inside the window and detects it, so it ends the premise just as
-/// one inside the window does, and there is no retry). The window is a proof only on a box where
+/// (the signal count read BEFORE the case's mutation, or 0 for "since the mechanism was created"
+/// when the case's own mutation signals no chain node). #9972: a signal counted before the mutation
+/// earns an event verification that lands inside the window and detects it, so it ends the premise
+/// just as one inside the window does, and there is no retry. The window is a proof only on a box where
 /// nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a concurrent
 /// whole-suite run reports the inconclusive tally instead.
 template <typename Harness>
@@ -32893,18 +32894,19 @@ void chain_exact_counts_skipped(const char* what) {
 }
 
 /// #9972: the ONE shape for "these counts are exact only when no shared-node signal was counted".
-/// Take every count the checks need (counters, hook counts) into locals BEFORE calling, then pass the
-/// checks as `exact`. The signal count is read here, AFTER those reads, so a late signal can only turn
-/// the checks into a skip, never fail them. A mechanism that saw no chain signal since it was created
-/// runs `exact` (a quiet run keeps the exact assertions, and so does a YUZU_R3_REQUIRE_QUIET run that
-/// stays quiet). Otherwise the gap is recorded (`chain_exact_counts_skipped`: a WARN, or a failure
-/// under YUZU_R3_REQUIRE_QUIET) and `noisy` runs: put the bounds a shared signal cannot break there
-/// (lower bounds, upper bounds from `chain_signals`), or leave it out. Both callables run
-/// synchronously and are never stored. Use it wherever the case has a harness and the checks are
-/// counts; a mechanism-only case (no `h.counters()`), or a failing wait, uses
-/// `chain_exact_counts_skipped` / `chain_inconclusive_skip` directly. NEVER use it where the case's
-/// OWN change signals the chain (a rename, create or delete under a chain node): the helper would
-/// always skip there; take a baseline before that change instead (see W6 forced).
+/// Take every count the checks need (counters, hook counts) into locals BEFORE calling, then pass
+/// the checks as `exact`. The signal count is read here, AFTER those reads, so a late signal can
+/// only turn the checks into a skip, never fail them. A mechanism that saw no chain signal since it
+/// was created runs `exact` (a quiet run keeps the exact assertions, and so does a
+/// YUZU_R3_REQUIRE_QUIET run that stays quiet). Otherwise the gap is recorded
+/// (`chain_exact_counts_skipped`: a WARN, or a failure under YUZU_R3_REQUIRE_QUIET) and `noisy`
+/// runs: put the bounds a shared signal cannot break there (lower bounds, upper bounds from
+/// `chain_signals`), or leave it out. Both callables run synchronously and are never stored. Use it
+/// wherever the case has a harness and the checks are counts; a mechanism-only case (no
+/// `h.counters()`), or a failing wait, uses `chain_exact_counts_skipped` /
+/// `chain_inconclusive_skip` directly. NEVER use it where the case's OWN change signals the chain
+/// (a rename, create or delete under a chain node): the helper would always skip there; take a
+/// baseline before that change instead (see W6 forced).
 template <typename Harness, typename Exact, typename Noisy>
 void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact, Noisy&& noisy) {
     if (h.counters().chain_signals != 0) {
@@ -32936,9 +32938,10 @@ void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
 }
 
 /// #9972: the setup wait "the case's own change reached the one-shot chain wait and staged its
-/// resync" of the E4-2 cases. A shared-node signal can take the wait first, so the case's own signal
-/// is lost and the wait times out. On timeout: skip when more chain signals were counted than the
-/// case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and E2-12).
+/// resync" of the E4-2 cases. A shared-node signal can take the wait first, so the case's own
+/// signal is lost and the wait times out. On timeout: skip when more chain signals were counted
+/// than the case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and
+/// E2-12).
 template <typename Harness>
 void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_signals) {
     if (eventually([&] { return h.counters().chain_same_resync > resync0; }, kDeafBound))
@@ -33804,7 +33807,8 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
                     CHECK(opens_est >= ChainRig::kNodes);
                     // A prompt-repair pull adds an arm with no new signal: `chain_repair_pulls`.
                     const auto d = h.counters();
-                    CHECK(opens_est <= ChainRig::kNodes * (1 + d.chain_signals + d.chain_repair_pulls));
+                    CHECK(opens_est <=
+                          ChainRig::kNodes * (1 + d.chain_signals + d.chain_repair_pulls));
                 });
         }
         h.apply(chain_controls(20ms, st));
@@ -34779,7 +34783,8 @@ TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node res
     CHECK((h.fired() - fired_base) == (c.chain_same_resync - c0.chain_same_resync));
     CHECK(c.chain_verify_launched >= 3); // the floor lets them repeat
     // #9972: a delta from c0, so a verification a shared signal earned during set-up (before c0)
-    // is not charged to the churn window; the floor spacing bounds the rest. Never tighter than the absolute bound.
+    // is not charged to the churn window; the floor spacing bounds the rest. Never tighter than the
+    // absolute bound.
     CHECK(c.chain_verify_launched - c0.chain_verify_launched <=
           static_cast<std::uint64_t>(churn_ms / 200) + 6);
     CHECK(c.probe_launched - c.chain_verify_launched ==
@@ -35578,8 +35583,8 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         h.apply(ctl(50ms)); // a periodic verification launches and parks on its worker
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
         // #9972: the signal count AT THE PARK, before this case's own change (which signals the
-        // chain by design, so a count taken afterwards is never 0): a signal counted before the park
-        // is what can make the parked job an event verification.
+        // chain by design, so a count taken afterwards is never 0): a signal counted before the
+        // park is what can make the parked job an event verification.
         const auto signals_at_park = h.counters().chain_signals;
         h.apply(ctl(86400s)); // no further one while the case settles
         if (change) {
@@ -35612,13 +35617,15 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
         if (change) {
             // #9972: the exact count of 1 needs the parked job to be the PERIODIC verification (it
-            // carries no chain, so its commit keeps the old one). A shared-node signal (HKCU\Software,
-            // node 1) counted before the park can make the parked job an EVENT verification (it
-            // re-arms the chain, so nothing is kept) and absorb the periodic one. The baseline is the
-            // count AT THE PARK: this case's own change signals the chain by design.
+            // carries no chain, so its commit keeps the old one). A shared-node signal
+            // (HKCU\Software, node 1) counted before the park can make the parked job an EVENT
+            // verification (it re-arms the chain, so nothing is kept) and absorb the periodic one.
+            // The baseline is the count AT THE PARK: this case's own change signals the chain by
+            // design.
             const auto kept_stale = c.chain_kept_stale - c0.chain_kept_stale;
             if (signals_at_park != 0)
-                chain_exact_counts_skipped("W6 forced: a shared-node signal arrived before the park");
+                chain_exact_counts_skipped(
+                    "W6 forced: a shared-node signal arrived before the park");
             else
                 CHECK(kept_stale == 1);
         } else {
@@ -36019,8 +36026,8 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
-        // up to one floor later, inside this window, which would detect the mutation.
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
         const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
@@ -36066,8 +36073,8 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
             [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
             kDeafBound));
     } else {
-        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
-        // up to one floor later, inside this window, which would detect the mutation.
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
         const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
@@ -36109,8 +36116,8 @@ TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught
         REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
                            kDeafBound * 2));
     } else {
-        // #9972: since creation, not since c0: a signal counted before c0 earns an event verification
-        // up to one floor later, inside this window, which would detect the mutation.
+        // #9972: since creation, not since c0: a signal counted before c0 earns an event
+        // verification up to one floor later, inside this window, which would detect the mutation.
         const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
@@ -36665,13 +36672,14 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     const auto launched0 = counters().chain_verify_launched;
     if (!eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound)) {
         // The anchor made ONE signal of this case's own. A second one is another job's write on a
-        // shared chain node that re-owed the debt after the anchoring launch: the 4 s floor keeps it
-        // owed for about half of this 8 s wait. With fewer than two signals the debt really did not settle: a
-        // failure (#9972).
+        // shared chain node that re-owed the debt after the anchoring launch: the 4 s floor keeps
+        // it owed for about half of this 8 s wait. With fewer than two signals the debt really did
+        // not settle: a failure (#9972).
         const auto signals_seen = counters().chain_signals;
         mech->stop();
         if (signals_seen >= 2)
-            chain_inconclusive_skip("E2-12: a shared-node signal re-owed the debt after the anchor");
+            chain_inconclusive_skip(
+                "E2-12: a shared-node signal re-owed the debt after the anchor");
         FAIL("E2-12: the anchoring event verification never settled the chain debt (chain_signals "
              << signals_seen << ")");
     }
@@ -36951,7 +36959,8 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
                 CHECK(retired == c.chain_installed_total);
                 CHECK(repointed == c.chain_installed_total);
             },
-            [&] { // a record is made just BEFORE its install is counted: at most one install in flight
+            [&] { // a record is made just BEFORE its install is counted: at most one install in
+                  // flight
                 CHECK(retired <= c.chain_installed_total + 1);
                 CHECK(repointed <= c.chain_installed_total + 1);
                 // The case's own cycles each waited for an install, so each has its records: the
