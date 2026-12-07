@@ -171,7 +171,8 @@ a switch per collector and a priority), written through
 ([REST API](rest-api.md#software-collection-settings)). Settings are managed by
 fleet administrators (the global `ManagementGroup:Write` grant, or the
 administrator role while RBAC enforcement is off); group-scoped delegation is
-not part of this build.
+not part of this build. Deleting a group also removes its document and its change
+history (see [Collection settings the delete removes](management-groups.md#collection-settings-the-delete-removes)).
 
 A device belongs to many groups, so the server resolves one document for it:
 each group the device belongs to is a branch (a group that is an ancestor of

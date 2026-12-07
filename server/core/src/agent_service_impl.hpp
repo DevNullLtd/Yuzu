@@ -432,8 +432,8 @@ public:
     /// responses are labelled unverified. A null tracker records nothing (the same unverified
     /// outcome). An empty `execution_id` records "no execution" and never clears one already
     /// recorded for the same command id. The dashboard live result polls are readers of the
-    /// record: the Echo and hardware polls bind the record and its owner, the device cards bind
-    /// the plugin AND the action.
+    /// record: the Echo, hardware, DEX perf and device card polls bind the record, its plugin
+    /// and action, and (for an owner-bound poll) the dispatching operator.
     ///
     /// `latch` is for a loop that writes ONE record PER TARGET (see dispatch_record_policy.hpp):
     /// with it the write uses the short fan-out lease budget and, after the loop's first failed

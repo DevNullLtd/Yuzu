@@ -2480,6 +2480,7 @@ if build_server
       'unit/server/test_collection_settings_resolve.cpp',
       # per-group collection settings store (born-on-PG, [pg][store])
       'unit/server/test_software_collection_settings_store.cpp',
+      'unit/server/test_collection_settings_orphan_owner.cpp', # #7274: CollectionSettingsOrphanOwner sweep, guard variants, cap, targeted cleanup, wiring
       # collection-settings REST routes: null-dep shapes (no PG) + [pg][routes] real AuthRoutes gate over ManagementGroupStorePg/RbacStorePg
       'unit/server/test_software_collection_settings_routes.cpp',
       # heartbeat-driven settings push: decide_push table, snapshot and memo rules, golden vectors (fake reads, clock and send)
@@ -5490,6 +5491,20 @@ test('agent command-dedup fleet telemetry drift gate (#3663)',
 test('guardian baseline fleet signal drift gate (#5605)',
   _python3_test,
   args: [files('test_guardian_baseline_fleet_tags_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
+# tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
+# both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by
+# looping the table, agent_registry.cpp must clear, read and PUBLISH (os-labelled, gated on
+# reporting > 0) from it, agent.cpp must keep its one call site, metrics.md must have a row per
+# gauge and tag, and no alert may read them. The C++ pin test stays green under a coordinated
+# rename; this gate does not. Carries its own in-memory mutation self-test. No build required.
+test('guardian spark fault fleet signal drift gate (#7658)',
+  _python3_test,
+  args: [files('test_guardian_spark_fault_fleet_tags_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
