@@ -428,7 +428,7 @@ read deadline (30) fit the 60 second action budget (`static_assert`): a floor, n
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
 at least four times the worst healthy enumeration measured so far: a seeded directory of 1,000,000 entries listed with a warm cache took
 0.85 s at most (a local Mac host; 0.32 s on a local Linux lane, 0.41 s on a local Windows host; the README's Privileges table has each
-figure and its scope). The largest real directory on each host, a cold cache and the Windows 11 lab VMs are not yet measured.
+figure and its scope). The largest real directory found by a read-only scan of each host, listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
 the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
