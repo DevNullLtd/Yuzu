@@ -20940,10 +20940,11 @@ void RestApiV1::register_routes(
             "counter");
         metrics_registry->describe(
             live::kPollRecordLookupDegradedMetric,
-            "Result polls of the Echo tree and hardware CI surfaces whose server dispatch-record "
-            "read degraded and so read no stored row, by surface (echo_tree, hardware_ci or "
-            "other) and reason (pool_exhausted, query_failed, tracker_unavailable or other); a "
-            "miss, a mismatch or an owner refusal is never counted",
+            "Result polls of the Echo tree, hardware CI and DEX performance panel surfaces whose "
+            "server dispatch-record read degraded and so read no stored row, by surface "
+            "(echo_tree, hardware_ci, dex_perf or other) and reason (pool_exhausted, "
+            "query_failed, tracker_unavailable or other); a miss, a mismatch or an owner refusal "
+            "is never counted",
             "counter");
         // Pre-seed every series of the closed label set to 0 (observability-conventions.md:
         // bounded-label counters exist from boot), so an increase() or absent() rule sees the

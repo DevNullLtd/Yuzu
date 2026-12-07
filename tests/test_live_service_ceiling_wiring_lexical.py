@@ -414,6 +414,12 @@ def self_test(server: str, rest: str, mcp: str, device: str, prov: str) -> list[
                 device_problems,
                 device.replace("yuzu::server::RequireOwner{std::move(admits)})",
                                "yuzu::server::NoOwnerCheck{})", 1))
+    # The ban on NoOwnerCheck is independent of the RequireOwner clause: keep the real bind and add
+    # the weaker policy beside it (QE-P2 observation).
+    expect_fail("a NoOwnerCheck named beside the real owner bind", device_problems,
+                device.replace("yuzu::server::RequireOwner{std::move(admits)})",
+                               "yuzu::server::RequireOwner{std::move(admits)}); "
+                               "(void)yuzu::server::NoOwnerCheck{}", 1))
     expect_fail("a dashboard owner predicate that admits everyone", device_problems,
                 device.replace("return record_owner_admits_fn_(*session, rec);", "return true;", 1))
     expect_fail("a dashboard owner predicate that reads no session", device_problems,

@@ -15074,9 +15074,10 @@ private:
     /// principal, no `exec_visible`, no elevation fields) but whose result polls must bind to the
     /// operator who dispatched. `sess` is read ONLY to derive the owner through
     /// `stamp_record_owner`; nothing else is copied from it, so this cannot turn an arbitrary
-    /// operator dispatch into a system-authorized one. The dispatch audit row therefore says
-    /// system while the command record says the operator. The shared `command_dispatch_fn`
-    /// (policy evaluator, preflight, REST) is untouched and still records ''.
+    /// operator dispatch into a system-authorized one. The dispatch AUTHORIZATION identity is
+    /// therefore system while the command record says the operator; the operator-named evidence
+    /// rows (`dex.device.*.query`, `device.live.<kind>`) name the session account. The shared
+    /// `command_dispatch_fn` (policy evaluator, preflight, REST) is untouched and still records ''.
     yuzu::server::DispatchCaller derive_live_dispatch_caller(const auth::Session& sess) {
         auto caller = yuzu::server::DispatchCaller{.system = true};
         yuzu::server::stamp_record_owner(caller, sess);

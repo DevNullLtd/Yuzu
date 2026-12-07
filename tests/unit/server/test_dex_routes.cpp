@@ -2215,6 +2215,8 @@ struct DexPollHarness {
     int dispatched = 0;
     std::string dispatched_for; ///< username of the session the last dispatch received
     std::vector<std::string> audited;
+    bool audit_ok = true;      ///< false: the audit writer reports a row it could not store
+    bool audit_throws = false; ///< true: the audit writer throws after recording the row
     DexRoutes routes;
     yuzu::server::test::TestRouteSink sink; // after `routes`: its handlers capture `this`
 
@@ -2237,7 +2239,9 @@ struct DexPollHarness {
                             const std::string& result, const std::string&,
                             const std::string& target_id, const std::string& detail) -> bool {
             audited.push_back(action + "|" + result + "|" + target_id + "|" + detail);
-            return true;
+            if (audit_throws)
+                throw std::runtime_error("audit DB write blew up");
+            return audit_ok;
         };
         auto dispatch = [this](const auth::Session& sess, const std::string&, const std::string&,
                                const std::vector<std::string>&, const std::string&,
@@ -2412,6 +2416,23 @@ TEST_CASE("DEX owner bind: a degraded record read renders pending and is counted
     CHECK(h.seams.total_degrades() == 2);
 }
 
+TEST_CASE("DEX owner bind: a degrade with no degrade counter wired renders pending and counts nothing",
+          "[dex][perf][routes][owner_bind]") {
+    // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
+    const auto c = dex_poll_cards()[static_cast<std::size_t>(GENERATE(0, 1))];
+    INFO(c.name);
+    DexPollHarness h;
+    h.rows = {dex_poll_answer(c.data)};
+    h.seams.degrade[kDexPollCmd] = "query_failed";
+    h.routes.set_poll_record_degrade_fn({}); // unwired: a degrade has nowhere to be counted
+    std::unique_ptr<httplib::Response> r;
+    REQUIRE_NOTHROW(r = h.sink.Get(c.result_url));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(h.response_reads == 0);
+    CHECK(h.seams.total_degrades() == 0);
+}
+
 TEST_CASE("DEX owner bind: a malformed command id never reaches the record lookup",
           "[dex][perf][routes][owner_bind]") {
     // One pass per card (GENERATE, not a loop: a SECTION inside a loop runs for its first pass only).
@@ -2422,7 +2443,9 @@ TEST_CASE("DEX owner bind: a malformed command id never reaches the record looku
     const std::string base =
         c.result_url.substr(0, c.result_url.find("command_id=") + 11 /*len("command_id=")*/);
     const std::string tail = c.result_url.substr(c.result_url.find("&agent_id="));
-    for (const char* bad : {"echo-a.b", "echo-a;b", "echo-a/b", "echo-a'b", "echo-a_b$"}) {
+    // "%00" is a decoded NUL byte, which no id character class admits.
+    for (const char* bad :
+         {"echo-a.b", "echo-a;b", "echo-a/b", "echo-a'b", "echo-a_b$", "echo-a%00b"}) {
         INFO(bad);
         auto r = h.sink.Get(base + bad + tail);
         REQUIRE(r);
@@ -2473,6 +2496,29 @@ TEST_CASE("DEX owner bind: the run arm stamps the operator and refuses a service
         CHECK(h.audited[0] ==
               std::string(c.audit_verb) + "|failure|WS-1|service_scoped_refused");
         CHECK(r->get_header_value("Sec-Audit-Failed").empty());
+    }
+    SECTION("a refusal whose audit row cannot be stored still refuses and flags the response") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        h.audit_ok = false;
+        auto r = h.sink.Get(c.run_url);
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(r->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the refusal also covers a throwing audit writer") {
+        DexPollHarness h;
+        h.service_scope = "svc";
+        h.audit_throws = true;
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(c.run_url));
+        REQUIRE(r);
+        CHECK(h.dispatched == 0);
+        CHECK(h.audited.size() == 1);
+        CHECK(r->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
     }
 }
 
@@ -2610,7 +2656,7 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         auto timeout = sink.Get(
             "/fragments/dex/device/perf/result?command_id=echo-deadbeef&agent_id=WS-1&n=20");
         REQUIRE(timeout);
-        CHECK(timeout->body.find("timed out") != std::string::npos);
+        CHECK(timeout->body.find("No result is shown for this command") != std::string::npos);
         CHECK(timeout->body.find("hx-trigger") == std::string::npos);
     }
 

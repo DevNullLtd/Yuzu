@@ -818,8 +818,8 @@ public:
     /// registration). Both ingest paths resolve it through `lookup_command_record`; a response
     /// whose command id has no record is labelled `kUnverifiedProvenanceLabel`
     /// (response_provenance.hpp), never trusted from the id the agent echoes. The dashboard live
-    /// result polls are readers too: the Echo and hardware polls bind the record and its owner,
-    /// the device cards bind the plugin AND the action.
+    /// result polls are readers too: the Echo, hardware, DEX perf and device card polls bind the
+    /// record, its plugin and action, and (for an owner-bound poll) the dispatching operator.
     ///
     /// ONE upsert, never a DELETE. Semantics on a repeated `command_id` (an outbox re-drive reuses
     /// the id of the same occurrence; a fan-out shares one id): the PLUGIN, THE ACTION AND THE
@@ -857,7 +857,8 @@ public:
     ///
     /// `owner_key` (#9163, migration 13) is the opaque `execution_owner_key` string of the
     /// operator session that dispatched the command; empty (the default) means "no owner" and is
-    /// what every system, scheduler and hand-built caller records. An empty owner owns nothing: a
+    /// what every dispatch that does not go through `derive_dispatch_caller` or
+    /// `derive_live_dispatch_caller` records (a system or scheduler dispatch, a hand-built caller). An empty owner owns nothing: a
     /// reader that binds a poll to an owner must refuse a record whose owner is empty. An incoming
     /// empty owner never erases a stored one. OWNER CONFLICT: when the id is already recorded with
     /// a NON-EMPTY owner and `owner_key` is non-empty and DIFFERENT, the write changes NOTHING (not

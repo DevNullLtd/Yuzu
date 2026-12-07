@@ -118,7 +118,9 @@ struct LiveHarness {
     std::vector<std::pair<std::string, std::string>> seen_dispatches; // ALL (plugin,action)
     std::vector<DexAgentResponse> fake_rows;                  // default response store contents
     std::unordered_map<std::string, std::vector<DexAgentResponse>> rows_by_cmd; // per-command override
-    std::string audited;                                      // "action|result|target_id"
+    std::string audited;                                      // "action|result|target_id" (the LAST row)
+    std::string audited_detail;                               // the LAST row's detail text
+    int audit_count = 0;                                      // rows written, to observe "exactly one"
     bool allow_execute = true;
     bool audit_ok = true;      // #1647: flip to drop the evidence row (audit_fn → false)
     bool audit_throws = false; // #1647: flip to throw a bad_alloc-class fault from audit_fn
@@ -219,8 +221,10 @@ struct LiveHarness {
         };
         auto audit = [this](const httplib::Request&, const std::string& a, const std::string& r,
                             const std::string&, const std::string& tid,
-                            const std::string&) -> bool {
+                            const std::string& detail) -> bool {
             audited = a + "|" + r + "|" + tid;
+            audited_detail = detail;
+            ++audit_count;
             // #1647: the row is recorded before the throw so `audited` still proves the
             // site was reached; the throw then exercises the shared helper's catch-arm.
             if (audit_throws)
@@ -423,7 +427,7 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         REQUIRE(r);
         CHECK(r->body.find("No processes returned") != std::string::npos); // empty result rendered
         CHECK(r->body.find("hx-trigger") == std::string::npos);            // not re-polled
-        CHECK(r->body.find("timed out") == std::string::npos);             // NOT a false timeout
+        CHECK(r->body.find("No result is shown") == std::string::npos);             // NOT a false timeout
     }
     SECTION("command_id whose prefix doesn't match the kind's plugin is rejected") {
         LiveHarness h;
@@ -438,7 +442,7 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         auto r = h.sink.Get(
             "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=40");
         REQUIRE(r);
-        CHECK(r->body.find("timed out") != std::string::npos);
+        CHECK(r->body.find("No result is shown") != std::string::npos);
         CHECK(r->body.find("hx-trigger") == std::string::npos);
     }
     SECTION("below the attempt cap keeps polling (cap raised for hash latency)") {
@@ -446,7 +450,7 @@ TEST_CASE("device live result: output renders, server survives the poll", "[devi
         auto r = h.sink.Get(
             "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=20");
         REQUIRE(r);
-        CHECK(r->body.find("timed out") == std::string::npos); // 20 < 40 -> still polling
+        CHECK(r->body.find("No result is shown") == std::string::npos); // 20 < 40 -> still polling
         CHECK(r->body.find("&amp;n=21") != std::string::npos);
     }
 }
@@ -994,6 +998,8 @@ TEST_CASE("device live run: a service-scoped session is refused before any dispa
         CHECK(r->body.find(refusal) != std::string::npos);
         CHECK(r->body.find("hx-get") == std::string::npos); // not the polling card
         CHECK(h.audited == verb + "|failure|a-1");
+        CHECK(h.audit_count == 1);
+        CHECK(h.audited_detail == "service_scoped_refused");
         CHECK(r->get_header_value("Sec-Audit-Failed").empty());
     }
     SECTION("the same on the process_tree card, which would dispatch a second pair") {
@@ -1022,6 +1028,7 @@ TEST_CASE("device live run: a service-scoped session is refused before any dispa
         REQUIRE_NOTHROW(r = h.sink.Get(run));
         REQUIRE(r);
         CHECK(h.dispatched == 0);
+        CHECK(h.audit_count == 1);
         CHECK(r->body.find(refusal) != std::string::npos);
     }
     SECTION("a ceiling that denies the pair keeps its own note, not this refusal") {

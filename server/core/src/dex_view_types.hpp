@@ -1,7 +1,6 @@
 #pragma once
 
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn's return type
-#include <yuzu/server/auth.hpp> // auth::Session: DexDispatchFn's owner-stamping parameter (#9703)
 #include "dex_window.hpp" // ADR-0031 WS-A4: dex_iso_since (+ the window/os resolvers) -- pure, re-exported here
 
 /// @file dex_view_types.hpp
@@ -10,10 +9,7 @@
 /// to drag in the whole DEX surface — `dex_routes.hpp` itself transitively pulls
 /// store headers (`app_perf_daily_store.hpp`/`app_perf_fleet_store.hpp` via
 /// `dex_app_perf_ui.hpp` -> `dex_app_perf_model.hpp`). This header's own include
-/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` + `auth.hpp` only);
-/// verify manually on every change (no automated check covers this header yet;
-/// `scripts/ci/check-seam-closure.py` only enforces the `network`/`verify`/
-/// `compliance` families today).
+/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` + `auth.hpp` only).
 ///
 /// `dex_routes.hpp` includes this header and its own `DexRoutes::DispatchFn` /
 /// `::ResponsesFn` / `::AuditFn` nested aliases now just re-point at the
@@ -26,6 +22,8 @@
 #include <vector>
 
 #include <httplib.h>
+
+#include <yuzu/server/auth.hpp> // auth::Session: DexDispatchFn's owner-stamping parameter (#9703)
 
 namespace yuzu::server {
 
@@ -44,8 +42,8 @@ struct DexAgentResponse {
     std::string plugin{};
 };
 
-/// A4: dispatch a plugin command to specific agents (same 5-param shape as
-/// DashboardRoutes' DispatchFn). Used ONLY for the canned `echo.sql` device
+/// A4: dispatch a plugin command to specific agents (the same shape as DashboardRoutes'
+/// DispatchFn, plus a leading `Session`). Used ONLY for the canned `echo.sql` device
 /// perf query. May be empty → the perf panel renders "unavailable".
 ///
 /// #9163/#9703: the leading `Session` is the operator the panel was rendered for. It is passed ONLY so

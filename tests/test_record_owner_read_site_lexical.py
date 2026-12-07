@@ -55,6 +55,19 @@ STAMP_HDR = (r"inline void stamp_record_owner\(DispatchCaller& caller, const aut
 DERIVE_HDR = r"DispatchCaller derive_dispatch_caller\(const auth::Session& sess\)\s*\{"
 LIVE_HDR = r"DispatchCaller derive_live_dispatch_caller\(const auth::Session& sess\)\s*\{"
 STAMP_CALL = r"\bstamp_record_owner\(\s*caller\s*,\s*sess\s*\)"
+# The two wiring lambdas (DexRoutes and DeviceRoutes dispatch closures) derive the live caller from
+# THEIR OWN session parameter, named `sess`, and forward it through command_dispatch_caller_fn: an
+# argument of `auth::Session{}`, another variable or nothing at all would compile or stamp the wrong
+# operator (QE-P2-2). The literal `""` is the execution id (its comment is stripped by `_code`).
+LIVE_LAMBDA = (r"\[this, command_dispatch_caller_fn\]\(\s*const (?:yuzu::server::)?auth::Session& sess,"
+               r"[^{}]*?\)\s*->\s*(?:yuzu::server::)?ConfinedDispatchOutcome\s*\{\s*"
+               r"return command_dispatch_caller_fn\(plugin, action, agent_ids, scope_expr, parameters,\s*"
+               r"\"\",\s*derive_live_dispatch_caller\(sess\)\);\s*\}")
+# command_dispatch_caller_fn itself must hand the CALLER it was given on to dispatch_confined, so the
+# stamped `record_owner` reaches the record call in build_classified_command.
+CALLER_FN = (r"auto command_dispatch_caller_fn\s*=\s*\[this\]\([^{}]*?const yuzu::server::DispatchCaller& caller\)"
+             r"\s*->\s*yuzu::server::ConfinedDispatchOutcome\s*\{\s*return dispatch_confined\(plugin, action, "
+             r"agent_ids, scope_expr, parameters,\s*execution_id, caller, false\);\s*\}")
 # The live derivation is held to exactly this body (whitespace-normalised): the system caller, the
 # stamp, the return. A copied operator field would turn an operator dispatch into a system one.
 LIVE_BODY = ("auto caller = yuzu::server::DispatchCaller{.system = true}; "
@@ -180,6 +193,14 @@ def problems(files: dict[str, str]) -> list[str]:
     if uses != 3:
         errs.append(f"{SERVER}: derive_live_dispatch_caller must be named exactly 3 times (its definition and "
                     f"the DexRoutes and DeviceRoutes dispatch closures), found {uses}")
+    wired = len(re.findall(LIVE_LAMBDA, st))
+    if wired != 2:
+        errs.append(f"{SERVER}: expected exactly 2 dispatch closures of the shape `[this, command_dispatch_caller_fn]"
+                    f"(const auth::Session& sess, ...) {{ return command_dispatch_caller_fn(..., "
+                    f"derive_live_dispatch_caller(sess)); }}` (each deriving from its OWN session parameter), found {wired}")
+    if len(re.findall(CALLER_FN, st)) != 1:
+        errs.append(f"{SERVER}: command_dispatch_caller_fn must be exactly one closure that forwards its "
+                    f"`caller` argument to dispatch_confined (the stamped record_owner rides it)")
     for rel, src in files.items():
         if rel != SERVER and "derive_live_dispatch_caller" in _code(src):
             errs.append(f"{rel}: names derive_live_dispatch_caller; it is wired only from server.cpp")
@@ -247,6 +268,17 @@ def self_test(files: dict[str, str]) -> list[str]:
     expect_fail("the live derivation wired from a third site", SERVER, "/*execution_id=*/\"\",\n",
                 "/*execution_id=*/\"\",\n                                                  "
                 "(void)derive_live_dispatch_caller(sess),\n")
+    live_call = "derive_live_dispatch_caller(sess));\n            },"
+    for name, new in (("the wiring lambda stamping from a default-constructed session",
+                       "derive_live_dispatch_caller(auth::Session{}));\n            },"),
+                      ("the wiring lambda stamping from another variable",
+                       "derive_live_dispatch_caller(this_other));\n            },"),
+                      ("the wiring lambda dropping the session argument",
+                       "derive_live_dispatch_caller());\n            },")):
+        expect_fail(name, SERVER, live_call, new)
+    expect_fail("command_dispatch_caller_fn dropping the caller", SERVER,
+                "execution_id, caller, /*broadcast_on_none=*/false);",
+                "execution_id, yuzu::server::DispatchCaller{.system = true}, /*broadcast_on_none=*/false);")
     return errs
 
 

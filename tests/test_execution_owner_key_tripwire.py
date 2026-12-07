@@ -305,7 +305,7 @@ INERT_OWNER_KEY_HANDLERS = {
     (_SRC + "workflow_routes.cpp", "/sse/executions/([A-Za-z0-9_-]{1,128})"): 1,
     # #9163: the ONE owner-admits closure `record_owner_admits_fn`, `execution_owner_key(sess).owns(rec)`,
     # built once beside `command_dispatch_caller_fn` and injected into every poll surface that binds an
-    # owner (the Echo tree and hardware CI): a second inline copy is a second derivation of the
+    # owner (the Echo tree, hardware CI, DEX perf and the device cards): a second inline copy is a second derivation of the
     # polling side's key, so the count is frozen at one. The handler id is `<anonymous>` (the lambda
     # has no string literal in its header).
     (_SRC + "server.cpp", "<anonymous>"): 1,

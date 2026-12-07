@@ -607,7 +607,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                                                 "Agent", id, "service_scoped_refused");
             note(res, "Service-scoped API tokens cannot run this tool, because its results can "
                       "only be read by the operator who ran it and a service-scoped token has no "
-                      "such identity.");
+                      "such identity. Use an operator session.");
             return;
         }
         const auto dispatch_outcome =
@@ -615,8 +615,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Optional SECONDARY dispatch joined at render (process_tree -> connections).
-        // Dispatched to the SAME device; the result route polls it best-effort. A service-scoped
-        // session whose ceiling lacks the second pair gets the tree alone, as REST and MCP serve it.
+        // Dispatched to the SAME device; the result route polls it best-effort. The omit branch
+        // below is unreachable while a service-scoped session is refused above (#9163, Decision
+        // A); it stays as defence in depth because REST and MCP share the ceiling helper and
+        // serve a service-scoped caller the tree alone.
         std::string command_id2;
         if (!lk->plugin2.empty() && sent > 0 && ceiling.secondary_omit.empty()) {
             const auto outcome2 = dispatch_fn_(*session, lk->plugin2, lk->action2, {id}, "", {});
@@ -840,8 +842,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             return;
         }
         if (attempt >= kMaxAttempts) {
-            note(res, "No response from the device (timed out) &mdash; it may have gone offline. "
-                      "Reload to retry.");
+            note(res, "No result is shown for this command. It may belong to another operator, "
+                      "or the device may not have answered. Reload to retry.");
             return;
         }
         res.set_content(live_pending(command_id, command_id2, id, kind, attempt + 1),

@@ -2168,10 +2168,12 @@ namespace {
 // A service-scoped token (`token_scope_service` non-empty) owns nothing the result polls bind
 // (`execution_owner_key` is empty for it), so a perf or procperf query it dispatched could never be
 // read back. The two run arms refuse it BEFORE dispatching, with this operator-visible note (#9163,
-// Decision A), the same text as the Echo run arms.
+// Decision A: a service-scoped session owns nothing, so its result can never render, and refusing
+// before the dispatch avoids work nobody can read), the same text as the Echo run arms.
 constexpr const char* kServiceScopedRunRefusal =
     "Service-scoped API tokens cannot run this tool, because its results can only be read by the "
-    "operator who ran it and a service-scoped token has no such identity.";
+    "operator who ran it and a service-scoped token has no such identity. Use an operator "
+    "session.";
 
 } // namespace
 
@@ -3325,8 +3327,8 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
             return;
         }
         if (attempt >= 20) {
-            note(res, "No response from the device (timed out) &mdash; it may have gone "
-                      "offline. Reload the page to retry.");
+            note(res, "No result is shown for this command. It may belong to another operator, "
+                      "or the device may not have answered. Reload to retry.");
             return;
         }
         res.set_content(pending_div(command_id, id, attempt + 1), "text/html; charset=utf-8");
@@ -3493,8 +3495,9 @@ void DexRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm
                      return;
                  }
                  if (attempt >= 20) {
-                     note(res, "No response from the device (timed out) &mdash; it may have "
-                               "gone offline. Reload the page to retry.");
+                     note(res, "No result is shown for this command. It may belong to another "
+                               "operator, or the device may not have answered. Reload to "
+                               "retry.");
                      return;
                  }
                  res.set_content(procperf_pending(command_id, id, attempt + 1, w),
