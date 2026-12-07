@@ -44,6 +44,8 @@ verdict_test_() ->
        fun first_arm_verdict_is_cast/0},
       {"E6 a verdict in the other success arm is cast too, from the timer flush",
        fun second_arm_verdict_is_cast/0},
+      {"#9214 the verdict carries the server's directory-unknown count, 0 when absent or malformed",
+       fun verdict_carries_directory_unknown_count/0},
       {"E6 no key, an empty list or truncated=false casts nothing",
        fun no_verdict_means_no_cast/0},
       {"E7 error results never cast",
@@ -96,8 +98,9 @@ setup() ->
         ok
     end),
     %% The buffer hands the verdict over with its batch facts (#5695).
-    meck:expect(yuzu_gw_upstream, replay_sessions, fun(Ids, _Verdict) ->
+    meck:expect(yuzu_gw_upstream, replay_sessions, fun(Ids, Verdict) ->
         rec({cast, Ids}),
+        rec({verdict, Verdict}),
         ok
     end),
     %% A long interval: flushes only happen when the test asks for one.
@@ -140,6 +143,19 @@ second_arm_verdict_is_cast() ->
     flush_msg({ok, #{unknown_session_ids => [S1, <<>>]}, #{}}),
     ?assertEqual([[S1]], casts()),
     ?assertEqual(1, dropped(malformed)).
+
+%% #9214: only the directory-unknown count is evidence the server lost its state.
+verdict_carries_directory_unknown_count() ->
+    S1 = <<"verdict-du-1">>,
+    Base = #{acknowledged_count => 0, unknown_session_ids => [S1]},
+    [ok = flush_sync({ok, maps:merge(Base, Extra), #{}})
+     || Extra <- [#{directory_unknown_session_count => 3},
+                  #{directory_unknown_session_count => 0},
+                  #{},
+                  #{directory_unknown_session_count => -1},
+                  #{directory_unknown_session_count => <<"x">>}]],
+    ?assertEqual([3, 0, 0, 0, 0],
+                 [maps:get(unknown, V) || V <- verdicts()]).
 
 no_verdict_means_no_cast() ->
     Control = <<"verdict-control">>,
@@ -483,6 +499,9 @@ entries() ->
 
 casts() ->
     [Ids || {cast, Ids} <- entries()].
+
+verdicts() ->
+    [V || {verdict, V} <- entries()].
 
 events(Name) ->
     [{Meas, Meta} || {event, N, Meas, Meta} <- entries(), N =:= Name].

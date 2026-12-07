@@ -97,6 +97,7 @@
 #include "discovery_store.hpp"
 #include "engine_principal_store.hpp"
 #include "execution_event_bus.hpp"
+#include "execution_scope_rules.hpp" // #9163: execution_owner_key + record_owner_of (the record owner stamp)
 #include "execution_tracker.hpp"
 #include "gateway.grpc.pb.h"
 #include "grpc_on_behalf_interceptor.hpp"
@@ -337,6 +338,7 @@
 #include "integrations_routes.hpp" // System "Integrations" page + its page script
 #include "viz_routes.hpp"
 #include "webhook_routes.hpp"
+#include "poll_record_degrade_metric.hpp" // #9163: make_poll_record_degrade_fn (the second degraded-lookup counter)
 #include "live_outcome.hpp" // #2146: kLiveInFlightMetric (the live-read gauge refreshed at the maintenance tick)
 #include "workflow_execute.hpp" // #2146: kWorkflowRun metric names, admit_workflow_run budget
 #include "workflow_routes.hpp"
@@ -2805,7 +2807,8 @@ public:
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
                           "File search job store writes that could not run (create_job, "
                           "claim_for_dispatch, revert_claim, advance_job, finish_job, "
-                          "record_answer), by reason (store_not_open/pool_acquire_timeout/"
+                          "record_answer, run_retention_prune), by reason "
+                          "(store_not_open/pool_acquire_timeout/"
                           "query_error); a guarded miss is not a degrade",
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
@@ -6322,6 +6325,10 @@ public:
                               "(database reachable but the file_search_job_store schema could not "
                               "be created/opened)");
                 startup_failed_ = true;
+            } else if (cfg_.file_search_job_retention_disable) {
+                spdlog::warn("file search job retention is disabled "
+                             "(--file-search-job-retention-disable): job rows are kept "
+                             "indefinitely");
             }
         }
 
@@ -15128,6 +15135,11 @@ private:
             // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
             // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
             .service_scoped = !sess.token_scope_service.empty(),
+            // #9163: the ONE stamping site of the record owner. `execution_owner_key` is empty for
+            // a service-scoped session and for an empty username, so those record '' (owns
+            // nothing). Never an authorization input; read only at the record call in
+            // `build_classified_command`.
+            .record_owner = yuzu::server::record_owner_of(yuzu::server::execution_owner_key(sess)),
         };
     }
 
@@ -15944,9 +15956,16 @@ private:
         // loop, and once per call otherwise. Honest limit: the record proves the server issued
         // this command id for this plugin and action; an endpoint it was sent to can still replay
         // that id on a frame of its own, and the content of a frame is not validated.
+        //
+        // #9163: the record also carries the OWNER, the caller's `record_owner` (stamped only by
+        // `derive_dispatch_caller`; empty for every other caller, which then owns nothing). This
+        // is the one place it is read, and it is never an authorization input. A write refused
+        // because the id is already recorded for a different owner is logged by the tracker and is
+        // NOT counted as a degrade (it is not a store outage; see
+        // `AgentServiceImpl::record_command_dispatch`).
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
                                                finalized->wire().action(), execution_id,
-                                               record_latch);
+                                               record_latch, caller.record_owner);
 
         // Moved, never copied: a copy would hold a second plaintext of any delivered secret.
         return std::move(*finalized);
@@ -18537,9 +18556,9 @@ private:
             auto session = auth_routes_->resolve_session(req);
 
             if (!session) {
-                // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy):
-                // machine paths (`/api/`, `/events`, `/mcp/`, the `/metrics` scrape) get 401
-                // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
+                // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy,
+                // which names the machine paths): they get 401 JSON, an htmx panel gets
+                // 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
                     unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
                 // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
@@ -20101,6 +20120,31 @@ private:
                                      execution_id, caller, /*broadcast_on_none=*/false);
         };
 
+        // The ONE owner-admits closure of the result polls that bind a stored result to the operator
+        // who dispatched it (#9163): `execution_owner_key(session).owns(record)`, true only for a
+        // non-empty key equal to the record's owner (a service-scoped session and an empty username
+        // have an empty key and own nothing). Built ONCE here and handed to every poll surface that
+        // takes it, so there is one derivation of the polling side's key and the route
+        // translation units name neither the key type nor the tracker.
+        const yuzu::server::SessionRecordOwnerAdmitsFn record_owner_admits_fn =
+            [](const yuzu::server::auth::Session& sess, const yuzu::server::CommandRecord& rec) {
+                return yuzu::server::execution_owner_key(sess).owns(rec);
+            };
+        // The ONE record lookup of the result polls that bind to a dispatch record (#9163), shared
+        // by the Echo tree and the Hardware Actions poll: the same tracker read the device cards
+        // use. `execution_tracker_` is read per call and a missing tracker reports a degrade so a
+        // poll reads nothing.
+        const yuzu::server::CommandRecordLookupFn poll_command_record_fn =
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+            if (!execution_tracker_) {
+                if (degrade_reason)
+                    *degrade_reason = "tracker_unavailable";
+                return std::nullopt;
+            }
+            return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+        };
+
         // ADR-1007 — a deliberate SIBLING of command_dispatch_caller_fn, not
         // a widening of it (see workflow_routes.hpp's ConcurrencyDispatchFn
         // doc comment for why). Routes through the identical dispatch_confined
@@ -20708,6 +20752,38 @@ private:
                                       e.what());
                     } catch (...) {
                         spdlog::error("device removal feed prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
+                // File search job rows (90 days after a device settled), on the same hourly
+                // cadence and its own tick constant. The drain stops at the first pass that did not
+                // delete a device row: the cap of a pass can be below kPruneCapPerPass (a failed
+                // pass lowers it, a completed one doubles it back), so the drain does not compare
+                // against the constant, and one empty pass ends it. ReplicaSafe, no leader_gate call:
+                // the guard's advisory lock lets one replica win a tick. The kill switch turns it off.
+                constexpr int kFileSearchJobPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (file_search_job_store_ && file_search_job_store_->is_open() &&
+                    !cfg_.file_search_job_retention_disable &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kFileSearchJobPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("file_search_job_store.run_retention_prune");
+                        for (int drain = 0;
+                             drain < 12 && !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned = file_search_job_store_->run_retention_prune();
+                            if (pruned < 0)
+                                spdlog::warn("file search job prune did not run (store not open "
+                                             "or the pass failed with nothing deleted); retrying "
+                                             "next hour");
+                            if (pruned <= 0)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("file search job prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("file search job prune threw unknown exception; "
                                       "continuing");
                     }
                 }
@@ -23416,6 +23492,15 @@ private:
                              // Execution:Execute) rather than only its own.
                              .sync_status_fn = sync_status_read_fn,
                              .sync_unfiltered_fn = sync_unfiltered_fn,
+                             // #9163: the Actions-lens result poll reads a stored row only for a
+                             // command id whose dispatch record names the plugin the id derives
+                             // and is owned by the polling session. The lookup and the owner
+                             // closure are the SAME objects the Echo polls get; none is wired
+                             // inline here. The `__sync__-` poll is deliberately not bound.
+                             .command_record_fn = poll_command_record_fn,
+                             .record_owner_admits_fn = record_owner_admits_fn,
+                             .poll_record_degrade_fn =
+                                 yuzu::server::live::make_poll_record_degrade_fn(&metrics_),
                              .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                              .forensics_visibility_fn = forensics_visibility_fn,
                              .forensics_plugins = forensics_plugins(),
@@ -24107,6 +24192,14 @@ private:
         // round — see the recorded-exception comment at their registration.
         echo_tree_routes_->set_fleet_read_fn(fleet_read_fn);
         echo_tree_routes_->set_metrics(&metrics_); // yuzu_echo_sources_push_total
+        // The result polls read a stored row only for a command id whose SERVER dispatch record
+        // names the plugin and action that card dispatched and is owned by the polling session
+        // (all three seams must be wired or no poll renders a result: fail closed). The lookup is
+        // the shared `poll_command_record_fn` declared with `record_owner_admits_fn`.
+        echo_tree_routes_->set_command_record_fn(poll_command_record_fn);
+        echo_tree_routes_->set_record_owner_admits_fn(record_owner_admits_fn);
+        echo_tree_routes_->set_poll_record_degrade_fn(
+            yuzu::server::live::make_poll_record_degrade_fn(&metrics_));
         // The capture-sources push stamps its rows from the session it resolved (never re-resolved).
         echo_tree_routes_->set_audit_as_session_fn(auth_routes_->audit_as_session_fn());
         // A refused push dispatch answers 403 (permission-class reasons) or 500 (catalogue fault),
