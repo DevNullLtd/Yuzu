@@ -394,8 +394,8 @@ of one walk on one device for 24 hours from its first use (`approval_continuatio
 approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
 same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval
 subject (#8502). A non-administrator can run a walk over raw MCP only. REST, the UI and definition runs give a non-administrator no
-way to redeem an approval and refuse the call; an administrator needs none. The first call of a walk spends the approval even when it
-reads nothing (`busy`, `bad_cursor`, #9561); a slice that carries a cursor rides the spent approval and consumes none. It is
+way to redeem an approval and refuse the call; an administrator needs none. The first call that uses an approval spends it even when it
+reads nothing (`busy`, or `bad_cursor` for a cursor the agent did not issue, #9561); a call that carries a cursor rides an already-spent approval and consumes none. It is
 on by default; the plugin-config kill switch turns it off (`?action=walk`). Declaring the continuation parameter on a row is a
 security decision recorded here, in the catalogue's `static_assert`s and in the capability tests.
 
