@@ -84,8 +84,7 @@ tier, with the wording in the plugin README.
 
 **SSH and OpenPGP objects.** An object of kind `ssh_cert`, `ssh_key` or `openpgp` is its own content, stored as
 read at the Forensics read tier (owner ruling 2026-12-06, roadmap Q4): an SSH certificate's key id and principals
-(users and hosts it is valid for) and an OpenPGP key's user ids (a name and an e-mail address as the key's owner
-wrote them) are rows, searchable by filter (`ssh.principal`, `openpgp.user_id`). An SSH certificate's critical option
+(users and hosts it is valid for) and an OpenPGP key's user ids (a name and an e-mail address as the key's owner wrote them and, in a keyring, those of the other people whose keys the owner holds) are rows, searchable by filter (`ssh.principal`, `openpgp.user_id`). An SSH certificate's critical option
 and extension names are typed fields; their values (a `force-command`, a `source-address`) exist only inside the
 certificate's own bytes, which the `bytes` rows return whole. **Never stored:** a key comment, an `authorized_keys`
 option value, and a known_hosts host name, salt or hash (a known_hosts line gives a hashed-or-plain flag and a host
@@ -95,12 +94,17 @@ user ids come from the keyblock's user id packets). Per-user SSH and OpenPGP fil
 roots of a Linux user's home read them, and every root of every OS reads a `.ssh` or `.gnupg` directory it meets under the
 owner rule below (D10a); `discover` reads the machine's SSH directory and the system keyrings (D5).
 
-**ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected.
+**Owner ruling, 2026-12-07, on per-user `known_hosts` and `~/.gnupg` keyrings.** Both stay in this slice, and the
+owner accepts both effects. (1) A known_hosts line yields the host key blob and so `ssh.fingerprint`, and `discover`
+reports the same fingerprint for the machine's own host `.pub` files: a holder of `Forensics:Read` can match the two
+and learn which servers each user connects to, which defeats `HashKnownHosts` for that reader and is behavioural
+personal data (ADR-0070 D8). The rows are visible at the Forensics read tier only, and `scan` stays gated
+`AdminOrApproval`. (2) A public keyring carries the names and e-mail addresses of other people (the key owner's
+correspondents), not only the key owner's.
+
+**ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the two declared departures below (fleet-wide versus single-target, and the DPIA), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
-- *Which files are read:* only the `.pub` halves and public keyrings. A private key file is never opened in a directory
-  named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or
-  by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is
-  not opened either. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
+- *Which files are read:* only the `.pub` halves and public keyrings. A private key file is not opened by name in a directory named `.ssh` or `.gnupg`: such a directory is read by file name only wherever a root meets it, by its dedicated root or by any other root (D10a), and the names are public material, so a certificate file or an extensionless file in one is not opened either. The guarantee is by name: a private key saved under an admitted name (`x.pub`, `authorized_keys`) is read whole and run through the line grammar, which emits nothing from it. The general `scan` rule sniffs the first 64 KiB of an extensionless file outside those directories
   and parses nothing (D10b).
 - *Link-safe opens, and the regular-file test:* the bounded reader's: no link is followed and an entry that is not a
   regular file is not read (ADR-3008).
@@ -113,13 +117,15 @@ owner rule below (D10a); `discover` reads the machine's SSH directory and the sy
   owned by root. The check gates parsing, not the read: the bytes of that read are held in a buffer that is wiped and
   never parsed, and nothing of the file reaches a row. An expected-owner argument on the agent-core reader would stop
   that read as well; it is a separate change.
-- *Fleet-wide versus single-target:* the catalogue row of `scan` (`plugin_action_catalogue_certificates.hpp`) is
-  `ReadOnly` at `Security:Read`, gated `AdminOrApproval`, `StoredRowTier::ForensicsRead`, with no single-target
-  restriction. It is recorded as found and not altered by this decision.
+- *Fleet-wide versus single-target:* **declared departure (owner ruling, 2026-12-07).** The catalogue row of `scan`
+  (`plugin_action_catalogue_certificates.hpp`) is `ReadOnly` at `Security:Read`, gated `AdminOrApproval`,
+  `StoredRowTier::ForensicsRead`, fleet-wide, and the action ships enabled. `scan` therefore returns a superset of
+  what `remote_access_audit` gates as Forensics, single-target and off by default. The row is as found; this decision
+  does not alter it.
 - *Login evidence:* not collected by this plugin.
-- *DPIA and works-council consultation:* the operator's precondition for turning per-user SSH and OpenPGP collection on
-  where either applies. The controls the operator holds are the `AdminOrApproval` gate and the `scan` kill switch
-  (D10).
+- *DPIA and works-council consultation:* **declared departure (owner ruling, 2026-12-07).** D8 asks the slice decision
+  to choose; here it is the operator's precondition, which the product does not enforce: the `scan` action ships
+  enabled, and the controls the operator holds are the `AdminOrApproval` gate and the `scan` kill switch (D10).
 - *Retention:* D3 applies to these rows as to every certificates row.
 - *ADR-0067:* proposed in an unmerged pull request; no ADR-0067 file exists on `dev`. This decision depends on none of it.
 - *Processor obligations:* no engine consumes these rows.
@@ -379,8 +385,7 @@ header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octe
 cap that keeps the walk going to the end; GnuPG's own 5 MiB blob limit, tested before the length check; a keyblock that
 frames as an OpenPGP stream and ends exactly at its stated length); a blob flagged secret, or a keyblock holding a tag
 5 or 7 packet, means no object from that keybox. Of a keybox only the keyblocks are read, never GnuPG's index, ownertrust,
-validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer that the wipe guard of
-the file path zeroes when the parse ends.
+validity, timestamps or checksum. The de-armored bytes of a public key block are held in a buffer, reserved up front so that it never reallocates, that the wipe guard of the file path zeroes when the parse ends; the per-line base64 decode temporary is freed, not wiped (a public key block is public material).
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
