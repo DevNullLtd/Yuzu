@@ -2911,9 +2911,11 @@ public:
     explicit ScimResourceUpdateLostAckFault(yuzu::server::pg::PgPool& pool)
         : SqlFault(pool,
                    "DO $do$ BEGIN "
+                   "CREATE SEQUENCE public.yuzu_test_lostack_seq; "
                    "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_update_lostack() RETURNS "
                    "trigger LANGUAGE plpgsql AS $b$ BEGIN "
                    "IF pg_trigger_depth() = 1 THEN "
+                   "PERFORM nextval('public.yuzu_test_lostack_seq'); "
                    "UPDATE scim_store.scim_resources SET active = NEW.active "
                    "WHERE scim_id = OLD.scim_id; RETURN NULL; END IF; "
                    "RETURN NEW; END $b$$f$; "
@@ -2925,6 +2927,45 @@ public:
                    "DROP TRIGGER IF EXISTS yuzu_test_scim_update_lostack ON "
                    "scim_store.scim_resources; "
                    "DROP FUNCTION IF EXISTS public.yuzu_test_scim_update_lostack(); "
+                   "DROP SEQUENCE IF EXISTS public.yuzu_test_lostack_seq; "
+                   "END $do$"),
+          pool_(pool) {}
+
+    /// True once the trigger's outer-level branch ran (it bumps a sequence, which a rollback does
+    /// not undo). Read it BEFORE `repair()`; a test that never sees it fired proved nothing.
+    bool fired() {
+        auto lease = pool_.acquire();
+        if (!lease)
+            return false;
+        yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT is_called FROM public.yuzu_test_lostack_seq",
+            std::vector<std::string>{});
+        return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 &&
+               std::string(PQgetvalue(r.get(), 0, 0)) == "t";
+    }
+
+private:
+    yuzu::server::pg::PgPool& pool_;
+};
+
+/// A BEFORE DELETE trigger that skips the delete: the conditional mapping delete matches no row
+/// although the row is still there, the shape of a reactivation and a second deactivation
+/// interleaving around it.
+class ScimResourceDeleteSkippedFault : public yuzu::test::SqlFault {
+public:
+    explicit ScimResourceDeleteSkippedFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_delete_skip() RETURNS "
+                   "trigger LANGUAGE plpgsql AS $b$ BEGIN RETURN NULL; END $b$$f$; "
+                   "EXECUTE $f$CREATE TRIGGER yuzu_test_scim_delete_skip BEFORE DELETE ON "
+                   "scim_store.scim_resources FOR EACH ROW EXECUTE FUNCTION "
+                   "public.yuzu_test_scim_delete_skip()$f$; "
+                   "END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_scim_delete_skip ON "
+                   "scim_store.scim_resources; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_scim_delete_skip(); "
                    "END $do$") {}
 };
 
@@ -3213,7 +3254,9 @@ TEST_CASE("ScimRoutes: a DELETE whose mirror write committed but was reported fa
         ScimResourceUpdateLostAckFault fault{f.auth_db.pool()};
         fault.arm();
         auto res = h.send(f, "DELETE", "/scim/v2/Users/" + id);
+        const bool fired = fault.fired();
         fault.repair();
+        CHECK(fired); // the seam ran: an inert trigger would leave this test proving nothing
         REQUIRE(res);
         CHECK(res->status == 204);
         CHECK_FALSE(f.scim_store->get_by_scim_id(id).has_value());
@@ -3248,7 +3291,9 @@ TEST_CASE("ScimRoutes: a DELETE whose mirror write committed but was reported fa
         lock.release();
         auto res = route.get();
         hog.reset();
+        const bool fired = fault.fired();
         fault.repair();
+        CHECK(fired); // the seam ran: an inert trigger would leave this test proving nothing
         REQUIRE(res);
         CHECK(res->status == 500);
         // The write landed: the mirror reads inactive and the mapping row was NOT removed.
@@ -3427,6 +3472,45 @@ TEST_CASE("ScimRoutes: a DELETE whose conditional mapping delete matched no row 
     const auto row = f.scim_store->get_by_scim_id(id);
     REQUIRE(row.has_value()); // nothing was removed
     CHECK(row->active);
+}
+
+TEST_CASE("ScimRoutes: a DELETE whose conditional mapping delete matched no row while the mirror "
+          "reads inactive answers 500 mapping_delete_raced=true, runs no hook, and the retry "
+          "converges",
+          "[pg][scim][routes][delete][deprovision][failclosed][retry]") {
+    Fixture f;
+    EnginePrincipalStore engines{f.auth_db.pool()};
+    REQUIRE(engines.is_open());
+    HookedScim h{f, /*throws=*/false, nullptr, &engines};
+    own_an_engine_principal(engines, "ferdinand");
+    const auto id = json::parse(f.post("/scim/v2/Users", {{"userName", "ferdinand"}})->body)["id"]
+                        .get<std::string>();
+    ScimResourceDeleteSkippedFault fault{f.auth_db.pool()};
+    fault.arm();
+    auto res = h.send(f, "DELETE", "/scim/v2/Users/" + id);
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(res->body.find("failed to remove the SCIM resource mapping") != std::string::npos);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ferdinand").has_value());
+
+    const auto rows = audit_rows(f, "scim.user.deleted", id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "failure");
+    CHECK(rows[0].detail.rfind("account_removed=true mapping_delete_raced=true", 0) == 0);
+    CHECK(rows[0].detail.find(" api_tokens_revoked=") != std::string::npos);
+    CHECK(rows[0].detail.find("mapping_delete_failed") == std::string::npos);
+    CHECK(h.calls.empty());
+    CHECK(owner_flag_rows(f, "ferdinand") == 0);
+    const auto row = f.scim_store->get_by_scim_id(id);
+    REQUIRE(row.has_value()); // nothing was removed, and the mirror stays inactive
+    CHECK_FALSE(row->active);
+
+    auto retry = h.send(f, "DELETE", "/scim/v2/Users/" + id);
+    REQUIRE(retry);
+    CHECK(retry->status == 204);
+    CHECK_FALSE(f.scim_store->get_by_scim_id(id).has_value());
+    CHECK(h.calls.size() == 1);
 }
 
 namespace {

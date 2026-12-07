@@ -1113,8 +1113,8 @@ Stated plainly, this does not cover:
   session wipe; or a `DELETE` of an active user whose mapping re-read or removal
   failed too) do not converge, and neither does a `DELETE` whose mirror write failed,
   whose mapping was removed and whose second sweep then did not persist (audit
-  `mapping_removed=true`; its retry answers `404`). A `DELETE` whose mirror write fails removes the mapping itself and
-  sweeps. A mint that lands after that second sweep,
+  `mapping_removed=true`; its retry answers `404`). A `DELETE` whose mirror write fails removes the mapping itself (or keeps it when the mirror
+  reads inactive after a lost acknowledgement) and sweeps. A mint that lands after that second sweep,
   inside the same cache bound, is the residual. In any case that does not
   converge, an administrator deletes each leftover token by id with
   `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings

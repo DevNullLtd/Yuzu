@@ -3459,7 +3459,7 @@ second sweep and before it deletes the mapping row, so after a `500` `partial`
 (or a failed conditional mapping delete, `500` `failed to remove the SCIM resource mapping`, audit
 `scim.user.deleted` `failure`, detail `account_removed=true mapping_delete_failed=true` then the revoke
 summary including the second sweep's counters) its retry finds an inactive resource and takes the same
-branch as a `DELETE` of an already-deactivated user. Every `DELETE` removes the mapping with ONE
+branch as a `DELETE` of an already-deactivated user. Every `DELETE` except the failed-mirror-write removal removes the mapping with ONE
 conditional statement (`ScimStore::delete_inactive_by_scim_id`, `... WHERE scim_id = $1 AND active = FALSE`),
 so a concurrent `PUT`/`PATCH` `active:true` that lands after the last check leaves the live mapping alone.
 A delete that matched no row is resolved by one re-read: the row gone (a concurrent duplicate `DELETE`
@@ -3468,13 +3468,20 @@ was reactivated during the delete` (audit `scim.user.deleted` `failure`, detail
 `reactivated_during_delete=true` then the revoke detail; no erasure runs, the user is live again); an
 unreadable mirror answers `500` `failed to remove the SCIM resource mapping` (detail
 `mirror_reread_failed=true` then the revoke detail; no erasure runs, because the row was either removed by the
-request that owns the follow-ups or revived, and the retry answers `404` when the row is gone). When a `DELETE`
+request that owns the follow-ups or revived, and the retry answers `404` when the row is gone). The third outcome
+of a delete that matched no row is the resource present and inactive again (a reactivation and a second
+deactivation interleaved): nothing was removed, the call answers the same `500` with detail
+`account_removed=true mapping_delete_raced=true` then the revoke summary and a warn log, no erasure runs from
+this request, and the retry converges through the already-inactive branch. When a `DELETE`
 of an active user cannot write the mirror (`set_active(false)` fails), it re-reads the mapping first. A
 mirror that reads inactive (the write committed and only its acknowledgement was lost) keeps the mapping and
 goes on to the second sweep. A mapping already gone is the idempotent tail. Otherwise it removes the mapping
 itself (an orphaned link also refuses the issuance gate), logs at error level, runs the second sweep and
 answers `204` when that persists, the success row carrying the detail prefix
-`mirror_write_failed=true mapping_removed_instead=true`.
+`mirror_write_failed=true mapping_removed_instead=true`. The lost-acknowledgement path's `204` carries no
+marker, only a warn log line. Residual: when that acknowledgement was lost AND a concurrent `PUT`/`PATCH`
+`active:true` lands before the re-read, the re-read sees an active mirror and takes the removal arm, which
+leaves a live account with its mapping removed (three coincident events; an administrator checks the account).
 
 Six shapes do not converge on retry. (1) A `POST /Users` with `active:false` retry meets `409` (the
 user exists and is mapped). A failure after the account is removed that stops the call before the second
