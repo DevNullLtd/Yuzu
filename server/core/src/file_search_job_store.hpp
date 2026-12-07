@@ -103,9 +103,9 @@ public:
         /// runs on that role. An empty id means no approval: it is not a legal id. At most one job
         /// holds a given non-empty id (`jobs_approval_idx`).
         std::string approval_id;
-        /// SHA-256 (64 lowercase hex) of the job's sorted target ids joined by newlines, kept so a
-        /// fleet-sized id list need not be stored twice or compared per tick. Empty only for a row
-        /// written without one.
+        /// SHA-256 (64 lowercase hex) of the job's sorted target ids, each followed by a newline
+        /// (`file_search_job::targets_digest_input`), kept so a fleet-sized id list need not be
+        /// stored twice or compared per tick. Empty only for a row written without one.
         std::string targets_sha256;
     };
 

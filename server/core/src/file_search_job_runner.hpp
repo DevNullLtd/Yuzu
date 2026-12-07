@@ -224,11 +224,12 @@ public:
         /// read and how long the pass took. Unset = ignored.
         std::function<void(const TickReport&)> on_tick;
         /// The audit sink: true = the row persisted. Unset = no evidence can be kept, so `create`
-        /// refuses `unavailable` as its first statement and a tick does nothing. The rows are the
-        /// runner's, so every surface that reaches it inherits them: `file_search_job.create`
-        /// (requested, denied, failure), `file_search_job.end` (principal system), and the tick's
-        /// `response.forensics.read` with surface `job`. A row written before an effect fails
-        /// closed (no row, no effect); a background row is set-and-proceed, and a sink that cannot
+        /// and `cancel` answer `unavailable` as their first statement and a tick does nothing. The
+        /// rows are the runner's, so every surface that reaches it inherits them:
+        /// `file_search_job.create` and `file_search_job.cancel` (requested, denied, failure),
+        /// `file_search_job.end` (principal system), and the tick's `response.forensics.read` with
+        /// surface `job`. A `requested` row is written before its effect and fails closed (no row,
+        /// no effect); every other row is best effort or set-and-proceed, and a sink that cannot
         /// persist one counts it.
         std::function<bool(const AuditEvent&)> audit;
         /// Does the approval ticket `approval_id` still cover `creator` running the job whose
@@ -245,12 +246,15 @@ public:
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`, or
-    /// `unavailable` (the only retryable one: Forensics or administrator authority that could not be
-    /// determined, a store that is not open, no random id). A refusal stores nothing and dispatches
-    /// nothing. The shape of the request is judged first and asks no authority. The checks run in
-    /// this order: shape, targets, entitlement (Forensics), confirmation, administrator, store;
-    /// each refusal asks nothing after it.
+    /// `forensics_read_required`, `confirmation_required`, `creator_not_administrator`,
+    /// `approval_refused`, `unavailable` or `audit_unavailable`. The last two are the retryable
+    /// ones, faults of the server and not of the request: `unavailable` is Forensics,
+    /// administrator or approval authority that could not be determined, an audit sink that is not
+    /// wired, a store that is not open or no random id; `audit_unavailable` is a `requested` row
+    /// that did not persist. A refusal stores nothing and dispatches nothing. The shape of the
+    /// request is judged first and asks no authority. The checks run in this order: shape,
+    /// targets, entitlement (Forensics), confirmation, administrator, store; each refusal asks
+    /// nothing after it.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
     /// `admin_for` as `tick`: a creator who is not an administrator is refused, and `tick` ends the
     /// job of a creator who stops being one.
@@ -285,9 +289,11 @@ public:
     /// refusal: `not_found` (no such job, or a job of another creator and an actor who is not an
     /// administrator: the same answer for both), `audit_unavailable` (the `requested` row did not
     /// persist, nothing changed) or `unavailable` (a store, the administrator check or the audit
-    /// sink could not answer). A job that has ended answers its stored status with `changed`
-    /// false and writes no row; an unknown id writes no row; a request by an actor who may not
-    /// cancel the job writes one `denied` row. An active job gets a `file_search_job.cancel` row
+    /// sink could not answer or is not wired). A job that has ended answers its stored status with
+    /// `changed` false and writes no row. An actor who is not an administrator and does not own the
+    /// job gets one `denied` row and `not_found`, for an unknown id too, since the actor cannot
+    /// tell the two apart; an administrator's request for an unknown id writes no row, because
+    /// nothing was refused and nothing changed. An active job gets a `file_search_job.cancel` row
     /// with result `requested` BEFORE it changes, and the end itself goes through `finish` (the
     /// one guarded transition), so its devices that are still `pending` or `in_flight` become
     /// `unknown` with reason `job_cancelled` and a `file_search_job.end` row follows.
