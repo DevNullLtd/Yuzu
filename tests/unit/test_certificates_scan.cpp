@@ -2110,6 +2110,25 @@ TEST_CASE("scan key directories: a keybox in ~/.gnupg is held to the same owner 
     CHECK(walk_all(counted_source(kGnupgRoot, good, calls).read).items.size() == 2);
 }
 
+TEST_CASE("scan key directories: a keybox with a header and no key blob is a complete read with nothing in it; a file that is not a keybox is unreadable",
+          "[certificates_scan][keybox][roots]") {
+    // the file gpg writes on its first use (a header blob alone) frames whole: no object and no gap
+    FakeTree first_use;
+    first_use.files["/home/alice/.gnupg/pubring.kbx"] = text_of(sfx::kKeyboxHeaderOnly.binary);
+    own(first_use, "/home/alice/.gnupg/pubring.kbx");
+    const Walked empty = walk_all(scan::scan_source(kGnupgRoot, first_use.leg()).read);
+    CHECK(first_use.reads.size() == 1);
+    CHECK(empty.items.empty());
+    CHECK(empty.gaps.empty());
+    // a file of that name that is not a keybox does not frame: the file is partial, never a clean miss
+    FakeTree other;
+    other.files["/home/alice/.gnupg/pubring.kbx"] = "this is not a keybox, it is words\n";
+    own(other, "/home/alice/.gnupg/pubring.kbx");
+    const Walked refused = walk_all(scan::scan_source(kGnupgRoot, other.leg()).read);
+    CHECK(refused.items.empty());
+    CHECK(has_gap(refused, "partial", "unreadable_file"));
+}
+
 TEST_CASE("scan key directories: a public key beside its private key file says present, from a listing alone", "[certificates_scan][presence][ssh]") {
     const std::string pub = key_line_of("ed25519") + "\n";
     const auto association_of = [](const cd::Item& i) { return prop_values(i, "key.association"); };

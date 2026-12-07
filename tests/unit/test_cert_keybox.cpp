@@ -140,7 +140,6 @@ TEST_CASE("cert_keybox: parity with gpg: the container-written keybox gives its 
     const auto s = split(file);
     CHECK(s.refused == 0);
     CHECK(s.unsupported == 0);
-    CHECK(s.unsupported_x509 == 0);
     CHECK_FALSE(s.secret_seen);
     REQUIRE(s.certs.size() == 2);
     const fx::PgpKeyFixture* want[] = {&fx::kAlice, &fx::kBob};
@@ -177,7 +176,7 @@ TEST_CASE("cert_keybox: an X.509 blob beside OpenPGP keys is counted and never d
     const Bytes file = bytes_of(fx::kKeyboxWithX509.binary);
     const auto s = split(file);
     CHECK(s.refused == 0);
-    CHECK(s.unsupported_x509 == 1);
+    CHECK(s.unsupported == 1);
     REQUIRE(s.certs.size() == 1);
     CHECK(value(decode(s.certs[0].bytes), "openpgp.fingerprint") == fx::kAlice.fingerprint);
     // no octet of the X.509 keyblock, and none of its subject, is in any object, field or property

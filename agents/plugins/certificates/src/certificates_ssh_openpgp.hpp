@@ -62,9 +62,10 @@ namespace cd = ::yuzu::certificates_discover;
 //    to its end (certificates_discover.hpp), so a cut read cannot hide a secret packet beyond the cut;
 //  - the line text of an SSH file (comment, option values, host field) never reaches an object: the object's bytes are
 //    the decoded blob and its properties are option names, a hashed flag and a host count.
-// `by_name`: the file was opened because of its NAME (a dedicated key directory), so a file that holds no key and is
-// not blank is `unsupported` with `format_unsupported`; a file reached by a content sniff that finds nothing says
-// nothing.
+// `by_name`: the file was opened because of its NAME (a dedicated key directory), so an SSH or OpenPGP file that holds no
+// key and is not blank is `unsupported` with `format_unsupported`; a file reached by a content sniff that finds nothing
+// says nothing. A keybox is read by its header: one that frames whole and holds no key blob (the file GnuPG writes on its
+// first use) is a complete read with nothing in it, and says nothing either way.
 
 enum class KeyFormat : std::uint8_t { ssh, openpgp, keybox };
 
@@ -192,7 +193,7 @@ namespace detail {
     return out;
 }
 
-[[nodiscard]] inline cd::ParsedFile parse_keybox_file(const std::string& bytes, bool by_name) {
+[[nodiscard]] inline cd::ParsedFile parse_keybox_file(const std::string& bytes) {
     cd::ParsedFile out;
     const auto split = sc::split_keybox(detail::bytes_of(bytes), cd::kMaxCertsPerContainer);
     if (split.secret_seen) {
@@ -203,12 +204,10 @@ namespace detail {
         out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
     if (split.refused != 0)
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-    if (split.unsupported != 0 || split.unsupported_x509 != 0)
+    if (split.unsupported != 0)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
     if (split.capped)
         cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
-    if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
-        out.gaps.push_back({"unsupported", "format_unsupported"});
     return out;
 }
 
@@ -222,7 +221,7 @@ namespace detail {
         return parse_openpgp_file(bytes, by_name, scratch);
     }
     case KeyFormat::keybox:
-        return parse_keybox_file(bytes, by_name);
+        return parse_keybox_file(bytes);
     }
     return {};
 }

@@ -32,9 +32,10 @@
  *   K8 the keyblock of an OpenPGP blob frames as an OpenPGP packet stream (frame_openpgp_stream) and ends EXACTLY at
  *      its stated length.
  * A blob flagged secret (bit 0), or an OpenPGP keyblock holding a tag 5 or 7 packet, means no certificate from the
- * file. Trailing octets after the last blob refuse the file. X.509 blobs (written by gpgsm into the same file) are
- * counted and never decoded; a blob of another type or of a version other than 1 is counted and skipped by its
- * length. Nothing here verifies the checksum.
+ * file. Trailing octets after the last blob refuse the file. K4, K5, K8 and the secret-flag read apply to every
+ * OpenPGP or X.509 blob whatever its version, so a blob of another version cannot hide a secret flag by being skipped.
+ * An X.509 blob (written by gpgsm into the same file), a blob of another type and an OpenPGP blob of a version other
+ * than 1 are counted as unsupported and never decoded. Nothing here verifies the checksum.
  */
 #pragma once
 
@@ -157,8 +158,7 @@ struct KeyboxCert {
 struct KeyboxSplit {
     std::vector<KeyboxCert> certs;
     std::size_t refused{0};          ///< a file that does not frame, or a certificate that is malformed
-    std::size_t unsupported{0};      ///< an OpenPGP certificate or a blob of a kind this decoder does not read
-    std::size_t unsupported_x509{0}; ///< X.509 blobs, never decoded here
+    std::size_t unsupported{0};      ///< an OpenPGP certificate or a blob of a kind this decoder does not read (an X.509 blob too)
     bool secret_seen{false};         ///< no certificate is delivered from the file
     bool capped{false};              ///< blobs, or certificates past max_certs, were not emitted
 };
@@ -180,11 +180,7 @@ struct KeyboxSplit {
         const KeyboxBlob& b = framing.blobs[i];
         if (b.type == 0 || b.type == 1)
             continue;
-        if (b.type == 3) {
-            ++out.unsupported_x509;
-            continue;
-        }
-        if (b.type != 2 || b.version != 1) {
+        if (b.type != 2 || b.version != 1) { // an X.509 blob is type 3: counted, never decoded
             ++out.unsupported;
             continue;
         }
