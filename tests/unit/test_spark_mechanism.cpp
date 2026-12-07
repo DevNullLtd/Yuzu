@@ -30936,6 +30936,10 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         std::lock_guard lk(gate.mu);
         gate.open = false; // the next probe of either key parks inside the hook
     }
+    const auto launches0 = [&] {
+        const auto c = h.counters();
+        return c.verify_launched + c.chain_verify_launched;
+    }();
     h.apply(ctl(50ms)); // both watches are due: one verification each, both parked
     REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + 2; }, kDeafBound));
     REQUIRE(eventually(
@@ -30951,7 +30955,7 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     CHECK(eventually(
         [&] {
             const auto c = h.counters();
-            return c.verify_launched + c.chain_verify_launched >= 2;
+            return c.verify_launched + c.chain_verify_launched >= launches0 + 2;
         },
         kDeafBound));
     CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
