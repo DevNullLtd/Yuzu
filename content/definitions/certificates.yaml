@@ -883,8 +883,12 @@ metadata:
     /opt, /srv, /usr/local/etc to three levels, /usr/lib/jvm, /usr/java and, for each local user (uid 0
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile
     directories and the .ssh and .gnupg directories (each read by file name only, and a file there is
-    parsed only when the user's own account owns it and it has one link: otherwise its directory is
-    partial with owner_or_link_refused; no other root opens a file in a directory named .ssh or .gnupg); macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
+    parsed only when root or the user's own account owns it and it has one link: otherwise its directory is
+    partial with owner_or_link_refused). A directory named .ssh or .gnupg that any other root of any OS
+    meets is read the same way, by file name only, and a file there is parsed only when root or the owner
+    of its own directory owns it and it has one link (a directory whose owner is not known, as on
+    Windows, refuses its files before any read), and a certificate file or any other file in such a
+    directory is not opened; macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
     /Library/Application Support; Windows, ProgramData, the Java, Eclipse Adoptium, Amazon Corretto, Zulu, OpenJDK,
     Apache Software Foundation, OpenVPN and PostgreSQL directories under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
     directories of the system drive. The per-user profile directories of Windows and macOS are not read

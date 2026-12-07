@@ -617,7 +617,7 @@ class CertificatesScanDefinition(unittest.TestCase):
             "never opened", "owner_or_link_refused", "owns it and it has one link",
             "a key comment, an option value and a known_hosts host name are never reported",
             "a secret key packet in a public key block or a binary keyring means no object from that file",
-            "its x.509 blobs are format_unsupported", "no other root opens a file in a directory named .ssh or .gnupg",
+            "its x.509 blobs are format_unsupported", "that any other root of any os meets is read the same way",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
