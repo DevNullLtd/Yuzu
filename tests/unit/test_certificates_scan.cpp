@@ -2188,3 +2188,35 @@ TEST_CASE("discover key directories: the machine tables are valid roots and the 
         CHECK(i.occ.source_kind == "trust");
     }
 }
+
+TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit, as before a whole read",
+          "[certificates_scan][owner]") {
+    // a root with an owner AND a sniffed name: the refusal comes after the sniff read and before sniff_hit sees the bytes
+    FakeTree tree;
+    tree.files["/home/alice/.ssh/x.dat"] = key_line_of("ed25519") + "\n";
+    tree.owners["/home/alice/.ssh/x.dat"] = 0; // not the account's own
+    tree.link_counts["/home/alice/.ssh/x.dat"] = 1;
+    std::size_t hits_asked = 0;
+    cd::FileRoot fr;
+    fr.id = "test:sniffed-owner";
+    fr.kind = "file";
+    fr.root = "/home/alice/.ssh";
+    fr.store_id = fr.root;
+    fr.parse = [](const std::string& name, std::string& bytes) { return scan::parse_scan_file(name, bytes); };
+    fr.admit = [](const std::string&) { return cd::Admit::sniff; };
+    fr.sniff_hit = [&hits_asked](std::string_view bytes) {
+        ++hits_asked;
+        return scan::sniff_hit(bytes);
+    };
+    fr.owner = 1000;
+    const Walked refused = walk_all(cd::file_reader(fr, tree.leg()));
+    CHECK(refused.items.empty());
+    CHECK(has_gap(refused, "partial", "owner_or_link_refused"));
+    CHECK(hits_asked == 0);
+    CHECK(tree.reads["/home/alice/.ssh/x.dat"] == 1); // the sniff only: never read whole
+    // the account's own file, one link: the sniff hits and the file is read whole and parsed
+    tree.owners["/home/alice/.ssh/x.dat"] = 1000;
+    const Walked accepted = walk_all(cd::file_reader(fr, tree.leg()));
+    CHECK(accepted.items.size() == 1);
+    CHECK(hits_asked == 1);
+}
