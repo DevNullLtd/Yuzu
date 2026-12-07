@@ -97,8 +97,9 @@ Linux (D10a); `discover` reads the machine's SSH directory and the system keyrin
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
 - *Which files are read:* only the `.pub` halves and public keyrings. A private key file is never opened in the
-  dedicated directories: they are read by file name only (D10a), and the names are public material. The general
-  `scan` rule sniffs the first 64 KiB of an extensionless file and parses nothing (D10b).
+  dedicated directories: they are read by file name only (D10a), and the names are public material; every other root
+  skips a directory named `.ssh` or `.gnupg` (D10a). The general `scan` rule sniffs the first 64 KiB of an extensionless
+  file and parses nothing (D10b).
 - *Link-safe opens, and the regular-file test:* the bounded reader's: no link is followed and an entry that is not a
   regular file is not read (ADR-3008).
 - *Owner and single link:* a file under a per-user key root is parsed only when the stamp of the read that delivered its
@@ -137,8 +138,8 @@ through `/etc/apt`). macOS and Windows have no system OpenPGP keyring location, 
 directories are not `discover`'s: they are `scan`'s, on Linux (D10a), and the per-user directories of macOS and Windows
 stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac:ssh:/private/etc/ssh` and
 `win:ssh:<path>` with kind `machine`, and `linux:openpgp:<root>` with kind `trust`. A mount table that cannot be read
-refuses the Linux sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup that
-fails is one failing source, `win:ssh`, with the same state and reason.
+refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
+that fails is one failing source, `win:ssh`, with the same state and reason.
 
 The first build of this decision also read the `My` store of an unloaded profile from its directory on
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
@@ -272,8 +273,10 @@ user attribute with every signature that follows it up to the next user id, subk
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
 
-A decoder is total. It refuses a trailing byte, a key type or algorithm it does not know, an OpenPGP key or signature
-version other than 4, a partial or indeterminate packet length, and any length that runs past its container. A line or
+A decoder is total. It refuses a trailing byte, a key type or algorithm it does not know (the signature algorithm of an
+SSH certificate and the hash algorithm of an OpenPGP signature included), an OpenPGP key or signature version other than
+4, an OpenPGP MPI whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and
+any length that runs past its container. A line or
 packet it refuses is never an object: it is counted, and its source is `partial` with `unreadable_file` (malformed) or
 `format_unsupported` (a type, version or algorithm this build does not read). A `webauthn-sk` certificate signature is
 refused (#6263).
@@ -311,7 +314,11 @@ directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file
 those two directories is parsed only when the account the home belongs to owns it and it has one hard link (ADR-0070
 D8; D4): any other is `partial` with `owner_or_link_refused`, the parser is never called and nothing of it reaches a row.
 Two accounts that share a home keep the first `/etc/passwd` line's account as the owner, so a file the second account
-owns in that home is refused. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+owns in that home is refused. **No other root opens a file in a directory named `.ssh` or `.gnupg`:** every root that reads
+files by the general candidate rule (the fixed roots of every OS below, the browser and NSS directories of a user) skips
+a directory with either name, compared in ASCII lower case at any depth below the root, before a file's name is judged,
+so a per-user key file reaches a row only through the dedicated root of its directory, by file name and under the owner
+and one-link rule above. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
 system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
@@ -323,8 +330,9 @@ file counts and times per root on the lab hosts go in the pull request and any c
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension, a `.pub`, `.gpg`, `.pgp`, `.asc` or `.kbx` extension, or a configuration or text extension, read in full only
 when its first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block at the start of a line, an SSH public key
-line at the start of a line (a key type this decoder knows, spaces or tabs, then `AAAA`, or a recognisable key of a type it
-does not know, which is then `format_unsupported`), a binary OpenPGP public keyring header (a public key packet of version
+line at the start of a line (a key type this decoder knows, spaces or tabs, then `AAAA`; or a type name it does not know,
+then a token whose text starts as the blob of that name does, compared as text with nothing decoded, which is then
+`format_unsupported`), a binary OpenPGP public keyring header (a public key packet of version
 4), a GnuPG keybox header, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; the names
 `authorized_keys`, `authorized_keys2`, `administrators_authorized_keys`, `known_hosts` and `ssh_known_hosts` are tier 1 and
 read by the line grammar of that name; the file `secring.gpg` is skipped by name; a file with the extension `.key` and
@@ -346,8 +354,7 @@ each derived key are wiped on every exit after the read returns, a throw include
 chunk copies the shared file reader (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled
 when a read failed or a chunk call threw, and OpenSSL's own copy of a decoded PKCS#12 (its structure does not
 expose it). The shared reader has other callers, so wiping it is a change of its own and not part of this one. A
-tier 2 file is read whole only on a certificate or PKCS#7 block at the start of a line, a DER sequence or a
-keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
+tier 2 file is read whole only on a hit that D10b lists. A tier 1 `.pem` or a PKCS#12 does put key-bearing bytes in memory: the claim is that none is
 parsed or returned, not that none is read and not that every copy is wiped.
 
 **OpenPGP and keybox files.** A packet stream (a binary file, or each decoded public key block) is framed from its first
