@@ -52,7 +52,7 @@
 ///    strong guard (which needs a non-root group) would refuse. A pass the root-only guard
 ///    admits is still judged by the would-wipe verdict below, so a delete that empties the tree
 ///    to the root reaps the last groups' settings only when that verdict allows it: with more
-///    than 50 orphans and no live group holding settings older than one day it declines
+///    than 50 orphans and more orphans than aged live groups (below) it declines
 ///    (`would_wipe`).
 ///  - `kRootAndNonRoot`, the STRONG guard (boot pass): the root exists AND at least one non-root
 ///    group exists. At boot the root is recreated before the settings store is built (server.cpp,
@@ -66,10 +66,14 @@
 ///    decline it. The residual after that guard is a THRESHOLD, not a bound on the loss: an orphan
 ///    set of at most `max(kWouldWipeMinOrphans, kWouldWipeMaxFraction * (orphans + aged live
 ///    groups))` groups is reaped in full (200 groups per pass), where an aged live group is one
-///    whose settings row is older than `kWouldWipeLiveMinAgeSeconds` (below). Neither the
+///    whose settings row is at least `kWouldWipeLiveMinAgeSeconds` old (below). Neither the
 ///    root-only nor the strong guard prevents that, so a partial loss up to that size is still
-///    lost, and the threshold can still be raised by live groups whose settings are at least a
-///    day old (an actor needs a day, or a forward step of the database clock). The cap is per
+///    lost, and the threshold is a figure over the live groups whose settings are at least a
+///    day old, which can grow without any step by an operator or an actor: the passage of time
+///    alone ages live rows (a deployment whose live settings were all written recently), as can
+///    live groups created and written and then left for a day, or a forward step of the
+///    database clock. The per-group targeted reap (trigger 4) writes no audit row and has no
+///    would-wipe check, so it is an unaudited exit for a set the verdict retains. The cap is per
 ///    pass, not a bound on the loss (each group delete runs a pass; each boot runs up to
 ///    `kBootMaxPasses`, so up to 2000 groups per boot, on every replica, each pass judged on its
 ///    own snapshot; the targeted statement has no cap, no would-wipe check, and is bounded by one
@@ -101,12 +105,17 @@
 /// BACKWARD it can only make fewer rows count, so it can only decline (the safe direction). A
 /// settings table restored from a backup brings its old `updated_at` values, so its rows count at
 /// once. Nothing here deletes by age: only the denominator reads the clock.
-/// A decline is a standing state, not a delay: while it holds, no later boot or group-delete pass
-/// reaps the set, and every later unrelated group delete is declined too (its own settings and
-/// history join the retained set). It clears only when the orphans fall to the threshold (per-id
-/// cleanup with the targeted statement, or a restore), or when `aged_live` grows past the
-/// orphans; then the next boot or group-delete pass reaps the set, 200 groups per pass,
-/// irreversibly.
+/// A decline lasts as long as the rule holds, and the rule can stop holding without an operator
+/// step: while it holds, no later boot or group-delete pass reaps the set, and every later
+/// unrelated group delete is declined too (its own settings and history join the retained set).
+/// The rule stops holding when the orphans fall to 50 or fewer (per-id cleanup with the targeted
+/// statement, or a restore), or when `aged_live` reaches the orphans. The second can come about
+/// with time alone: live rows age into `aged_live` as a day passes, for example after a lost tree
+/// was hand re-created with settings and left for a day. The next boot or group-delete pass after
+/// that reaps the whole set, 200 groups per pass, irreversibly. Do not rely on a decline staying
+/// in place. Any successful settings write, even one that re-saves the same content, re-stamps
+/// `updated_at` and so removes that live group from `aged_live` for a day (the safe direction:
+/// it keeps a decline in place or brings one on, and deletes nothing).
 ///
 /// At boot the FIRST pass also runs a separate read-only COUNT in the same transaction before the
 /// sweep statement, with the same definition of `orphans` and `aged_live` over the same universe

@@ -2781,8 +2781,8 @@ public:
                           "than the per-pass cap; guard_declined: the root group was not found, or at boot "
                           "no non-root group exists, so nothing was reaped; failed: the pass did "
                           "not complete; would_wipe: a boot pass or the pass after a group "
-                          "delete declined to reap a suspiciously large set of orphans, nothing "
-                          "was reaped)",
+                          "delete declined to reap a suspiciously large set of orphans, that "
+                          "pass reaped nothing)",
                           "counter");
         for (const auto trigger : CollectionSettingsOrphanOwner::kTriggers)
             for (const auto result : CollectionSettingsOrphanOwner::kResults)

@@ -20,9 +20,9 @@
  *    verdict, but a delete that empties the tree to the root is judged by the verdict alone);
  *  - the hardened denominator ([up4], hardened): a live group counts towards the verdict's total
  *    only when its settings row is at least a day old by the database clock, so fresh live groups
- *    never dilute it (the boundary is pinned at +/- 60 s around the day: the database clock cannot
- *    be frozen from a test, so the exact cutoff second is not pinned), the boot count and the
- *    statement agree, and a decline logs the first 50 orphan ids;
+ *    never dilute it (the boundary is pinned at +/- one hour around the day: the database clock
+ *    cannot be frozen from a test, so the exact cutoff second is not pinned), the boot count and
+ *    the statement agree, and a decline logs the first 50 orphan ids;
  *  - the root-only boot decline is decided once on the count's snapshot: the sweep statement is
  *    never issued (a test-only counter), and the guard_declined line carries the orphan count
  *    (WARN above the would-wipe floor, with the restore advice);
@@ -623,7 +623,7 @@ TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and 
         CHECK(text.find("restore the whole database from one dump with the server stopped") !=
               std::string::npos);
         CHECK(text.find("do not delete groups or restart repeatedly") != std::string::npos);
-        CHECK(text.find("orphans 60, live groups with settings older than 1 day 1;") !=
+        CHECK(text.find("orphans 60, live groups with settings at least 1 day old 1;") !=
               std::string::npos);
         CHECK(text.find("orphan group ids (first 50 of 60): [w00001,") != std::string::npos);
     }
@@ -695,7 +695,7 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         CHECK(boot.count_orphans == 51);
         const std::string text = cap.text();
         CHECK(text.find("declined by the guard") != std::string::npos);
-        CHECK(text.find("(orphans 51, live groups with settings older than 1 day 0)") !=
+        CHECK(text.find("(orphans 51, live groups with settings at least 1 day old 0)") !=
               std::string::npos);
         CHECK(text.find("groups table has only the root group") != std::string::npos);
         CHECK(text.find("51 groups' collection settings or history exist") != std::string::npos);
@@ -704,8 +704,8 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         CHECK(text.find("do not delete groups until the groups are verified") !=
               std::string::npos);
         CHECK(text.find("boot sweep finished") != std::string::npos);
-        CHECK(text.find("result=guard_declined (orphans 51, live groups with settings older than "
-                        "1 day 0)") != std::string::npos);
+        CHECK(text.find("result=guard_declined (orphans 51, live groups with settings at least "
+                        "1 day old 0)") != std::string::npos);
         CHECK(r.counter("boot", "guard_declined") == 1.0);
         CHECK(r.counter("boot", "would_wipe") == 0.0);
         CHECK(r.owner.sweep_statements_run_for_test() == 0);
@@ -726,7 +726,7 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         (void)r.owner.sweep_at_boot();
         cap.stop();
         CHECK(cap.text().find("declined by the guard") != std::string::npos);
-        CHECK(cap.text().find("(orphans 50, live groups with settings older than 1 day 0)") !=
+        CHECK(cap.text().find("(orphans 50, live groups with settings at least 1 day old 0)") !=
               std::string::npos);
     }
 }
@@ -905,7 +905,7 @@ TEST_CASE("orphan owner: the request-path pass declines a would-wipe set on the 
     // names the restore advice, and never tells the operator to restart.
     const std::string text = cap.text();
     CHECK(text.find("group_delete pass DECLINED (would wipe): orphans 60, live groups with "
-                    "settings older than 1 day 2;") != std::string::npos);
+                    "settings at least 1 day old 2;") != std::string::npos);
     CHECK(text.find("orphan group ids (first 50 of 60): [w00001,") != std::string::npos);
     CHECK(text.find(" and 10 more]") != std::string::npos);
     CHECK(text.find("retry DELETE for one listed group id at a time") != std::string::npos);
@@ -1077,19 +1077,20 @@ TEST_CASE("orphan owner: live groups dilute the would-wipe total only once their
         CHECK(res.outcome == Outcome::kOk);
         CHECK(res.groups == 50);
     }
-    SECTION("the age cutoff, +/- 60 s around a day (the database clock cannot be frozen, so the "
-            "exact cutoff second is not pinned)") {
+    SECTION("the age cutoff, +/- one hour around a day (the database clock cannot be frozen, so "
+            "the exact cutoff second is not pinned, and the hour keeps a slow runner from aging "
+            "the row between its insert and the sweep)") {
         insert_orphan_settings(r, 51);
         insert_live_settings(r, 50);
-        insert_live_settings(r, 1, kDay - 60, 'm'); // one minute short of a day: not counted
+        insert_live_settings(r, 1, kDay - 3600, 'm'); // an hour short of a day: not counted
         const auto decline = r.owner.sweep_after_group_delete();
         CHECK(decline.outcome == Outcome::kWouldWipe);
         CHECK(decline.wipe_total == 101);
-        // The same row made a minute older than a day counts: 51 orphans of 102 total, which is not
+        // The same row made an hour older than a day counts: 51 orphans of 102 total, which is not
         // more than half.
         r.exec("UPDATE software_collection_settings_store.settings SET updated_at = "
                "EXTRACT(EPOCH FROM now())::bigint - $1::bigint WHERE group_id LIKE 'm%'",
-               {std::to_string(kDay + 60)});
+               {std::to_string(kDay + 3600)});
         const auto reap = r.owner.sweep_after_group_delete();
         CHECK(reap.outcome == Outcome::kOk);
         CHECK(reap.groups == 51);

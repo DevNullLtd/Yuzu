@@ -242,11 +242,11 @@ std::string fraction_text(double v) {
 }
 
 // The two verdict numbers for a log line: the orphans and the live groups whose settings row is
-// older than one day (`total` is their sum). The "1 day" is pinned to the constant by a
-// static_assert above.
+// at least one day old (`total` is their sum; the SQL compares `updated_at <=` the cutoff, so a
+// row exactly a day old counts). The "1 day" is pinned to the constant by a static_assert above.
 std::string counts_text(std::int64_t orphans, std::int64_t total) {
     return "orphans " + std::to_string(orphans) +
-           ", live groups with settings older than 1 day " + std::to_string(total - orphans);
+           ", live groups with settings at least 1 day old " + std::to_string(total - orphans);
 }
 
 // " orphan group ids (first N of M): [..]" for a would-wipe decline; each id through log_id_token
@@ -463,7 +463,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; "
                          "orphans are groups holding collection settings or history that are "
                          "absent from the groups table (threshold: more than {} orphans and more "
-                         "than {}% of the orphans plus those live groups); nothing was reaped{}. "
+                         "than {}% of the orphans plus those live groups); this pass reaped nothing "
+                         "(an earlier pass of this start-up may have reaped){}. "
                          "If you did "
                          "not delete this many groups, restore the whole database from one dump "
                          "with the server stopped; do not delete groups or restart repeatedly "
@@ -485,7 +486,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          "If a very large subtree was deleted on purpose, its settings and "
                          "history are retained while this rule holds, every later group delete "
                          "is declined too, no flag overrides this, and no bulk pass reaps them: "
-                         "retry DELETE for one listed group id at a time",
+                         "retry DELETE for one listed group id at a time (irreversible, no "
+                         "would-wipe check, no audit row: only for groups you meant to delete)",
                          trigger_label(trigger), counts_text(out.wipe_orphans, out.wipe_total),
                          kWouldWipeMinOrphans, static_cast<int>(kWouldWipeMaxFraction * 100.0),
                          ids_text(declined_ids, out.wipe_orphans));

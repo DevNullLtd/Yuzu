@@ -659,15 +659,21 @@ groups holding settings or history at boot and the groups holding settings after
 guard would not decline (the root exists; at boot also a non-root group; a root-only boot is the guard's own
 decline, not `would_wipe`, while a delete that empties the tree to the root is judged by the verdict alone).
 The verdict is computed inside the sweep statement, so verdict and delete are one statement on one snapshot,
-with the three numbers (floor, fraction, age) passed from the owner's constants. A decline is a standing state:
-the set is retained while the rule holds, no bulk pass reaps it, and every later group delete is declined too;
-it is reaped, 200 groups per pass and irreversibly, by the next boot or group-delete pass once the rule stops
-holding (the orphans reduced one at a time by the targeted reap, or the aged live groups growing past them). The first boot pass also runs a read-only count whose snapshot decides a root-only decline once (a
+with the three numbers (floor, fraction, age) passed from the owner's constants. A decline lasts as long as
+the rule holds, and the rule can stop holding without an operator step: the set is retained while the rule holds,
+no bulk pass reaps it, and every later group delete is declined too; it is reaped, 200 groups per pass and
+irreversibly, by the next boot or group-delete pass once the rule stops holding (the orphans reduced to 50 or
+fewer one at a time by the targeted reap, or the aged live groups growing to equal them, which the passage of
+time alone can bring about as live rows age, for example after a lost tree is re-created by hand with settings).
+Any successful settings write re-stamps its group's `updated_at`, so a job that writes every group's settings daily
+keeps the aged count low (the safe direction: it keeps a decline in place or brings one on). The first boot pass also runs a read-only count whose snapshot decides a root-only decline once (a
 count-declined pass never runs the sweep statement) and supplies the logged counts; a root-only boot decline over
 more than 50 orphans logs a WARN with the count. Passes 1..9 of a boot cannot be blocked by arithmetic once pass 0
 passed by its own reaping (a concurrent writer or another replica can still make a later pass decline, which is
 the safe direction). It is a partial mitigation, and the threshold is not a bound on the loss: the residual is an
 orphan set at or below `max(50, half of the orphans plus the aged live groups)`, which is reaped in full at 200
-groups per pass, a number that live groups whose settings are a day old can raise (so an actor needs a day, or a
-forward step of the database clock), and the targeted single-group reaps carry no check. The reap is irreversible except from a backup, so the whole database
+groups per pass, a figure over the aged live groups that grows by itself (passive aging: the passage of time alone ages live
+rows, with no actor; an actor needs a day, or a forward step of the database clock), and the targeted single-group
+reaps carry no check and write no audit row, which makes the per-id `DELETE` of a missing group's id an unaudited
+exit from a decline. The reap is irreversible except from a backup, so the whole database
 is dumped and restored together.

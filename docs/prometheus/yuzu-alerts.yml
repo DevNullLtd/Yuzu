@@ -7320,7 +7320,8 @@ groups:
         # opens, so the first scrape already reads the series at 1 and an increase() over a
         # window never sees a step (the same blind spot YuzuEchoDbCorruptionDetected case 5
         # records). A restart zeroes the counter, so the alert clears once a boot pass
-        # succeeds; a failing boot keeps it firing.
+        # succeeds; a failing boot keeps it firing. The two results are SUMMED, so a silenced
+        # would_wipe also hides a later boot failed on the same instance: read the log line.
         expr: |
           sum by (instance) (yuzu_server_collection_settings_orphan_sweep_total{trigger="boot",result=~"failed|would_wipe"}) > 0
         for: 0m
@@ -7336,7 +7337,9 @@ groups:
             suspiciously large orphan set: confirm the management groups are intact
             (GET /api/v1/management-groups) and do not restart repeatedly, and do
             not delete groups until the groups are verified. Follow the runbook
-            before restarting or deleting any group.
+            before restarting or deleting any group. The two results are summed, so a
+            silenced would_wipe also hides a later start-up failed: read the start-up
+            log lines, not only the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuCollectionSettingsSweepFailing
         # The request-path collection-settings orphan sweep (#7274) keeps failing or keeps
@@ -7368,7 +7371,10 @@ groups:
             and check the Postgres pool first. A would_wipe on group_delete means the
             pass REFUSED to reap a suspiciously large orphan set and deleted nothing:
             the set is retained for as long as the rule holds, not queued, and every
-            later group delete is declined too. Confirm the management groups are intact
+            later group delete is declined too. This alert resolves itself a day after
+            the last decline while the set may still be retained, and the rule can stop
+            holding with the passage of time alone, after which the next pass removes
+            the set irreversibly. Confirm the management groups are intact
             (GET /api/v1/management-groups) and do not delete groups until they are
             verified. Follow the runbook.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
