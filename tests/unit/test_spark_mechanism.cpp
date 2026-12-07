@@ -32831,8 +32831,8 @@ void check_establishment_stands(RegVerifyHarness& h) {
 /// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
 /// "Randomness seeded to" line), so that case is not last. Catch2's skipped total counts only the
 /// SKIP outcomes (`chain_inconclusive_skip`); an exact-count gap (`chain_exact_counts_skipped`, and
-/// every `chain_exact_if_quiet` skip) is a WARN (a FAIL_CHECK under YUZU_R3_REQUIRE_QUIET) that this
-/// tally counts but the summary's skipped total does not.
+/// every `chain_exact_if_quiet` skip) is a WARN (a FAIL_CHECK under YUZU_R3_REQUIRE_QUIET) that
+/// this tally counts but the summary's skipped total does not.
 std::atomic<int> g_chain_inconclusive{0};
 
 /// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
@@ -32858,9 +32858,9 @@ void chain_inconclusive_skip(const std::string& why) {
 /// (the signal count read BEFORE the case's mutation, or 0 for "since the mechanism was created"
 /// when the case's own mutation signals no chain node). #9972: a signal counted before the mutation
 /// earns an event verification that lands inside the window and detects it, so it ends the premise
-/// just as one inside the window does, and there is no retry. The window is a proof only on a box where
-/// nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a concurrent
-/// whole-suite run reports the inconclusive tally instead.
+/// just as one inside the window does, and there is no retry. The window is a proof only on a box
+/// where nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a
+/// concurrent whole-suite run reports the inconclusive tally instead.
 template <typename Harness>
 [[nodiscard]] bool quiet_window(Harness& h, std::chrono::milliseconds window, std::uint64_t since) {
     std::this_thread::sleep_for(window);
