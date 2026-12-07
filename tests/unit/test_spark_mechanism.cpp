@@ -32829,8 +32829,9 @@ void check_establishment_stands(RegVerifyHarness& h) {
 /// negative that never ran its check must not read as a pass. The tally is process-wide and relaxed
 /// and is reported by the "tally" case below, which reports the count SO FAR: Catch2 3.16 runs the
 /// cases in a random order by default (the shards pass no `--order`, so each run prints a fresh
-/// "Randomness seeded to" line), so that case is not last. The complete figure is Catch2's own
-/// skipped total in the run summary.
+/// "Randomness seeded to" line), so that case is not last. Catch2's skipped total counts only the
+/// SKIP outcomes (`chain_inconclusive_skip`); an exact-count gap (`chain_exact_counts_skipped`, and
+/// every `chain_exact_if_quiet` skip) is a WARN that this tally counts but the summary does not.
 std::atomic<int> g_chain_inconclusive{0};
 
 /// True when YUZU_R3_REQUIRE_QUIET is set to a non-empty value other than "0". The rig scripts set
@@ -32932,6 +32933,21 @@ void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
             return false;
     }
     return true;
+}
+
+/// #9972: the setup wait "the case's own change reached the one-shot chain wait and staged its
+/// resync" of the E4-2 cases. A shared-node signal can take the wait first, so the case's own signal
+/// is lost and the wait times out. On timeout: skip when more chain signals were counted than the
+/// case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and E2-12).
+template <typename Harness>
+void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_signals) {
+    if (eventually([&] { return h.counters().chain_same_resync > resync0; }, kDeafBound))
+        return;
+    const auto signals_seen = h.counters().chain_signals;
+    h.engine.stop();
+    if (signals_seen > own_signals)
+        chain_inconclusive_skip("setup wait: a shared-node signal took the one-shot chain wait");
+    FAIL("the case's own signal staged no resync (chain_signals " << signals_seen << ")");
 }
 
 } // namespace
@@ -33107,7 +33123,9 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
         [&] { CHECK(opens2 == 3); },
         [&] {
             CHECK(opens2 >= 3);
-            CHECK(opens2 <= 3 * (1 + h2.counters().chain_signals));
+            // A prompt-repair pull adds an arm with no new signal: `chain_repair_pulls` widens it.
+            const auto d2 = h2.counters();
+            CHECK(opens2 <= 3 * (1 + d2.chain_signals + d2.chain_repair_pulls));
         });
     h2.engine.stop();
 }
@@ -33169,7 +33187,8 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
             chain_exact_counts_skipped(
                 "W13 control: a shared-node signal arrived at establishment");
             CHECK(opens >= ChainRig::kNodes);
-            CHECK(opens <= ChainRig::kNodes * (1 + sig));
+            // A prompt-repair pull adds an arm with no new signal: `chain_repair_pulls` widens it.
+            CHECK(opens <= ChainRig::kNodes * (1 + sig + counters().chain_repair_pulls));
         } else {
             CHECK(opens == ChainRig::kNodes);
         }
@@ -33783,7 +33802,9 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
                 [&] {
                     // Each extra arm needs an earlier counted signal.
                     CHECK(opens_est >= ChainRig::kNodes);
-                    CHECK(opens_est <= ChainRig::kNodes * (1 + h.counters().chain_signals));
+                    // A prompt-repair pull adds an arm with no new signal: `chain_repair_pulls`.
+                    const auto d = h.counters();
+                    CHECK(opens_est <= ChainRig::kNodes * (1 + d.chain_signals + d.chain_repair_pulls));
                 });
         }
         h.apply(chain_controls(20ms, st));
@@ -35087,8 +35108,7 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         st->throw_at(RegistryChainStage::reserve);
         st->clear_calls();
         REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
-        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
-                           kDeafBound));
+        chain_await_resync(h, c0.chain_same_resync, 1);
         REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
         REQUIRE(quiesced(h));
         {
@@ -35141,9 +35161,9 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         REQUIRE(quiesced(h));
         const auto c0 = h.counters();
         st->throw_at(RegistryChainStage::install);
-        REQUIRE(rig.add_sibling("Sib"));
-        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
-                           kDeafBound)); // the resync is staged whatever the install did
+        REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
+        // the resync is staged whatever the install did
+        chain_await_resync(h, c0.chain_same_resync, 1);
         const auto t0 = std::chrono::steady_clock::now();
         const auto launched0 = h.counters().chain_verify_launched;
         std::this_thread::sleep_for(1200ms);
@@ -37519,9 +37539,9 @@ TEST_CASE("Registry chain (real mechanism): stop() with a chain callback blocked
 // Reports how many chain runs of this process were inconclusive SO FAR (a shared-node signal in a
 // quiet window, a premise the box did not meet, a slow box). It is not the last case: Catch2 3.16
 // orders the cases randomly by default and the shards pass no `--order`, so a run that executes it
-// early reports a smaller count. The complete figure is Catch2's own skipped total in the run
-// summary, since every inconclusive run is a SKIP. With YUZU_R3_REQUIRE_QUIET set those runs
-// already failed where they happened.
+// early reports a smaller count. Catch2's skipped total in the run summary counts only the SKIP
+// outcomes; the exact-count gaps are WARNs that only this tally and the log carry. With
+// YUZU_R3_REQUIRE_QUIET set those runs already failed where they happened.
 TEST_CASE("Registry chain (real mechanism): the inconclusive-run tally of this process (report)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     const int n = g_chain_inconclusive.load(std::memory_order_relaxed);
