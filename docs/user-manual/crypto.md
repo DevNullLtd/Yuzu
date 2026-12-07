@@ -785,7 +785,7 @@ never the libpq message (which can quote the username-keyed row). See
 A saved layout is keyed by the operator's username (personal data, ADR-0071). When an operator
 is deprovisioned (SCIM `active:false`, SCIM `DELETE`, a SCIM create with `active:false`, or a
 local user deleted from the dashboard), the server erases the layout row of the username and of
-every linked `oidc:` / `saml:` identity, after the deprovision itself has committed. A SCIM
+every linked `oidc:` / `saml:` identity, after the deprovision itself has committed. The erasure also runs when the account is already removed but a later step failed: a failed SCIM mirror write on a `PATCH`/`PUT`, a `POST` with `active:false` or a `DELETE` of an active user, and a non-persisted second sweep (the request answers `500` and the account stays removed). It does not run after a failed durable session wipe or a lost commit acknowledgement, nor when a `DELETE` is refused with `409` because a concurrent reactivation made the user active again. A SCIM
 `DELETE` of an already-inactive user, and an `active:false` replay that finds the user already
 inactive, run the same erasure again (it is idempotent), resolving the linked identities even
 though the user is inactive. Both first sweep the principal's credentials again, over the same

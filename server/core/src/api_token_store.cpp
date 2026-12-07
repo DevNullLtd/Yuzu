@@ -644,18 +644,26 @@ enum class PrincipalLock { Acquired, PinFailed, LockFailed };
 }
 
 // A failed principal lock at a site that is NOT the issuance transaction (rotate, confirm, the pair
-// resolution, the sweep, revoke): the response text, one per cause, and a warn line carrying the
+// resolution, the sweep, revoke): the response text, one per cause, and a log line carrying the
 // failed statement's text (PQerrorMessage can echo the principal id: it goes to the log only, as a
-// key token, never into the response). Both texts contain "rotation lock", which
-// engine_store_error_class.hpp classifies as retryable. The issuance sites keep their own counted
-// path (`note_issuance_store_unavailable`). Fails closed either way: the caller aborts the txn.
-[[nodiscard]] const char* note_principal_lock_failure(PGconn* conn, PrincipalLock outcome,
+// key token, never into the response). The line is an error, throttled per site and cause through
+// the issuance log throttle so a degraded database cannot flood the log; the rest drop to debug.
+// Both texts contain "rotation lock", which engine_store_error_class.hpp classifies as
+// retryable. The issuance sites keep their own counted path (`note_issuance_store_unavailable`).
+// Fails closed either way: the caller aborts the txn.
+[[nodiscard]] const char* note_principal_lock_failure(RefusalLogThrottle& throttle, PGconn* conn,
+                                                      PrincipalLock outcome,
                                                       std::string_view site,
                                                       const std::string& principal_id) {
     const bool pin = outcome == PrincipalLock::PinFailed;
-    spdlog::warn("[{}] principal lock {} failed at {} (principal {}): {}", kStoreName,
-                 pin ? "isolation pin" : "acquire", site, ::yuzu::log_key_token(principal_id),
-                 ::yuzu::log_key_token(PQerrorMessage(conn)));
+    const char* cause = pin ? "isolation pin" : "acquire";
+    if (throttle.should_warn("principal_lock:" + std::string(cause) + ":" + std::string(site))) {
+        spdlog::error("[{}] principal lock {} failed at {} (principal {}): {}", kStoreName, cause,
+                      site, ::yuzu::log_key_token(principal_id),
+                      ::yuzu::log_key_token(PQerrorMessage(conn)));
+    } else {
+        spdlog::debug("[{}] principal lock {} failed at {} (throttled)", kStoreName, cause, site);
+    }
     return pin ? "failed to set rotation lock isolation level" : "failed to acquire rotation lock";
 }
 
@@ -1555,7 +1563,8 @@ void ApiTokenStore::resolve_rotation_pair_after_revoke(const std::string& princi
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         const auto lock = lock_principal_read_committed(conn, principal_id);
         if (lock != PrincipalLock::Acquired) {
-            (void)note_principal_lock_failure(conn, lock, "resolve_rotation_pair", principal_id);
+            (void)note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                              "resolve_rotation_pair", principal_id);
             return false;
         }
         pg::PgResult r = pg::exec_params(
@@ -1748,7 +1757,8 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         const auto lock = lock_principal_read_committed(conn, principal_id);
         if (lock != PrincipalLock::Acquired) {
-            error_msg = note_principal_lock_failure(conn, lock, "rotate_engine_credential", principal_id);
+            error_msg = note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                                    "rotate_engine_credential", principal_id);
             return false;
         }
 
@@ -1965,7 +1975,8 @@ ApiTokenStore::confirm_rotation(const std::string& principal_id, const std::stri
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         const auto lock = lock_principal_read_committed(conn, principal_id);
         if (lock != PrincipalLock::Acquired) {
-            error_msg = note_principal_lock_failure(conn, lock, "confirm_rotation", principal_id);
+            error_msg = note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                                    "confirm_rotation", principal_id);
             return false;
         }
 
@@ -2718,7 +2729,8 @@ ApiTokenStore::confirm_token_rotation(const std::string& successor_token_id,
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         const auto lock = lock_principal_read_committed(conn, principal_id);
         if (lock != PrincipalLock::Acquired) {
-            error_msg = note_principal_lock_failure(conn, lock, "confirm_token_rotation", principal_id);
+            error_msg = note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                                    "confirm_token_rotation", principal_id);
             return false;
         }
 
@@ -3426,8 +3438,8 @@ ApiTokenStore::SweepResult ApiTokenStore::sweep_expired_rotations(int64_t now) {
         const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
             const auto lock = lock_principal_read_committed(conn, predecessor.principal_id);
             if (lock != PrincipalLock::Acquired) {
-                (void)note_principal_lock_failure(conn, lock, "rotation_sweep",
-                                                  predecessor.principal_id);
+                (void)note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                                  "rotation_sweep", predecessor.principal_id);
                 pair_outcome = PairRevokeOutcome::kFailed;
                 return false;
             }
@@ -3720,7 +3732,8 @@ ApiTokenStore::revoke_for_principal(const std::string& principal_id) {
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         const auto lock = lock_principal_read_committed(conn, principal_id);
         if (lock != PrincipalLock::Acquired) {
-            error_msg = note_principal_lock_failure(conn, lock, "revoke_for_principal", principal_id);
+            error_msg = note_principal_lock_failure(issuance_log_throttle_, conn, lock,
+                                                    "revoke_for_principal", principal_id);
             return false;
         }
         pg::PgResult res = pg::exec_params(

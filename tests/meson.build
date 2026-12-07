@@ -2976,7 +2976,7 @@ if build_server
   # shard's clause tolerated routes/store/token; docs-writer, governance Gate
   # 2 2026-08-22 — the parenthetical previously read present-tense against
   # code that, three lines below, now plainly does carry exclusions):
-  # SCIM routes (test_scim_routes.cpp, 101 cases),
+  # SCIM routes (test_scim_routes.cpp, 208 cases),
   # DEX routes (test_dex_routes.cpp + one case in test_dex_perf_model.cpp:916
   # that also carries [pg][routes][dex], 37 — adversarial-review COD-P2-005/K4
   # caught the initial 36-only count; the partition was never affected, only

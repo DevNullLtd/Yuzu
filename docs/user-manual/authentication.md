@@ -1100,17 +1100,22 @@ Stated plainly, this does not cover:
   A session that another replica has just ended can still mint for about 1
   second, and up to about 30 seconds while that replica's session-generation
   poll is failing. A SCIM deprovision sweeps the principal's tokens a second
-  time once the account is removed and the SCIM resource is deactivated or
-  deleted, which also revokes a token minted in that
+  time once the account is removed and the SCIM resource is deactivated,
+  which also revokes a token minted in that
   window by a session that was still cached. A second sweep that does not
   persist answers `500`. Retrying a `PATCH`/`PUT` `active:false`, or a `DELETE`
   (of an active user too: it writes the SCIM resource inactive before the second
   sweep and the mapping delete), runs it again until it persists; a `POST /Users`
   with `active:false` (the retry answers `409`) and a failure after the account is
-  deactivated that stops the call before the second sweep (the mirror write
-  answering `500 failed to persist the deactivated state`, or a failed durable
-  session wipe) do not converge. A mint that lands after that second sweep,
-  inside the same cache bound, is the residual. In either case that does not
+  removed that stops the call before the second sweep (a lost commit
+  acknowledgement of the removal, `503`; the mirror write answering `500 failed to
+  persist the deactivated state` on a `PATCH`/`PUT`/`POST`; a failed durable
+  session wipe; or a `DELETE` of an active user whose mapping re-read and removal
+  failed too) do not converge, and neither does a `DELETE` whose mirror write failed,
+  whose mapping was removed and whose second sweep then did not persist (its retry
+  answers `404`). A `DELETE` whose mirror write fails removes the mapping itself and
+  sweeps. A mint that lands after that second sweep,
+  inside the same cache bound, is the residual. In any case that does not
   converge, an administrator deletes each leftover token by id with
   `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
   API-tokens list; the route needs an administrator or elevated session and is

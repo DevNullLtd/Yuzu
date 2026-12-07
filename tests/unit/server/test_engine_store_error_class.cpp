@@ -277,7 +277,9 @@ TEST_CASE("classify_engine_store_error: round-trip over every error string "
 
     // See the TEST_CASE-level comment: this pins accidental drift in THIS
     // table, not drift between this table and the source.
-    REQUIRE(cases.size() == 42); // 39 -> 41: #3015 secret-required + secret-mismatch strings; 42: the rotation lock isolation-pin text
+    // 39 -> 41: #3015 secret-required + secret-mismatch strings; 41 -> 42: the rotation lock
+    // isolation-pin text.
+    REQUIRE(cases.size() == 42);
 
     for (const auto& c : cases) {
         CAPTURE(c.message);

@@ -245,6 +245,13 @@ def check(read=_read_disk, files=None) -> list[str]:
             fails.append(f"CHECK 4: {fn} lost the pinned lock, the recheck, the gate or the INSERT")
         elif not (gate < lock < rech < ins):
             fails.append(f"CHECK 4: {fn} order must be gate < pinned advisory lock < recheck < INSERT")
+        elif fn == "create_token_impl":
+            # The bearer expiry recheck and the new row's created_at take their `now` AFTER the
+            # lock wait: a clock read before a queued wait would carry a stale time into both.
+            clock = body.find("now_epoch(", lock)
+            if not (lock < clock < rech):
+                fails.append("CHECK 4: create_token_impl must read now_epoch() between the pinned "
+                             "advisory lock and the recheck")
 
     # CHECK 7
     helper = _function_body(store, r"PrincipalLock\s+lock_principal_read_committed\s*\(")
@@ -279,6 +286,14 @@ def check(read=_read_disk, files=None) -> list[str]:
                 fails.append("CHECK 7: a lock_principal_read_committed( call is not the first "
                              "statement of its transaction lambda: "
                              + rest[max(0, m.start() - 60):m.start() + 40])
+        # Both response texts of a failed principal lock contain "rotation lock":
+        # engine_store_error_class.hpp classifies that substring as retryable.
+        note = _function_body(store, r"\bnote_principal_lock_failure\s*\(") or ""
+        for text in ("failed to set rotation lock isolation level",
+                     "failed to acquire rotation lock"):
+            if f'"{text}"' not in note or "rotation lock" not in text:
+                fails.append(f"CHECK 7: note_principal_lock_failure must answer \"{text}\" "
+                             "(a text without \"rotation lock\" is not classified retryable)")
 
     # CHECK 6
     srv_live = live.get(SERVER_CPP, "")
@@ -338,6 +353,13 @@ def _selftest() -> list[str]:
         ("pinned lock removed from the issuance transaction", STORE_CPP,
          lambda s: s.replace("switch (lock_principal_read_committed(", "switch (lock_principal_removed(", 1),
          "CHECK 4"),
+        ("create_token_impl reads the clock before the lock wait again", STORE_CPP,
+         lambda s: s.replace("const auto now = now_epoch();\n        std::optional<ApiToken> "
+                             "caller_row;", "const auto now = int64_t{0};\n        "
+                             "std::optional<ApiToken> caller_row;", 1), "CHECK 4"),
+        ("a lock-failure text loses the retryable substring", STORE_CPP,
+         lambda s: s.replace("failed to acquire rotation lock", "failed to acquire the lock", 1),
+         "CHECK 7"),
         ("a bare principal advisory lock outside the helper", STORE_CPP,
          lambda s: s + '\nvoid x(){ exec("SELECT pg_advisory_xact_lock(hashtext($1))"); }\n', "CHECK 7"),
         ("a bare TRY principal advisory lock outside the helper", STORE_CPP,
@@ -354,7 +376,8 @@ def _selftest() -> list[str]:
         ("a statement runs before a principal lock", STORE_CPP,
          lambda s: s.replace("const auto lock = lock_principal_read_committed(conn, principal_id);",
                              "(void)PQexec(conn, \"SELECT 1\");\n"
-                             "        const auto lock = lock_principal_read_committed(conn, principal_id);",
+                             "        const auto lock = "
+                             "lock_principal_read_committed(conn, principal_id);",
                              1), "CHECK 7"),
         ("a counter is no longer published", SERVER_CPP,
          lambda s: s.replace('metrics_.gauge("yuzu_server_token_issuance_store_unavailable_total")',

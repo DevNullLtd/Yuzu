@@ -13,13 +13,14 @@
 /// DELIBERATELY OUTSIDE the ADR-2001 revoke chokepoint (`deprovision_revoke.{hpp,cpp}`): the
 /// hook is a best-effort side effect and can NEVER change a revoke or deprovision outcome. It
 /// runs after the seam has already committed (never on a refused deprovision). It also runs
-/// after the post-removal sweep's Refused arms of a deactivate, a create-inactive and a
-/// DELETE of an active user, where the account is already down; it does NOT run after a
-/// `set_active(false)` failure, a failed durable session wipe or a `delete_by_scim_id` failure,
-/// nor on a replay's Refused arm. It returns nothing, it never throws (an exception is caught
-/// and logged here), and whatever the callback does on failure it does by logging at warn and
-/// counting - never by failing the request. A seam with no hook wired (tests, a server without
-/// the consuming store) skips it.
+/// after the post-removal sweep's Refused arms and after a failed `set_active(false)` mirror
+/// write of a deactivate, a create-inactive and a DELETE of an active user, where the account is
+/// already down; it does NOT run after a failed durable session wipe, a `delete_by_scim_id`
+/// failure behind a persisted mirror write, a DELETE refused because the resource was
+/// reactivated, nor on a replay's Refused arm. It returns nothing, it never throws (an exception
+/// is caught and logged here), and whatever the callback does on failure it does by logging at
+/// warn and counting - never by failing the request. A seam with no hook wired (tests, a server
+/// without the consuming store) skips it.
 ///
 /// The callback must never log a principal at info or above (a principal is a username or an
 /// IdP identifier - personal data).
