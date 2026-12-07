@@ -4,6 +4,7 @@
  */
 
 #include "guardian_rule_body_shape.hpp"
+#include "scope_engine.hpp" // kMaxRegexPattern
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -304,4 +305,128 @@ TEST_CASE("rule_scope_expr_resolvable: each refusal class has an accepted twin",
           rule_scope_expr_resolvable("ostype == \"windows\""));
     CHECK(rule_scope_expr_parses("ostyp != \"windows\"") ==
           rule_scope_expr_resolvable("ostyp != \"windows\""));
+}
+
+// ── The resolvability residuals (R2-qe-2) ────────────────────────────────────────────────────
+//
+// rule_scope_expr_resolvable parses, then runs enablement::validate_selector_attributes against the
+// durable scope kinds (guardian_rule_scope.cpp). Each refusal below has an accepted twin one step
+// away, so a parse failure elsewhere cannot pass as the intended refusal. The bounds are the ones
+// in validate_selector_attributes / is_valid_selector_key (enablement_resolver.hpp) and
+// compile_matches (scope_engine.cpp).
+
+TEST_CASE("rule_scope_expr_resolvable: a MATCHES pattern is bounded to 256 bytes",
+          "[guardian][sg5][body_shape][scope]") {
+    static_assert(yuzu::scope::kMaxRegexPattern == 256);
+    const auto matches = [](const std::string& pattern) {
+        return "hostname MATCHES \"" + pattern + "\"";
+    };
+    const std::size_t cap = yuzu::scope::kMaxRegexPattern;
+    // The same all-literal pattern: at the cap it compiles, one byte over it is refused for length
+    // alone (the pattern is a valid regex either way).
+    CHECK(rule_scope_expr_resolvable(matches(std::string(cap, 'a'))));
+    CHECK_FALSE(rule_scope_expr_resolvable(matches(std::string(cap + 1, 'a'))));
+    // The bound counts bytes: 128 two-byte characters are 256 bytes, 129 are 258.
+    std::string two_byte_128;
+    for (int i = 0; i < 128; ++i)
+        two_byte_128 += "\xC3\xA9";
+    CHECK(rule_scope_expr_resolvable(matches(two_byte_128)));
+    CHECK_FALSE(rule_scope_expr_resolvable(matches(two_byte_128 + "\xC3\xA9")));
+    // It applies to MATCHES on any attribute, and inside a combinator.
+    CHECK(rule_scope_expr_resolvable("tag:env MATCHES \"" + std::string(cap, 'a') + "\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("tag:env MATCHES \"" + std::string(cap + 1, 'a') + "\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype == \"linux\" AND " +
+                                           matches(std::string(cap + 1, 'a'))));
+    // The body check reports it with the fixed invalid-scope text, well under the 2048-byte bound.
+    const auto over = check_rule_body(json{{"scope_expr", matches(std::string(cap + 1, 'a'))}},
+                                      RuleBodyMode::Update);
+    REQUIRE(over.has_value());
+    CHECK(over->message == kRuleScopeExprInvalidText);
+    CHECK_FALSE(check_rule_body(json{{"scope_expr", matches(std::string(cap, 'a'))}},
+                                RuleBodyMode::Update)
+                    .has_value());
+}
+
+TEST_CASE("rule_scope_expr_resolvable: ostype is windows|linux|darwin, so macos is refused",
+          "[guardian][sg5][body_shape][scope]") {
+    // The ostype value domain is is_valid_agent_os (plugin_config_parsers.hpp): darwin, not macos.
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype == \"macos\""));
+    CHECK(rule_scope_expr_resolvable("ostype == \"darwin\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype != \"macos\""));
+    CHECK(rule_scope_expr_resolvable("ostype != \"darwin\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype IN (\"windows\", \"macos\")"));
+    CHECK(rule_scope_expr_resolvable("ostype IN (\"windows\", \"darwin\")"));
+    // Compared case-insensitively, as the evaluator does.
+    CHECK_FALSE(rule_scope_expr_resolvable("ostype == \"MacOS\""));
+    CHECK(rule_scope_expr_resolvable("ostype == \"Darwin\""));
+    // Nested in a combinator the bad value is still found; the good twin passes.
+    CHECK_FALSE(rule_scope_expr_resolvable(
+        "tag:a == \"x\" AND (arch == \"x86_64\" OR ostype == \"macos\")"));
+    CHECK(rule_scope_expr_resolvable(
+        "tag:a == \"x\" AND (arch == \"x86_64\" OR ostype == \"darwin\")"));
+    // The body check refuses it with the invalid-scope text; the twin passes.
+    const auto r = check_rule_body(json{{"scope_expr", "ostype == \"macos\""}}, RuleBodyMode::Create);
+    REQUIRE(r.has_value());
+    CHECK(r->message == kRuleScopeExprInvalidText);
+    CHECK_FALSE(check_rule_body(json{{"scope_expr", "ostype == \"darwin\""}}, RuleBodyMode::Create)
+                    .has_value());
+}
+
+TEST_CASE("rule_scope_expr_resolvable: a tag: or props. key is 1-64 bytes of [A-Za-z0-9_.:-] and never *",
+          "[guardian][sg5][body_shape][scope]") {
+    for (const char* prefix : {"tag:", "props."}) {
+        INFO(prefix);
+        const auto cond = [&](const std::string& key) {
+            return std::string(prefix) + key + " == \"x\"";
+        };
+        // The 64-byte edge: in at 64, out at 65.
+        CHECK(rule_scope_expr_resolvable(cond(std::string(64, 'a'))));
+        CHECK_FALSE(rule_scope_expr_resolvable(cond(std::string(65, 'a'))));
+        // An empty key names no stored tag or property.
+        CHECK_FALSE(rule_scope_expr_resolvable(cond("")));
+        CHECK(rule_scope_expr_resolvable(cond("a")));
+        // `*` is legal to the tokenizer (an identifier character) but is no stored key.
+        CHECK_FALSE(rule_scope_expr_resolvable(cond("a*")));
+        CHECK_FALSE(rule_scope_expr_resolvable(cond("*")));
+        // Every allowed punctuation character is accepted inside a key, upper case too.
+        CHECK(rule_scope_expr_resolvable(cond("A.b-c_d:e9")));
+        // The key bounds are decoded through LEN() and STARTSWITH() too: the synthetic form does
+        // not bypass them.
+        CHECK(rule_scope_expr_resolvable(std::string("LEN(") + prefix + "a) > 3"));
+        CHECK_FALSE(rule_scope_expr_resolvable(std::string("LEN(") + prefix + "a*) > 3"));
+        CHECK_FALSE(rule_scope_expr_resolvable(std::string("LEN(") + prefix + std::string(65, 'a') +
+                                               ") > 3"));
+        CHECK(rule_scope_expr_resolvable(std::string("STARTSWITH(") + prefix + "a, \"p\")"));
+        CHECK_FALSE(rule_scope_expr_resolvable(std::string("STARTSWITH(") + prefix +
+                                               std::string(65, 'a') + ", \"p\")"));
+    }
+    // The prefix must be the whole prefix: `props` alone, `tag` alone and other near-misses are
+    // unknown attributes.
+    CHECK_FALSE(rule_scope_expr_resolvable("props == \"x\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("props_k == \"x\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("tag == \"x\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("TAG:a == \"x\""));
+}
+
+TEST_CASE("rule_scope_expr_resolvable: LEN, STARTSWITH and the plain attributes are accepted, "
+          "their near-misses are not",
+          "[guardian][sg5][body_shape][scope]") {
+    CHECK(rule_scope_expr_resolvable("LEN(tag:x) > 3"));
+    CHECK_FALSE(rule_scope_expr_resolvable("LEN(tag:) > 3"));
+    CHECK(rule_scope_expr_resolvable("STARTSWITH(hostname, \"web-\")"));
+    CHECK_FALSE(rule_scope_expr_resolvable("STARTSWITH(hostnam, \"web-\")"));
+    CHECK(rule_scope_expr_resolvable("LEN(arch) > 3"));
+    CHECK_FALSE(rule_scope_expr_resolvable("LEN(ostyp) > 3"));
+    // from_result_set is excluded from the durable kinds, also under the synthetic forms.
+    CHECK_FALSE(rule_scope_expr_resolvable("LEN(from_result_set:rs_abc) > 0"));
+    CHECK_FALSE(rule_scope_expr_resolvable("STARTSWITH(from_result_set:rs_abc, \"t\")"));
+
+    CHECK(rule_scope_expr_resolvable("props.k == \"x\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("props-k == \"x\""));
+    CHECK(rule_scope_expr_resolvable("arch == \"x86_64\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("archs == \"x86_64\""));
+    CHECK(rule_scope_expr_resolvable("agent_version == \"0.12.0\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("agent-version == \"0.12.0\""));
+    CHECK(rule_scope_expr_resolvable("hostname LIKE \"WIN-%\""));
+    CHECK_FALSE(rule_scope_expr_resolvable("host_name LIKE \"WIN-%\""));
 }

@@ -12280,13 +12280,18 @@ TEST_CASE("REST dex/devices/{id}/live: with RBAC off a service-scoped token is r
     }
 }
 
-TEST_CASE("REST gs.rules: every create refusal names the rule by an id capped at 256 bytes",
+TEST_CASE("REST gs.rules: the create body-check, version and rule-id refusals name the rule by an id "
+          "capped at 256 bytes",
           "[pg][rest][guaranteed_state][create][validation][sg5]") {
     RestGsHarness h;
     const std::string huge(5000, 'x');
     const std::size_t cap = 256;
-    // Four refusal sites: the body-shape check (a bad severity), the version bound, the
-    // invalid-rule_id / missing-name check, and an out-of-range enforcement path via a bad scope.
+    // Three refusal sites of the create handler are reached here: the body-shape check
+    // (check_rule_body, rest_api_v1.cpp ~19404; reached twice, by a bad severity and by an
+    // unparseable scope_expr), the version bound (~19442) and the invalid-rule_id check (~19505;
+    // the last body is otherwise valid, so only its over-long id fails). The enforcement_mode
+    // site (~19463) and the derive_rule_spec site (~19481) are covered by the two cases after
+    // the sg5g helpers below.
     auto body = [&](const char* key, nlohmann::json value) {
         auto j = nlohmann::json::parse(RestGsHarness::make_rule_body(huge, "n"));
         j[key] = std::move(value);
@@ -12437,6 +12442,77 @@ TEST_CASE("REST gs.rules: create answers each new authoring refusal with its fix
     CHECK(*after == 4);
 }
 
+// The audit target of a create refusal is the caller's rule_id cut to its first 256 bytes
+// (rest_api_v1.cpp: `audit_rid`, built from guardian::kRuleAuditTargetMaxBytes before the
+// enforcement_mode check). The older case above reaches the body-check, version and rule-id sites;
+// these two reach the enforcement_mode refusal and the derive_rule_spec refusal, which it does not.
+TEST_CASE("REST gs.rules: the enforcement_mode and derive_rule_spec create refusals name a "
+          "5000-byte rule id by its first 256 bytes",
+          "[pg][rest][guaranteed_state][create][sg5]") {
+    RestGsHarness h;
+    const std::string huge(5000, 'x');
+    const std::string capped(256, 'x');
+    REQUIRE(huge.size() > capped.size());
+
+    SECTION("enforcement_mode outside enforce|audit") {
+        auto body = nlohmann::json::parse(RestGsHarness::make_rule_body(huge, "n-em"));
+        body["enforcement_mode"] = "bogus";
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(sg5g_error_message(res->body) == "enforcement_mode must be 'enforce' or 'audit'");
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().detail == "invalid enforcement_mode");
+        CHECK(h.audit_log.back().target_id == capped);
+        // Accepted twin: the one valid mode a step away, with an id inside the bound.
+        auto twin = nlohmann::json::parse(RestGsHarness::make_rule_body("sg5g-em-ok", "n-em-ok"));
+        twin["enforcement_mode"] = "audit";
+        auto ok = h.sink.Post("/api/v1/guaranteed-state/rules", twin.dump());
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+    }
+
+    SECTION("a spark and assertion type that cannot be armed together") {
+        auto body = sg5g_structured_body(huge, "n-pair");
+        body["spark"]["type"] = "registry-change"; // file-exists does not arm with it
+        const auto rows_before = h.audit_log.size();
+        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", body.dump());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const std::string pair_text = "this spark type and assertion type cannot be armed together";
+        CHECK(sg5g_error_message(res->body) == pair_text);
+        REQUIRE(h.audit_log.size() == rows_before + 1);
+        CHECK(h.audit_log.back().action == "guaranteed_state.rule.create");
+        CHECK(h.audit_log.back().result == "denied");
+        CHECK(h.audit_log.back().detail == pair_text);
+        CHECK(h.audit_log.back().target_id == capped);
+        // Accepted twin of the pair: the same body with the pair restored passes derive_rule_spec,
+        // so the next refusal is the rule-id check (a 5000-byte id), with a different detail and
+        // the same capped target. That separates this site from the id-check site.
+        auto fixed = sg5g_structured_body(huge, "n-pair");
+        const auto rows_mid = h.audit_log.size();
+        auto res2 = h.sink.Post("/api/v1/guaranteed-state/rules", fixed.dump());
+        REQUIRE(res2);
+        CHECK(res2->status == 400);
+        REQUIRE(h.audit_log.size() == rows_mid + 1);
+        CHECK(h.audit_log.back().detail == "invalid rule_id, missing name, or missing yaml_source");
+        CHECK(h.audit_log.back().target_id == capped);
+        // And with an id inside the bound the whole body is accepted.
+        auto ok = h.sink.Post("/api/v1/guaranteed-state/rules",
+                              sg5g_structured_body("sg5g-pair-ok", "n-pair-ok").dump());
+        REQUIRE(ok);
+        CHECK(ok->status == 201);
+    }
+
+    // Neither refusal stored anything beyond the accepted twins.
+    const auto count = h.store->rule_count_checked();
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
 TEST_CASE("REST gs.rules: create accepts a legacy yaml_source of exactly 65536 bytes and "
           "refuses one byte more",
           "[pg][rest][guaranteed_state][create][sg5]") {
@@ -12511,4 +12587,57 @@ TEST_CASE("REST gs.rules: update answers each new authoring refusal with its fix
     REQUIRE(updated->has_value());
     CHECK((*updated)->version == original.version + 1);
     CHECK((*updated)->scope_expr == "ostype != \"windows\"");
+}
+
+// A rule stored before the resolvability check existed may carry an unresolvable scope. An update
+// that does not send scope_expr must not be held to it: check_rule_body reads scope_expr only when
+// the member is present (guardian_rule_body_shape.hpp: `str("scope_expr")` is null when absent),
+// the handler keeps `updated.scope_expr` as stored (rest_api_v1.cpp ~19808) and update_rule
+// writes it back without validating it. Sending the same bad scope is still refused.
+TEST_CASE("REST gs.rules: update that omits scope_expr succeeds on a stored rule whose scope is "
+          "unresolvable; sending that scope is refused",
+          "[pg][rest][guaranteed_state][update][sg5]") {
+    RestGsHarness h;
+    const std::string rid = "sg5g-stale-scope";
+    const std::string stale = "ostyp != \"windows\"";
+    REQUIRE_FALSE(yuzu::server::guardian::rule_scope_expr_resolvable(stale));
+    GuaranteedStateRuleRow row;
+    row.rule_id = rid;
+    row.name = "stale-scope";
+    row.yaml_source = "name: example\n";
+    row.enforcement_mode = "audit";
+    row.severity = "high";
+    row.scope_expr = stale;
+    REQUIRE(h.store->create_rule(row).has_value());
+    h.audit_log.clear();
+
+    // Sending the unresolvable scope back is refused, and nothing changes.
+    auto refused = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid,
+                              nlohmann::json{{"scope_expr", stale}}.dump());
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(sg5g_error_message(refused->body) ==
+          std::string(yuzu::server::guardian::kRuleScopeExprInvalidText));
+    {
+        const auto got = h.store->get_rule(rid);
+        REQUIRE(got.has_value());
+        REQUIRE(got->has_value());
+        CHECK((*got)->version == 1);
+        CHECK((*got)->name == "stale-scope");
+    }
+
+    // Omitting it: a metadata-only update succeeds and the stored scope is carried through.
+    auto ok = h.sink.Put("/api/v1/guaranteed-state/rules/" + rid,
+                         nlohmann::json{{"name", "stale-scope-renamed"}}.dump());
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto after = h.store->get_rule(rid);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->name == "stale-scope-renamed");
+    CHECK((*after)->version == 2);
+    CHECK((*after)->scope_expr == stale);
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log.back().action == "guaranteed_state.rule.update");
+    CHECK(h.audit_log.back().result == "success");
 }
