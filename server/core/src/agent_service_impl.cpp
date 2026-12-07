@@ -72,13 +72,14 @@ namespace yuzu::server::detail {
 using yuzu::server::html_escape;
 
 namespace {
-// Command progress and data coverage are distinct. The shared console has only
-// this terminal badge, so surface the Echo declaration without displaying agent text.
+// The coverage event lets the submitting tab retain omissions across later terminal badges.
 void publish_command_status(EventBus& bus, const std::string& plugin, const pb::CommandResponse& response) {
     const bool success = response.status() == pb::CommandResponse::SUCCESS;
     const bool partial = success && plugin == "echo" &&
         (response.plugin_result_status() == pb::CommandResponse::PLUGIN_RESULT_CONSTRAINED ||
          response.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL);
+    if (partial)
+        bus.publish("echo-partial", auth::AuthManager::sha256_hex(response.command_id()));
     const char* css = partial ? "badge-warning" : success ? "badge-done" : "badge-error";
     const char* label = partial ? "PARTIAL" : success ? "DONE" : "ERROR";
     bus.publish("command-status", std::format("<span id=\"status-badge\" class=\"{}\" hx-swap-oob=\"outerHTML\">{}</span>", css, label));

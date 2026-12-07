@@ -21936,6 +21936,7 @@ private:
                 if (!response_store_)
                     return out;
                 ResponseQuery q;
+                q.order_by_id = true; // Reassemble frames in receipt order across clock steps.
                 q.agent_id = agent_id; // #1634: scope the poll read AT THE STORE SEAM
                 // #4990: this poll reads back a command the route dispatched itself from a
                 // fixed non-Forensics plugin, so the Forensics tier is excluded outright.
@@ -23610,6 +23611,7 @@ private:
                 if (!response_store_)
                     return out;
                 ResponseQuery q;
+                q.order_by_id = true; // Reassemble frames in receipt order across clock steps.
                 q.agent_id = agent_id; // #1634: scope the poll read AT THE STORE SEAM
                 // #4990: this poll reads back a command the route dispatched itself from a
                 // fixed non-Forensics plugin, so the Forensics tier is excluded outright.

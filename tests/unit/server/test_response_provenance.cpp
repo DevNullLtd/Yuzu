@@ -864,7 +864,12 @@ TEST_CASE("the Echo console reports partial coverage on a successful terminal",
     auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
     terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_CONSTRAINED);
     h.ingest(terminal);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    h.ingest(terminal);
     std::lock_guard lock(h.bus_mu);
+    CHECK(std::ranges::count_if(h.seen, [&](const auto& event) {
+        return event.event_type == "echo-partial" && event.data == auth::AuthManager::sha256_hex(id);
+    }) == 1);
     CHECK(std::ranges::any_of(h.seen, [](const auto& event) {
         return event.event_type == "command-status" && event.data.find(">PARTIAL</span>") != std::string::npos;
     }));

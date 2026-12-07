@@ -1,4 +1,5 @@
 #include "dashboard_routes.hpp"
+#include <yuzu/server/auth.hpp>
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the class behind the denied arm status (#7114)
@@ -1954,6 +1955,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  // 200 (the console swaps fragments and a 4xx body would be dropped), so the
                  // page cannot tell a send from a refusal by status: its History list adds a row
                  // only when this header is present.
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
                  res.set_header("X-Yuzu-Dispatched", std::to_string(sent));
 
                  // Closes governance CP-2 / C-16: append definition_id when
@@ -2121,6 +2123,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                      std::to_string(sent) +
                      " agent(s)\",\"level\":\"success\"}}");
 
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
                  audit_or_flag(req, res, "echo.sql", "success", "command", command_id,
                                "Echo SQL -> " + std::to_string(sent) + " agent(s)");
 

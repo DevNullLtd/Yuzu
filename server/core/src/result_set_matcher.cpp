@@ -453,13 +453,15 @@ RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin
     // by more data cannot establish column identity or an authoritative count.
     if (output.starts_with("__schema__|") && matcher_->is_object() &&
         (matcher_->contains("column") || (matcher_->contains("kind") && matcher_->at("kind") == "echo_rows_ge"))) {
-        if (output.find("\n__schema__|") != output.npos)
-            return RowMatch::MalformedValue;
+        auto ambiguous = output.find("\n__schema__|");
         if (const auto trailer = output.find("\n__total__|"); trailer != output.npos) {
             const auto after = output.find('\n', trailer + 1);
             if (after != output.npos && after + 1 < output.size())
-                return RowMatch::MalformedValue;
+                ambiguous = std::min(ambiguous, trailer);
         }
+        if (ambiguous != output.npos)
+            return legacy_matches(status, output.substr(0, ambiguous)) ? RowMatch::True
+                                                                       : RowMatch::MalformedValue;
     }
     return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;
 }

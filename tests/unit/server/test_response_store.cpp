@@ -340,6 +340,19 @@ TEST_CASE("ResponseStore: query with limit and offset", "[pg][response_store]") 
     CHECK(page1->back().output == "row-7");
     CHECK(page2->front().output == "row-6");
     CHECK(page2->back().output == "row-4");
+
+    StoredResponse late;
+    late.instruction_id = "cmd-page";
+    late.timestamp = same_second - 60;
+    late.agent_id = "agent-1";
+    late.status = 1;
+    late.output = "trailer";
+    store.store(late);
+    q.offset = 0;
+    REQUIRE(store.query("cmd-page", kAllRows, q)->front().output == "row-9");
+    q.order_by_id = true;
+    q.agent_id = late.agent_id;
+    REQUIRE(store.query("cmd-page", kAllRows, q)->front().output == "trailer");
 }
 
 // #2691 (Doomgoose finding #2): a negative limit bound raw into `LIMIT $N`

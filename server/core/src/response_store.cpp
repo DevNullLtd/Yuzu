@@ -1147,7 +1147,8 @@ ResponseStore::query(const std::string& instruction_id, const ResponseTierFilter
             }
             append_scope_clause(sql, binds, idx, scope);
             append_tier_clause(sql, binds, idx, tier);
-            sql += " ORDER BY timestamp DESC, id DESC LIMIT $" + std::to_string(idx++) + "::integer";
+            sql += q.order_by_id ? " ORDER BY id DESC" : " ORDER BY timestamp DESC, id DESC";
+            sql += " LIMIT $" + std::to_string(idx++) + "::integer";
             binds.push_back(std::to_string(sanitize_limit(q.limit)));
             if (q.offset > 0) {
                 sql += " OFFSET $" + std::to_string(idx++) + "::integer";

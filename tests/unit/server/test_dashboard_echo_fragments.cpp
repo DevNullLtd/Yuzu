@@ -1285,6 +1285,8 @@ TEST_CASE("echo-execute still broadcasts when scope is OMITTED entirely (CDX-R8-
     FragmentHarness h;
     auto res = h.post("/api/dashboard/echo-execute", "sql=SELECT+1");
     REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("X-Yuzu-Coverage-Key") ==
+          yuzu::server::auth::AuthManager::sha256_hex("cmd-1"));
     REQUIRE(h.calls.size() == 1);
     CHECK(h.calls[0].agent_ids.empty());
     CHECK(h.calls[0].scope_expr.empty());

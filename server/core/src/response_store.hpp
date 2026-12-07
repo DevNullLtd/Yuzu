@@ -220,7 +220,7 @@ struct ResponseQuery {
     /// An empty agent with id zero starts the walk. Mutually exclusive with continue_after.
     std::optional<std::pair<std::string, int64_t>> frames_after;
 
-    /// `query_bounded` only: rank candidate rows by `id DESC` alone instead of `timestamp DESC,
+    /// `query` and `query_bounded`: rank candidate rows by `id DESC` alone instead of `timestamp DESC,
     /// id DESC`. The live poll sets it because ids are the one order its reducer trusts (the
     /// stored timestamp is the server's receipt time in epoch seconds, and it can step backwards
     /// on a server clock step or across replicas), so the newest ROW (a separately inserted

@@ -859,6 +859,42 @@
       });
     }
 
+    // Keep coverage for the command this tab submitted. Buffer early replies only while
+    // a dispatch is pending, since a fast endpoint may finish before the POST returns.
+    var coverage = $('echo-coverage');
+    var coverageSink = document.querySelector('[sse-swap="echo-partial"]');
+    if (coverage && coverageSink) {
+      var activeCoverage = '', pendingCoverage = new Map(), nextRun = 0, displayedRun = 0;
+      function showPartial() { coverage.textContent = 'Partial coverage: Echo omitted data.'; }
+      body.addEventListener('htmx:beforeRequest', function (evt) {
+        var d = evt.detail;
+        var path = d && d.requestConfig && d.requestConfig.path;
+        if (path === '/api/dashboard/execute' || path === '/api/dashboard/echo-execute')
+          pendingCoverage.set(d.xhr, { run: ++nextRun, keys: new Set(), overflow: false });
+      });
+      coverageSink.addEventListener('htmx:sseMessage', function (evt) {
+        var key = evt.detail && evt.detail.data;
+        if (!key || !/^[0-9a-f]{64}$/.test(key)) return;
+        if (key === activeCoverage) showPartial();
+        pendingCoverage.forEach(function (p) {
+          if (p.keys.size < 64) p.keys.add(key);
+          else if (!p.keys.has(key)) p.overflow = true;
+        });
+      });
+      body.addEventListener('htmx:afterRequest', function (evt) {
+        var xhr = evt.detail && evt.detail.xhr;
+        var p = pendingCoverage.get(xhr);
+        if (!p) return;
+        pendingCoverage.delete(xhr);
+        var key = xhr.getResponseHeader('X-Yuzu-Coverage-Key');
+        if (!key || p.run <= displayedRun) return;
+        activeCoverage = key;
+        displayedRun = p.run;
+        coverage.textContent = p.overflow ? 'Echo coverage could not be verified.' : '';
+        if (p.keys.has(key)) showPartial();
+      });
+    }
+
     /* ---- H-16: htmx drops a 4xx body, so a 403 from Send or Run on Echo
        history used to do nothing at all. Say why in the context line. ---- */
     body.addEventListener('htmx:responseError', function (evt) {
