@@ -316,7 +316,8 @@ struct PlainDeleter {
         OPENSSL_utf82uni(password_of(candidate, operator_password), -1, &raw, &len);
         const std::unique_ptr<unsigned char, detail::PlainDeleter> wide(
             raw, detail::PlainDeleter{len > 0 ? static_cast<std::size_t>(len) : 0});
-        if (!wide || len < 2) { // not valid UTF-8: a candidate that does not match
+        // the conversion failed (a code point above U+10FFFF, or no memory): a candidate that does not match
+        if (!wide || len < 2) {
             ERR_clear_error();
             continue;
         }
