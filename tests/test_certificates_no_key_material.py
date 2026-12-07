@@ -49,8 +49,11 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      certificates_plugin.cpp inside run_slice_action, and the C++ wrapper `get_secret(` nowhere; the identifier
      `operator_password` is named in the files that hand it down and read it, and no statement that names it (or
      the resolved `pw` of a reader) formats, logs, throws, stores or copies it; every OPENSSL_utf82uni call is
-     owned on the next line by a PlainDeleter built with the length it returned; and `run_slice_contained` has no
-     catch of its own and one run_contained( call (the recovery whose log line a test captures).
+     owned on the next line by a PlainDeleter built with the length it returned; the digest of a Java store and the
+     derived key and HMAC of a BKS store are each owned by a cd::WipeOnExit bound to that buffer in the statement
+     after its declaration, and PlainDeleter cleanses the length it holds before it frees; and
+     `run_slice_contained` has no catch of its own and one run_contained( call (the recovery whose log line a test
+     captures).
 
 `python3 tests/test_certificates_no_key_material.py` scans the tree; `--selftest` plants each forbidden
 spelling in a snippet and requires it be named, and requires a comment or a string that merely mentions a
@@ -400,6 +403,38 @@ def utf16_owner_findings(name: str, ident: str) -> list[str]:
     return out
 
 
+# What the keystore reader derives from the password and wipes (ADR-3010 D10c, "each digest and each derived key are
+# wiped on every exit, a throw included"): the SHA-1 digest of a Java store, the derived key and the HMAC of a BKS store.
+WIPED_BUFFERS = (("verify_java_integrity", "md"), ("budgeted_bks_mac", "key"), ("budgeted_bks_mac", "mac"))
+PLAIN_DELETER = re.compile(r"\bstruct\s+PlainDeleter\s*\{")
+PLAIN_DELETER_CALL = re.compile(r"\boperator\(\)\s*\([^)]*\)[^{;]*\{")
+CLEANSE_THEN_FREE = re.compile(r"OPENSSL_cleanse\s*\(\s*p\s*,\s*length\s*\)\s*;\s*OPENSSL_free\s*\(\s*p\s*\)\s*;")
+
+
+def wipe_guard_findings(src: str) -> list[str]:
+    """The text the password derives is wiped by a destructor: each buffer of WIPED_BUFFERS is owned, in the statement
+    after its declaration, by a cd::WipeOnExit bound to that same buffer, and PlainDeleter's call operator cleanses the
+    length it holds before it frees."""
+    ident = lexh.lex(src, keep_strings=False)
+    out = []
+    for fn, buf in WIPED_BUFFERS:
+        body = _function_body(ident, re.compile(rf"\b{fn}\s*\([^)]*\)\s*\{{"))
+        decl = re.search(rf"\bstd::string\s+{buf}\s*\([^;]*;", body)
+        if not decl:
+            out.append(f"{KEYSTORE_FILE}: {fn} no longer declares std::string {buf} (the buffer the gate pins: update this gate)")
+            continue
+        end = body.find(";", decl.end())
+        following = body[decl.end():end] if end != -1 else ""
+        if not re.fullmatch(rf"\s*const\s+cd::WipeOnExit\s+\w+\s*\{{\s*{buf}\s*\}}\s*", following):
+            out.append(f"{KEYSTORE_FILE}: {fn}: {buf} is not owned by a cd::WipeOnExit bound to {buf} in the "
+                       "statement after its declaration (a digest or key derived from the password is wiped on every exit)")
+    call = _function_body(_function_body(ident, PLAIN_DELETER), PLAIN_DELETER_CALL)
+    if not CLEANSE_THEN_FREE.search(call):
+        out.append(f"{KEYSTORE_FILE}: PlainDeleter's call operator does not OPENSSL_cleanse(p, length) and then "
+                   "OPENSSL_free(p) (the UTF-16 form and the decrypted bytes are cleansed to the length the owner holds)")
+    return out
+
+
 RUN_SLICE_ACTION = re.compile(r"\bint\s+run_slice_action\s*\([^)]*\)\s*\{")
 
 
@@ -584,6 +619,7 @@ def scan() -> list[str]:
         out.extend(findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
+            out.extend(wipe_guard_findings(path.read_text(encoding="utf-8")))
     out.extend(secret_call_findings({p.name: p.read_text(encoding="utf-8") for p in files
                                      if p.is_file() and p.parent == PLUGIN_DIR}))
     if WIN_READ_HPP.is_file():
@@ -831,6 +867,49 @@ def self_check() -> list[str]:
                       ("a foreign pointer", utf16_good.replace("wide(\n      raw,", "wide(\n      other,"))):
         if not findings(KEYSTORE_FILE, bad):
             errs.append(f"self-check: did not flag the UTF-16 owner mutation: {what}")
+    # the wipe of what the password derives: a positive control, then each guard removed, a guard bound to another
+    # buffer, and the cleanse removed, given another length, or put after the free
+    wipe_good = ("namespace detail {\n"
+                 "struct PlainDeleter {\n"
+                 "  std::size_t length;\n"
+                 "  void operator()(unsigned char* p) const noexcept {\n"
+                 "    if (p != nullptr) {\n"
+                 "      OPENSSL_cleanse(p, length);\n"
+                 "      OPENSSL_free(p);\n"
+                 "    }\n"
+                 "  }\n"
+                 "};\n"
+                 "}\n"
+                 "inline OpenedWith verify_java_integrity(const JavaStore& store, const char* operator_password) {\n"
+                 "  std::string md(EVP_MAX_MD_SIZE, '\\0'); // the digest\n"
+                 "  const cd::WipeOnExit wipe_md{md};\n"
+                 "  return OpenedWith::not_verified;\n"
+                 "}\n"
+                 "inline KdfBudget::Verdict budgeted_bks_mac(KdfBudget& budget, const BksStore& store, const char* pw,\n"
+                 "                                           bool& matched) {\n"
+                 "  std::string key(key_len, '\\0');\n"
+                 "  const cd::WipeOnExit wipe_key{key};\n"
+                 "  std::string mac(EVP_MAX_MD_SIZE, '\\0');\n"
+                 "  const cd::WipeOnExit wipe_mac{mac};\n"
+                 "  return verdict;\n"
+                 "}\n")
+    if wipe_guard_findings(wipe_good):
+        errs.append(f"self-check: flagged the good wipe guards: {wipe_guard_findings(wipe_good)}")
+    for what, bad in (("the digest guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_md{md};\n", "")),
+                      ("the derived key guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_key{key};\n", "")),
+                      ("the MAC guard removed", wipe_good.replace("  const cd::WipeOnExit wipe_mac{mac};\n", "")),
+                      ("the digest guard bound to another buffer", wipe_good.replace("wipe_md{md}", "wipe_md{store}")),
+                      ("the derived key guard bound to the MAC", wipe_good.replace("wipe_key{key}", "wipe_key{mac}")),
+                      ("the MAC guard bound to the derived key", wipe_good.replace("wipe_mac{mac}", "wipe_mac{key}")),
+                      ("the digest guard moved off the declaration",
+                       wipe_good.replace("  const cd::WipeOnExit wipe_md{md};\n", "  use(md);\n  const cd::WipeOnExit wipe_md{md};\n")),
+                      ("the cleanse removed", wipe_good.replace("      OPENSSL_cleanse(p, length);\n", "")),
+                      ("a cleanse of another length", wipe_good.replace("OPENSSL_cleanse(p, length)", "OPENSSL_cleanse(p, 0)")),
+                      ("the cleanse after the free", wipe_good.replace("      OPENSSL_cleanse(p, length);\n      OPENSSL_free(p);\n",
+                                                                         "      OPENSSL_free(p);\n      OPENSSL_cleanse(p, length);\n")),
+                      ("the digest buffer renamed", wipe_good.replace("std::string md(", "std::string digest("))):
+        if not wipe_guard_findings(bad):
+            errs.append(f"self-check: did not flag the wipe mutation: {what}")
     # the one secret read: a positive control, then a second call, a call elsewhere and the wrapper
     action_good = ("int run_slice_action(Ctx* c, Ctx& ctx, Params p, bool scan) {\n"
                    "  const char* s = yuzu_ctx_get_secret(c, ref);\n"
