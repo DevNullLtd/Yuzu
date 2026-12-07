@@ -627,10 +627,24 @@ HWND next_tab_stop(const FormState& st, HWND from, bool backwards) {
     return stops.empty() ? nullptr : stops[tab_step(stops.size(), at, backwards)];
 }
 
+/// As a dialog does when the focus moves: a focused push button is the default one, and any other
+/// control leaves the form's own default (the one DM_GETDEFID names) in place. Enter then clicks the
+/// button that shows the default border.
+void restyle_default_button(const FormState& st, HWND focused) {
+    const FormItem* at = item_of(st, focused);
+    const int want = (at != nullptr && at->kind == ItemKind::button) ? at->id
+                                                                     : default_button_id(*st.spec);
+    for (std::size_t i = 0; i < st.controls.size(); ++i)
+        if (st.layout.items[i].kind == ItemKind::button)
+            ::SendMessageW(st.controls[i], BM_SETSTYLE,
+                           st.layout.items[i].id == want ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+}
+
 /// A key typed in a survey's multi-line text box, which IsDialogMessage does not answer for Tab,
 /// Shift+Tab, Esc or Enter. The effects are those the keys have elsewhere on the form: Tab and
-/// Shift+Tab move the focus, Esc is IDCANCEL, Enter is the default button. True when the key was handled; the caller then neither translates nor
-/// dispatches it, so the box never sees a tab or a line break as a character.
+/// Shift+Tab move the focus, Esc is IDCANCEL, Enter is the default button. True when the key was
+/// handled; the caller then neither translates nor dispatches it, so the box never sees a tab or a
+/// line break as a character.
 bool handle_text_answer_key(FormState& st, const MSG& msg) {
     if (msg.message != WM_KEYDOWN || st.spec->kind != FormKind::survey)
         return false;
@@ -643,6 +657,7 @@ bool handle_text_answer_key(FormState& st, const MSG& msg) {
         if (next == nullptr)
             return;
         ::SetFocus(next);
+        restyle_default_button(st, next);
         const FormItem* target = item_of(st, next);
         if (target != nullptr && target->kind == ItemKind::edit)
             ::SendMessageW(next, EM_SETSEL, 0, -1); // as a dialog: arriving selects the text
