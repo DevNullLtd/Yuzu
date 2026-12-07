@@ -94,6 +94,7 @@ struct FakeTree {
     std::map<std::string, std::uint64_t> owners;      ///< path -> the uid its stamp reports (absent: the stamp reports none)
     std::map<std::string, std::uint64_t> link_counts; ///< path -> the hard-link count its stamp reports (absent: none)
     std::map<std::string, std::uint64_t> dir_owners;  ///< directory -> the uid its listing reports (absent: none)
+    std::set<std::string> links;                      ///< file paths a listing types as a link
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
@@ -114,7 +115,7 @@ struct FakeTree {
                     e.type = cd::fsw::DirEntry::Type::dir;
                 } else {
                     e.name = rest;
-                    e.type = cd::fsw::DirEntry::Type::file;
+                    e.type = links.contains(path) ? cd::fsw::DirEntry::Type::link : cd::fsw::DirEntry::Type::file;
                 }
                 r.entries.push_back(std::move(e));
             }
@@ -2395,6 +2396,19 @@ TEST_CASE("scan roots: a key directory under a general root is read by file name
         CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/authorized_keys"});
         CHECK(tree.reads.size() == 1);
         CHECK(tree.reads.contains("/opt/app/.ssh/authorized_keys"));
+    }
+    SECTION("a linked key file is neither followed nor parsed") {
+        FakeTree tree;
+        own_dir(tree, "/opt/app/.ssh", kAliceUid);
+        tree.files["/opt/app/.ssh/authorized_keys"] = pub; // what the link would lead to
+        tree.files["/opt/app/.ssh/known_hosts"] = "h.example.org " + pub;
+        tree.links.insert("/opt/app/.ssh/authorized_keys");
+        own(tree, "/opt/app/.ssh/authorized_keys", kAliceUid, 1);
+        own(tree, "/opt/app/.ssh/known_hosts", kAliceUid, 1);
+        const Walked w = walk_opt(tree);
+        CHECK(paths_of(w) == std::set<std::string>{"/opt/app/.ssh/known_hosts"}); // the control is read, the link is not
+        CHECK_FALSE(tree.reads.contains("/opt/app/.ssh/authorized_keys"));
+        // the walker reports no link, so no coverage row says it (filed: a linked key file is coverage-silent)
     }
     SECTION("a file named for keys that holds prose is said, as the dedicated roots say it") {
         FakeTree tree;
