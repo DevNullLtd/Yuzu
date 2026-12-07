@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <string>
+#include <vector>
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgPool;
@@ -199,6 +200,55 @@ TEST_CASE("linked_resource_active_for_principal + decide_issuance: SAML verdict 
     REQUIRE(scim.delete_by_scim_id(r->scim_id).value_or(false));
     CHECK(decide_issuance(&scim, principal("n1")) == IssuanceVerdict::kRefused); // orphan
     CHECK(decide_issuance(&scim, principal("unlinked")) == IssuanceVerdict::kAdmit);
+}
+
+TEST_CASE("SAML gate: two links that build one principal string are refused, whatever their state",
+          "[pg][scim][token][issuance][gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ScimStore scim{pool};
+    REQUIRE(scim.is_open());
+
+    // An entity id may contain '#', so ("https://idp/a#b", "c") and ("https://idp/a", "b#c") are
+    // two identities with ONE principal string, "saml:https://idp/a#b#c".
+    const std::string e1 = "https://idp/a#b";
+    const std::string n1 = "c";
+    const std::string e2 = "https://idp/a";
+    const std::string n2 = "b#c";
+    const std::string principal = saml::saml_principal_id(e1, n1);
+    REQUIRE(principal == saml::saml_principal_id(e2, n2));
+
+    auto r1 = scim.create_resource("alias-one", "ext-alias-1");
+    auto r2 = scim.create_resource("alias-two", "ext-alias-2");
+    REQUIRE(r1);
+    REQUIRE(r2);
+    REQUIRE(scim.upsert_saml_link(e1, n1, r1->scim_id));
+
+    // One link: the string names one identity and admits while it is active.
+    CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kAdmit);
+
+    // Two active links: ambiguous, so refused. The first-row rule alone would have admitted.
+    REQUIRE(scim.upsert_saml_link(e2, n2, r2->scim_id));
+    CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kRefused);
+
+    // One of the two inactive: refused (the inactive row is read first), however the active one
+    // is named.
+    REQUIRE(scim.set_active(r2->scim_id, false));
+    CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kRefused);
+    REQUIRE(scim.set_active(r2->scim_id, true));
+    REQUIRE(scim.set_active(r1->scim_id, false));
+    CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kRefused);
+    REQUIRE(scim.set_active(r1->scim_id, true));
+
+    // Once the second link is gone the string names one identity again.
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    PgResult del = pg::exec_params(
+        lease.get(),
+        "DELETE FROM scim_store.saml_identity_links WHERE entity_id = $1 AND name_id = $2",
+        std::vector<std::string>{e2, n2});
+    REQUIRE(del.ok());
+    CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kAdmit);
 }
 
 // ── Wired into a real ApiTokenStore ───────────────────────────────────────

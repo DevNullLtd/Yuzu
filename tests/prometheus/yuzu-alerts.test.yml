@@ -13427,3 +13427,76 @@ tests:
       - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
         eval_time: 30m
         exp_samples: []
+
+  # ── yuzu-token-issuance: the issuance gate cannot decide, sustained ─────────────────────────
+  #
+  # Which case is meant to catch which change to YuzuTokenIssuanceGateUnavailable:
+  #   * the metric name changed                              -> TI case A (nothing fires)
+  #   * `> 0` weakened to `>= 0`                             -> TI case C (a flat series fires)
+  #   * `for: 10m` shortened to 5m or below                  -> TI case B (a 6 minute run fires)
+  #   * `[5m]` lengthened to 10m or more                     -> TI case B (the lone refusal
+  #                                                             then holds for 10 minutes)
+  #   * `sum by (instance)` replaced by a fleet sum          -> TI case D (the sample loses its
+  #                                                             instance label)
+
+  # TI CASE A -- the counter rises by one a minute for 30 minutes: pending at once, quiet until the
+  # 10 minute hold is met, firing after it.
+  - interval: 1m
+    name: token issuance gate - a sustained rise fires after the hold
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0+1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # TI CASE B -- a lone refusal at 3m, and a 6 minute run of refusals that then stops, never
+  # fire: each clears inside the 10 minute hold.
+  - interval: 1m
+    name: token issuance gate - a lone refusal and a short run stay quiet
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "0 1 2 3 4 5 6 6x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # TI CASE C -- a flat series at 0, and a flat series at an old non-zero total, are quiet.
+  - interval: 1m
+    name: token issuance gate - a flat counter is quiet
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "7x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # TI CASE D -- two replicas: only the one still refusing alerts, under its own instance label.
+  - interval: 1m
+    name: token issuance gate - only the replica that is refusing alerts
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0+1x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1

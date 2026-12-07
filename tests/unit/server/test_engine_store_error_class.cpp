@@ -333,3 +333,26 @@ TEST_CASE("classify_engine_store_error: token issuance hardening strings", "[eng
     // The bearer lifetime refusal's folded wording is a client error (400), not retryable.
     CHECK(classify_engine_store_error("no such token to rotate") == E::ClientValidation);
 }
+
+TEST_CASE("classify_engine_store_error: a permanent SQLSTATE rejection is non-retryable",
+          "[engine_store_error]") {
+    using E = EngineStoreErrorClass;
+    using yuzu::server::detail::is_permanent_store_sqlstate;
+
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreRejectedMsg) ==
+          E::PermanentStoreFault);
+    // It must not carry a retryable key, and the retryable store text must not be permanent.
+    CHECK(std::string_view{yuzu::server::kIssuanceStoreRejectedMsg}.find("unavailable") ==
+          std::string_view::npos);
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceStoreFailedMsg) == E::Transient);
+    CHECK(confirm_result_label(E::PermanentStoreFault) == std::string_view{"client_error"});
+
+    // Permanent: data (22), integrity (23), syntax / access rule (42).
+    for (const char* s : {"22021", "22001", "23505", "23514", "23502", "42P01", "42501", "42703"})
+        CHECK(is_permanent_store_sqlstate(s));
+    // Not permanent: connection (08), serialization / deadlock (40), resource (53), lock not
+    // available (55P03), operator intervention (57), internal (XX), and anything malformed.
+    for (const char* s : {"08006", "08001", "40001", "40P01", "53300", "55P03", "57014", "57P01",
+                          "XX000", "00000", "", "2202", "220211", "23"})
+        CHECK_FALSE(is_permanent_store_sqlstate(s));
+}

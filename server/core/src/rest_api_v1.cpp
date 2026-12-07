@@ -480,6 +480,9 @@ static int engine_store_error_status(const std::string& err) {
     case yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused:
         // Token issuance hardening: refused by the principal-state gate or the caller recheck.
         return 403;
+    case yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault:
+        // The database rejected the issuance statement with a permanent SQLSTATE: not retryable.
+        return 500;
     }
     return 503; // unreachable — all enum cases return above
 }
@@ -6912,6 +6915,16 @@ void RestApiV1::register_routes(
                     "application/json");
                 return;
             }
+            if (status == 500) {
+                // A permanent database rejection of the issuance statement: not retryable, so no
+                // Retry-After and no retry hint. Fixed audit detail, like the 503 arm.
+                const bool audit_ok = audit_refusal("failure", "store_rejected");
+                res.status = 500;
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                res.set_content(detail::a4_error(res, result.error()), "application/json");
+                return;
+            }
             // 400/409: input the pre-validation above did not catch; terminal, not audited
             // (same posture as the other validation 400s on this route).
             res.status = status;
@@ -7182,10 +7195,11 @@ void RestApiV1::register_routes(
             // mint authority the caller does not already hold (governance
             // Gate 7 CRITICAL fix; REQUIRED params since Gate 8 — see
             // `rotate_token`'s own doc comment).
+            bool lifetime_refused = false;
             auto result = token_store->rotate_token_for(
                 IssuanceCaller::from_session_fields(session->auth_source, session->api_token_id),
                 token_id, overlap_secs, now, session->username, session->mcp_tier,
-                session->token_scope_service);
+                session->token_scope_service, std::nullopt, &lifetime_refused);
             if (!result) {
                 res.status = engine_store_error_status(result.error());
                 // Issuance refusals audit `denied`/`issuance_refused` and store faults
@@ -7196,10 +7210,15 @@ void RestApiV1::register_routes(
                     yuzu::server::detail::classify_engine_store_error(result.error()) ==
                     yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused;
                 const bool store_fault = !refused && res.status == 503;
+                // A permanent database rejection (500): fixed token, never the store's text.
+                const bool store_rejected = !refused && res.status == 500;
                 const std::string audit_result = refused ? "denied" : "failure";
-                const std::string audit_detail = refused       ? "issuance_refused"
-                                                 : store_fault ? "store_unavailable"
-                                                               : result.error();
+                // The bearer-lifetime refusal answers the folded 400 but audits its own token.
+                const std::string audit_detail = refused            ? "issuance_refused"
+                                                 : store_fault      ? "store_unavailable"
+                                                 : store_rejected   ? "store_rejected"
+                                                 : lifetime_refused ? kAuditDetailBearerLifetime
+                                                                    : result.error();
                 bool audit_ok = false;
                 try {
                     audit_ok = audit_fn(req, "api_token.rotate", audit_result, "ApiToken",
@@ -7209,7 +7228,7 @@ void RestApiV1::register_routes(
                 } catch (...) {
                     spdlog::error("api_token.rotate audit emission threw unknown");
                 }
-                if (!audit_ok && (refused || store_fault))
+                if (!audit_ok && (refused || store_fault || store_rejected))
                     res.set_header("Sec-Audit-Failed", "true");
                 res.set_content(
                     detail::a4_error(res, result.error(),

@@ -5625,8 +5625,8 @@ TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a 
         CHECK(detail_of("api_token.create|denied") == "<none>");
         CHECK(store.issuance_gate_unavailable() == 1);
     }
-    SECTION("the store's INSERT fails: a fixed message and a fixed audit detail, never the "
-            "database's text") {
+    SECTION("the store's INSERT is rejected with a permanent SQLSTATE: a fixed message, a fixed "
+            "audit detail, never the database's text, and no retry hint") {
         nlohmann::json body;
         {
             yuzu::test::IssuanceStoreFault fault{db.dsn()};
@@ -5634,10 +5634,10 @@ TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a 
         }
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
-        CHECK(body["error"]["message"] == yuzu::server::kIssuanceStoreFailedMsg);
-        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(body["error"]["message"] == yuzu::server::kIssuanceStoreRejectedMsg);
+        CHECK_FALSE(body["error"]["data"].value("retry_after_ms", nlohmann::json{}).is_number());
         CHECK(body.dump().find("lifetime_origin_at") == std::string::npos);
-        CHECK(detail_of("api_token.create|failure") == "store_unavailable");
+        CHECK(detail_of("api_token.create|failure") == "store_rejected");
         CHECK(store.issuance_store_unavailable() == 1);
         CHECK(store.list_tokens("test-user")->empty());
     }

@@ -8108,8 +8108,19 @@ int mcp_error_for_store_msg(const std::string& msg) {
     case yuzu::server::detail::EngineStoreErrorClass::IssuanceRefused:
         // Token issuance hardening: refused by the principal-state gate or the caller recheck.
         return kPermissionDenied;
+    case yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault:
+        // A permanent SQLSTATE rejection: the same code as a transient fault (JSON-RPC has no
+        // other server-fault code), told apart by the callers, which read the class, not the code.
+        return kInternalError;
     }
     return kInternalError; // unreachable — all enum cases return above
+}
+
+// Only a Transient store error is retryable. Both a Transient and a PermanentStoreFault map to
+// kInternalError, so a caller that asks "retryable?" must read the class, never the code.
+bool mcp_store_msg_retryable(const std::string& msg) {
+    return yuzu::server::detail::classify_engine_store_error(msg) ==
+           yuzu::server::detail::EngineStoreErrorClass::Transient;
 }
 
 // AccessReviewStore error → JSON-RPC code (mirrors rest_api_v1.cpp's
@@ -33691,7 +33702,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                                           "EnginePrincipal", principal_id,
                                                           created.error());
                     const int code = mcp_error_for_store_msg(created.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(created.error());
                     res.set_content(
                         a4_error(code, created.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -34166,7 +34177,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         audit_fn(req, "engine_principal.credential.mint", "failure", "EnginePrincipal",
                                 principal_id, minted.error());
                     const int code = mcp_error_for_store_msg(minted.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(minted.error());
                     res.set_content(
                         a4_error(code, minted.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -34325,7 +34336,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         audit_fn(req, "engine_principal.credential.rotate", "failure",
                                 "EnginePrincipal", principal_id, rotated.error());
                     const int code = mcp_error_for_store_msg(rotated.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(rotated.error());
                     res.set_content(
                         a4_error(code, rotated.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -34527,7 +34538,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // client validation. Mirrors rotate_engine_credential above and
                     // the human-token confirm twin below.
                     const int code = mcp_error_for_store_msg(confirmed.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(confirmed.error());
                     res.set_content(
                         a4_error(code, confirmed.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -34704,24 +34715,31 @@ McpServer::HandlerFn McpServer::build_handler(
                 // that would mint authority the caller does not already
                 // hold (governance Gate 7 CRITICAL fix; REST twin is
                 // rest_api_v1.cpp's POST /api/v1/tokens/{id}/rotate).
+                bool lifetime_refused = false;
                 auto result = engine_credential_store_->rotate_token_for(
                     IssuanceCaller::from_session_fields(session->auth_source,
                                                         session->api_token_id),
                     token_id, overlap_secs, now_epoch(), session->username, session->mcp_tier,
-                    session->token_scope_service);
+                    session->token_scope_service, std::nullopt, &lifetime_refused);
                 if (!result) {
                     const int code = mcp_error_for_store_msg(result.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(result.error());
                     const bool refused = code == kPermissionDenied;
-                    // The same two rows as create_api_token: an issuance refusal audits
-                    // `denied`/`issuance_refused`, a store fault `failure`/`store_unavailable`;
-                    // every other failure keeps its own text.
+                    const bool permanent =
+                        yuzu::server::detail::classify_engine_store_error(result.error()) ==
+                        yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault;
+                    // The same rows as create_api_token: an issuance refusal audits
+                    // `denied`/`issuance_refused`, a store fault `failure`/`store_unavailable`,
+                    // a permanent database rejection `failure`/`store_rejected`; every other
+                    // failure keeps its own text.
                     const bool denied_audit_ok = audit_fn(
                         req, "api_token.rotate", refused ? "denied" : "failure", "ApiToken",
                         token_id,
-                        refused     ? std::string("issuance_refused")
-                        : retryable ? std::string("store_unavailable")
-                                    : result.error());
+                        refused            ? std::string("issuance_refused")
+                        : retryable        ? std::string("store_unavailable")
+                        : permanent        ? std::string("store_rejected")
+                        : lifetime_refused ? std::string(kAuditDetailBearerLifetime)
+                                           : result.error());
                     res.set_content(
                         a4_error(code, result.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -34964,7 +34982,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool denied_audit_ok = audit_fn(req, "api_token.confirm", "failure",
                                                           "ApiToken", token_id, confirmed.error());
                     const int code = mcp_error_for_store_msg(confirmed.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(confirmed.error());
                     res.set_content(
                         a4_error(code, confirmed.error(),
                                  retryable ? "retry the request" : std::string_view{},
@@ -35245,15 +35263,21 @@ McpServer::HandlerFn McpServer::build_handler(
                     // recheck) or a retryable store fault, classified by the shared classifier
                     // so MCP and the REST twin agree. Never reported as a CSPRNG failure.
                     const int code = mcp_error_for_store_msg(result.error());
-                    const bool retryable = code == kInternalError;
+                    const bool retryable = mcp_store_msg_retryable(result.error());
                     const bool refused = code == kPermissionDenied;
                     // Audited only for the two arms that are security evidence (a refusal, a store
                     // fault); a validation error the pre-checks missed is not, like the HTMX arm.
+                    const bool permanent =
+                        yuzu::server::detail::classify_engine_store_error(result.error()) ==
+                        yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault;
                     bool audit_ok = true;
-                    if (refused || retryable)
+                    if (refused || retryable || permanent)
                         audit_ok = audit_fn(
                             req, "api_token.create", refused ? "denied" : "failure", "ApiToken",
-                            name, refused ? "issuance_refused" : "store_unavailable");
+                            name,
+                            refused     ? "issuance_refused"
+                            : permanent ? "store_rejected"
+                                        : "store_unavailable");
                     res.set_content(
                         a4_error(code, refused ? std::string(kIssuanceRefusedMsg) : result.error(),
                                  retryable ? "retry the request" : std::string_view{},

@@ -87,5 +87,14 @@ inline constexpr const char* kIssuanceLockUnavailableMsg =
 /// The create path's fixed answer to a failed INSERT or a pool/transaction failure: the PG text
 /// goes to the log only (it can echo the caller's name, principal id and secret hash).
 inline constexpr const char* kIssuanceStoreFailedMsg = "token store unavailable, try again";
+/// The answer to an issuance INSERT the database rejected with a PERMANENT SQLSTATE (class 22,
+/// 23 or 42; `is_permanent_store_sqlstate`). Classified as a non-retryable server fault, so the
+/// text must not contain "unavailable" (the retryable key).
+inline constexpr const char* kIssuanceStoreRejectedMsg = "token store rejected the request";
+
+/// The closed audit `detail` token of a rotation refused by the bearer lifetime rule. The
+/// client sees the folded `no such token to rotate`; the audit row carries this instead, so
+/// an auditor can count the refusals apart from every other rotate 400.
+inline constexpr const char* kAuditDetailBearerLifetime = "refused=bearer_lifetime";
 
 } // namespace yuzu::server

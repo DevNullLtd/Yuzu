@@ -558,7 +558,9 @@ public:
     /// split: the stable string is the RBAC key, and a parse that guessed where `iss` ends would
     /// miss a link (read as "no link", fail open) if an issuer ever contained `#`. If two
     /// distinct `(iss, sub)` pairs concatenate to the same principal, the row that would REFUSE
-    /// (inactive or orphaned) is returned first. A principal with neither prefix is
+    /// (inactive or orphaned) is returned first; and for a `saml:` principal (an entity id may
+    /// contain `#`, so two links can build one string) two matching rows are ambiguous whatever
+    /// their state and answer `active == false`, a refusal. A principal with neither prefix is
     /// definitively unlinked (an engaged, empty `LinkedResourceState`, no query). The scan is
     /// unindexed on the concatenation; the link tables hold one row per SSO identity and this
     /// runs once per token issuance, never per request.

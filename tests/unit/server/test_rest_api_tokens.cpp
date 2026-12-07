@@ -377,30 +377,38 @@ TEST_CASE("REST POST /api/v1/tokens: a transient issuance fault is a retryable 5
         CHECK(h.token_store()->issuance_gate_unavailable() == 1);
         CHECK(h.token_store()->issuance_store_unavailable() == 0);
     }
-    SECTION("the store's INSERT fails: a fixed message, never the database's own text") {
-        std::string unavailable_body;
-        {
-            yuzu::test::IssuanceStoreFault fault{h.token_store_pg->dsn()};
-            auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
-            REQUIRE(res);
-            CHECK(res->status == 503);
-            CHECK(res->get_header_value("Retry-After") == "2");
-            unavailable_body = res->body;
-            const auto body = nlohmann::json::parse(res->body, nullptr, false);
-            REQUIRE_FALSE(body.is_discarded());
-            CHECK(body["error"]["retry_after_ms"] == 2000);
-            CHECK(body["error"]["message"] == kIssuanceStoreFailedMsg);
-        }
-        // No column, relation or SQLSTATE text from Postgres anywhere in the body.
-        CHECK(unavailable_body.find("lifetime_origin_at") == std::string::npos);
-        CHECK(unavailable_body.find("column") == std::string::npos);
-        const AuditRecord* row = create_audit_row(h);
-        REQUIRE(row != nullptr);
-        CHECK(row->result == "failure");
-        CHECK(row->detail == "store_unavailable"); // exactly: no appended store text
-        CHECK(h.token_store()->issuance_store_unavailable() == 1);
-        CHECK(h.token_store()->list_tokens("alice")->empty());
+}
+
+TEST_CASE("REST POST /api/v1/tokens: a permanent database rejection of the INSERT is a "
+          "non-retryable 500 with a fixed message and a fixed audit detail",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "alice";
+
+    // The renamed column makes the INSERT fail with SQLSTATE 42703 (undefined_column): the same
+    // statement fails the same way on every retry until an operator repairs the schema.
+    std::string rejected_body;
+    {
+        yuzu::test::IssuanceStoreFault fault{h.token_store_pg->dsn()};
+        auto res = h.sink.Post("/api/v1/tokens", R"({"name":"child","expires_at":0})");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Retry-After").empty()); // never a retry invitation
+        rejected_body = res->body;
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body["error"].value("retry_after_ms", nlohmann::json{}).is_number());
+        CHECK(body["error"]["message"] == kIssuanceStoreRejectedMsg);
     }
+    // No column, relation or SQLSTATE text from Postgres anywhere in the body.
+    CHECK(rejected_body.find("lifetime_origin_at") == std::string::npos);
+    CHECK(rejected_body.find("column") == std::string::npos);
+    const AuditRecord* row = create_audit_row(h);
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "failure");
+    CHECK(row->detail == "store_rejected"); // exactly: no appended store text
+    CHECK(h.token_store()->issuance_store_unavailable() == 1);
+    CHECK(h.token_store()->list_tokens("alice")->empty());
 }
 
 TEST_CASE("REST DELETE /api/v1/tokens: owner can revoke own token", "[pg][rest][token][owner]") {

@@ -1,5 +1,6 @@
 #include "api_token_store.hpp"
 #include "engine_principal_store.hpp"
+#include "engine_store_error_class.hpp"
 #include "mcp_policy.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -626,19 +627,41 @@ template <typename F> ScopeExit(F) -> ScopeExit<F>;
     return res.status() == PGRES_COMMAND_OK;
 }
 
+// The error text for a failed issuance statement: a statement the database REJECTED with a
+// permanent SQLSTATE (class 22, 23 or 42; `is_permanent_store_sqlstate`) is answered with
+// `kIssuanceStoreRejectedMsg` so the classifier reports a non-retryable fault; everything else,
+// including a result with no SQLSTATE (a lost connection), keeps `transient_msg` and its
+// retryable class. The PG text is never returned: the caller logs it.
+[[nodiscard]] std::string issuance_failure_msg(const pg::PgResult& res,
+                                               std::string_view transient_msg) {
+    const char* state = res.get() ? PQresultErrorField(res.get(), PG_DIAG_SQLSTATE) : nullptr;
+    const bool permanent = state && detail::is_permanent_store_sqlstate(state);
+    return std::string(permanent ? kIssuanceStoreRejectedMsg : transient_msg);
+}
+
 enum class PrincipalLock { Acquired, PinFailed, LockFailed };
 
-// THE way to take the per-principal advisory lock (`pg_advisory_xact_lock(hashtext(principal))`,
-// the one mint, revoke, rotate, confirm and the rotation sweep all serialize on): the READ
-// COMMITTED pin and the lock are one call so they can never be separated again. On a failure
-// PQerrorMessage(conn) is the failed statement's text. No other site may take this lock
-// directly (pinned by tests/test_token_issuance_tripwire.py).
+// THE way to take the per-principal advisory lock (`kPrincipalLockSql`, the one mint, revoke,
+// rotate, confirm and the rotation sweep all serialize on): the READ COMMITTED pin and the lock
+// are one call so they can never be separated again. On a failure PQerrorMessage(conn) is the
+// failed statement's text. No other site may take this lock directly (pinned by
+// tests/test_token_issuance_tripwire.py).
+//
+// The key is a 64-bit `hashtextextended` of a namespaced string, NOT the 32-bit `hashtext`: with
+// 32 bits, unrelated principals share a key (a birthday pair appears near 77,000 principals)
+// and queue behind each other. The `api_token_store:principal:` prefix keeps a principal id from
+// ever equal-hashing a fixed-string lock such as `api_token_store:rotation_sweep` (the
+// convention the other per-id locks follow). The tests that hold this lock to park a request
+// (`PrincipalLockGate`) spell the same expression.
+inline constexpr const char* kPrincipalLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || $1, 0))";
+
 [[nodiscard]] PrincipalLock lock_principal_read_committed(PGconn* conn,
                                                           const std::string& principal_id) {
     if (!pin_read_committed(conn))
         return PrincipalLock::PinFailed;
-    pg::PgResult lock_res = pg::exec_params(conn, "SELECT pg_advisory_xact_lock(hashtext($1))",
-                                            std::vector<std::string>{principal_id});
+    pg::PgResult lock_res =
+        pg::exec_params(conn, kPrincipalLockSql, std::vector<std::string>{principal_id});
     return lock_res.status() == PGRES_TUPLES_OK ? PrincipalLock::Acquired
                                                 : PrincipalLock::LockFailed;
 }
@@ -1033,7 +1056,7 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
             // The PG text can echo the caller's name, principal id and secret hash: log it,
             // never return it.
             note_issuance_store_unavailable("insert", principal_id, PQerrorMessage(conn));
-            error_msg = kIssuanceStoreFailedMsg;
+            error_msg = issuance_failure_msg(res, kIssuanceStoreFailedMsg);
             return false;
         }
         return true;
@@ -2200,7 +2223,7 @@ ApiTokenStore::confirm_rotation(const std::string& principal_id, const std::stri
 // principal_id and arbitrate on a per-PRINCIPAL <=2-active ceiling, which is
 // wrong for a human (one username, many unrelated tokens). These two
 // key on the TOKEN being rotated instead, and enforce <=2 PER ROTATION
-// GROUP. The advisory lock is still `hashtext(principal_id)` — the SAME key
+// GROUP. The advisory lock is still the per-principal `kPrincipalLockSql` - the SAME key
 // the engine arm and the sweep use — so all rotation activity for a shared
 // principal still serializes, even across the human/engine seam.
 
@@ -2225,9 +2248,11 @@ ApiTokenStore::rotate_token_for(const IssuanceCaller& caller, const std::string&
                                 const std::string& requesting_user,
                                 const std::string& caller_mcp_tier,
                                 const std::string& caller_scope_service,
-                                std::optional<int64_t> successor_expires_at) {
+                                std::optional<int64_t> successor_expires_at,
+                                bool* bearer_lifetime_refused) {
     return rotate_token_impl(caller, predecessor_token_id, overlap_secs, now, requesting_user,
-                             caller_mcp_tier, caller_scope_service, successor_expires_at);
+                             caller_mcp_tier, caller_scope_service, successor_expires_at,
+                             bearer_lifetime_refused);
 }
 
 std::expected<std::string, std::string>
@@ -2236,7 +2261,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                                  int64_t now, const std::string& requesting_user,
                                  const std::string& caller_mcp_tier,
                                  const std::string& caller_scope_service,
-                                 std::optional<int64_t> successor_expires_at) {
+                                 std::optional<int64_t> successor_expires_at,
+                                 bool* bearer_lifetime_refused) {
     if (!open_)
         return std::unexpected("database not open");
     if (caller.kind() == IssuanceCaller::Kind::kUnrecognised ||
@@ -2497,6 +2523,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                 predecessor.lifetime_origin(), candidate_expires_at);
             if (!token_lifetime::lifetime_not_longer(caller_life, successor_life)) {
                 issuance_bearer_lifetime_refused_.fetch_add(1, std::memory_order_relaxed);
+                if (bearer_lifetime_refused)
+                    *bearer_lifetime_refused = true;
                 error_msg = "no such token to rotate";
                 return false;
             }
@@ -2536,7 +2564,7 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
             if (ins.status() != PGRES_TUPLES_OK || PQntuples(ins.get()) == 0) {
                 note_issuance_store_unavailable("rotate_insert", principal_id,
                                                 PQerrorMessage(conn));
-                error_msg = "failed to mint successor credential";
+                error_msg = issuance_failure_msg(ins, "failed to mint successor credential");
                 return false;
             }
 
@@ -2550,7 +2578,7 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
             if (r2.status() != PGRES_TUPLES_OK || PQntuples(r2.get()) == 0) {
                 note_issuance_store_unavailable("rotate_stamp", principal_id,
                                                 PQerrorMessage(conn));
-                error_msg = "failed to stamp predecessor overlap window";
+                error_msg = issuance_failure_msg(r2, "failed to stamp predecessor overlap window");
                 return false;
             }
 
@@ -3024,7 +3052,7 @@ ApiTokenStore::SweepResult ApiTokenStore::sweep_expired_rotations(int64_t now) {
     }
 
     // ── Global sweep lock: a NEW store-wide SESSION advisory lock, its own
-    // key namespace — never `hashtext(principal_id)`, the per-PRINCIPAL key
+    // key namespace - never the per-principal `kPrincipalLockSql` key, the per-PRINCIPAL key
     // every rotate/confirm/per-row-revoke call below takes. SESSION, not
     // TRANSACTION-scoped: it must survive across the classification
     // transaction below AND the up-to-200 separate per-pair transactions
@@ -3720,7 +3748,7 @@ ApiTokenStore::revoke_for_principal(const std::string& principal_id) {
     std::string error_msg;
 
     // #2961 residual A: wrapped in the SAME per-principal advisory lock
-    // (hashtext(principal_id)) rotate_engine_credential/rotate_token/
+    // (`kPrincipalLockSql`) rotate_engine_credential/rotate_token/
     // confirm_rotation/confirm_token_rotation all take — this deactivation
     // necessarily includes both sides of any in-flight rotation pair, so it
     // follows the same per-principal serialization discipline every other

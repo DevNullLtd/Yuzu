@@ -45,6 +45,7 @@
 #include <ctime>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -370,6 +371,82 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a transient issuance fault is a
     }
 }
 
+namespace {
+
+// A CHECK constraint, added NOT VALID so the existing row survives, that the successor INSERT of a
+// token named `bad_name` violates (SQLSTATE 23514, integrity constraint violation: permanent).
+// Dropped on destruction, including when a REQUIRE unwinds. It is the shared token database, so
+// the constraint must never outlive the test.
+class RejectNameConstraint {
+public:
+    RejectNameConstraint(std::string dsn, const std::string& bad_name) : dsn_(std::move(dsn)) {
+        REQUIRE(run("ALTER TABLE api_token_store.api_tokens ADD CONSTRAINT yuzu_test_reject_name "
+                    "CHECK (name <> '" + bad_name + "') NOT VALID"));
+        armed_ = true;
+    }
+    ~RejectNameConstraint() {
+        if (armed_ &&
+            !run("ALTER TABLE api_token_store.api_tokens DROP CONSTRAINT IF EXISTS "
+                 "yuzu_test_reject_name"))
+            WARN("RejectNameConstraint: could not drop yuzu_test_reject_name from the shared "
+                 "token database");
+    }
+    RejectNameConstraint(const RejectNameConstraint&) = delete;
+    RejectNameConstraint& operator=(const RejectNameConstraint&) = delete;
+
+private:
+    [[nodiscard]] bool run(const std::string& sql) const {
+        pg::PgConn conn{PQconnectdb(dsn_.c_str())};
+        if (PQstatus(conn.get()) != CONNECTION_OK)
+            return false;
+        pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        return r.ok();
+    }
+    std::string dsn_;
+    bool armed_{false};
+};
+
+} // namespace
+
+TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a permanent database rejection of the successor "
+          "INSERT is a non-retryable 500 with a fixed message and a fixed audit detail (UP-7)",
+          "[pg][rest][token][rotation][issuance][audit]") {
+    RestTokenRotationHarness h;
+    auto token_id = h.create_token_for("alice", "alice-reject", now_epoch() + 30 * 86400);
+
+    SECTION("audit persists") {
+        RejectNameConstraint constraint{h.token_store.dsn(), "alice-reject"};
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body["error"].value("retry_after_ms", nlohmann::json{}).is_number());
+        CHECK(body["error"]["message"] == kIssuanceStoreRejectedMsg);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail == "store_rejected");
+    }
+    SECTION("the audit row does not persist") {
+        h.audit_persists = false;
+        RejectNameConstraint constraint{h.token_store.dsn(), "alice-reject"};
+        auto res = h.rotate(token_id);
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    // The constraint is dropped: the same rotation now succeeds, so the 500 above was the
+    // constraint's doing and not a broken fixture.
+    h.audit_persists = true;
+    h.audit_log.clear();
+    auto again = h.rotate(token_id);
+    REQUIRE(again);
+    CHECK(again->status == 200);
+}
+
 TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: a token-authenticated session with no token id "
           "fails closed (403)",
           "[pg][rest][token][rotation][issuance]") {
@@ -390,12 +467,32 @@ TEST_CASE("REST POST /api/v1/tokens/{id}/rotate: bearer lifetime rule over REST"
     auto short_id = h.create_token_for("alice", "alice-short", now_epoch() + 30 * 86400);
     h.session_auth_source = "api_token";
 
-    SECTION("a perpetual bearer cannot rotate a 30-day sibling: 400, folded wording") {
+    SECTION("a perpetual bearer cannot rotate a 30-day sibling: 400, folded wording, and its "
+            "own audit detail token (COMP-2)") {
         h.session_api_token_id = perpetual_id;
         auto res = h.rotate(short_id);
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(res->body.find("no such token to rotate") != std::string::npos);
+        // The client text stays folded (no oracle); the audit row names the cause.
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == "api_token.rotate");
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].target_id == short_id);
+        CHECK(h.audit_log[0].detail == "refused=bearer_lifetime");
+        CHECK(h.token_store->issuance_bearer_lifetime_refused() == 1);
+    }
+    SECTION("another 400 from the same route keeps its own detail, not the lifetime token") {
+        h.session_api_token_id = short_id;
+        // An overlap window longer than the predecessor's own lifetime: a different refusal.
+        auto res = h.rotate(short_id, 40 * 86400);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "failure");
+        CHECK(h.audit_log[0].detail != "refused=bearer_lifetime");
+        CHECK(h.audit_log[0].detail.find("overlap window") != std::string::npos);
+        CHECK(h.token_store->issuance_bearer_lifetime_refused() == 0);
     }
     SECTION("a 30-day bearer rotates itself") {
         h.session_api_token_id = short_id;

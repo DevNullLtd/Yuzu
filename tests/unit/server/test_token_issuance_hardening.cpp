@@ -29,6 +29,7 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "test_principal_lock_gate.hpp" // PrincipalLockGate
 #include "test_token_issuance_pg_helper.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -993,6 +994,86 @@ TEST_CASE("issuance: an unreadable caller row fails retryable, never admitted; a
         held.clear();
         CHECK(all_rows(store, principal).size() == 1);
     }
+}
+
+TEST_CASE("issuance: a permanent SQLSTATE rejection of the INSERT is a non-retryable fault, "
+          "never the retryable default (UP-7)",
+          "[pg][token][issuance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    const std::string principal = "erin-permanent";
+    // The rotation's predecessor exists BEFORE the constraint, which is NOT VALID so it spares it
+    // and rejects every later row named 'poison' (SQLSTATE 23514, integrity constraint).
+    auto pre = store.create_token("poison", principal, now_s() + 30 * kDay);
+    REQUIRE(pre.has_value());
+    const std::string pre_id = row_named(store, principal, "poison").token_id;
+    exec_sql(pool, "ALTER TABLE api_token_store.api_tokens ADD CONSTRAINT yuzu_test_poison "
+                   "CHECK (name <> 'poison') NOT VALID");
+
+    SECTION("create: the rejection text, class and counter") {
+        auto r = store.create_token_for(IssuanceCaller::interactive(), "poison", principal, 0);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == kIssuanceStoreRejectedMsg); // never the database's own text
+        CHECK(detail::classify_engine_store_error(r.error()) ==
+              detail::EngineStoreErrorClass::PermanentStoreFault);
+        CHECK(store.issuance_store_unavailable() == 1);
+        // A row the constraint admits still mints: only the rejected statement is permanent.
+        CHECK(store.create_token_for(IssuanceCaller::interactive(), "fine", principal, 0)
+                  .has_value());
+    }
+    SECTION("rotate: the successor INSERT is rejected the same way") {
+        auto r = store.rotate_token_for(IssuanceCaller::interactive(), pre_id, 7 * kDay, now_s(),
+                                        principal, "", "");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == kIssuanceStoreRejectedMsg);
+        CHECK(detail::classify_engine_store_error(r.error()) ==
+              detail::EngineStoreErrorClass::PermanentStoreFault);
+        CHECK(store.get_token(pre_id).value()->rotation_group.empty());
+    }
+}
+
+TEST_CASE("issuance: two principals whose 32-bit hashtext keys collide do not serialize (UP-2)",
+          "[pg][token][issuance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A birthday pair found by scanning 'p' || 1..400000 on PostgreSQL 18: equal 32-bit hashtext.
+    const std::string a = "p41579";
+    const std::string b = "p172953";
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        PgResult r = pg::exec_params(
+            lease.get(),
+            "SELECT hashtext($1) = hashtext($2), "
+            "hashtextextended('api_token_store:principal:' || $1, 0) = "
+            "hashtextextended('api_token_store:principal:' || $2, 0)",
+            std::vector<std::string>{a, b});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(std::string(PQgetvalue(r.get(), 0, 0)) == "t"); // collides at 32 bits
+        REQUIRE(std::string(PQgetvalue(r.get(), 0, 1)) == "f"); // and not at 64
+    }
+
+    yuzu::test::PrincipalLockGate gate(pool, a); // another session holds A's lock
+    auto fa = std::async(std::launch::async, [&] {
+        return store.create_token_for(IssuanceCaller::interactive(), "ta", a, 0);
+    });
+    REQUIRE(gate.wait_until_contended()); // A's issuance is parked behind the held lock
+    auto fb = std::async(std::launch::async, [&] {
+        return store.create_token_for(IssuanceCaller::interactive(), "tb", b, 0);
+    });
+    // B shares A's 32-bit key but not its lock: it finishes while A is still parked. A shared
+    // key would hold it behind A's holder until the 10 s lock timeout.
+    REQUIRE(fb.wait_for(5s) == std::future_status::ready);
+    CHECK(fb.get().has_value());
+    CHECK(fa.wait_for(0ms) == std::future_status::timeout);
+    gate.release();
+    CHECK(fa.get().has_value());
 }
 
 // ── Migration v5 ──────────────────────────────────────────────────────────

@@ -261,7 +261,8 @@ public:
     ///      admit `principal_id` (a deprovisioned or orphaned SSO principal is refused). A gate
     ///      that throws, or answers `kUnavailable`, refuses with a retryable error: never admit.
     ///   2. The INSERT runs inside ONE `pg::PgPool::with_txn_for` transaction opened with
-    ///      `pg_advisory_xact_lock(hashtext(principal_id))` - the lock `revoke_for_principal`,
+    ///      the per-principal advisory lock (64-bit `hashtextextended`) - the lock
+    ///      `revoke_for_principal`,
     ///      `rotate_token` and the rotation sweep take. For a BEARER `caller`, the caller's own
     ///      token row is then read under that lock and the mint is refused unless the row is
     ///      live (not revoked, not expired), owned by `principal_id` and human-kind. A token
@@ -417,7 +418,7 @@ public:
     ///
     /// Hermes F1: the ENTIRE check -> mint -> stamp sequence below runs
     /// inside ONE `pg::PgPool::with_txn_for` transaction that opens with
-    /// `SELECT pg_advisory_xact_lock(hashtext($principal_id))` — this
+    /// the per-principal advisory lock (`lock_principal_read_committed`) - this
     /// serializes concurrent `rotate_engine_credential`/`confirm_rotation`
     /// calls for the SAME principal (across server instances, since it's a
     /// Postgres-side lock, not an in-process mutex) so the active-credential
@@ -603,7 +604,7 @@ public:
     // the ≤2 ceiling PER ROTATION GROUP — never a principal-wide count. They
     // reuse the same overlap-window floor/ceiling, grace-cache, and double-bump
     // TOCTOU machinery as the engine arm; the advisory lock is still taken on
-    // `hashtext(principal_id)` (derived from the resolved token row), the SAME
+    // per-principal key (derived from the resolved token row), the SAME
     // key `sweep_expired_rotations`/`resolve_rotation_pair_after_revoke` use, so
     // the two arms still serialize against each other and against the sweep for
     // a shared principal. Human-only: both reject a non-"human" `principal_kind`
@@ -734,7 +735,9 @@ public:
     ///   capped by the tier) and every interactive caller are unaffected. The successor's
     ///   lineage origin is the predecessor's `lifetime_origin()`, so a rotation never resets
     ///   the lineage clock. A refusal is folded into `no such token to rotate` (no oracle).
-    ///   Applies to every account, not only SSO ones.
+    ///   Applies to every account, not only SSO ones. The folded text hides the cause from the
+    ///   client only: a non-null `bearer_lifetime_refused` is set true on exactly this refusal
+    ///   (never cleared by the store), so the route can audit `refused=bearer_lifetime`.
     ///
     /// Lifetime is measured on the LINEAGE (`lifetime_origin_at` .. `expires_at`), not
     /// `expires_at - created_at`, which a rotation resets.
@@ -742,7 +745,8 @@ public:
     rotate_token_for(const IssuanceCaller& caller, const std::string& predecessor_token_id,
                      int64_t overlap_secs, int64_t now, const std::string& requesting_user,
                      const std::string& caller_mcp_tier, const std::string& caller_scope_service,
-                     std::optional<int64_t> successor_expires_at = std::nullopt);
+                     std::optional<int64_t> successor_expires_at = std::nullopt,
+                     bool* bearer_lifetime_refused = nullptr);
 
     /// Operator-confirmed cutover for a human token-keyed rotation — same
     /// contract as `confirm_rotation` (immediate predecessor revoke +
@@ -951,7 +955,7 @@ public:
     /// LOCKING SHAPE (the part a simpler design gets wrong): a NEW
     /// store-wide SESSION advisory lock (`hashtextextended
     /// ('api_token_store:rotation_sweep', 0)`, its own key namespace — never
-    /// `hashtext(principal_id)`, the per-PRINCIPAL key `rotate_engine_
+    /// the per-principal lock key, the per-PRINCIPAL key `rotate_engine_
     /// credential`/`confirm_rotation`/the per-row revoke below all use),
     /// acquired with a bounded TRY on one leased connection and held for
     /// the WHOLE call. Holding it: the clock read, the durable meta
@@ -1159,7 +1163,7 @@ public:
     /// token fully functional while the operator UX silently lies.
     ///
     /// #2961 residual A: the DB write runs inside the SAME per-principal
-    /// advisory lock (`pg_advisory_xact_lock(hashtext(principal_id))`)
+    /// advisory lock (`lock_principal_read_committed`)
     /// `rotate_engine_credential`/`rotate_token`/`confirm_rotation`/
     /// `confirm_token_rotation` all take, so this deactivation can't
     /// interleave mid-flight with a concurrent rotate/confirm for the same
@@ -1424,7 +1428,8 @@ private:
     rotate_token_impl(const IssuanceCaller& caller, const std::string& predecessor_token_id,
                       int64_t overlap_secs, int64_t now, const std::string& requesting_user,
                       const std::string& caller_mcp_tier, const std::string& caller_scope_service,
-                      std::optional<int64_t> successor_expires_at);
+                      std::optional<int64_t> successor_expires_at,
+                      bool* bearer_lifetime_refused = nullptr);
 
     /// Under-lock bearer recheck shared by both issuance paths: reads the caller's own token row
     /// on `conn` (the transaction's connection, lock already held). Returns an engaged error

@@ -6393,8 +6393,9 @@ void SettingsRoutes::register_routes(
             const auto cls = detail::classify_engine_store_error(result.error());
             const bool refused = cls == detail::EngineStoreErrorClass::IssuanceRefused;
             const bool retryable = cls == detail::EngineStoreErrorClass::Transient;
+            const bool rejected = cls == detail::EngineStoreErrorClass::PermanentStoreFault;
             bool audit_emitted = true;
-            if (audit_store_ && (refused || retryable)) { // validation 400s are not audited
+            if (audit_store_ && (refused || retryable || rejected)) { // 400s are not audited
                 try {
                     audit_emitted = audit_store_->log(
                         {.principal = session->username,
@@ -6402,7 +6403,9 @@ void SettingsRoutes::register_routes(
                          .action = "api_token.create",
                          .target_type = "ApiToken",
                          .target_id = name,
-                         .detail = refused ? "issuance_refused" : "store_unavailable",
+                         .detail = refused    ? "issuance_refused"
+                                   : rejected ? "store_rejected"
+                                              : "store_unavailable",
                          .source_ip = req.remote_addr,
                          .result = refused ? "denied" : "failure"});
                 } catch (...) {

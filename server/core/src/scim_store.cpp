@@ -1251,7 +1251,7 @@ ScimStore::linked_resource_active_for_principal(const std::string& principal_id)
         sql = "SELECT sl.scim_id, sr.active FROM scim_store.saml_identity_links sl "
               "LEFT JOIN scim_store.scim_resources sr ON sr.scim_id = sl.scim_id "
               "WHERE 'saml:' || sl.entity_id || '#' || sl.name_id = $1 "
-              "ORDER BY (sr.active IS TRUE) ASC LIMIT 1";
+              "ORDER BY (sr.active IS TRUE) ASC LIMIT 2";
     } else {
         return LinkedResourceState{}; // not an SSO principal: definitively unlinked
     }
@@ -1270,6 +1270,14 @@ ScimStore::linked_resource_active_for_principal(const std::string& principal_id)
     state.scim_id = col(res.get(), 0, 0);
     if (!PQgetisnull(res.get(), 0, 1))
         state.active = to_bool(PQgetvalue(res.get(), 0, 1));
+    // A SAML entity id may contain '#', so two distinct links (entity_id, name_id) can build ONE
+    // principal string ('a#b' + 'c' and 'a' + 'b#c'): the string does not name one identity, and
+    // the first-row rule above only fails closed when one of them is not active. Two rows (the
+    // query stops at two) is ambiguous whatever their state, so it is refused like a
+    // deactivated link; the pair (entity_id, name_id) is UNIQUE, so two rows are two identities.
+    // The OIDC query is LIMIT 1: an issuer cannot contain '#', so its string splits one way.
+    if (PQntuples(res.get()) > 1)
+        state.active = false;
     return state;
 }
 

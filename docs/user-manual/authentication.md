@@ -1072,7 +1072,10 @@ at the moment of issuing:
   replica is therefore seen at once, not after the 60 second validate cache.
 - When SCIM is enabled, an `oidc:` or `saml:` account whose linked SCIM
   resource is deactivated, or whose link points at a resource that no longer
-  exists, is refused. With SCIM disabled the check admits.
+  exists, is refused. With SCIM disabled the check admits. A `saml:` principal
+  that two links build identically (a SAML entity id may contain `#`, so
+  `a#b` with `c` and `a` with `b#c` are both `saml:a#b#c`) is refused whatever
+  the state of the two links, because the string does not name one identity.
 - A refusal is `403 token issuance refused; if this persists, ask your
   administrator to confirm your account and the calling token are active`, the
   same message for every cause. A check that cannot complete is a retryable
