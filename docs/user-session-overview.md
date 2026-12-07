@@ -187,18 +187,19 @@ What is proven, and what is not yet:
 
 | Statement | Proven by | On a real device |
 |---|---|---|
-| The helper leaves after 60 seconds idle or when its connection closes | Design and unit tests with an in-memory connection | Not yet measured |
-| The helper has no periodic wake-ups | Design (one wait) | Not yet measured (the check is context switches over 60 seconds) |
-| **The helper stays at or under 10 MB of private memory**, idle and with a survey form on screen | It is the target, not a result | **Not yet measured on a real host** |
-| A form is on top, not focused, themed and keyboard-complete | Layout and answer rules unit-tested; the window itself is Windows code | Not yet exercised |
+| The helper leaves after 60 seconds idle or when its connection closes | Design and unit tests with an in-memory connection | Seen on a Windows 11 host: the helper left about 69 seconds after its last form closed and the task read Ready |
+| The helper has no periodic wake-ups | Design (one wait) | Seen on a Windows 11 ARM64 host running the x64 debug build under emulation: no CPU time and no context switches over 60 seconds, idle and with a form on screen (an emulated reading) |
+| **The helper stays at or under 10 MB of private memory**, idle and with a survey form on screen | It is the target, not a result | **21 to 24 MB of private memory, idle and with a form on screen, measured on the x64 debug build under emulation (not a native reading); a native release build is not yet measured** |
+| A form is on top, not focused, themed and keyboard-complete | Layout, answer rules and the key map unit-tested; the window itself is Windows code | Seen on a Windows 11 host: each form appeared on top, without taking focus, themed; message box, input and survey (with and without a text question) were completed by keyboard alone with Tab, Shift+Tab, Space, Enter and Esc |
 | Several people signed in at once, sign-out and sign-in, a reboot with a survey open, other screen scalings | Unit tests only | Not yet exercised |
 | 500 surveys within 32 MiB are held, read and refused correctly | A unit test on the real store, in memory | Not applicable |
-| The time limits of the three bounded Windows calls (account lookup, starting the task, registering it) | Sized by rule (ADR-3008) from the worst healthy time over ten runs | Not yet measured |
-| A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | **Not yet run** |
+| The time limits of the three bounded Windows calls (account lookup, starting the task, registering it) | Sized by rule (ADR-3008) from the worst healthy time over ten runs | Stand-in readings over ten runs on a Windows 11 ARM64 host (emulated x64): registering the task 99 ms against 30 s, starting it 53 ms against 10 s, the account lookup 2.2 ms against 5 s; the agent does not log these calls' own times |
+| A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | The file access lists were read on a Windows 11 host and allow only the system, administrators and the agent's service account; a read by a second standard user could not be started there and **has not been run** |
 
-At the time of writing no real-device figure is recorded on this page. The real-device run for the
-pull request that introduced the bridge records its readings in that pull request. When a reading
-exists, copy it into this table and change its row.
+The readings above come from one Windows 11 ARM64 virtual machine running the x64 debug build under
+emulation, so memory, wake-up and timing figures are not native readings. The pull request that
+introduced the bridge records the whole run. When a native reading exists, copy it into this table and
+change its row.
 
 ## 7. What is stored, where, and who may read it
 
