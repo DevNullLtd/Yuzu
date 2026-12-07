@@ -7487,8 +7487,10 @@ void SettingsRoutes::register_routes(
                     }))
                 audit_lost = true;
             // #7274: the group is gone and every audit row is written; reap its collection
-            // settings and history. Best effort and silent to the caller: the owner never throws,
-            // logs and counts its own failure, and a restart reaps what this pass leaves.
+            // settings and history. Best effort and silent to the caller: the owner never throws
+            // and logs and counts its own failure or decline. A restart reaps what a FAILED pass
+            // leaves; a pass DECLINED by the would-wipe rule leaves its set for as long as the
+            // rule holds (see collection_settings_orphan_owner.hpp).
             if (collection_settings_orphan_owner_ != nullptr)
                 (void)collection_settings_orphan_owner_->sweep_after_group_delete();
             if (audit_lost)

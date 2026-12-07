@@ -29,38 +29,47 @@ namespace {
 
 // General pass. Parameters: $1 root group id, $2 strong guard (boolean text), $3 history arm
 // (boolean text), $4 cap in groups, $5 would-wipe check (boolean text), $6 the would-wipe floor
-// (kWouldWipeMinOrphans), $7 the would-wipe fraction (kWouldWipeMaxFraction); the numbers come from
-// the header's constants, never from literals here, so there is ONE definition of them. Every CTE
-// is MATERIALIZED so the candidate list, the picked set and the locked set are each computed once,
-// in order. `cand` carries ONE cap for both tables (cap + 1 rows, so `capped` is exact); `locked`
-// takes the settings rows of the picked groups ascending with SKIP LOCKED; `final` keeps a picked
-// group whose settings row was locked by this statement or does not exist (a history-only orphan)
-// and drops one whose row another transaction holds, so that group's history is kept with its
-// settings.
-// `wipe` is the would-wipe verdict. It is computed INSIDE this statement, over the pass's own
-// candidate universe (the distinct group ids of the settings table plus, when the history arm $3 is
-// on, of the history table), so the verdict and the delete are ONE statement on ONE snapshot (a
-// verdict taken on one snapshot and a delete on another is the defect this avoids). `cand` is empty
-// when the verdict blocks, so nothing is locked or deleted. The counts are returned whatever the
-// guard, so the caller can log them.
+// (kWouldWipeMinOrphans), $7 the would-wipe fraction (kWouldWipeMaxFraction), $8 the minimum age in
+// seconds of a live group's settings row for it to count (kWouldWipeLiveMinAgeSeconds); the numbers
+// come from the header's constants, never from literals here, so there is ONE definition of them.
+// Every CTE is MATERIALIZED so the candidate list, the picked set and the locked set are each
+// computed once, in order. `u` is the pass's universe, read ONCE: the distinct group ids of the
+// settings table plus, when the history arm $3 is on, of the history table, each with `aged` (true
+// when the group's settings row is at least $8 seconds old by the database clock `now()`; a group
+// with no settings row is never aged). `cand` carries ONE cap for both tables (cap + 1 rows, so
+// `capped` is exact); `locked` takes the settings rows of the picked groups ascending with SKIP
+// LOCKED; `final` keeps a picked group whose settings row was locked by this statement or does not
+// exist (a history-only orphan) and drops one whose row another transaction holds, so that group's
+// history is kept with its settings.
+// `wipe` is the would-wipe verdict, computed INSIDE this statement over `u`, so the verdict and the
+// delete are ONE statement on ONE snapshot (a verdict taken on one snapshot and a delete on another
+// is the defect this avoids). `orphans` are the groups of `u` absent from the groups table;
+// `total` is the orphans plus the LIVE groups of `u` whose settings row is aged, so a freshly
+// created or freshly written live group never dilutes the verdict. `cand` is empty when the verdict
+// blocks, so nothing is locked or deleted. The counts and, when blocked, the first 51 orphan ids
+// (the caller logs 50 of them) are returned whatever the guard.
 constexpr const char* kSweepSql =
     "WITH guard AS MATERIALIZED ("
     " SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1"
     "  AND (NOT $2::boolean OR EXISTS ("
     "   SELECT 1 FROM management_group_store.management_groups n WHERE n.id <> $1))),"
+    " u AS MATERIALIZED ("
+    " SELECT x.group_id, bool_or(x.aged) AS aged FROM ("
+    "  SELECT s.group_id, (s.updated_at <= EXTRACT(EPOCH FROM now())::bigint - $8::bigint) AS aged"
+    "   FROM software_collection_settings_store.settings s"
+    "  UNION ALL SELECT h.group_id, false"
+    "   FROM software_collection_settings_store.settings_history h WHERE $3::boolean) x"
+    "  GROUP BY x.group_id),"
     " wipe AS MATERIALIZED ("
-    " SELECT o.orphans, o.total,"
-    "  ($5::boolean AND o.orphans > greatest($6::bigint, o.total * $7::float8)) AS blocked"
+    " SELECT o.orphans, o.orphans + o.aged_live AS total,"
+    "  ($5::boolean AND o.orphans >"
+    "   greatest($6::bigint, (o.orphans + o.aged_live) * $7::float8)) AS blocked"
     "  FROM (SELECT count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
-    "    .management_groups g WHERE g.id = u.group_id)) AS orphans, count(*) AS total"
-    "   FROM (SELECT group_id FROM software_collection_settings_store.settings"
-    "    UNION SELECT group_id FROM software_collection_settings_store.settings_history"
-    "     WHERE $3::boolean) u) o),"
+    "    .management_groups g WHERE g.id = u.group_id)) AS orphans,"
+    "   count(*) FILTER (WHERE u.aged AND EXISTS (SELECT 1 FROM management_group_store"
+    "    .management_groups g WHERE g.id = u.group_id)) AS aged_live FROM u) o),"
     " cand AS MATERIALIZED ("
-    " SELECT c.group_id FROM ("
-    "  SELECT group_id FROM software_collection_settings_store.settings"
-    "  UNION SELECT group_id FROM software_collection_settings_store.settings_history"
-    "   WHERE $3::boolean) c"
+    " SELECT c.group_id FROM u c"
     "  WHERE EXISTS (SELECT 1 FROM guard)"
     "   AND NOT (SELECT blocked FROM wipe)"
     "   AND NOT EXISTS (SELECT 1 FROM management_group_store.management_groups g"
@@ -92,31 +101,48 @@ constexpr const char* kSweepSql =
     "  (SELECT group_id FROM final ORDER BY group_id LIMIT 51) f) AS reaped_ids,"
     " (SELECT blocked FROM wipe) AS wipe_blocked,"
     " (SELECT orphans FROM wipe) AS wipe_orphans,"
-    " (SELECT total FROM wipe) AS wipe_total";
+    " (SELECT total FROM wipe) AS wipe_total,"
+    " (SELECT string_agg(w.group_id, chr(31) ORDER BY w.group_id) FROM"
+    "  (SELECT p.group_id FROM u p WHERE (SELECT blocked FROM wipe)"
+    "    AND NOT EXISTS (SELECT 1 FROM management_group_store.management_groups g"
+    "                    WHERE g.id = p.group_id)"
+    "   ORDER BY p.group_id LIMIT 51) w) AS wipe_ids";
 
 // Would-wipe count (boot only, first pass only; read-only). Parameters: $1 root group id, $2 strong
-// guard (boolean text, the same value the sweep statement receives as its $2). `guard_ok` is the
-// sweep's own guard (the root exists and, under the strong guard, a non-root group exists), so a
-// pass the guard would decline is never given a would-wipe verdict. The orphan predicate is the
-// boot sweep's own (history arm on): a group id present in the settings or the history table and
-// absent from the groups table. `total` counts the distinct group ids of the same two tables.
-// Run in the same transaction as the sweep, before it. `run()` decides the verdict from THIS
-// snapshot alone: when `guard_ok` is false the sweep statement is not run (it would re-evaluate the
-// guard on a second snapshot). The sweep statement carries the same verdict itself (`wipe` in
-// `kSweepSql`, on every general pass), so a boot pass whose count said "fine" but whose sweep
-// snapshot says "wipe" declines safely: the two checks are the same formula over the same universe
-// (history arm on at boot), the second is the one that gates the delete.
+// guard (boolean text, the same value the sweep statement receives as its $2), $3 the minimum age
+// in seconds of a live group's settings row (the sweep's $8). `guard_ok` is the sweep's own guard
+// (the root exists and, under the strong guard, a non-root group exists), so a pass the guard would
+// decline is never given a would-wipe verdict. The orphan predicate is the boot sweep's own
+// (history arm on): a group id present in the settings or the history table and absent from the
+// groups table. `total_groups` is the orphans plus the live groups whose settings row is aged, the
+// sweep's own `total` (`now()` is the transaction's start, so this and the sweep statement judge
+// ONE cutoff). The first 51 orphan ids come back when there is any orphan; the caller logs them
+// only for a decline. Run in the same transaction as the sweep, before it. `run()` decides the
+// verdict from THIS snapshot alone: when `guard_ok` is false the sweep statement is not run (it
+// would re-evaluate the guard on a second snapshot). The sweep statement carries the same verdict
+// itself (`wipe` in `kSweepSql`, on every general pass), so a boot pass whose count said "fine" but
+// whose sweep snapshot says "wipe" declines safely: the two checks are the same formula over the
+// same universe (history arm on at boot), the second is the one that gates the delete.
 constexpr const char* kWouldWipeCountSql =
     "WITH grp AS MATERIALIZED ("
-    " SELECT group_id FROM software_collection_settings_store.settings"
-    " UNION SELECT group_id FROM software_collection_settings_store.settings_history) "
+    " SELECT x.group_id, bool_or(x.aged) AS aged FROM ("
+    "  SELECT s.group_id, (s.updated_at <= EXTRACT(EPOCH FROM now())::bigint - $3::bigint) AS aged"
+    "   FROM software_collection_settings_store.settings s"
+    "  UNION ALL SELECT h.group_id, false"
+    "   FROM software_collection_settings_store.settings_history h) x GROUP BY x.group_id), "
+    "orph AS MATERIALIZED ("
+    " SELECT group_id FROM grp WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
+    "   .management_groups g WHERE g.id = grp.group_id)) "
     "SELECT EXISTS (SELECT 1 FROM management_group_store.management_groups r WHERE r.id = $1"
     "  AND (NOT $2::boolean OR EXISTS ("
     "   SELECT 1 FROM management_group_store.management_groups n WHERE n.id <> $1)))"
     " AS guard_ok,"
-    " (SELECT count(*) FROM grp WHERE NOT EXISTS (SELECT 1 FROM management_group_store"
-    "   .management_groups g WHERE g.id = grp.group_id)) AS orphan_groups,"
-    " (SELECT count(*) FROM grp) AS total_groups";
+    " (SELECT count(*) FROM orph) AS orphan_groups,"
+    " (SELECT count(*) FROM orph) + (SELECT count(*) FROM grp WHERE grp.aged AND EXISTS ("
+    "   SELECT 1 FROM management_group_store.management_groups g WHERE g.id = grp.group_id))"
+    " AS total_groups,"
+    " (SELECT string_agg(f.group_id, chr(31) ORDER BY f.group_id) FROM"
+    "  (SELECT group_id FROM orph ORDER BY group_id LIMIT 51) f) AS orphan_ids";
 
 // Targeted statement. Parameters: $1 root group id, $2 the written group id. Root-only guard, no
 // cap, no SKIP LOCKED, no separate group read: ONE snapshot taken after the put's COMMIT.
@@ -169,6 +195,19 @@ static_assert(CollectionSettingsOrphanOwner::kResults.size() ==
 static_assert(CollectionSettingsOrphanOwner::kTriggers.size() ==
               static_cast<std::size_t>(CollectionSettingsOrphanOwner::Trigger::kDeleteRetry) + 1);
 
+// The verdict's boundaries, one line each. The formula is orphans > max(50, total * 0.5) with
+// total = orphans + aged live groups, so with these constants it is orphans > 50 AND orphans > aged.
+using Owner = CollectionSettingsOrphanOwner;
+static_assert(!Owner::would_wipe(50, 50));  // at the floor: reaps
+static_assert(Owner::would_wipe(51, 51));   // over the floor, no aged live group: declines
+static_assert(Owner::would_wipe(51, 101));  // 51 orphans, 50 aged: declines
+static_assert(!Owner::would_wipe(51, 102)); // 51 orphans, 51 aged: reaps
+static_assert(Owner::would_wipe(61, 121));  // odd total 121: 61 > 60.5 declines
+static_assert(!Owner::would_wipe(60, 121)); // odd total 121: 60 > 60.5 is false
+static_assert(!Owner::would_wipe(60, 120)); // exactly half is not more
+// The text of the age in the logs says "1 day"; keep it true.
+static_assert(Owner::kWouldWipeLiveMinAgeSeconds == 86400);
+
 // Group ids named in a reap log line: the first kLoggedIds, then "and N more".
 constexpr std::size_t kLoggedIds = 50;
 
@@ -200,6 +239,25 @@ std::string fraction_text(double v) {
     char buf[40];
     std::snprintf(buf, sizeof buf, "%.17g", v);
     return buf;
+}
+
+// The two verdict numbers for a log line: the orphans and the live groups whose settings row is
+// older than one day (`total` is their sum). The "1 day" is pinned to the constant by a
+// static_assert above.
+std::string counts_text(std::int64_t orphans, std::int64_t total) {
+    return "orphans " + std::to_string(orphans) +
+           ", live groups with settings older than 1 day " + std::to_string(total - orphans);
+}
+
+// " orphan group ids (first N of M): [..]" for a would-wipe decline; each id through log_id_token
+// (render_reaped_ids), at most kLoggedIds shown. Empty when the statement returned no ids.
+std::string ids_text(const std::string& packed, std::int64_t orphans) {
+    if (packed.empty())
+        return std::string();
+    const std::int64_t shown =
+        std::min<std::int64_t>(static_cast<std::int64_t>(kLoggedIds), orphans);
+    return "; orphan group ids (first " + std::to_string(shown) + " of " +
+           std::to_string(orphans) + "): [" + render_reaped_ids(packed, orphans) + "]";
 }
 
 std::int64_t cell_i64(const pg::PgResult& r, int col) {
@@ -256,6 +314,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
     std::string sqlstate = "-";
     std::string error_text;
     std::string reaped_ids; // chr(31)-separated, at most kLoggedIds + 1 (general pass only)
+    // Orphan ids of a would-wipe decline, same shape; they reach the log line only, never a result.
+    std::string declined_ids;
     PassResult staged;
     try {
         bool committed = pool_.with_txn_for(kAcquireTimeout, [&](PGconn* c) -> bool {
@@ -282,7 +342,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                 pg::PgResult cnt = pg::exec_params(
                     c, kWouldWipeCountSql,
                     std::vector<std::string>{std::string(ManagementGroupStore::kRootGroupId),
-                                             params.size() > 1 ? params[1] : "true"});
+                                             params.size() > 1 ? params[1] : "true",
+                                             std::to_string(kWouldWipeLiveMinAgeSeconds)});
                 if (cnt.status() != PGRES_TUPLES_OK || PQntuples(cnt.get()) != 1) {
                     sqlstate = sqlstate_token(cnt.get());
                     error_text = PQerrorMessage(c);
@@ -311,6 +372,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                     staged.outcome = Outcome::kWouldWipe;
                     staged.wipe_orphans = orphans;
                     staged.wipe_total = total;
+                    if (!PQgetisnull(cnt.get(), 0, 3))
+                        declined_ids = PQgetvalue(cnt.get(), 0, 3);
                     body_done = true; // nothing was deleted; the read-only transaction commits
                     return true;
                 }
@@ -353,6 +416,8 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                     staged.count_known = true;
                     staged.count_orphans = staged.wipe_orphans;
                     staged.count_total = staged.wipe_total;
+                    if (!PQgetisnull(res.get(), 0, 10))
+                        declined_ids = PQgetvalue(res.get(), 0, 10);
                 }
             }
             if (throw_in_txn_for_test_.load())
@@ -395,28 +460,33 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
                          error_text.empty() ? std::string()
                                             : ": " + ::yuzu::log_key_token(error_text));
         } else if (out.outcome == Outcome::kWouldWipe && trigger == Trigger::kBoot) {
-            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
-                         "groups holding collection settings or history are absent from the "
-                         "groups table (threshold: more than {} and more than {}% of them); "
-                         "nothing was reaped. If you did not delete this many groups, restore the "
-                         "whole database from one dump with the server stopped; do not delete "
-                         "groups or restart repeatedly until the groups are verified",
-                         trigger_label(trigger), out.wipe_orphans, out.wipe_total,
-                         kWouldWipeMinOrphans,
-                         static_cast<int>(kWouldWipeMaxFraction * 100.0));
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; orphans "
+                         "are groups holding collection settings or history that are absent from "
+                         "the groups table (threshold: more than {} orphans and more than {}% of "
+                         "the orphans plus those live groups); nothing was reaped{}. If you did "
+                         "not delete this many groups, restore the whole database from one dump "
+                         "with the server stopped; do not delete groups or restart repeatedly "
+                         "until the groups are verified. If they were deleted on purpose, the "
+                         "same rule declines every later start-up and group-delete pass while it "
+                         "holds, and each later group delete is declined too",
+                         trigger_label(trigger), counts_text(out.wipe_orphans, out.wipe_total),
+                         kWouldWipeMinOrphans, static_cast<int>(kWouldWipeMaxFraction * 100.0),
+                         ids_text(declined_ids, out.wipe_orphans));
         } else if (out.outcome == Outcome::kWouldWipe) {
             // A request-path pass (a group delete): the text must not tell the operator to restart.
-            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {} of {} "
-                         "groups holding collection settings are absent from the groups table "
-                         "(threshold: more than {} and more than {}% of them); nothing was "
-                         "deleted. If the groups table was lost or restored, restore the whole "
-                         "database from one dump with the server stopped, and do not delete "
-                         "groups until the groups are verified. If a very large subtree was "
-                         "deleted on purpose, its settings stay: the boot pass applies the same "
-                         "rule, no flag overrides this, and no other pass reaps them in bulk",
-                         trigger_label(trigger), out.wipe_orphans, out.wipe_total,
-                         kWouldWipeMinOrphans,
-                         static_cast<int>(kWouldWipeMaxFraction * 100.0));
+            spdlog::warn("CollectionSettingsOrphanOwner: {} pass DECLINED (would wipe): {}; orphans "
+                         "are groups holding collection settings that are absent from the groups "
+                         "table (threshold: more than {} orphans and more than {}% of the orphans "
+                         "plus those live groups); nothing was deleted{}. If the groups table was "
+                         "lost or restored, restore the whole database from one dump with the "
+                         "server stopped, and do not delete groups until the groups are verified. "
+                         "If a very large subtree was deleted on purpose, its settings and "
+                         "history are retained while this rule holds, every later group delete "
+                         "is declined too, no flag overrides this, and no bulk pass reaps them: "
+                         "retry DELETE for one listed group id at a time",
+                         trigger_label(trigger), counts_text(out.wipe_orphans, out.wipe_total),
+                         kWouldWipeMinOrphans, static_cast<int>(kWouldWipeMaxFraction * 100.0),
+                         ids_text(declined_ids, out.wipe_orphans));
         } else if (out.outcome == Outcome::kGuardDeclined) {
             // At boot the root group has just been ensured, so a decline there means only the
             // root exists (a fresh or small deployment): normal, info. On the request path a
@@ -428,8 +498,7 @@ CollectionSettingsOrphanOwner::run(Trigger trigger, const char* sql, std::vector
             const auto level = (trigger == Trigger::kBoot && !boot_lost_table) ? spdlog::level::info
                                                                                : spdlog::level::warn;
             const std::string counts =
-                out.count_known ? " orphans=" + std::to_string(out.count_orphans) + " of " +
-                                      std::to_string(out.count_total) + " settings groups"
+                out.count_known ? " (" + counts_text(out.count_orphans, out.count_total) + ")"
                                 : std::string();
             spdlog::log(level,
                         "CollectionSettingsOrphanOwner: {} pass declined by the guard (the root "
@@ -477,10 +546,12 @@ CollectionSettingsOrphanOwner::sweep_pass(Trigger trigger, Guard guard, bool his
                                             guard == Guard::kRootAndNonRoot ? "true" : "false",
                                             history_arm ? "true" : "false",
                                             std::to_string(std::clamp(cap, 1, kMaxCapGroups)),
-                                            // $5..$7: the statement's own would-wipe verdict is on
+                                            // $5..$8: the statement's own would-wipe verdict is on
                                             // for EVERY general pass, with the header's numbers.
                                             "true", std::to_string(kWouldWipeMinOrphans),
-                                            fraction_text(kWouldWipeMaxFraction)},
+                                            fraction_text(kWouldWipeMaxFraction),
+                                            // $8: the age a live group's settings must reach.
+                                            std::to_string(kWouldWipeLiveMinAgeSeconds)},
                    /*targeted=*/false, would_wipe_check);
     } catch (...) {
         return PassResult{};
@@ -500,10 +571,14 @@ CollectionSettingsOrphanOwner::sweep_at_boot() const noexcept {
     for (int pass = 0; pass < kBootMaxPasses; ++pass) {
         // The read-only would-wipe COUNT (the first-pass verdict and the logged counts) runs on the
         // FIRST pass only. Every pass's sweep statement also carries the same verdict (`wipe` in
-        // kSweepSql), but a later pass cannot be blocked by it after pass 0 passed: pass 0 passed
-        // with orphans o <= max(50, t/2), and a pass that reaped r groups leaves o - r orphans of
-        // t - r total, where 2(o - r) <= t - r follows from 2o <= t for any r >= 0 (and o - r <= 50
-        // when o <= 50), so the verdict does not shift as the sweep drains the set.
+        // kSweepSql). A later pass cannot be blocked by THIS SWEEP'S OWN REAPING after pass 0
+        // passed: pass 0 passed with orphans o <= max(50, (o + a) / 2) where a is the aged live
+        // groups, and reaping r orphans leaves o - r orphans against the same a (reaping removes no
+        // live group), so o <= 50 gives o - r <= 50 and 2o <= o + a gives 2(o - r) <= (o - r) + a.
+        // That is arithmetic about this loop only: a concurrent writer (a settings write changing
+        // which live rows are aged), another replica's delete, or the clock can still make a later
+        // pass decline; that is the safe direction (nothing deleted, the boot-failed alert stays
+        // lit until a restart passes).
         const PassResult r = sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot,
                                         /*history_arm=*/true, kPassCapGroups,
                                         /*would_wipe_check=*/pass == 0);
@@ -527,9 +602,8 @@ CollectionSettingsOrphanOwner::sweep_at_boot() const noexcept {
         spdlog::info("CollectionSettingsOrphanOwner: boot sweep finished passes={} groups_reaped={} "
                      "result={}{}",
                      passes, total.groups, result_label(total.outcome),
-                     total.count_known ? " orphans=" + std::to_string(total.count_orphans) +
-                                             " of " + std::to_string(total.count_total) +
-                                             " settings groups"
+                     total.count_known ? " (" + counts_text(total.count_orphans,
+                                                            total.count_total) + ")"
                                        : std::string());
     } catch (...) {
     }

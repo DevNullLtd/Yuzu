@@ -16,8 +16,13 @@
  *  - the would-wipe guard (EVERY general pass, inside the sweep statement: boot and the post-delete
  *    pass decline over the threshold and not below it, both limbs at the boundary; a 250-group
  *    subtree delete still reaps while enough groups stay alive; the request path counts settings
- *    groups only; never evaluated for a deployment holding only the root, which is the guard's own
- *    `guard_declined`);
+ *    groups only; a pass the guard declines is the guard's own `guard_declined`, never a would-wipe
+ *    verdict, but a delete that empties the tree to the root is judged by the verdict alone);
+ *  - the hardened denominator ([up4], hardened): a live group counts towards the verdict's total
+ *    only when its settings row is at least a day old by the database clock, so fresh live groups
+ *    never dilute it (the boundary is pinned at +/- 60 s around the day: the database clock cannot
+ *    be frozen from a test, so the exact cutoff second is not pinned), the boot count and the
+ *    statement agree, and a decline logs the first 50 orphan ids;
  *  - the root-only boot decline is decided once on the count's snapshot: the sweep statement is
  *    never issued (a test-only counter), and the guard_declined line carries the orphan count
  *    (WARN above the would-wipe floor, with the restore advice);
@@ -549,6 +554,12 @@ TEST_CASE("orphan owner: the would-wipe threshold (#7274)", "[orphan_owner][7274
     CHECK_FALSE(O::would_wipe(100, 200)); // exactly half is not more than half
     CHECK(O::would_wipe(101, 200));
     CHECK_FALSE(O::would_wipe(60, 200));
+    // total = orphans + aged live groups: 51 orphans decline against 50 aged live, not against 51.
+    CHECK(O::would_wipe(51, 101));
+    CHECK_FALSE(O::would_wipe(51, 102));
+    CHECK(O::would_wipe(61, 121));       // odd total: 61 > 60.5
+    CHECK_FALSE(O::would_wipe(60, 121)); // 60 > 60.5 is false
+    static_assert(O::kWouldWipeLiveMinAgeSeconds == 86400);
 }
 
 TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and deletes nothing "
@@ -612,6 +623,9 @@ TEST_CASE("orphan owner: the boot pass declines a would-wipe set, counts it and 
         CHECK(text.find("restore the whole database from one dump with the server stopped") !=
               std::string::npos);
         CHECK(text.find("do not delete groups or restart repeatedly") != std::string::npos);
+        CHECK(text.find("orphans 60, live groups with settings older than 1 day 1;") !=
+              std::string::npos);
+        CHECK(text.find("orphan group ids (first 50 of 60): [w00001,") != std::string::npos);
     }
     SECTION("a no-root database is the guard's decline, never a would-wipe verdict") {
         r.exec("DELETE FROM management_group_store.management_groups"); // the root and, by cascade, all
@@ -681,7 +695,8 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         CHECK(boot.count_orphans == 51);
         const std::string text = cap.text();
         CHECK(text.find("declined by the guard") != std::string::npos);
-        CHECK(text.find("orphans=51 of 51 settings groups") != std::string::npos);
+        CHECK(text.find("(orphans 51, live groups with settings older than 1 day 0)") !=
+              std::string::npos);
         CHECK(text.find("groups table has only the root group") != std::string::npos);
         CHECK(text.find("51 groups' collection settings or history exist") != std::string::npos);
         CHECK(text.find("restore the whole database from one dump with the server stopped") !=
@@ -689,8 +704,8 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         CHECK(text.find("do not delete groups until the groups are verified") !=
               std::string::npos);
         CHECK(text.find("boot sweep finished") != std::string::npos);
-        CHECK(text.find("result=guard_declined orphans=51 of 51 settings groups") !=
-              std::string::npos);
+        CHECK(text.find("result=guard_declined (orphans 51, live groups with settings older than "
+                        "1 day 0)") != std::string::npos);
         CHECK(r.counter("boot", "guard_declined") == 1.0);
         CHECK(r.counter("boot", "would_wipe") == 0.0);
         CHECK(r.owner.sweep_statements_run_for_test() == 0);
@@ -711,7 +726,8 @@ TEST_CASE("orphan owner: the boot guard_declined line carries the orphan count, 
         (void)r.owner.sweep_at_boot();
         cap.stop();
         CHECK(cap.text().find("declined by the guard") != std::string::npos);
-        CHECK(cap.text().find("orphans=50 of 50 settings groups") != std::string::npos);
+        CHECK(cap.text().find("(orphans 50, live groups with settings older than 1 day 0)") !=
+              std::string::npos);
     }
 }
 
@@ -837,14 +853,18 @@ void insert_orphan_settings(Rig& r, int n) {
            "repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
            {std::to_string(n)});
 }
-void insert_live_settings(Rig& r, int n) {
-    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT 'l' || "
-           "lpad(g::text, 5, '0'), 'live ' || g FROM generate_series(1, $1::int) g",
-           {std::to_string(n)});
+// `age_s` is how old the settings rows are by the DATABASE clock (a year by default: aged, so it
+// counts towards the would-wipe total); `prefix` keeps two batches' ids apart.
+void insert_live_settings(Rig& r, int n, std::int64_t age_s = 365LL * 86400, char prefix = 'l') {
+    const std::string pre(1, prefix);
+    r.exec("INSERT INTO management_group_store.management_groups (id, name) SELECT $2 || "
+           "lpad(g::text, 5, '0'), $2 || ' live ' || g FROM generate_series(1, $1::int) g",
+           {std::to_string(n), pre});
     r.exec("INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
-           "plugins_json, version, updated_at) SELECT 'l' || lpad(g::text, 5, '0'), 86400, '{}', "
-           "repeat('a', 64), 1 FROM generate_series(1, $1::int) g",
-           {std::to_string(n)});
+           "plugins_json, version, updated_at) SELECT $2 || lpad(g::text, 5, '0'), 86400, '{}', "
+           "repeat('a', 64), EXTRACT(EPOCH FROM now())::bigint - $3::bigint "
+           "FROM generate_series(1, $1::int) g",
+           {std::to_string(n), pre, std::to_string(age_s)});
 }
 
 } // namespace
@@ -884,7 +904,11 @@ TEST_CASE("orphan owner: the request-path pass declines a would-wipe set on the 
     // The WARN is truthful for a request path: it states both counts and that nothing was deleted,
     // names the restore advice, and never tells the operator to restart.
     const std::string text = cap.text();
-    CHECK(text.find("group_delete pass DECLINED (would wipe): 60 of 62") != std::string::npos);
+    CHECK(text.find("group_delete pass DECLINED (would wipe): orphans 60, live groups with "
+                    "settings older than 1 day 2;") != std::string::npos);
+    CHECK(text.find("orphan group ids (first 50 of 60): [w00001,") != std::string::npos);
+    CHECK(text.find(" and 10 more]") != std::string::npos);
+    CHECK(text.find("retry DELETE for one listed group id at a time") != std::string::npos);
     CHECK(text.find("nothing was deleted") != std::string::npos);
     CHECK(text.find("restore the whole database from one dump with the server stopped") !=
           std::string::npos);
@@ -917,7 +941,7 @@ TEST_CASE("orphan owner: the request-path would-wipe boundary, both limbs, and t
         CHECK(res.groups == 3);
         CHECK(r.counter("group_delete", "would_wipe") == 0.0);
     }
-    SECTION("the floor limb: 50 orphans of 50 reap, 51 of 51 decline") {
+    SECTION("the floor limb: 50 orphans of 50 reap") {
         insert_orphan_settings(r, 50);
         const auto res = r.owner.sweep_after_group_delete();
         CHECK(res.outcome == Outcome::kOk);
@@ -986,6 +1010,135 @@ TEST_CASE("orphan owner: the request-path verdict counts settings groups only, t
         CHECK(res.wipe_orphans == 63);
         CHECK(res.wipe_total == 64);
         CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 4);
+    }
+}
+
+TEST_CASE("orphan owner: live groups dilute the would-wipe total only once their settings are a "
+          "day old (UP-4, hardened denominator)",
+          "[pg][orphan_owner][7274][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    constexpr std::int64_t kDay = 86400;
+    const auto settings_rows = [&] {
+        return r.scalar("SELECT count(*) FROM software_collection_settings_store.settings");
+    };
+
+    SECTION("60 orphans and 100 FRESH live settings groups: the request path declines") {
+        insert_orphan_settings(r, 60);
+        insert_live_settings(r, 100, 0); // written just now: not counted
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_orphans == 60);
+        CHECK(res.wipe_total == 60); // 60 orphans, no aged live group
+        CHECK(res.groups == 0);
+        CHECK(settings_rows() == 160);
+        CHECK(r.counter("group_delete", "would_wipe") == 1.0);
+    }
+    SECTION("60 orphans and 100 live settings groups backdated 2 days: the pass reaps") {
+        insert_orphan_settings(r, 60);
+        insert_live_settings(r, 100, 2 * kDay);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 60); // 60 orphans against 100 aged live
+        CHECK(settings_rows() == 100);
+        CHECK(r.counter("group_delete", "would_wipe") == 0.0);
+    }
+    SECTION("a re-created tree never raises the bar: 300 fresh live groups beside 20 aged ones") {
+        insert_orphan_settings(r, 60);
+        insert_live_settings(r, 20, 2 * kDay);
+        insert_live_settings(r, 300, 0, 'm'); // the operator re-creates groups after the loss
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_orphans == 60);
+        CHECK(res.wipe_total == 80); // 60 orphans and the 20 aged live groups
+        CHECK(settings_rows() == 380);
+    }
+    SECTION("boundary: 51 orphans decline against 50 aged live and reap against 51") {
+        insert_orphan_settings(r, 51);
+        insert_live_settings(r, 50);
+        insert_live_settings(r, 10, 0, 'm'); // fresh groups beside them change nothing
+        const auto decline = r.owner.sweep_after_group_delete();
+        CHECK(decline.outcome == Outcome::kWouldWipe);
+        CHECK(decline.wipe_orphans == 51);
+        CHECK(decline.wipe_total == 101);
+        CHECK(settings_rows() == 111);
+        insert_live_settings(r, 1, kDay * 30, 'n'); // the 51st aged live group
+        const auto reap = r.owner.sweep_after_group_delete();
+        CHECK(reap.outcome == Outcome::kOk);
+        CHECK(reap.groups == 51);
+        CHECK(settings_rows() == 61);
+    }
+    SECTION("50 orphans reap whatever the live groups are") {
+        insert_orphan_settings(r, 50);
+        insert_live_settings(r, 100, 0);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kOk);
+        CHECK(res.groups == 50);
+    }
+    SECTION("the age cutoff, +/- 60 s around a day (the database clock cannot be frozen, so the "
+            "exact cutoff second is not pinned)") {
+        insert_orphan_settings(r, 51);
+        insert_live_settings(r, 50);
+        insert_live_settings(r, 1, kDay - 60, 'm'); // one minute short of a day: not counted
+        const auto decline = r.owner.sweep_after_group_delete();
+        CHECK(decline.outcome == Outcome::kWouldWipe);
+        CHECK(decline.wipe_total == 101);
+        // The same row made a minute older than a day counts: 51 orphans of 102, not more than half.
+        r.exec("UPDATE software_collection_settings_store.settings SET updated_at = "
+               "EXTRACT(EPOCH FROM now())::bigint - $1::bigint WHERE group_id LIKE 'm%'",
+               {std::to_string(kDay + 60)});
+        const auto reap = r.owner.sweep_after_group_delete();
+        CHECK(reap.outcome == Outcome::kOk);
+        CHECK(reap.groups == 51);
+    }
+    SECTION("a live group with history only (no settings row) never counts") {
+        insert_orphan_settings(r, 51);
+        r.make_group("hist00000001", kRoot);
+        r.seed("hist00000001", 3, /*with_settings=*/false);
+        const auto res = r.owner.sweep_after_group_delete();
+        CHECK(res.outcome == Outcome::kWouldWipe);
+        CHECK(res.wipe_total == 51); // kLive has no settings row either
+        // The boot universe includes the history table; a history-only live group still adds 0.
+        const auto boot = r.owner.sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot, true, 200);
+        CHECK(boot.outcome == Outcome::kWouldWipe);
+        CHECK(boot.wipe_total == 51);
+    }
+}
+
+TEST_CASE("orphan owner: the boot count and the sweep statement judge the same denominator "
+          "(UP-4, hardened denominator)",
+          "[pg][orphan_owner][7274][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, orphan_tpl);
+    Rig r{db.dsn()};
+    r.make_root();
+    r.make_group(kLive, kRoot);
+    insert_orphan_settings(r, 60);
+
+    SECTION("fresh live groups: the count declines, and the statement alone declines the same") {
+        insert_live_settings(r, 100, 0);
+        const auto boot = r.owner.sweep_at_boot();
+        CHECK(boot.outcome == Outcome::kWouldWipe);
+        CHECK(boot.wipe_orphans == 60);
+        CHECK(boot.wipe_total == 60);
+        CHECK(r.owner.sweep_statements_run_for_test() == 0); // the COUNT declined
+        const auto stmt = r.owner.sweep_pass(Trigger::kBoot, Guard::kRootAndNonRoot, true, 200);
+        CHECK(stmt.outcome == Outcome::kWouldWipe); // the statement's own verdict agrees
+        CHECK(stmt.wipe_orphans == boot.wipe_orphans);
+        CHECK(stmt.wipe_total == boot.wipe_total);
+        CHECK(r.owner.sweep_statements_run_for_test() == 1);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 160);
+    }
+    SECTION("aged live groups: the count passes, and the statement reaps") {
+        insert_live_settings(r, 100, 2 * 86400);
+        const auto boot = r.owner.sweep_at_boot();
+        CHECK(boot.outcome == Outcome::kOk);
+        CHECK(boot.groups == 60);
+        CHECK(boot.count_known);
+        CHECK(boot.count_orphans == 60);
+        CHECK(boot.count_total == 160);
+        CHECK(r.scalar("SELECT count(*) FROM software_collection_settings_store.settings") == 100);
     }
 }
 

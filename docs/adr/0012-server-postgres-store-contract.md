@@ -632,16 +632,17 @@ alternatives.
 
 The reap is a convergent AFTER-COMMIT pass, not part of the group delete's transaction: the delete commits
 first and the pass removes whatever the groups table no longer lists, so a failed or skipped pass leaves
-rows that a later pass removes, and it is called from request handlers and at boot, after another store's
-commit. It writes no audit row; the group ids of a pass are in the log (the first 50) and the
+rows that a later pass removes (a pass DECLINED by the would-wipe rule below is different: its set is
+retained for as long as the rule holds and is not queued), and it is called from request handlers and at
+boot, after another store's commit. It writes no audit row; the group ids of a pass are in the log (the first 50) and the
 `collection_settings.update` audit rows keep each write's text.
 
 A restart reaps what a crash left only once a non-root group exists: the boot pass uses the strong guard,
 which declines when the root is the only group. A delete retried after a lost reply is covered by the
 single-group reap on the 404 and `outcome_unknown` arms. That reap covers only the named group, not its
 descendants, and not an operator who never retries, so those cases stay a residual (a later group delete's
-pass, or a restart once a non-root group exists, removes them); the other residual is a crash before any
-reap with only the root group left.
+pass, or a restart once a non-root group exists, removes them, unless the would-wipe rule declines it); the
+other residual is a crash before any reap with only the root group left.
 
 Recorded residual (not yet accepted by the owner; mitigation below, risk-register entry proposed in the
 SOC 2 document): a PARTIAL loss, or an older per-schema restore, of
@@ -649,15 +650,24 @@ SOC 2 document): a PARTIAL loss, or an older per-schema restore, of
 history of every group the table no longer lists. The cap is 200 groups per pass, up to 2000 per boot per
 replica, and is not a bound across restarts or replicas; the targeted per-group statement has no cap and no
 would-wipe check. A would-wipe guard on EVERY general pass (each boot pass and the pass after a group delete)
-declines (result `would_wipe` on that pass's trigger, a WARN with both counts) when the orphan groups exceed
-`max(50, half of the distinct groups the pass counts)` (the groups holding settings or history at boot, the groups
-holding settings after a group delete) and the guard would not decline (the root exists; at boot also a non-root
-group; a root-only boot is the guard's own decline, not `would_wipe`). The verdict is computed inside the sweep
-statement, so verdict and delete are one statement on one snapshot, with the two numbers passed from the owner's
-constants. The first boot pass also runs a read-only count whose snapshot decides a root-only decline once (a
+declines (result `would_wipe` on that pass's trigger, a WARN with both numbers and the first 50 orphan ids)
+when the orphan groups exceed `max(50, half of total)`, where `total` is the orphans plus the LIVE groups whose
+settings row is a day or more old by the database clock (amended 2026-12-07 by owner decision, "harden the
+denominator in code": a fresh live group never dilutes the verdict, so a tree re-created after a loss cannot
+raise the bar for a day; a live group with no settings row never counts; the orphans are counted over the
+groups holding settings or history at boot and the groups holding settings after a group delete) and the
+guard would not decline (the root exists; at boot also a non-root group; a root-only boot is the guard's own
+decline, not `would_wipe`, while a delete that empties the tree to the root is judged by the verdict alone).
+The verdict is computed inside the sweep statement, so verdict and delete are one statement on one snapshot,
+with the three numbers (floor, fraction, age) passed from the owner's constants. A decline is a standing state:
+the set is retained while the rule holds, no bulk pass reaps it, and every later group delete is declined too;
+it is reaped, 200 groups per pass and irreversibly, by the next boot or group-delete pass once the rule stops
+holding (the orphans reduced one at a time by the targeted reap, or the aged live groups growing past them). The first boot pass also runs a read-only count whose snapshot decides a root-only decline once (a
 count-declined pass never runs the sweep statement) and supplies the logged counts; a root-only boot decline over
 more than 50 orphans logs a WARN with the count. Passes 1..9 of a boot cannot be blocked by arithmetic once pass 0
-passed. It is a partial mitigation: the residual is an orphan set at or below the threshold (at most 50 groups, or
-half of the groups holding settings when that is larger), which is reaped in full at 200 groups per pass, and the
-targeted single-group reaps carry no check. The reap is irreversible except from a backup, so the whole database
+passed by its own reaping (a concurrent writer or another replica can still make a later pass decline, which is
+the safe direction). It is a partial mitigation, and the threshold is not a bound on the loss: the residual is an
+orphan set at or below `max(50, half of the orphans plus the aged live groups)`, which is reaped in full at 200
+groups per pass, a number that live groups whose settings are a day old can raise (so an actor needs a day, or a
+forward step of the database clock), and the targeted single-group reaps carry no check. The reap is irreversible except from a backup, so the whole database
 is dumped and restored together.

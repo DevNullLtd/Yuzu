@@ -13018,7 +13018,9 @@ tests:
   # re-run against the rewritten `... or ...` expression. Two mutants of the new branch were run
   # with promtool 3.13.1 only (not 3.2.1) against cases 1 to 7: dropping the branch reddened case 7,
   # and widening it from group_delete to all three request-path triggers reddened cases 6 and 7
-  # (their put_recheck would_wipe series fired the alert).
+  # (their put_recheck would_wipe series fired the alert). One more mutant, `sum by` replaced with
+  # `max by` over the combined expression, was run with promtool 3.13.1 only against the eight
+  # collection settings cases (1 to 8, cut out of this file): it reddened case 8 alone.
   # There is NO rule for yuzu_server_mgmt_group_member_write_fault_total: its reasons flip
   # within one incident and the substrate alerts cover Postgres (docs/observability-conventions.md).
 
@@ -13163,6 +13165,26 @@ tests:
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
         eval_time: 183m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
+            value: 1
+
+  # SWEEP CASE 8 -- failed and would_wipe at the SAME (instance, trigger) SUM: two failed passes
+  # (quiet at 90m) plus one declined pass at 120m make three, and the alert fires at 122m; neither
+  # result alone reaches three. A `max by` in place of `sum by` would stay quiet.
+  - interval: 1m
+    name: collection settings sweep failing sums failed and would_wipe on one trigger
+    input_series:
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="failed"}'
+        values: "0x30 1x30 2x120"
+      - series: 'yuzu_server_collection_settings_orphan_sweep_total{job="yuzu",instance="s1",trigger="group_delete",result="would_wipe"}'
+        values: "0x120 1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate=~"firing|pending"}'
+        eval_time: 90m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing"}'
+        eval_time: 122m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuCollectionSettingsSweepFailing", alertstate="firing", instance="s1", trigger="group_delete", severity="warning"}'
             value: 1

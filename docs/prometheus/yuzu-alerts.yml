@@ -7361,12 +7361,14 @@ groups:
           description: >-
             At least three collection-settings orphan sweeps with trigger
             {{ $labels.trigger }} failed (or, for group_delete, declined as would_wipe)
-            in the last day on {{ $labels.instance }}. The settings and history rows of
-            deleted groups stay until a later pass succeeds; nothing is lost. For a
-            failure, read the log line "CollectionSettingsOrphanOwner: ... pass failed:
-            reason=... sqlstate=..." and check the Postgres pool first. For a would_wipe
-            on group_delete the pass REFUSED to reap a suspiciously large orphan set and
-            deleted nothing: confirm the management groups are intact
+            in the last day on {{ $labels.instance }}; the two results are summed. After
+            a failure the settings and history rows of deleted groups stay until a later
+            pass succeeds; nothing is lost. Read the log line
+            "CollectionSettingsOrphanOwner: ... pass failed: reason=... sqlstate=..."
+            and check the Postgres pool first. A would_wipe on group_delete means the
+            pass REFUSED to reap a suspiciously large orphan set and deleted nothing:
+            the set is retained for as long as the rule holds, not queued, and every
+            later group delete is declined too. Confirm the management groups are intact
             (GET /api/v1/management-groups) and do not delete groups until they are
             verified. Follow the runbook.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"

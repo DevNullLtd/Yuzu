@@ -2780,8 +2780,9 @@ public:
                           "ok includes nothing to do) and result (ok; capped: more groups remain "
                           "than the per-pass cap; guard_declined: the root group was not found, or at boot "
                           "no non-root group exists, so nothing was reaped; failed: the pass did "
-                          "not complete; would_wipe: the first boot pass declined to reap a "
-                          "suspiciously large set of orphans, nothing was reaped)",
+                          "not complete; would_wipe: a boot pass or the pass after a group "
+                          "delete declined to reap a suspiciously large set of orphans, nothing "
+                          "was reaped)",
                           "counter");
         for (const auto trigger : CollectionSettingsOrphanOwner::kTriggers)
             for (const auto result : CollectionSettingsOrphanOwner::kResults)
@@ -9649,7 +9650,7 @@ public:
         // open on this one pool. The boot sweep runs once, synchronously, here (up to
         // `kBootMaxPasses` passes while the cap is hit): the root group is already ensured
         // (above), and a failure logs and counts but never refuses the boot. A restart reaps what
-        // a crash left once a non-root group exists. The two delete handlers and the settings PUT are
+        // a crash left once a non-root group exists and the would-wipe rule does not decline it. The two delete handlers and the settings PUT are
         // wired to it below; a null owner means no reap on that surface.
         if (pg_pool_ && software_collection_settings_store_ &&
             software_collection_settings_store_->is_open() && mgmt_group_store_ &&
