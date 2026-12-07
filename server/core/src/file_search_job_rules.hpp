@@ -43,8 +43,8 @@ inline constexpr std::size_t kConfirmAbove = 100;
 ///    of that grows with the device count of a job. It grows with the number of active jobs and
 ///    the slices in flight, on the thread that also evaluates schedules and delivers the command
 ///    outbox.
-///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job, and nothing prunes
-///    them yet.
+///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job. The store's
+///    retention prune deletes a device's rows 90 days after it settled.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
 /// Store calls that did not answer, in one tick (an unreadable device or response read, a record
@@ -76,6 +76,11 @@ inline constexpr int kAnswerPageRows = 200;
 inline constexpr std::size_t kMaxAnswerChunks = 4096;
 /// Twice the plugin's 8 MiB slice row budget (file_search_rows.hpp, kSliceRowBytes); reasoned.
 inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
+/// The most bytes one stored `job_match` row may hold: the plugin's own ceiling for one match row
+/// (kMaxMatchRowBytes, agents/plugins/file_search/src/file_search_rows.hpp, which the server cannot
+/// include), so no row the plugin can send is refused. Three layers use this one number: the answer
+/// rule below, the refusal in the store's record_answer, and the column CHECK of migration 3.
+inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
 
 /// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
 /// clock for both; zero is a valid reading).
@@ -217,6 +222,7 @@ inline constexpr std::string_view kReasonCanaryNoAnswer = "canary_no_answer";
 inline constexpr std::string_view kReasonRootNotFound = "root_not_found";
 inline constexpr std::string_view kReasonBusyLimit = "busy_limit";
 inline constexpr std::string_view kReasonCursorNotAdvancing = "cursor_not_advancing";
+inline constexpr std::string_view kReasonMatchRowTooLarge = "match_row_too_large";
 
 /// What response_store.cpp appends, on its own line, when it cuts a row's output or drops rows past
 /// the per-agent cap (kTruncationMarker, kRowCapMarker there; private to that file).
@@ -273,7 +279,10 @@ struct SliceAnswer {
 /// unfinished, saturated, cut by the server, or without a LAST-row `search|<status>|<reason>|...`
 /// trailer. The server's cut is looked for before the trailer, so an answer it cut is told apart
 /// (`answer_too_large`) from one that never carried a trailer (`no_search_row`), whichever row the
-/// marker sits on.
+/// marker sits on. A `match|` row longer than kMaxMatchRowBytes makes the answer `unknown`
+/// (`match_row_too_large`) and nothing is read out of it; it is checked after the cut and the
+/// trailer, so a cut answer still reads `answer_too_large`. Only match rows are judged: only they
+/// are stored.
 [[nodiscard]] inline SliceAnswer read_slice_answer(const SliceRead& read, std::int64_t waited_ms) {
     const auto unknown = [](std::string_view why) {
         SliceAnswer a;
@@ -324,9 +333,11 @@ struct SliceAnswer {
 
     constexpr std::string_view kCursor = "cursor|";
     for (const std::string& row : read.rows) {
-        if (row.starts_with("match|"))
+        if (row.starts_with("match|")) {
+            if (row.size() > kMaxMatchRowBytes)
+                return unknown(kReasonMatchRowTooLarge);
             a.matches.push_back(row);
-        else if (row.starts_with(kCursor))
+        } else if (row.starts_with(kCursor))
             a.cursor = row.substr(kCursor.size());
         else if (row.starts_with("coverage|complete|"))
             a.coverage_complete = true;
