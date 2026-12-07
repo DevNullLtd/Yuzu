@@ -436,7 +436,9 @@ and the audit row is `partial` with `post_removal_sweep_not_persisted=true`. The
 account is already down. Retrying converges for a `PATCH` or `PUT` `active:false`,
 and for a `DELETE` of an already-deactivated user: each runs the sweep again and
 answers success only once it persists. A lock-timeout failure of the account
-removal itself (`503`, nothing committed) also converges on retry. Four shapes
+removal itself (`503`, nothing committed) also converges on retry of a `PATCH`,
+`PUT` or `DELETE`; a `POST /Users` with `active:false` retry answers `409`
+because the account exists. Four shapes
 do not converge on retry. A `DELETE` of an active user removes the SCIM mapping
 before the second sweep, so after a `500` `partial` its retry answers `404` and
 does not repeat the sweep; the same holds when the mapping delete itself fails
@@ -449,16 +451,20 @@ all, and its retry answers `404` for the already-deactivated account. In every
 case that does not converge, an administrator deletes each leftover token by id
 with `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard
 Settings API-tokens list). That route needs an administrator or an elevated
-session and is behind the MFA step-up (a cookie session whose account has an
-enrolled factor needs a fresh proof; an administrator API token is not
-challenged). If the `500` names sessions, end them with
+session and is behind the MFA step-up, which does not challenge an API-token
+session, so an administrator API token is the simplest way to run the remedy; a
+local cookie session needs a fresh proof only if its account has an enrolled
+factor, an OIDC cookie session needs the identity provider's `amr` proof, and a
+SAML cookie session is refused. If the `500` names sessions, end them with
 `DELETE /api/v1/sessions?username=<principal>` (permission
 `UserManagement:Write`, behind the same step-up; the principal may be the
 local user name or an `oidc:` or `saml:` principal id). The only operator route
-that revokes a principal's tokens in one step is the dashboard Settings user
+that revokes a human user's tokens in one step is the dashboard Settings user
 delete (`DELETE /api/settings/users/{username}`), which revokes the user name
 and its linked identities and then removes the account; no API route revokes
-another principal's tokens without removing the account.
+a human user's tokens without removing the account (the engine-principal delete
+revokes an engine identity's credentials and ends that identity; it is not a user
+route).
 
 A retry of a `PATCH` or `PUT` `active:false`, or a `DELETE` of an
 already-deactivated user, also reads the linked identities first. If that read
@@ -889,7 +895,7 @@ and now also carry `Retry-After: 2`.
 | Store fault in the provenance or role guard of a deactivate, delete, reactivate, update or revive (#6836) | `503` | `2` | `failure` on the request's own action, detail `store_unavailable: provenance check`, `role check` or `revive role check` | `yuzu_scim_guard_store_unavailable_total{guard="provenance"\|"role"}` and `YuzuScimGuardStoreUnavailable` | Retry. A `PUT` or `PATCH` may already have applied its `active` change; the retry completes. A revive whose undo also fails is `500` (`scim.user.compensation_failed`): an operator checks the account. |
 | Group membership read fault | `503` ("membership unavailable") | `2` | `failure` on a Group `POST`, `PUT`, `PATCH` or `DELETE`; none on a `GET` | none | Retry. **`POST /Groups`:** the members are resolved before the group row is created, so on this `503` nothing is created, no rollback runs, and the retry creates the group normally (`201`, never a `409` against an empty group). The failure audit row `scim.group.created` has an empty target id and the detail `member resolution unavailable; no group was created`. A failure of the membership write after the group was created is a different case: the `500` `failed to persist group membership` leaves the empty group in place (limit 4 under "Known limits of the Group role recompute"). |
 | API-token revoke or durable session delete did not persist during a `PATCH`/`PUT` `active:false` or a `DELETE` of an active user (#4772) | `500` (`failed to revoke <API tokens \| sessions \| API tokens and sessions> for one or more linked identities`) | none | `scim.user.deactivated` or `scim.user.deleted`, `partial`, detail `api_tokens_db_error=true` and/or `sessions_db_error=true` | `YuzuSessionStoreDegraded` (`increase(yuzu_auth_session_store_degrade_total[10m]) > 0` held for 10 minutes, any `op`; it can miss a short outage) | Retry; the account stays active and the SCIM resource and links are untouched, but credentials that did revoke stay revoked. Configure the connector to retry a `500`. |
-| The second sweep, run once the account is removed and the SCIM resource is deactivated or deleted, did not persist (`PATCH`/`PUT` `active:false`, `DELETE`, or `POST /Users` with `active:false`) | `500` (`account deactivated; failed to revoke <API tokens \| sessions \| API tokens and sessions> minted during the deprovision`) | none | `scim.user.deactivated`, `scim.user.deleted` or `scim.user.provisioned`, `partial`, detail `account deactivated; post_removal_sweep_not_persisted=true; ...` (a sweep that did persist adds ` post_removal_tokens_revoked=N post_removal_sessions_revoked=M` to the success row) | as above | The account is already deactivated. Retry a `PATCH`/`PUT` `active:false`, or a `DELETE` of an already-deactivated user: it runs the sweep again and answers success once it persists. A `DELETE` of an ACTIVE user is different: the mapping is removed before the second sweep, so its retry answers `404` and does not repeat the sweep; an administrator deletes each leftover token by id (`DELETE /api/v1/tokens/{token_id}`; ids are on the dashboard Settings API-tokens list). A failed `delete_by_scim_id` after the account is removed answers `500` `failed to remove the SCIM resource mapping` (the next row): the mirror stays active and the retry's guards answer `404` for the deactivated account, the same residual. A failure after the account is deactivated that stops the call before the second sweep (the mirror write answering `500` `failed to persist the deactivated state`, or a failed durable session wipe) runs no second sweep either, and its retry answers `404` for the deactivated account. If the `500` names sessions, end them with `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, behind the MFA step-up; an `oidc:` or `saml:` principal id is accepted). A retry whose own read of the linked identities fails answers `500` `failed to resolve linked identities` (audit `failure`, detail `identity_link_resolution_failed`); retrying again after the read recovers converges the sweep and then the erasure. A `POST /Users` retry answers `409`: delete each leftover token by id (see "The ~60 second window"). Configure the connector to retry a `500`. |
+| The second sweep, run once the account is removed and the SCIM resource is deactivated or deleted, did not persist (`PATCH`/`PUT` `active:false`, `DELETE`, or `POST /Users` with `active:false`) | `500` (`account deactivated; failed to revoke <API tokens \| sessions \| API tokens and sessions> minted during the deprovision`) | none | `scim.user.deactivated`, `scim.user.deleted` or `scim.user.provisioned`, `partial`, detail `account deactivated; post_removal_sweep_not_persisted=true; ...` (a sweep that did persist adds ` post_removal_tokens_revoked=N post_removal_sessions_revoked=M` to the success row) | as above | The account is already deactivated. Retry a `PATCH`/`PUT` `active:false`, or a `DELETE` of an already-deactivated user: it runs the sweep again and answers success once it persists. A `DELETE` of an ACTIVE user is different: the mapping is removed before the second sweep, so its retry answers `404` and does not repeat the sweep; an administrator deletes each leftover token by id (`DELETE /api/v1/tokens/{token_id}`; ids are on the dashboard Settings API-tokens list). A failed `delete_by_scim_id` after the account is removed answers `500` `failed to remove the SCIM resource mapping` (the next row): the mirror stays active and, for a `DELETE` of an ACTIVE user, the retry's guards answer `404` for the deactivated account, the same residual (an already-inactive user's retry converges). A failure after the account is deactivated that stops the call before the second sweep (the mirror write answering `500` `failed to persist the deactivated state`, or a failed durable session wipe) runs no second sweep either, and its retry answers `404` for the deactivated account. If the `500` names sessions, end them with `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, behind the MFA step-up; an `oidc:` or `saml:` principal id is accepted). A retry whose own read of the linked identities fails answers `500` `failed to resolve linked identities` (audit `failure`, detail `identity_link_resolution_failed`); retrying again after the read recovers converges the sweep and then the erasure. A `POST /Users` retry answers `409`: delete each leftover token by id (see "The ~60 second window"). Configure the connector to retry a `500`. |
 | `DELETE` of an active user whose SCIM mapping delete (`delete_by_scim_id`) failed after the Yuzu account was removed | `500` (`failed to remove the SCIM resource mapping`) | none | `scim.user.deleted`, `failure`, detail `account_removed=true mapping_delete_failed=true` followed by the first revoke's detail | none | The account is already removed and its credentials revoked, but no second sweep ran and the SCIM mirror still reads active. A retry answers `404` for the deactivated account and does not repeat anything: an administrator deletes each leftover token by id (`DELETE /api/v1/tokens/{token_id}`). |
 | Same, on `POST /Users` with `active:false` (#4772) | `500` for a token step that did not persist, with audit `scim.user.provisioned` `partial`; when the principal set is only the local username, a session delete that did not persist is not a failure unless the account removal's own session wipe also fails (the backstop marker `session_leg_backstopped=true` is noted with `sessions_db_error=true`) (`500`, audit `failure`, `account deactivated; durable session wipe failed`) | none | as stated | as above | The account already exists and is mapped, so a retry meets `409`. Reconcile: `GET` the user, then `PATCH` `active:false`. |
 | The durable session wipe that runs before a reactivation did not persist (`PATCH`/`PUT` `active:true`, or a `POST` that revives a removed account) | `500` (`failed to reactivate the underlying account`; on a `POST` revive, `failed to revive the underlying account`) | none | `scim.user.reactivated` `failure` (`scim.user.provisioned` `failure` for the `POST` revive), no detail | none; `yuzu_auth_session_store_degrade_total{op}` moves when the cause is a store outage, and `YuzuSessionStoreDegraded` can fire | Retry. The account is still inactive and the SCIM mirror is unchanged. Configure the connector to retry a `500`. |
@@ -1131,11 +1137,13 @@ answers `404` and does not repeat the sweep, and a `POST /Users` with
 id in both cases. If a deprovision completed with another error, delete the
 principal's remaining tokens by id once the window has passed (an administrator
 or elevated session can revoke any token with `DELETE /api/v1/tokens/{token_id}`,
-which is behind the MFA step-up for a cookie session whose account has an
-enrolled factor). A single-token revoke takes no principal lock and covers one
+which is behind the MFA step-up, but an administrator API token is not
+challenged: a local cookie session needs a fresh proof only if its account has
+an enrolled factor, an OIDC cookie session needs the identity provider's `amr`
+proof, and a SAML cookie session is refused). A single-token revoke takes no principal lock and covers one
 token only, so it does not stop a stolen bearer from minting children; delete
 each of the principal's tokens by id. The only operator route that revokes a
-principal's tokens in one step is the dashboard Settings user delete, which
+human user's tokens in one step is the dashboard Settings user delete, which
 also removes the account; a deprovision does the same internally.
 
 ### D1 — a deprovision refused because the account was elevated outside SCIM

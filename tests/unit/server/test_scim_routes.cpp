@@ -2739,6 +2739,58 @@ TEST_CASE("ScimRoutes: DELETE of an active user whose mapping-row delete fails a
     CHECK(rows[0].detail.find(" sessions_revoked=") != std::string::npos);
 }
 
+// ── create with active:false whose mirror write fails (G8C-COMP-3) ───────────────────────────────
+
+namespace {
+/// A BEFORE UPDATE trigger on `scim_store.scim_resources` that raises, so `set_active` fails at
+/// query time while the INSERT of the mapping, the account removal and the audit store keep
+/// working. RAII: removed on destruction, also when a REQUIRE unwinds.
+class ScimResourceUpdateFault : public yuzu::test::SqlFault {
+public:
+    explicit ScimResourceUpdateFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_update_fail() RETURNS trigger "
+                   "LANGUAGE plpgsql AS $b$ BEGIN "
+                   "RAISE EXCEPTION 'yuzu_test_scim_update'; END $b$$f$; "
+                   "EXECUTE $f$CREATE TRIGGER yuzu_test_scim_update_fail BEFORE UPDATE ON "
+                   "scim_store.scim_resources FOR EACH ROW EXECUTE FUNCTION "
+                   "public.yuzu_test_scim_update_fail()$f$; "
+                   "END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_scim_update_fail ON "
+                   "scim_store.scim_resources; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_scim_update_fail(); "
+                   "END $do$") {}
+};
+} // namespace
+
+TEST_CASE("ScimRoutes: create with active:false whose mirror write fails answers 500 and audits "
+          "the same mirror-failure detail as a deactivating DELETE",
+          "[pg][scim][routes][create][deprovision]") {
+    Fixture f;
+    ScimResourceUpdateFault fault{f.auth_db.pool()};
+    fault.arm();
+    auto res = f.post("/scim/v2/Users", {{"userName", "ottoline"}, {"active", false}});
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(res->body.find("failed to persist the deactivated state") != std::string::npos);
+
+    // The account is already deactivated: only the SCIM mirror write failed.
+    CHECK_FALSE(f.auth_mgr.get_user_role("ottoline").has_value());
+
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ottoline");
+    REQUIRE_FALSE(rows.empty());
+    const auto& row = rows.back();
+    CHECK(row.result == "failure");
+    const std::string prefix = "auth account deactivated but scim_resource mirror write failed; ";
+    REQUIRE(row.detail.rfind(prefix, 0) == 0);
+    // The first revoke's detail follows (same grammar as the deactivate/delete arm).
+    CHECK(row.detail.find(" api_tokens_revoked=") != std::string::npos);
+    CHECK(row.detail.find(" sessions_revoked=") != std::string::npos);
+}
+
 // ── Post-deprovision erasure hook (ADR-0071, deprovision_erasure.hpp) ───────
 //
 // The hook erases per-operator rows (the /crypto dashboard layout) AFTER a deprovision commits,

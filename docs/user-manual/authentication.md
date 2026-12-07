@@ -1114,11 +1114,14 @@ Stated plainly, this does not cover:
   converge, an administrator deletes each leftover token by id with
   `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
   API-tokens list; the route needs an administrator or elevated session and is
-  behind the MFA step-up for a cookie session whose account has an enrolled
-  factor), and when the `500` names sessions ends them with
+  behind the MFA step-up, which does not challenge an API-token session, so an
+  administrator API token is the simplest way to run the remedy; a local cookie
+  session needs a fresh proof only if its account has an enrolled factor, an OIDC
+  cookie session needs the identity provider's `amr` proof, and a SAML cookie
+  session is refused), and when the `500` names sessions ends them with
   `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, the
   same step-up; an `oidc:` or `saml:` principal id is accepted). The only
-  operator route that revokes a principal's tokens in one step is the dashboard
+  operator route that revokes a human user's tokens in one step is the dashboard
   Settings user delete, which also removes the account.
 - Engine credential mint and rotate are not covered by these checks.
 - An identity-provider offboarding that is not delivered to Yuzu as a SCIM

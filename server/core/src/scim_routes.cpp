@@ -2821,7 +2821,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                              resource->scim_id);
                 send_scim_error(res, 500, "failed to persist the deactivated state");
                 audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
-                     input.user_name);
+                     input.user_name,
+                     "auth account deactivated but scim_resource mirror write failed; " +
+                         revoke_detail);
                 record_request(auth_mgr, "create", 500);
                 return;
             }
@@ -3507,9 +3509,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        send_scim_error(res, 500, "failed to remove the SCIM resource mapping");
                        // The account is already removed and the first revoke already ran
                        // (empty detail only on the already-inactive branch).
-                       std::string failure_detail = "account_removed=true mapping_delete_failed=true";
+                       std::string failure_detail =
+                           "account_removed=true mapping_delete_failed=true";
                        if (!revoke_detail.empty())
-                           failure_detail += (revoke_detail.front() == ' ' ? "" : " ") + revoke_detail;
+                           failure_detail +=
+                               (revoke_detail.front() == ' ' ? "" : " ") + revoke_detail;
                        audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
                              failure_detail);
                        record_request(auth_mgr, "delete", 500);

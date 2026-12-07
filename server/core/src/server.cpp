@@ -2716,8 +2716,9 @@ public:
         metrics_.describe(std::string(crypto_layout_erasure::kMetric),
                           "Deprovision erasures of a /crypto dashboard layout row that did not "
                           "complete, by reason (store_not_open/pool_acquire_timeout/"
-                          "outcome_unknown/query_error, or link_read_failed: on an already-inactive "
-                          "SCIM user's PUT/PATCH replay the fresh read of its linked identities "
+                          "outcome_unknown/query_error, or link_read_failed: on an "
+                          "already-inactive SCIM user's PUT/PATCH replay the fresh read of its "
+                          "linked identities "
                           "failed, so an identity linked since the sweep may keep its row). The "
                           "deprovision itself succeeded; the row may remain and must be removed "
                           "by hand (docs/user-manual/crypto.md, \"Deprovision erasure\")",
