@@ -51,6 +51,10 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **What it never does.** It never parses or returns a private key; the buffer a read returns and each decrypted safe are wiped when the parse ends, while the file reader's own copies of the bytes, what it held when a read failed and OpenSSL's copy of a decoded PKCS#12 are freed, not wiped; the keystore passwords it tries are none, the empty password and `changeit`, and a row says which opened a keystore, never the password. The per-user profile directories of Windows and macOS are not read (a `not_attempted` coverage row with `user_dir_unmeasured`).
 - **What you need to do:** nothing; to use it, run the instruction with an administrator or an approval.
 
+## Behaviour change: API-token issuance serializes on a 64-bit per-principal lock key
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page is not a procedure for a rolling or mixed-version upgrade. The principal lock key changed, so a replica on an earlier build takes a different lock: its revoke no longer excludes this build's mint, and the reverse.
+
 ## Behaviour change: the gateway's memory reclaim waits for a reconnect storm to settle
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

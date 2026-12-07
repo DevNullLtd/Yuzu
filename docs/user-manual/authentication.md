@@ -1060,6 +1060,91 @@ Returns `200 OK` with:
 
 Returns `404` if the token ID is not found. Returns `503 service unavailable` if the server's token store database failed to open at startup — a storage outage is never reported as `404` (see the API Tokens section of the [REST API reference](rest-api.md)).
 
+### Token issuance checks and their limits
+
+Creating a token (`POST /api/v1/tokens`, the dashboard form, MCP
+`create_api_token`) and rotating one (the rotate routes and tools) are checked
+at the moment of issuing:
+
+- When the caller is an API or MCP token, the server re-reads that token under
+  the principal's lock and refuses the issuance unless it is live (not revoked,
+  not expired, owned by the same principal). A revoke committed on another
+  replica is therefore seen at once, not after the 60 second validate cache.
+- When SCIM is enabled, an `oidc:` or `saml:` account whose linked SCIM
+  resource is deactivated, or whose link points at a resource that no longer
+  exists, is refused. With SCIM disabled the check admits. A `saml:` principal
+  that two links build identically (a SAML entity id may contain `#`, so
+  `a#b` with `c` and `a` with `b#c` are both `saml:a#b#c`) is refused whatever
+  the state of the two links, because the string does not name one identity.
+- A refusal is `403 token issuance refused; if this persists, ask your
+  administrator to confirm your account and the calling token are active`, the
+  same message for every cause. A check or store write that cannot complete is a
+  retryable `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body;
+  retry. A permanent database rejection of the insert (SQLSTATE class 22, 23 or
+  42) is not retryable: it is a `500` with a fixed message, no `Retry-After` and
+  no `retry_after_ms`, audited `failure` with `detail=store_rejected`. That is
+  the REST and MCP behaviour (MCP answers an internal error, not an HTTP status). The dashboard create form answers HTTP
+  `200` in both cases, because the dashboard drops an error status for that
+  section: the refusal or `Token store unavailable, please retry.` is shown as a
+  message in the page (a store fault also sets `Retry-After: 2`). The same holds
+  for an entropy failure on that form (`Retry-After: 5`). A load balancer or SLO
+  rule keyed on 5xx therefore does not see a dashboard-form store or entropy
+  fault; the `yuzu_secure_random_failure_total` counter (entropy) and the audit
+  row remain. A refused or failed issuance is audited
+  (see the `api_token.create` and `api_token.rotate` rows of the
+  [audit log](audit-log.md)).
+
+Stated plainly, this does not cover:
+
+- A token can still create further tokens, and the new token's lifetime is not
+  bounded by its creator's. Revoking one token takes no principal lock and
+  covers that token only, so it does not stop a stolen bearer from minting
+  children: revoke by principal (a SCIM deprovision does this for every
+  identity linked to the user, and `DELETE /api/v1/sessions/me` does it for the
+  caller's own tokens) rather than token by token.
+- A browser (cookie, OIDC or SAML) session is not rechecked under the lock.
+  A session that another replica has just ended can still mint for about 1
+  second, and up to about 30 seconds while that replica's session-generation
+  poll is failing. A SCIM deprovision sweeps the principal's tokens a second
+  time once the account is removed and the SCIM resource is deactivated,
+  which also revokes a token minted in that
+  window by a session that was still cached. A second sweep that does not
+  persist answers `500`. Retrying a `PATCH`/`PUT` `active:false`, or a `DELETE`
+  (of an active user too: it writes the SCIM resource inactive before the second
+  sweep and the mapping delete), runs it again until it persists; a `POST /Users`
+  with `active:false` (the retry answers `409`) and a failure after the account is
+  removed that stops the call before the second sweep (a lost commit
+  acknowledgement of the removal, `503`; the mirror write answering `500 failed to
+  persist the deactivated state` on a `PATCH`/`PUT`/`POST`; a failed durable
+  session wipe; or a `DELETE` of an active user whose mapping re-read or removal
+  failed too) do not converge, and neither does a `DELETE` whose mirror write failed,
+  whose mapping was removed and whose second sweep then did not persist (audit
+  `mapping_removed=true`; its retry answers `404`). A `DELETE` whose mirror write fails removes the mapping itself (or keeps it when the mirror
+  reads inactive after a lost acknowledgement) and sweeps. A mint that lands after that second sweep,
+  inside the same cache bound, is the residual. In any case that does not
+  converge, an administrator deletes each leftover token by id with
+  `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
+  API-tokens list; the route needs an administrator or elevated session and is
+  behind the MFA step-up, which does not challenge an API-token session, so an
+  administrator API token is the simplest way to run the remedy; a local cookie
+  session needs a fresh proof only if its account has an enrolled factor, an OIDC
+  cookie session needs the identity provider's `amr` proof, and a SAML cookie
+  session is refused; a step-up window of 0 or less (`--mfa-step-up-window-secs`) turns the gate off), and when the `500` names sessions ends them with
+  `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, the
+  same step-up; an `oidc:` or `saml:` principal id is accepted). The only
+  operator route that revokes a human user's tokens in one step is the dashboard
+  Settings user delete, which also removes the account.
+- Engine credential mint and rotate are not covered by these checks.
+- An identity-provider offboarding that is not delivered to Yuzu as a SCIM
+  deprovision is not detected.
+- The 60 second validate cache still applies to every request other than an
+  issuance: after a deprovision or revoke, an already-validated token can keep
+  passing validation for up to about 60 seconds.
+- Plain tokens (no `mcp_tier`, no `scope_service`) have no maximum lifetime
+  unless `expires_at` is set. A token with an `mcp_tier` must carry an
+  `expires_at` at most 90 days out, and a `scope_service` token must carry an
+  `expires_at`.
+
 ### Rotating a Token
 
 Rotation replaces a token's secret without a hard cutover, using the same
@@ -1250,13 +1335,32 @@ predecessor's expiry exactly — a non-expiring token stays non-expiring, a
 30-day token stays a 30-day token from its *original* grant. There is no
 request field to extend it; rotating a credential is a lateral swap, never
 a way to renew a grant. If you need a longer-lived replacement, create a
-new token instead.
+new token instead. The server records the instant a lineage was first
+granted (`lifetime_origin_at`) and every successor carries it forward, so a
+365-day token rotated on day 300 is still a 365-day lineage, not a 65-day
+one.
+
+**A token presenting itself can rotate only itself or an equal-or-longer-lived
+sibling.** When the caller is an API or MCP token (not a cookie session), a
+rotation of a plain sibling token (no `mcp_tier`, no `scope_service`) is
+admitted only if the caller's own lineage lifetime is no longer than the
+sibling's; otherwise the request fails with `no such token to rotate`, the
+same wording the authority-inheritance guard uses (the target is the caller's
+own token, so it discloses nothing about another principal's tokens). Lifetimes
+are compared in whole seconds, and "equal" means equal in seconds. A perpetual
+token therefore cannot be used to rotate a 30-day sibling, and a 30-day token
+can rotate itself, or a longer-lived or perpetual sibling. The rule keeps the
+*lineage* lifetime unchanged, not the *caller's*: a 30-day plain token that
+rotates a perpetual plain sibling receives a perpetual successor secret.
+Dashboard and cookie sessions are not subject to this rule.
 
 **Rotate is not approval-gated the way Delete is.** The caller's own
-`mcp_tier`/`scope_service` must equal the predecessor's own values (the
-authority-inheritance guard above), so rotation can never mint a token with
-*more* authority than the caller already holds. That equality closes the
-privilege-escalation direction, but it does not make `rotate`/`confirm`
+`mcp_tier`/`scope_service` must equal the predecessor's own values, except
+that a plain cookie session holding neither may rotate any of its own tokens
+(the authority-inheritance guard above), and the successor keeps the
+predecessor's tier and scope. That closes the tier and scope direction, but
+the lineage lifetime is a separate axis, bounded for a token caller by the rule
+above, and rotation does not make `rotate`/`confirm`
 approval-equivalent to `revoke`/`delete` — MCP's approval policy has no
 `ApiToken` rule for `Rotate`, so at the `supervised` tier a `Delete` call
 requires the approval workflow and a `Rotate`/`confirm` pair does not. A
@@ -1264,8 +1368,8 @@ same-principal, equal-tier sibling token — for example two MCP agents both
 minted at `operator` for one human — can therefore be rotated and confirmed
 (destroying the sibling's predecessor and revealing a fresh successor
 secret to the caller) with neither an `ApiToken:Delete` grant nor a
-supervised-tier approval. There is no privilege gain here — the caller
-never exceeds their own authority — but the residual is availability (the
+supervised-tier approval. The successor keeps the sibling's own tier, scope
+and lineage lifetime, and the residual is availability (the
 sibling's predecessor is destroyed) plus cross-consumer credential capture
 (the caller sees the sibling's new raw secret) within one principal's own
 tokens.

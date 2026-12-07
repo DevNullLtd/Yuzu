@@ -19,6 +19,7 @@
 #include "access_tokens_render.hpp" // revoke_detail_from / committed_revoke_detail (shared with the Access tokens panel)
 #include "access_review_model.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — pure read-model
 #include "access_review_store.hpp" // Periodic Access Reviews — campaign persistence
+#include "engine_store_error_class.hpp" // classify_engine_store_error (token issuance refusals)
 #include "enrolment_render.hpp" // enrolment token / pending / auto-approve fragment markup (pure)
 #include "compliance_fragments.hpp" // pure renderer for the tag-compliance table
 #include "config_secret_keys.hpp" // is_exactly_redaction_placeholder in the OIDC handler
@@ -6380,8 +6381,55 @@ void SettingsRoutes::register_routes(
             }
         }
 
-        auto result =
-            api_token_store_->create_token(name, session->username, expires_at, {}, mcp_tier);
+        // Token issuance hardening: the caller is derived from the authenticated session (a
+        // bearer is rechecked under the principal lock), never from a username.
+        auto result = api_token_store_->create_token_for(
+            IssuanceCaller::from_session_fields(session->auth_source, session->api_token_id), name,
+            session->username, expires_at, {}, mcp_tier);
+        if (!result && result.error().find("CSPRNG") == std::string::npos) {
+            // Not an entropy failure: a store refusal (principal-state gate, bearer recheck) or a
+            // retryable store fault. Never reported as a CSPRNG failure (no false
+            // yuzu_secure_random_failure_total increment, no false csprng_unavailable audit row).
+            const auto cls = detail::classify_engine_store_error(result.error());
+            const bool refused = cls == detail::EngineStoreErrorClass::IssuanceRefused;
+            const bool retryable = cls == detail::EngineStoreErrorClass::Transient;
+            const bool rejected = cls == detail::EngineStoreErrorClass::PermanentStoreFault;
+            bool audit_emitted = true;
+            if (audit_store_ && (refused || retryable || rejected)) { // 400s are not audited
+                try {
+                    audit_emitted = audit_store_->log(
+                        {.principal = session->username,
+                         .principal_role = auth::role_to_string(auth::effective_role(*session)),
+                         .action = "api_token.create",
+                         .target_type = "ApiToken",
+                         .target_id = name,
+                         .detail = refused    ? "issuance_refused"
+                                   : rejected ? "store_rejected"
+                                              : "store_unavailable",
+                         .source_ip = req.remote_addr,
+                         .result = refused ? "denied" : "failure"});
+                } catch (...) {
+                    spdlog::error("api_token.create (HTMX) audit emission threw");
+                    audit_emitted = false;
+                }
+            }
+            // HTTP 200 on purpose: htmx 2 drops 4xx/5xx responses for #api-token-section, so a
+            // refusal or transient fault sent as an error status would never reach the operator.
+            // The refusal itself is carried by the rendered span, the Retry-After header (a
+            // transient fault) and the audit row.
+            if (retryable)
+                res.set_header("Retry-After", "2");
+            if (!audit_emitted)
+                res.set_header("Sec-Audit-Failed", "true");
+            res.set_content(
+                std::string("<span class=\"feedback-error\">") +
+                    (refused     ? html_escape(kIssuanceRefusedMsg)
+                     : retryable ? "Token store unavailable, please retry."
+                                 : html_escape(result.error())) +
+                    "</span>",
+                "text/html; charset=utf-8");
+            return;
+        }
         if (!result) {
             // sre-1 (gov Gate 6): Prometheus signal for CSPRNG failure
             // on the HTMX surface (parity with the REST surfaces). Uses
@@ -6434,16 +6482,11 @@ void SettingsRoutes::register_routes(
                     audit_emitted = false;
                 }
             }
-            // sre-2 (gov Gate 6, sre): the HTMX surface returns 200 by
-            // default because htmx swaps the fragment regardless of
-            // status; the operator-facing signal is the rendered error
-            // span. To stay consistent with the REST surfaces (which
-            // closes #1046) we also set status=503 + Retry-After: 5 so
-            // HTTP-level monitoring (LB 5xx rate, browser dev tools)
-            // sees the failure correctly. htmx's hx-swap-oob fallback
-            // handling continues to render the feedback span as the
-            // dashboard surface for the operator.
-            res.status = 503;
+            // sre-2 (gov Gate 6, sre): HTTP 200 on purpose. htmx 2 drops 4xx/5xx responses for
+            // #api-token-section (default responseHandling), so a 503 here never reached the
+            // operator: the rendered error span is the operator-facing signal. The failure
+            // stays machine-visible through Retry-After (a retry hint), the
+            // yuzu_secure_random_failure_total counter and the audit row.
             res.set_header("Retry-After", "5");
             if (!audit_emitted)
                 res.set_header("Sec-Audit-Failed", "true");

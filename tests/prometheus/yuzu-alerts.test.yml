@@ -6572,9 +6572,10 @@ tests:
         eval_time: 100m
         exp_samples: []
 
-  # CASE (R2-1): link_read_failed - an already-inactive SCIM user's linked
-  # identities could not be read, so only the slug's row was erased - fires
-  # like any other reason (the rule is reason-agnostic).
+  # CASE (R2-1): link_read_failed - on an already-inactive SCIM user's replay
+  # the fresh read of its linked identities failed, so an identity linked since
+  # the sweep may keep its row - fires like any other reason (the rule is
+  # reason-agnostic).
   - interval: 1m
     name: crypto layout erase failed - link_read_failed fires with its reason
     input_series:
@@ -13426,3 +13427,96 @@ tests:
       - expr: 'ALERTS{alertname="YuzuSecretDeliveryUnavailable", alertstate="firing"}'
         eval_time: 30m
         exp_samples: []
+
+  # ── yuzu-token-issuance: the issuance gate cannot decide, sustained ─────────────────────────
+  #
+  # Which case is meant to catch which change to YuzuTokenIssuanceGateUnavailable:
+  #   * the metric name changed                              -> TI case A (nothing fires)
+  #   * `> 0` weakened to `>= 0`                             -> TI case C (a flat series fires)
+  #   * `for: 10m` shortened to 9m                           -> TI case A at 10m (still quiet)
+  #   * `for: 10m` shortened to 8m or below                  -> TI case B at 9m (s2's run fires)
+  #   * `for: 10m` lengthened to 11m or more                 -> TI case A at 11m (must be firing)
+  #   * `[5m]` lengthened to 10m or more                     -> TI case B at 12m, series s2 only
+  #                                                             (s1's lone refusal alone stays
+  #                                                             quiet even under [10m]; s2's run
+  #                                                             keeps the increase above zero long
+  #                                                             enough to fire)
+  #   * `sum by (instance)` replaced by a fleet sum          -> TI case D (the sample loses its
+  #                                                             instance label)
+
+  # TI CASE A -- the counter rises by one a minute for 30 minutes: pending at once, quiet until the
+  # 10 minute hold is met, firing after it.
+  - interval: 1m
+    name: token issuance gate - a sustained rise fires after the hold
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0+1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      # The increase is first above zero at 1m, so the 10 minute hold is met at 11m exactly: still
+      # quiet at 10m (catches a hold of 9m or less), firing at 11m (catches a hold of 11m or more).
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # TI CASE B -- s1: a lone refusal at 3m; s2: a 6 minute run of refusals that then stops. Neither
+  # fires: s1's increase is above zero for 4 minutes and s2's for 9, both short of the 10 minute
+  # hold. The 9m check sees s2 inside its run (a shorter hold would fire there); the 12m check sees
+  # it after the run, where only a longer window still holds the increase above zero.
+  - interval: 1m
+    name: token issuance gate - a lone refusal and a short run stay quiet
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "0 1 2 3 4 5 6 6x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # TI CASE C -- a flat series at 0, and a flat series at an old non-zero total, are quiet.
+  - interval: 1m
+    name: token issuance gate - a flat counter is quiet
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "7x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate=~"firing|pending"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # TI CASE D -- two replicas: only the one still refusing alerts, under its own instance label.
+  - interval: 1m
+    name: token issuance gate - only the replica that is refusing alerts
+    input_series:
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0+1x40"
+      - series: 'yuzu_server_token_issuance_gate_unavailable_total{job="yuzu",instance="s2"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuTokenIssuanceGateUnavailable", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
