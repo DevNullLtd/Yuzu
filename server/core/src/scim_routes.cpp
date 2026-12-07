@@ -601,6 +601,12 @@ enum class AccountRemoval {
     Refused ///< a response (409, 500 or 503) has been sent and audited: the caller must stop
 };
 
+/// What a post-removal sweep revoked: API tokens and durable sessions.
+struct PostRemovalSweepCounts {
+    std::size_t tokens{0};
+    std::size_t sessions{0};
+};
+
 /// UP-3 (token issuance hardening): the SECOND credential sweep, run once the account is down AND
 /// the SCIM mirror reads inactive (or the mapping row is gone). A session still cached on another
 /// replica can mint an API token between the first credentials-first revoke and that point (the
@@ -611,16 +617,12 @@ enum class AccountRemoval {
 /// revoke resolved UNIONED with a fresh resolution (a first-ever SSO login can link a new
 /// identity in the window), never a second revoke path. A non-persisted sweep is loud, exactly
 /// like the first: 500 + audit `partial`. The account IS already removed, but a retry of a
-/// PUT/PATCH `active:false` or a DELETE converges: the already-inactive branch of each runs this
-/// same sweep again (`converge_inactive_sweep_or_respond`). `principals` is IN/OUT: the union the
-/// sweep ran over is left in it (also on Refused), so every caller's erasure hook and owner flag
-/// see an identity a first-ever login linked in the window. `counts_out`, when given, receives
+/// PUT/PATCH `active:false` or of a DELETE of an already-inactive resource converges: the
+/// already-inactive branch of each runs this same sweep again
+/// (`converge_inactive_sweep_or_respond`). `principals` is IN/OUT: the union the sweep ran over
+/// is left in it (also on Refused), so every caller's erasure hook and owner flag see an
+/// identity a first-ever login linked in the window. `counts_out`, when given, receives
 /// what this sweep revoked (tokens and sessions).
-struct PostRemovalSweepCounts {
-    std::size_t tokens{0};
-    std::size_t sessions{0};
-};
-
 AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthManager* auth_mgr,
                                              AuditStore* audit_store, const httplib::Request& req,
                                              httplib::Response& res, const std::string& username,
@@ -1905,7 +1907,8 @@ bool revoke_linked_credentials_or_fail(ScimStore* scim_store, ApiTokenStore* tok
 /// resource and an `active:false` replay that finds it genuinely inactive. The slug plus every
 /// linked `oidc:`/`saml:` principal, read through the same resolver the revoke uses, but for
 /// ERASURE ONLY: no revoke runs here and nothing here feeds the ADR-2001 chokepoint's decision.
-/// A failed link read (or an exception) degrades to the slug alone or an empty set (the erasure
+/// A failed link read (or an exception) degrades to the slug alone or an empty set, which
+/// `run_inactive_erasure` unions with the set the sweep resolved (the erasure
 /// is best-effort; the request's own outcome never depends on it) - but never silently (R2-1): it
 /// warns, without naming the principal, and sets `link_read_failed` so the caller reports
 /// `kErasureLinkReadFailed` when the erasure runs. Only `run_inactive_erasure` (the PUT/PATCH
@@ -1921,13 +1924,14 @@ std::vector<std::string> inactive_erasure_principals(ScimStore* scim_store,
                 return std::move(*resolved);
             link_read_failed = true;
             spdlog::warn("ScimRoutes: linked identities of an inactive SCIM user could not be "
-                         "read for the layout erasure; erasing the slug alone");
+                         "read for the layout erasure; the erasure covers the set the sweep "
+                         "resolved");
         }
         return {resource.username};
     } catch (...) {
         link_read_failed = true;
         spdlog::warn("ScimRoutes: reading the linked identities of an inactive SCIM user for the "
-                     "layout erasure threw; erasing the slug alone");
+                     "layout erasure threw; the erasure covers the set the sweep resolved");
         // run_inactive_erasure unions this with the replay sweep's set and falls back to the
         // slug if that is empty too.
         return {};
@@ -3501,7 +3505,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                     "scim_id={}",
                                     id);
                        send_scim_error(res, 500, "failed to remove the SCIM resource mapping");
-                       audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id);
+                       // The account is already removed and the first revoke already ran
+                       // (empty detail only on the already-inactive branch).
+                       std::string failure_detail = "account_removed=true mapping_delete_failed=true";
+                       if (!revoke_detail.empty())
+                           failure_detail += (revoke_detail.front() == ' ' ? "" : " ") + revoke_detail;
+                       audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
+                             failure_detail);
                        record_request(auth_mgr, "delete", 500);
                        return;
                    }

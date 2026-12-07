@@ -12,10 +12,14 @@
 ///
 /// DELIBERATELY OUTSIDE the ADR-2001 revoke chokepoint (`deprovision_revoke.{hpp,cpp}`): the
 /// hook is a best-effort side effect and can NEVER change a revoke or deprovision outcome. It
-/// runs after the seam has already committed (never on a refused deprovision; it also runs after
-/// a post-commit partial 500, where the account is already down), it returns nothing, it never
-/// throws (an exception is caught and logged here), and whatever the callback does on failure it
-/// does by logging at warn and counting - never by failing the request. A seam with no hook wired (tests, a server without the consuming store) skips it.
+/// runs after the seam has already committed (never on a refused deprovision). It also runs
+/// after the post-removal sweep's Refused arms of a deactivate, a create-inactive and a
+/// DELETE of an active user, where the account is already down; it does NOT run after a
+/// `set_active(false)` failure, a failed durable session wipe or a `delete_by_scim_id` failure,
+/// nor on a replay's Refused arm. It returns nothing, it never throws (an exception is caught
+/// and logged here), and whatever the callback does on failure it does by logging at warn and
+/// counting - never by failing the request. A seam with no hook wired (tests, a server without
+/// the consuming store) skips it.
 ///
 /// The callback must never log a principal at info or above (a principal is a username or an
 /// IdP identifier - personal data).
@@ -64,9 +68,10 @@ inline void run_deprovisioned_hook(const DeprovisionedFn& fn,
 
 /// The reason a seam reports when the erasure's principal SET was incomplete: the linked
 /// `oidc:`/`saml:` identities of an already-inactive SCIM user could not be read (a store
-/// failure, or an exception), so the erasure ran on the slug alone and a linked principal's row
-/// may remain. ERASURE ONLY - the read that failed is not the ADR-2001 revoke's (that one fails
-/// closed in `deactivate`), and this report can never change a revoke or request outcome.
+/// failure, or an exception), so the erasure covered only the set the sweep resolved and an
+/// identity linked since the sweep may keep its row. ERASURE ONLY - the read that failed is not
+/// the ADR-2001 revoke's (that one fails closed in `deactivate`), and this report can never
+/// change a revoke or request outcome.
 inline constexpr std::string_view kErasureLinkReadFailed = "link_read_failed";
 
 /// Receives a closed reason (`kErasureLinkReadFailed`) when a seam ran the erasure on an

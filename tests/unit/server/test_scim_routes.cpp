@@ -2684,6 +2684,61 @@ TEST_CASE("ScimRoutes: a replay whose sweep revokes only a durable SESSION write
     }
 }
 
+// ── DELETE of an ACTIVE user whose mapping-row delete fails (G8C-COMP-1) ─────────────────────────
+
+namespace {
+/// A BEFORE DELETE trigger on `scim_store.scim_resources` that raises, so `delete_by_scim_id`
+/// fails at query time while every earlier step of the DELETE (revoke, account removal) and the
+/// audit store keep working. RAII: removed on destruction, also when a REQUIRE unwinds.
+class ScimResourceDeleteFault : public yuzu::test::SqlFault {
+public:
+    explicit ScimResourceDeleteFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_scim_delete_fail() RETURNS trigger "
+                   "LANGUAGE plpgsql AS $b$ BEGIN "
+                   "RAISE EXCEPTION 'yuzu_test_scim_delete'; END $b$$f$; "
+                   "EXECUTE $f$CREATE TRIGGER yuzu_test_scim_delete_fail BEFORE DELETE ON "
+                   "scim_store.scim_resources FOR EACH ROW EXECUTE FUNCTION "
+                   "public.yuzu_test_scim_delete_fail()$f$; "
+                   "END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_scim_delete_fail ON "
+                   "scim_store.scim_resources; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_scim_delete_fail(); "
+                   "END $do$") {}
+};
+} // namespace
+
+TEST_CASE("ScimRoutes: DELETE of an active user whose mapping-row delete fails answers 500 and "
+          "audits that the account is already removed",
+          "[pg][scim][routes][delete][deprovision]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "mabel"}})->body);
+    const auto id = created["id"].get<std::string>();
+
+    ScimResourceDeleteFault fault{f.auth_db.pool()};
+    fault.arm();
+    auto res = f.del("/scim/v2/Users/" + id);
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(res->body.find("failed to remove the SCIM resource mapping") != std::string::npos);
+
+    // The account is already removed and the mapping row is still there.
+    CHECK_FALSE(f.auth_mgr.get_user_role("mabel").has_value());
+    CHECK(f.scim_store->get_by_scim_id(id).has_value());
+
+    const auto rows = audit_rows(f, "scim.user.deleted", id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "failure");
+    const std::string prefix = "account_removed=true mapping_delete_failed=true";
+    REQUIRE(rows[0].detail.rfind(prefix, 0) == 0);
+    // The first revoke's detail follows, space separated (same grammar as every other row).
+    CHECK(rows[0].detail.find(" api_tokens_revoked=") != std::string::npos);
+    CHECK(rows[0].detail.find(" sessions_revoked=") != std::string::npos);
+}
+
 // ── Post-deprovision erasure hook (ADR-0071, deprovision_erasure.hpp) ───────
 //
 // The hook erases per-operator rows (the /crypto dashboard layout) AFTER a deprovision commits,

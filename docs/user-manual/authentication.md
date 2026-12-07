@@ -1106,13 +1106,20 @@ Stated plainly, this does not cover:
   persist answers `500`. Retrying a `PATCH`/`PUT` `active:false`, or a `DELETE`
   of an already-deactivated user, runs it again until it persists; a `DELETE`
   of an active user (the retry answers `404`), a `POST /Users` with
-  `active:false` (the retry answers `409`) and a failed account deactivation do
-  not converge. A mint that lands after that second sweep, inside the same
-  cache bound, is the residual. In every case that does not converge, an
-  administrator deletes each leftover token by id with
+  `active:false` (the retry answers `409`) and a failure after the account is
+  deactivated that stops the call before the second sweep (the mirror write
+  answering `500 failed to persist the deactivated state`, or a failed durable
+  session wipe) do not converge. A mint that lands after that second sweep,
+  inside the same cache bound, is the residual. In every case that does not
+  converge, an administrator deletes each leftover token by id with
   `DELETE /api/v1/tokens/{token_id}` (ids are listed on the dashboard Settings
-  API-tokens list); apart from a deprovision itself, no call revokes another
-  principal's tokens in one step.
+  API-tokens list; the route needs an administrator or elevated session and is
+  behind the MFA step-up for a cookie session whose account has an enrolled
+  factor), and when the `500` names sessions ends them with
+  `DELETE /api/v1/sessions?username=<principal>` (`UserManagement:Write`, the
+  same step-up; an `oidc:` or `saml:` principal id is accepted). The only
+  operator route that revokes a principal's tokens in one step is the dashboard
+  Settings user delete, which also removes the account.
 - Engine credential mint and rotate are not covered by these checks.
 - An identity-provider offboarding that is not delivered to Yuzu as a SCIM
   deprovision is not detected.
