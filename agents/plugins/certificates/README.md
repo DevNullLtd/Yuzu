@@ -752,48 +752,61 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 2763721c41d8
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-07 · LocalSystem (elevated) · leg-hash f2816d2b98a9
 
 ```
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057|2025-01-09|2026-01-09|09CFB6DE3AB5124757FFEFDF3759BBF2|ROOT|Digital Signature
-Microsoft Identity Verification Root Certificate Authority 2020|Microsoft Identity Verification Root Certificate Authority 2020|F40042E2E5F7E8EF8189FED15519AECE42C3BFA2|2020-04-16|2045-04-16|5498D2D1D45B1995481379C811C08799|ROOT|Digital Signature, Certificate Signing, CRL Signing
-Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|D8D11D216CC42B72EA838CAD51F4F4932A1940A0|2026-01-08|2027-01-13|0CADE25B085DD33813FD746151BF6B5E|ROOT|Digital Signature
-Baltimore CyberTrust Root|Baltimore CyberTrust Root|D4DE20D05E66FC53FE1A50882C78DB2852CAE474|2000-05-12|2025-05-12|020000B9|ROOT|Certificate Signing, CRL Signing
-AAA Certificate Services|AAA Certificate Services|D1EB23A46D17D68FD92564C2F1F1601764D8E349|2004-01-01|2028-12-31|01|ROOT|Certificate Signing, CRL Signing
 Microsoft Root Certificate Authority|Microsoft Root Certificate Authority|CDD4EEAE6000AC7F40C3802C171E30148030C072|2001-05-09|2021-05-09|79AD16A14AA0A5AD4C7358F407132E65|ROOT|Digital Signature, Certificate Signing, CRL Signing, Non-Repudiation
-Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|C27999A8CEE208F833289CB1A129666E952C7EC2|2022-04-11|2025-04-10|08FABFA8F305A513536B9F231CD3249C|ROOT|Digital Signature
 Thawte Timestamping CA|Thawte Timestamping CA|BE36A4562FB2EE05DBB3D32323ADF445084ED656|1997-01-01|2020-12-31|00|ROOT|(none)
-Starfield Root Certificate Authority - G2|Starfield Root Certificate Authority - G2|B51C067CEE2B0C3DF855AB2D92F4FE39D4E70F0E|2009-09-01|2037-12-31|00|ROOT|Certificate Signing, CRL Signing
 Microsoft Root Authority|Microsoft Root Authority|A43489159A520F0D93D032CCAF37E7FE20A8B419|1997-01-10|2020-12-31|00C1008B3C3C8811D13EF663ECDF40|ROOT|(none)
 Symantec Enterprise Mobile Root for Microsoft|Symantec Enterprise Mobile Root for Microsoft|92B46C76E13054E104F230517E6E504D43AB10B5|2012-03-15|2032-03-14|0F6B552F9EBF907B0F6629A9BDF4D8CE|ROOT|Certificate Signing, CRL Signing
-… 12 of 81 rows shown
+Microsoft Root Certificate Authority 2011|Microsoft Root Certificate Authority 2011|8F43288AD272F3103B6FB1428485EA3014C0BCFE|2011-03-22|2036-03-22|3F8BC8B5FC9FB29643B569D66C42E144|ROOT|Digital Signature, Certificate Signing, CRL Signing
+Microsoft Authenticode(tm) Root Authority|Microsoft Authenticode(tm) Root Authority|7F88CD7223F3C813818C994614A89C99FA3B5247|1995-01-01|1999-12-31|01|ROOT|(none)
+Microsoft Root Certificate Authority 2010|Microsoft Root Certificate Authority 2010|3B1EFD3A66EA28B16697394703A72CA340A05BD5|2010-06-23|2035-06-23|28CC3A25BFBA44AC449A9B586B4339AA|ROOT|Digital Signature, Certificate Signing, CRL Signing
+Microsoft ECC TS Root Certificate Authority 2018|Microsoft ECC TS Root Certificate Authority 2018|31F9FC8BA3805986B721EA7295C65B3A44534274|2018-02-27|2043-02-27|153875E1647ED1B047B4EFAF41128245|ROOT|Digital Signature, Certificate Signing, CRL Signing
+Copyright (c) 1997 Microsoft Corp.|Copyright (c) 1997 Microsoft Corp.|245C97DF7514E7CF2DF8BE72AE957B9E04741E85|1997-05-13|1999-12-30|01|ROOT|(none)
+NO LIABILITY ACCEPTED, (c)97 VeriSign, Inc.|NO LIABILITY ACCEPTED, (c)97 VeriSign, Inc.|18F7C1FCC3090203FD5BAA2F861A754976C8DD25|1997-05-12|2004-01-07|4A19D2388C82591CA55D735F155DDCA3|ROOT|(none)
+Microsoft ECC Product Root Certificate Authority 2018|Microsoft ECC Product Root Certificate Authority 2018|06F1AA330B927B753A40E68CDF22E34BCBEF3352|2018-02-27|2043-02-27|14982666DC7CCD8F4053677BB999EC85|ROOT|Digital Signature, Certificate Signing, CRL Signing
+… 12 of 40 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=details thumbprint=FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057
+== action=details thumbprint=8F43288AD272F3103B6FB1428485EA3014C0BCFE
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-Logitech Inc|DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1|FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057|2025-01-09|2026-01-09|09CFB6DE3AB5124757FFEFDF3759BBF2|ROOT|Digital Signature
+Microsoft Root Certificate Authority 2011|Microsoft Root Certificate Authority 2011|8F43288AD272F3103B6FB1428485EA3014C0BCFE|2011-03-22|2036-03-22|3F8BC8B5FC9FB29643B569D66C42E144|ROOT|Digital Signature, Certificate Signing, CRL Signing
 [result_status] UNDECLARED / UNKNOWN
 
-== action=discover subject="Microsoft Root Certificate Authority 2011"
-occ|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|machine|win:LocalMachine\Root|LocalMachine\Root|LocalMachine\Root||||0|-
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.92|bytes|00100000|4
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.25|bytes|bb048f1838395f6fc3a1f3d2b7e97654|16
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.15|bytes|279cd652c4e252bfbe5217ac722205d7729ba409148cfa9e6d9e5b1cb94eaff1|32
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.friendly_name|text|Microsoft Root Certificate Authority 2011|41
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.105|bytes|300c060a2b0601040182373c0302|14
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.3|bytes|8f43288ad272f3103b6fb1428485ea3014c0bcfe|20
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.key_identifier|bytes|722d3a02319043b914054ee1eaa7c731d1238934|20
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.107|bytes|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|32
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|win.prop.89|bytes|5200530041002f005300480041003200350036000000|22
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|key.association|text|none|4
-prop|847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61|7f01ec473397172fc3533a9d6ea7c2df|key.exportable|text|unknown|7
-… 12 of 360 rows shown
+== action=discover where="occ.store_or_path contains yuzu_test_snrcertssh;kind in ssh_cert,ssh_key,openpgp"
+coverage|win:LocalMachine\My|machine|complete|-|objects=0
+coverage|win:LocalMachine\Root|machine|complete|-|objects=0
+coverage|win:LocalMachine\Trust|machine|complete|-|objects=0
+coverage|win:LocalMachine\CA|machine|complete|-|objects=0
+coverage|win:LocalMachine\TrustedPublisher|machine|complete|-|objects=0
+coverage|win:LocalMachine\Disallowed|machine|complete|-|objects=0
+coverage|win:LocalMachine\AuthRoot|machine|complete|-|objects=0
+coverage|win:LocalMachine\TrustedPeople|machine|complete|-|objects=0
+coverage|win:LocalMachine\ClientAuthIssuer|machine|complete|-|objects=0
+coverage|win:LocalMachine\FlightRoot|machine|complete|-|objects=0
+coverage|win:LocalMachine\TestSignRoot|machine|complete|-|objects=0
+coverage|win:LocalMachine\AAD Token Issuer|machine|complete|-|objects=0
+… 12 of 163 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=scan
-[not captured] hardware-absent: no Windows capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on a lab host and replaces this marker with the capture
+== action=scan where="occ.store_or_path contains yuzu_test_snrcertssh;kind in ssh_cert,ssh_key,openpgp"
+occ|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file|scan:C:/ProgramData|C:/ProgramData|C:/ProgramData/yuzu_test_snrcertssh/authorized_keys||||0|0
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|container.format|text|ssh_authorized_keys|19
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|ssh.line.option|text|command|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|ssh.line.option|text|from|4
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.modified|time|2026-12-07T11:30:54Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.changed|time|2026-12-07T12:28:56Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|file.birth|time|2026-12-07T12:28:56Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.association|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.exportable|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|9e60a2aa765f9ede54112ab2452078b0|key.note|text|key_may_since_have_been_deleted|31
+cert|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
+field|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh.key.type|text|ssh-rsa|4|7
+… 12 of 208 rows shown
+[result_status] UNDECLARED / UNKNOWN
 
 == action=delete
 error|thumbprint parameter required
@@ -817,7 +830,7 @@ proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Con
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-07 · euid 501 (user name redacted) · leg-hash f2816d2b98a9
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-07 · euid 501 · leg-hash f2816d2b98a9
 
 ```
 == action=list
@@ -841,36 +854,33 @@ subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|17F3DE5E9F0F19E98EF61F32266E20C407AE30EE|2021-01-15|2046-01-14|09E09365ACF7D9C8B93E1C0B042A2EF3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 [result_status] UNDECLARED / UNKNOWN
 
-== action=discover fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
-occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|trust|mac:/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|/System/Library/Keychains/SystemRootCertificates.keychain|||DigiCert TLS ECC P384 Root G5|0|-
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|mac.label|text|DigiCert TLS ECC P384 Root G5|29
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.association|text|none|4
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.exportable|text|unknown|7
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|bf4719390e25ffcaf5efc62ce7e8ab7b|key.note|text|key_may_since_have_been_deleted|31
-cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.tbs_sig_alg|oid|1.2.840.10045.4.3.3|35|8
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.issuer_name|text|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|45|78
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.not_before|time|2021-01-15T00:00:00Z|127|13
-… 12 of 66 rows shown
+== action=discover where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
+coverage|mac:/Library/Keychains/System.keychain|machine|complete|-|objects=0
+coverage|mac:/System/Library/Keychains/SystemRootCertificates.keychain|trust|complete|-|objects=0
+coverage|mac:/Library/Keychains/apsd.keychain|machine|complete|-|objects=0
+coverage|mac:login|user|inaccessible|read_failed|objects=0
+coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|objects=0
+coverage|mac:trust:system|trust|complete|-|objects=0
+coverage|mac:trust:admin|trust|complete|-|objects=0
+coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0
+coverage|mac:ssh:/private/etc/ssh|machine|complete|-|objects=0
+discover|ok|-|seq=1|q=21fd5403|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN
 
-== action=scan fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
-occ|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|file|scan:/opt|/opt|/opt/homebrew/etc/ca-certificates/cert.pem||||0|0
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|container.format|text|pem|3
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|file.modified|time|2026-08-20T13:49:52Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|file.changed|time|2026-08-20T13:49:52Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|file.birth|time|2026-08-20T13:49:48Z|20
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|key.association|text|unknown|7
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|key.exportable|text|unknown|7
-prop|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|8a5a939c7665671938f322173780d403|key.note|text|key_may_since_have_been_deleted|31
-cert|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509|ok|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|CN=DigiCert TLS ECC P384 Root G5,O=DigiCert\, Inc.,C=US|2021-01-15T00:00:00Z|2046-01-14T23:59:59Z|ecPublicKey|384|ecdsa-with-SHA384|-
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.version|int|3|12|1
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial|text|9E09365ACF7D9C8B93E1C0B042A2EF3|15|16
-field|018e13f0772532cf809bd1b17281867283fc48c6e13be9c69812854a490c1b05|x509.serial.raw|bytes|09e09365acf7d9c8b93e1c0b042a2ef3|15|16
-… 12 of 64 rows shown
+== action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
+occ|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|container.format|text|ssh_authorized_keys|19
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|ssh.line.option|text|command|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|ssh.line.option|text|from|4
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.modified|time|2026-12-07T11:16:48Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.changed|time|2026-12-07T11:47:44Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|file.birth|time|2026-12-07T11:16:48Z|20
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|key.association|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|key.exportable|text|unknown|7
+prop|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|d5809e3c74f718a48996773291352745|key.note|text|key_may_since_have_been_deleted|31
+cert|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
+field|70309a710beaadc0b78ff914532d6e3ccc83d99c445efe7b9c7616fb79830e5f|ssh.key.type|text|ssh-rsa|4|7
+… 12 of 278 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -895,23 +905,23 @@ coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 2763721c41d8
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) x86_64 · container · 2026-12-07 · euid 0 · leg-hash f2816d2b98a9
 
 ```
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
-C=ES, O=IZENPE S.A., CN=Izenpe.com|C=ES, O=IZENPE S.A., CN=Izenpe.com|2F783D255218A74A653971B52CA29C45156FE919|2007-12-13|2037-12-13|B0B75A16485FBFE1CBF58BD719E67D|/etc/ssl/certs|Certificate Sign, CRL Sign
-C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2 G3|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2 G3|093C61F38B8BDC7D55DF7538020500E125F5C836|2012-01-12|2042-01-12|445734245B81899B35F2CEB82B3B5BA726F07528|/etc/ssl/certs|Certificate Sign, CRL Sign
-C=US, OU=emSign PKI, O=eMudhra Inc, CN=emSign Root CA - C1|C=US, OU=emSign PKI, O=eMudhra Inc, CN=emSign Root CA - C1|E72EF1DFFCB20928CF5DD4D56737B151CB864F01|2018-02-18|2043-02-18|AECF00BAC4CF32F843B2|/etc/ssl/certs|Certificate Sign, CRL Sign
-C=DE, O=D-Trust GmbH, CN=D-TRUST BR Root CA 1 2020|C=DE, O=D-Trust GmbH, CN=D-TRUST BR Root CA 1 2020|1F5B98F0E3B5F7743CEDE6B0367D32CDF4094167|2020-02-11|2035-02-11|7CC98F2B84D7DFEA0FC9659AD34B4D96|/etc/ssl/certs|Certificate Sign, CRL Sign
-C=US, O=The Go Daddy Group, Inc., OU=Go Daddy Class 2 Certification Authority|C=US, O=The Go Daddy Group, Inc., OU=Go Daddy Class 2 Certification Authority|2796BAE63F1801E277261BA0D77770028F20EEE4|2004-06-29|2034-06-29|00|/etc/ssl/certs|(none)
-C=FR, O=Dhimyotis, CN=Certigna|C=FR, O=Dhimyotis, CN=Certigna|B12E13634586A46F1AB2606837582DC4ACFD9497|2007-06-29|2027-06-29|FEDCE3010FC948FF|/etc/ssl/certs|Certificate Sign, CRL Sign
-C=US, O=Microsoft Corporation, CN=Microsoft ECC Root Certificate Authority 2017|C=US, O=Microsoft Corporation, CN=Microsoft ECC Root Certificate Authority 2017|999A64C37FF47D9FAB95F14769891460EEC4C3C5|2019-12-18|2042-07-18|66F23DAF87DE8BB14AEA0C573101C2EC|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
 C=CN, O=TrustAsia Technologies, Inc., CN=TrustAsia Global Root CA G3|C=CN, O=TrustAsia Technologies, Inc., CN=TrustAsia Global Root CA G3|63CFB6C1272B56E4888E1C239AB62E814724C3C7|2021-05-20|2046-05-19|64F60E6577616AAB3BB4EA8584BBB189B871930F|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 1 G3|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 1 G3|1B8EEA5796291AC939EAB80A811A7373C0937967|2012-01-12|2042-01-12|78585F2EAD2C194BE3370735341328B596D46593|/etc/ssl/certs|Certificate Sign, CRL Sign
 C=US, O=Amazon, CN=Amazon Root CA 2|C=US, O=Amazon, CN=Amazon Root CA 2|5A8CEF45D7A69859767A8C8B4496B578CF474B1A|2015-05-26|2040-05-26|066C9FD29635869F0A0FE58678F85B26BB8A37|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
-C=BE, O=GlobalSign nv-sa, CN=GlobalSign Root R46|C=BE, O=GlobalSign nv-sa, CN=GlobalSign Root R46|53A2B04BCA6BD645E6398A8EC40DD2BF77C3A290|2019-03-20|2046-03-20|11D2BBB9D723189E405F0A9D2DD0DF2567D1|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
-… 12 of 152 rows shown
+C=US, O=Entrust, Inc., OU=See www.entrust.net/legal-terms, OU=(c) 2012 Entrust, Inc. - for authorized use only, CN=Entrust Root Certification Authority - EC1|C=US, O=Entrust, Inc., OU=See www.entrust.net/legal-terms, OU=(c) 2012 Entrust, Inc. - for authorized use only, CN=Entrust Root Certification Authority - EC1|20D80640DF9B25F512253A11EAF7598AEB14B547|2012-12-18|2037-12-18|A68B79290000000050D091F9|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|B49082DD450CBE8B5BB166D3E2A40826CDED42CF|2017-08-23|2042-08-23|0D6A5F083F285C3E5195DF5D|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com EV Root Certification Authority RSA R2|C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com EV Root Certification Authority RSA R2|743AF0529BD032A0F44A83CDD4BAA97B7C2EC49A|2017-05-31|2042-05-30|56B629CD34BC78F6|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
+C=CH, O=WISeKey, OU=OISTE Foundation Endorsed, CN=OISTE WISeKey Global Root GB CA|C=CH, O=WISeKey, OU=OISTE Foundation Endorsed, CN=OISTE WISeKey Global Root GB CA|0FF9407618D3D76A4B98F0A8359E0CFD27ACCCED|2014-12-01|2039-12-01|76B1205274F0858746B3F8231AF6C2C0|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
+C=DE, O=D-Trust GmbH, CN=D-TRUST EV Root CA 2 2023|C=DE, O=D-Trust GmbH, CN=D-TRUST EV Root CA 2 2023|A55BD8476C8F19F74CF46D6BB6C2798222DF548B|2023-05-09|2038-05-09|6926097E804B4CA0A78C7862535F5A6F|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=US, O=AffirmTrust, CN=AffirmTrust Premium|C=US, O=AffirmTrust, CN=AffirmTrust Premium|D8A6332CE0036FB185F6634F7D6A066526322827|2010-01-29|2040-12-31|6D8C1446B1A60AEE|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA CYBER Root CA|C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA CYBER Root CA|F6B11C1A8338E97BDBB3A8C83324E02D9C7F2666|2022-11-22|2047-11-22|4001348CC200000000000000013CF2C6|/etc/ssl/certs|Certificate Sign, CRL Sign
+C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA 2|C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA 2|D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092|2011-10-06|2046-10-06|21D6D04A4F250FC93237FCAA5E128DE9|/etc/ssl/certs|Certificate Sign, CRL Sign
+… 12 of 150 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=details thumbprint=77D30367B5E00C15F60C3861DF7CE13B92464D47
@@ -919,24 +929,37 @@ subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|/etc/ssl/certs|Digital Signature, Certificate Sign, CRL Sign
 [result_status] UNDECLARED / UNKNOWN
 
-== action=discover subject="ISRG Root X1"
-occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|trust|linux:/etc/ssl/certs|/etc/ssl/certs|/etc/ssl/certs/ca-certificates.crt||||54|80313
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.modified|time|2026-12-02T06:33:22Z|20
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.changed|time|2026-12-02T06:33:22Z|20
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.birth|time|2026-12-02T06:33:21Z|20
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.association|text|unknown|7
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.exportable|text|unknown|7
-prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.note|text|key_may_since_have_been_deleted|31
-cert|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509|ok|CN=ISRG Root X1,O=Internet Security Research Group,C=US|CN=ISRG Root X1,O=Internet Security Research Group,C=US|2015-06-04T11:04:38Z|2035-06-04T11:04:38Z|rsaEncryption|4096|sha256WithRSAEncryption|-
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.version|int|3|12|1
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial|text|8210CFB0D240E3594463E0BB63828B00|15|17
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial.raw|bytes|008210cfb0d240e3594463e0bb63828b00|15|17
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.tbs_sig_alg|oid|1.2.840.113549.1.1.11|36|9
-… 12 of 80 rows shown
+== action=discover where="kind in ssh_cert,ssh_key,openpgp"
+occ|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|machine|linux:ssh:/etc/ssh|/etc/ssh|/etc/ssh/ssh_host_yuzu_test_ed25519_key.pub||||0|0
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|container.format|text|ssh_public_key|14
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.modified|time|2026-12-07T13:23:56Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.changed|time|2026-12-07T13:23:56Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|file.birth|time|2026-12-07T13:23:56Z|20
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.association|text|unknown|7
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.exportable|text|unknown|7
+prop|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|4eb7b885057e0ad4d71c206627e62982|key.note|text|key_may_since_have_been_deleted|31
+cert|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|ssh.key.type|text|ssh-ed25519|4|11
+field|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|ssh.key.bits|int|256|-|-
+field|085e1aedfa6ec691d6f37829dc7547b15eac27ee01d3def16c0a10260109577d|ssh.fingerprint|text|SHA256:CF4a7fpuxpHW83gp3HVHsV6sJ+4B097xbAoQJgEJV30|-|-
+… 12 of 928 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
-== action=scan
-[not captured] hardware-absent: no Linux capture host was available to the session that wrote this leg (the build host is macOS); the evidence round captures it on a lab host and replaces this marker with the capture
+== action=scan where="kind in ssh_cert,ssh_key,openpgp"
+occ|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|file|scan:/etc|/etc|/etc/apt/trusted.gpg.d/debian-archive-bookworm-automatic.asc||||0|-
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|container.format|text|openpgp|7
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|file.modified|time|2025-04-09T22:05:46Z|20
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|file.changed|time|2026-11-27T12:38:31Z|20
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|file.birth|time|2026-11-27T12:38:31Z|20
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|key.association|text|unknown|7
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|key.exportable|text|unknown|7
+prop|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|5170c427761c8bbedb2d97d6e79baeb9|key.note|text|key_may_since_have_been_deleted|31
+cert|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|openpgp|ok|Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>|-|2023-01-21T11:44:21Z|-|rsa|4096|rsa-sha512|-
+field|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|openpgp.version|int|4|-|-
+field|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|openpgp.fingerprint|text|b8b80b5b623eab6ad8775c45b7c5d7d6350947f8|-|-
+field|59dbde1397f8edc4e4aa24829ba36f9583ea5b4480091c34b89dad9e56360a19|openpgp.key_id|text|b7c5d7d6350947f8|-|-
+… 12 of 289 rows shown
+[result_status] UNDECLARED / UNKNOWN
 
 == action=delete
 error|thumbprint parameter required
@@ -944,19 +967,19 @@ error|thumbprint parameter required
 [rc] 1
 
 == action=protocols
-proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:2|gnutls.overrides|disabled-version|tls1.0
-proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.overrides|disabled-version|tls1.1
-proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9
-proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0
-coverage|linux.openssl|file|partial|named_file_absent|rows=0
+proto|tls|openssl|both|default|linux.openssl|/etc/ssl/openssl.cnf|ssl_conf|minprotocol|implementation_default
+coverage|linux.openssl|file|complete|-|rows=1
 coverage|linux.crypto_policies|file|not_attempted|no_system_policy_file|rows=0
 coverage|linux.crypto_policies_ssh|file|not_attempted|no_system_policy_file|rows=0
 coverage|linux.crypto_policies_ipsec|file|not_attempted|no_system_policy_file|rows=0
-coverage|linux.gnutls|file|complete|-|rows=4
+coverage|linux.gnutls|file|complete|absent|rows=0
 coverage|linux.nginx|file|complete|absent|rows=0
 coverage|linux.apache|file|complete|absent|rows=0
 coverage|linux.java|file|complete|absent|rows=0
-… 12 of 20 rows shown
+coverage|linux.sshd|file|complete|absent|rows=0
+coverage|linux.ssh|file|complete|absent|rows=0
+coverage|linux.strongswan|file|complete|absent|rows=0
+… 12 of 17 rows shown
 [result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
