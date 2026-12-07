@@ -32943,8 +32943,10 @@ void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact) {
 /// verification that was lost, undecided or unverifiable, or whose install failed (the snapshot is
 /// voided, so the next floor stages another arm). An upper bound on arms/installs/opens built from
 /// this stays sound while a re-arm storm (a real regression) still exceeds it.
-[[nodiscard]] inline std::uint64_t chain_extra_arms_allowed(const RegistryMechanismDebugCounters& c) {
-    return c.chain_signals + c.chain_repair_pulls + c.chain_verify_lost + c.chain_verify_unverifiable +
+[[nodiscard]] inline std::uint64_t
+chain_extra_arms_allowed(const RegistryMechanismDebugCounters& c) {
+    return c.chain_signals + c.chain_repair_pulls + c.chain_verify_lost +
+           c.chain_verify_unverifiable +
            chain_partial_of(c, registry_chain::ChainCause::install_failed);
 }
 
@@ -33818,7 +33820,8 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
                 [&] {
                     // An extra arm needs a counted signal OR a re-stage of a voided verification.
                     CHECK(opens_est >= ChainRig::kNodes);
-                    CHECK(opens_est <= ChainRig::kNodes * (1 + chain_extra_arms_allowed(h.counters())));
+                    CHECK(opens_est <=
+                          ChainRig::kNodes * (1 + chain_extra_arms_allowed(h.counters())));
                 });
         }
         h.apply(chain_controls(20ms, st));
