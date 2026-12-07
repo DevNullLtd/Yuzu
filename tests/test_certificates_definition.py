@@ -293,7 +293,8 @@ class CertificatesDiscoverContract(unittest.TestCase):
     def test_description_states_the_wording_that_must_not_drift(self):
         text = _words(_definition()["metadata"]["description"])
         for phrase in (
-            "no private key is opened", "no key material is returned", "read-only", "one call is one slice",
+            "no private key is parsed or returned", "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "read-only", "one call is one slice",
             "a slice is not a snapshot", "coverage row", "join on id and occ_id", "on by default",
             "forensics:read", "personal data", "profile_hive_not_loaded",
         ):
@@ -301,7 +302,9 @@ class CertificatesDiscoverContract(unittest.TestCase):
                 self.assertIn(phrase, text)
         self.assertIn("profile_hive_not_loaded", _coverage_reasons())
         # What must not be claimed: a complete or exhaustive answer, and any export of a key.
-        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device"):
+        # nor that no private key is opened: a keyring file that holds a secret packet is read and refused
+        for phrase in ("no entry is skipped", "exhaustive", "export the key", "snapshot of the device",
+                       "no private key is opened", "no key material is returned"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, text)
 
@@ -613,7 +616,8 @@ class CertificatesScanDefinition(unittest.TestCase):
             "keystore_locked", "kdf_over_bound", "store_changed_during_read", "ks.opened_with", "never the password",
             "never opened", "owner_or_link_refused", "owns it and it has one link",
             "a key comment, an option value and a known_hosts host name are never reported",
-            "a file with a secret key packet in it yields nothing", "its x.509 blobs are format_unsupported",
+            "a secret key packet in a public key block or a binary keyring means no object from that file",
+            "its x.509 blobs are format_unsupported", "no other root opens a file in a directory named .ssh or .gnupg",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)

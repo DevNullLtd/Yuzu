@@ -384,11 +384,14 @@ metadata:
     and OpenPGP public keys (kind openpgp) from the machine's SSH directory and, on Linux, the
     system keyring directories: the kind column says which, and a where filter on ssh.principal or
     openpgp.user_id returns only the matching objects. A key comment, an option value and a known_hosts
-    host name are never reported. No private key is opened and no key material is returned. Read-only:
+    host name are never reported, and a secret key packet in a public key block or a binary keyring means no
+    object from that file. No private key is parsed or returned: the public key of an SSH or OpenPGP object is
+    in its bytes rows. Read-only:
     nothing is changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
     its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
-    a certificate, without a gap; the
+    a certificate, without a gap, except that a file of the machine's SSH directory or of a system
+    keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported; the
     coverage rows and the answer's coverage field say when a source was not read completely, so a
     complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
@@ -609,22 +612,22 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name, or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name, or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC, or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC, or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
@@ -879,7 +882,7 @@ metadata:
     and from 1000, at most 64), the NSS database, Firefox, Thunderbird and snap Firefox profile
     directories and the .ssh and .gnupg directories (each read by file name only, and a file there is
     parsed only when the user's own account owns it and it has one link: otherwise its directory is
-    partial with owner_or_link_refused); macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
+    partial with owner_or_link_refused; no other root opens a file in a directory named .ssh or .gnupg); macOS, /private/etc, /opt, /usr/local/etc, the Java virtual machines and
     /Library/Application Support; Windows, ProgramData, the Java, Eclipse Adoptium, Amazon Corretto, Zulu, OpenJDK,
     Apache Software Foundation, OpenVPN and PostgreSQL directories under Program Files and Program Files (x86), and the nginx, Apache and XAMPP configuration
     directories of the system drive. The per-user profile directories of Windows and macOS are not read
@@ -896,7 +899,9 @@ metadata:
     certificates (authorized_keys, known_hosts and public key lines), OpenPGP public keyrings (binary
     or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509 blobs are
     format_unsupported). A key comment, an option value and a known_hosts host name are never
-    reported, and a file with a secret key packet in it yields nothing. Reported unsupported with the
+    reported, and a secret key packet in a public key block or a binary keyring means no object from that
+    file. A file of a key directory, opened by its name, that holds no key is reported unsupported with
+    format_unsupported. Reported unsupported with the
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
@@ -1116,22 +1121,22 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name, or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name, or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC, or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC, or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
