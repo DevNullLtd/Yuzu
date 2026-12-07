@@ -388,7 +388,7 @@ struct ScanRoot {
     std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
     /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
     /// candidate rule, which also selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
-    /// file; `owner` is the account whose files are accepted (ADR-0070 D8: owner and one link).
+    /// file; `owner` is the account whose files are accepted besides root's (ADR-0070 D8: owner and one link).
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
@@ -461,7 +461,7 @@ inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
     {"xampp/apache/conf", 3},
 }};
 /// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
-/// file) and only for a file the home's own account owns with one link. A separate table so the browser and NSS table
+/// file) and only for a file that root or the home's own account owns, with one link. A separate table so the browser and NSS table
 /// above keeps its two-member entries. These two names are the one spelling of the directories: linux_roots builds the
 /// dedicated roots from them, and in_user_key_dir keeps every other root out of them.
 inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
@@ -515,8 +515,8 @@ struct LocalUser {
 
 /// The Linux roots: the fixed table, then each given user's browser and NSS profile directories and the user's `.ssh`
 /// and `.gnupg`, which carry the user's name so a row says whose they are. The key directories carry the account's uid:
-/// a file there is parsed only when that account owns it and it has one link (ADR-0070 D8). The browser and NSS roots
-/// carry no owner.
+/// a file there is parsed only when root or that account owns it and it has one link (ADR-0070 D8). The browser and NSS
+/// roots carry no owner.
 [[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<LocalUser>& users) {
     std::vector<ScanRoot> out;
     for (const RootSpec& r : kLinuxRoots)

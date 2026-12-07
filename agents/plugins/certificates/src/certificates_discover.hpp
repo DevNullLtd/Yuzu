@@ -632,9 +632,9 @@ struct FileRoot {
     /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
     bool verify_multi_chunk = false;
     /// ADR-0070 D8, for the per-user key directories: a file of this root is parsed only when the stamp of the read that
-    /// delivered its bytes says this owner AND one hard link; an absent owner or link count refuses. Empty: no rule. The
-    /// check gates the PARSE, not the read: the bytes of a refused file's read sit in a buffer the wipe guard zeroes and
-    /// are never parsed, and nothing of the file reaches a row.
+    /// delivered its bytes says root (uid 0) or this owner, AND one hard link; an absent owner or link count refuses.
+    /// Empty: no rule. The check gates the PARSE, not the read: the bytes of a refused file's read sit in a buffer the
+    /// wipe guard zeroes and are never parsed, and nothing of the file reaches a row.
     std::optional<std::uint64_t> owner{};
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
@@ -797,11 +797,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
         // objects or a gap).
-        // ADR-0070 D8: the stamp of the read that delivered the bytes must say the root's owner and one link. An absent
-        // stamp, owner or link count refuses (an unknown is never an accepted).
+        // ADR-0070 D8: the stamp of the read that delivered the bytes must say root (uid 0) or the root's owner, and one
+        // link. An absent stamp, owner or link count refuses (an unknown is never an accepted).
         const auto stamp_refused = [&](const std::optional<rd::FileStamp>& stamp) {
-            return root.owner.has_value() &&
-                   !(stamp && stamp->owner && *stamp->owner == *root.owner && stamp->links && *stamp->links == 1);
+            return root.owner.has_value() && !(stamp && stamp->owner && (*stamp->owner == 0 || *stamp->owner == *root.owner) &&
+                                               stamp->links && *stamp->links == 1);
         };
         const auto process = [&](const std::string& name, const std::string& path, Admit admit) -> bool {
             if (admit == Admit::sniff) {
