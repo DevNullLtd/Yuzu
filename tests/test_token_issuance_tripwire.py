@@ -291,7 +291,7 @@ def check(read=_read_disk, files=None) -> list[str]:
         note = _function_body(store, r"\bnote_principal_lock_failure\s*\(") or ""
         for text in ("failed to set rotation lock isolation level",
                      "failed to acquire rotation lock"):
-            if f'"{text}"' not in note or "rotation lock" not in text:
+            if f'"{text}"' not in note:
                 fails.append(f"CHECK 7: note_principal_lock_failure must answer \"{text}\" "
                              "(a text without \"rotation lock\" is not classified retryable)")
 

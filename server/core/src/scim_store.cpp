@@ -623,6 +623,30 @@ std::optional<bool> ScimStore::delete_by_scim_id(const std::string& scim_id) {
     return PQntuples(res.get()) > 0;
 }
 
+std::optional<bool> ScimStore::delete_inactive_by_scim_id(const std::string& scim_id) {
+    if (!open_ || scim_id.empty())
+        return std::nullopt;
+
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::nullopt;
+
+    // The `active = FALSE` predicate is evaluated by the DELETE itself, so a reactivation that
+    // commits first leaves the row alone (a re-read followed by an unconditional delete would
+    // leave a window in which the live mapping is removed and its link orphaned).
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "DELETE FROM scim_store.scim_resources WHERE scim_id = $1 AND active = FALSE "
+        "RETURNING scim_id",
+        std::vector<std::string>{scim_id});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("ScimStore::delete_inactive_by_scim_id: query failed: {}",
+                      PQerrorMessage(lease.get()));
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0;
+}
+
 // ── SCIM groups ──────────────────────────────────────────────────────────
 
 std::optional<ScimGroup> ScimStore::create_group(const std::string& display_name,

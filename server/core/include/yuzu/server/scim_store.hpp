@@ -296,6 +296,12 @@ public:
     /// concurrent/duplicate DELETE already removed it).
     std::optional<bool> delete_by_scim_id(const std::string& scim_id);
 
+    /// Delete the resource mapping ONLY while the mirror reads inactive (the check and the delete
+    /// are one statement). Same tri-state as `delete_by_scim_id`, but `false` means no row was
+    /// deleted: the row is gone OR it is active again (a concurrent reactivation), and the caller
+    /// re-reads to tell the two apart. A caller that must not remove a live mapping uses this one.
+    std::optional<bool> delete_inactive_by_scim_id(const std::string& scim_id);
+
     // ── SCIM groups (slice 2, #2021) ─────────────────────────────────────
     //
     // Storage + membership only — no HTTP route, no JSON codec, no role-

@@ -608,7 +608,8 @@ struct PostRemovalSweepCounts {
 };
 
 /// UP-3 (token issuance hardening): the SECOND credential sweep, run once the account is down AND
-/// the SCIM mirror reads inactive. A session still cached on another
+/// the SCIM mirror reads inactive (or, when a DELETE's mirror write failed, once the mapping row
+/// is removed in its place). A session still cached on another
 /// replica can mint an API token between the first credentials-first revoke and that point (the
 /// issuance gate only closes when the mirror reads inactive or the resource is missing, so the
 /// sweep is placed AFTER that write: a mint between an earlier sweep and the write would survive),
@@ -619,10 +620,12 @@ struct PostRemovalSweepCounts {
 /// like the first: 500 + audit `partial`. The account IS already removed, but a retry of a
 /// PUT/PATCH `active:false` or of a DELETE (of an active or an inactive resource) converges: the
 /// already-inactive branch of each runs this same sweep again
-/// (`converge_inactive_sweep_or_respond`). `principals` is IN/OUT: the union the sweep ran over
+/// (`converge_inactive_sweep_or_respond`); a DELETE that removed the mapping row instead meets a
+/// 404, so that case does not converge. `principals` is IN/OUT: the union the sweep ran over
 /// is left in it (also on Refused), so every caller's erasure hook and owner flag see an
 /// identity a first-ever login linked in the window. `counts_out`, when given, receives
-/// what this sweep revoked (tokens and sessions).
+/// what this sweep revoked (tokens and sessions). `mapping_removed` (a DELETE whose mirror write
+/// failed and whose mapping row is gone) adds `mapping_removed=true` to the `partial` row.
 AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::AuthManager* auth_mgr,
                                              AuditStore* audit_store, const httplib::Request& req,
                                              httplib::Response& res, const std::string& username,
@@ -630,7 +633,8 @@ AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::Au
                                              const std::string& failure_audit_action,
                                              std::vector<std::string>& principals,
                                              std::string& revoke_detail,
-                                             PostRemovalSweepCounts* counts_out = nullptr) {
+                                             PostRemovalSweepCounts* counts_out = nullptr,
+                                             bool mapping_removed = false) {
     // Re-resolve the link set NOW and sweep the union: a first-ever SSO login can link a new
     // identity (and mint its session) between the first resolution and the mirror going
     // inactive, because the link forms while the resource still reads active. An unreadable
@@ -679,7 +683,8 @@ AccountRemoval post_removal_sweep_or_respond(const DeprovisionCtx& ctx, auth::Au
                         std::string(failed_legs_phrase(sweep)) +
                         " minted during the deprovision");
     audit(auth_mgr, audit_store, req, failure_audit_action, "partial", scim_id,
-          "account deactivated; post_removal_sweep_not_persisted=true; " + revoke_detail);
+          std::string("account deactivated; post_removal_sweep_not_persisted=true; ") +
+              (mapping_removed ? "mapping_removed=true; " : "") + revoke_detail);
     return AccountRemoval::Refused;
 }
 
@@ -3405,9 +3410,15 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                    }
                    std::string revoke_detail;
                    std::vector<std::string> erased_principals; // the erasure hook's set
+                   // Set when the failed-mirror-write arm removed the mapping row (or found it
+                   // already gone); `mapping_removed_instead` only when this request removed it.
+                   bool mapping_removed = false;
+                   bool mapping_removed_instead = false;
                    // The post-commit follow-ups of an account that is down: the owner flag and
                    // the erasure hook. Run on the success path and on every failure arm after
-                   // the account was removed (the retry then meets deprovision_role_ok's 404).
+                   // the account was removed whose retry meets a 404 (the mirror write failed or
+                   // the mapping was removed): nothing else would run them. A retry converges
+                   // only while the mapping stays and the mirror reads inactive.
                    const auto account_down_followups = [&] {
                        if (erased_principals.empty())
                            erased_principals.push_back(resource->username);
@@ -3493,15 +3504,25 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        // window, and a retry of any later failure finds an inactive resource and
                        // converges through the already-inactive branch.
                        if (!scim_store->set_active(id, false)) {
-                           // The mirror write did not land (or no row matched). The account is
-                           // already down; re-read the mapping to tell the cases apart.
+                           // The mirror write did not land (or no row matched, or it committed
+                           // and its acknowledgement was lost). The account is already down;
+                           // re-read the mapping to tell the cases apart.
                            const auto reread = scim_store->get_by_scim_id_checked(id);
                            if (reread && !*reread) {
                                // A concurrent duplicate DELETE finished first: continue to the
-                               // idempotent tail below (the sweep still runs, the delete finds
-                               // no row).
+                               // idempotent tail below (the sweep still runs, no delete is due).
                                spdlog::info("ScimRoutes: DELETE scim_id={} - mapping row gone "
                                             "before the mirror write (duplicate DELETE)",
+                                            id);
+                               mapping_removed = true;
+                           } else if (reread && !(*reread)->active) {
+                               // The write committed and only its acknowledgement was lost: the
+                               // mirror reads inactive, so the gate is closed. Keep the mapping:
+                               // a refused second sweep then converges on retry through the
+                               // already-inactive branch.
+                               spdlog::warn("ScimRoutes: ScimStore::set_active(false) reported "
+                                            "failure for scim_id={} on DELETE but the mirror "
+                                            "reads inactive; keeping the mapping row",
                                             id);
                            } else {
                                // An orphaned link (no resource row) also refuses the gate, so
@@ -3510,11 +3531,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                const auto closed = reread ? scim_store->delete_by_scim_id(id)
                                                           : std::optional<bool>{};
                                if (!closed.has_value()) {
-                                   spdlog::error("ScimRoutes: ScimStore::set_active(false) and "
-                                                 "the mapping removal failed for scim_id={} on "
-                                                 "DELETE after the underlying account was "
-                                                 "removed - failing closed (500); a retry will "
-                                                 "404 (#5673 / #5214)",
+                                   spdlog::error("ScimRoutes: ScimStore::set_active(false) failed "
+                                                 "and the mapping re-read or removal failed for "
+                                                 "scim_id={} on DELETE after the underlying "
+                                                 "account was removed - failing closed (500); a "
+                                                 "retry will 404 (#5673 / #5214)",
                                                  id);
                                    send_scim_error(res, 500,
                                                    "failed to persist the deactivated state");
@@ -3526,20 +3547,26 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                    record_request(auth_mgr, "delete", 500);
                                    return;
                                }
-                               spdlog::warn("ScimRoutes: ScimStore::set_active(false) failed for "
-                                            "scim_id={} on DELETE; the mapping row was removed "
-                                            "instead, which closes the issuance gate",
-                                            id);
+                               mapping_removed = true;
+                               if (*closed) {
+                                   mapping_removed_instead = true;
+                                   spdlog::error("ScimRoutes: ScimStore::set_active(false) failed "
+                                                 "for scim_id={} on DELETE; the mapping row was "
+                                                 "removed instead, which closes the issuance gate",
+                                                 id);
+                               }
                            }
                        }
                        if (post_removal_sweep_or_respond(ctx, auth_mgr, audit_store, req, res,
                                                          resource->username, id,
                                                          "scim.user.deleted", erased_principals,
-                                                         revoke_detail) ==
+                                                         revoke_detail, nullptr,
+                                                         mapping_removed) ==
                            AccountRemoval::Refused) {
                            // The account is already down: the same post-commit follow-ups the
-                           // success path runs. The mapping row stays unless it was removed
-                           // above, so the retry converges only in the first case.
+                           // success path runs. The retry converges (the already-inactive
+                           // branch) only while the mapping row stays and the mirror reads
+                           // inactive; when the mapping was removed it meets a 404.
                            account_down_followups();
                            record_request(auth_mgr, "delete", res.status);
                            return;
@@ -3578,55 +3605,76 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                            head += (revoke_detail.front() == ' ' ? "" : " ") + revoke_detail;
                        return head;
                    };
-                   // A concurrent PUT/PATCH `active:true` can revive the resource between the
-                   // checks above and the mapping delete: re-read the mirror and refuse to
-                   // remove a live mapping. An unreadable mirror is a store fault (fail closed).
-                   const auto recheck = scim_store->get_by_scim_id_checked(id);
-                   if (!recheck.has_value()) {
-                       spdlog::error("ScimRoutes: mirror re-read failed for scim_id={} before the "
-                                     "mapping delete",
-                                     id);
-                       send_scim_error(res, 500, "failed to remove the SCIM resource mapping");
-                       audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
-                             with_revoke_detail("account_removed=true mapping_delete_failed=true"));
-                       record_request(auth_mgr, "delete", 500);
-                       return;
-                   }
-                   if (recheck->has_value() && (*recheck)->active) {
-                       send_scim_error(res, 409, "resource was reactivated during the delete");
-                       audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
-                             with_revoke_detail("reactivated_during_delete=true"));
-                       record_request(auth_mgr, "delete", 409);
-                       return;
-                   }
-                   // M-ATOMICITY (UP-5): check the ScimStore write too. On the
-                   // resource->active branch above, the AuthManager write already succeeded and
-                   // the mirror already reads inactive, so a failure here leaves the account
-                   // deactivated, every credential swept and the mapping row still present:
-                   // a retry sees an inactive resource, re-runs the idempotent sweep through the
-                   // already-inactive branch and then deletes the mapping row.
-                   // delete_by_scim_id's tri-state return distinguishes a real DB error (nullopt
-                   // - fail closed below so the IdP retries) from "the mapping row is already
-                   // gone" (false - a concurrent/duplicate DELETE beat us to it, or the row was
-                   // removed above after a failed mirror write; UP-N4/FIX-4: that is idempotent
-                   // SUCCESS, not a failure - the account is deleted either way).
-                   auto delete_result = scim_store->delete_by_scim_id(id);
-                   if (!delete_result.has_value()) {
-                       spdlog::error("ScimRoutes: ScimStore::delete_by_scim_id failed for "
-                                    "scim_id={}",
-                                    id);
-                       send_scim_error(res, 500, "failed to remove the SCIM resource mapping");
-                       // The account is already removed and the first revoke already ran
-                       // (empty detail only on the already-inactive branch).
-                       audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
-                             with_revoke_detail("account_removed=true mapping_delete_failed=true"));
-                       record_request(auth_mgr, "delete", 500);
-                       return;
-                   }
-                   if (!*delete_result) {
-                       spdlog::info("ScimRoutes: DELETE scim_id={} - mapping row already gone; "
-                                    "treating as idempotent success",
-                                    id);
+                   // The mapping row goes only while the mirror reads inactive: the delete carries
+                   // that predicate itself, so a concurrent PUT/PATCH `active:true` that lands
+                   // after the checks above leaves the row alone (a re-read followed by an
+                   // unconditional delete would remove the live mapping and orphan its links).
+                   // Skipped when the failed-mirror-write arm already removed it or found it gone.
+                   // The tri-state return separates a real DB error (nullopt: fail closed so the
+                   // IdP retries) from no row deleted (false), which a re-read resolves into
+                   // gone (a duplicate DELETE finished first: idempotent SUCCESS, the account is
+                   // deleted either way; UP-N4/FIX-4) or active again (409). On the
+                   // resource->active branch the mirror already reads inactive, so a failure here
+                   // leaves the account down, every credential swept and the mapping row present:
+                   // a retry takes the already-inactive branch, re-runs the idempotent sweep and
+                   // deletes the row (M-ATOMICITY, UP-5).
+                   if (!mapping_removed) {
+                       const auto deleted = scim_store->delete_inactive_by_scim_id(id);
+                       if (!deleted.has_value()) {
+                           spdlog::error("ScimRoutes: ScimStore::delete_inactive_by_scim_id "
+                                         "failed for scim_id={}",
+                                         id);
+                           send_scim_error(res, 500, "failed to remove the SCIM resource mapping");
+                           // The account is already removed and the first revoke already ran
+                           // (empty detail only on the already-inactive branch).
+                           audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure", id,
+                                 with_revoke_detail(
+                                     "account_removed=true mapping_delete_failed=true"));
+                           record_request(auth_mgr, "delete", 500);
+                           return;
+                       }
+                       if (!*deleted) {
+                           const auto reread = scim_store->get_by_scim_id_checked(id);
+                           if (!reread.has_value()) {
+                               // The row was gone or active again and which is unknown: no hook
+                               // runs (the request that removed it runs its own, a reactivated
+                               // user is live), and a retry meets a 404 when the row is gone.
+                               spdlog::error("ScimRoutes: mirror re-read failed for scim_id={} "
+                                             "after the conditional mapping delete matched no "
+                                             "row",
+                                             id);
+                               send_scim_error(res, 500,
+                                               "failed to remove the SCIM resource mapping");
+                               audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure",
+                                     id, with_revoke_detail("mirror_reread_failed=true"));
+                               record_request(auth_mgr, "delete", 500);
+                               return;
+                           }
+                           if (reread->has_value() && (*reread)->active) {
+                               send_scim_error(res, 409,
+                                               "resource was reactivated during the delete");
+                               audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure",
+                                     id, with_revoke_detail("reactivated_during_delete=true"));
+                               record_request(auth_mgr, "delete", 409);
+                               return;
+                           }
+                           if (reread->has_value()) {
+                               // Inactive again after the delete matched nothing (a reactivation
+                               // and a second deactivation interleaved): nothing was removed, so
+                               // the retry converges through the already-inactive branch.
+                               send_scim_error(res, 500,
+                                               "failed to remove the SCIM resource mapping");
+                               audit(auth_mgr, audit_store, req, "scim.user.deleted", "failure",
+                                     id,
+                                     with_revoke_detail(
+                                         "account_removed=true mapping_delete_failed=true"));
+                               record_request(auth_mgr, "delete", 500);
+                               return;
+                           }
+                           spdlog::info("ScimRoutes: DELETE scim_id={} - mapping row already gone; "
+                                        "treating as idempotent success",
+                                        id);
+                       }
                    }
                    // Set-and-proceed (UP-N2) — see the matching comment in
                    // `deactivate()`. `revoke_detail` is empty for the
@@ -3635,7 +3683,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                    // `converge_inactive_sweep_or_respond`, so such a DELETE
                    // can write two `scim.user.deleted` success rows.
                    audit(auth_mgr, audit_store, req, "scim.user.deleted", "success", id,
-                        revoke_detail);
+                         mapping_removed_instead
+                             ? with_revoke_detail(
+                                   "mirror_write_failed=true mapping_removed_instead=true")
+                             : revoke_detail);
                    // Detective owner flag (PR 4.3, engine principals) and the post-commit
                    // personal-data erasure (ADR-0071): both branches resolved the slug plus its
                    // linked oidc:/saml: principals. Best-effort - see deprovision_erasure.hpp.

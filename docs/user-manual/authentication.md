@@ -1110,10 +1110,10 @@ Stated plainly, this does not cover:
   removed that stops the call before the second sweep (a lost commit
   acknowledgement of the removal, `503`; the mirror write answering `500 failed to
   persist the deactivated state` on a `PATCH`/`PUT`/`POST`; a failed durable
-  session wipe; or a `DELETE` of an active user whose mapping re-read and removal
+  session wipe; or a `DELETE` of an active user whose mapping re-read or removal
   failed too) do not converge, and neither does a `DELETE` whose mirror write failed,
-  whose mapping was removed and whose second sweep then did not persist (its retry
-  answers `404`). A `DELETE` whose mirror write fails removes the mapping itself and
+  whose mapping was removed and whose second sweep then did not persist (audit
+  `mapping_removed=true`; its retry answers `404`). A `DELETE` whose mirror write fails removes the mapping itself and
   sweeps. A mint that lands after that second sweep,
   inside the same cache bound, is the residual. In any case that does not
   converge, an administrator deletes each leftover token by id with

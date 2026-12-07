@@ -4050,7 +4050,7 @@ The server emits an audit event on every branch:
 > after a lock timeout (its credentials were already revoked, see above). A
 > SCIM retry finishes the job only after a lock timeout in which nothing
 > committed; it does not converge after a lost commit acknowledgement, a
-> failed session wipe, a SCIM mirror write that failed on a `PATCH`/`PUT`, or a `POST` with `active:false`
+> failed session wipe, a SCIM mirror write that failed on a `PATCH`/`PUT`, or a `POST` with `active:false`, or a `DELETE` of an active user whose mirror write failed and whose mapping re-read or removal failed too, or whose mapping was removed and whose second sweep then did not persist
 > ([#5214](https://github.com/Tr3kkR/Yuzu/issues/5214)). Each request keeps a pooled PostgreSQL connection while it waits
 > (default pool 16, `--postgres-pool-size`; a deactivation can make five
 > sequential lock waits of up to 2000 ms each, about 10 seconds, plus up to 4

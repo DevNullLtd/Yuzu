@@ -169,6 +169,40 @@ TEST_CASE("ScimStore resource provision / deprovision / reactivate + etag bump",
         CHECK_FALSE(store.get_by_scim_id(r->scim_id).has_value());
     }
 
+    SECTION("delete_inactive_by_scim_id deletes only an inactive row; an active or missing row "
+            "matches nothing (false), a query error is nullopt") {
+        auto r = store.create_resource("ingrid");
+        REQUIRE(r.has_value());
+        // Active: the predicate is evaluated by the DELETE itself, so the row stays.
+        auto active = store.delete_inactive_by_scim_id(r->scim_id);
+        REQUIRE(active.has_value());
+        CHECK(*active == false);
+        REQUIRE(store.get_by_scim_id(r->scim_id).has_value());
+
+        REQUIRE(store.set_active(r->scim_id, false));
+        auto inactive = store.delete_inactive_by_scim_id(r->scim_id);
+        REQUIRE(inactive.has_value());
+        CHECK(*inactive == true);
+        CHECK_FALSE(store.get_by_scim_id(r->scim_id).has_value());
+
+        auto gone = store.delete_inactive_by_scim_id(r->scim_id);
+        REQUIRE(gone.has_value());
+        CHECK(*gone == false);
+        CHECK_FALSE(store.delete_inactive_by_scim_id("").has_value());
+
+        auto s = store.create_resource("jonas");
+        REQUIRE(s.has_value());
+        REQUIRE(store.set_active(s->scim_id, false));
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            auto drop = yuzu::server::pg::exec_params(
+                lease.get(), "DROP TABLE scim_store.scim_resources", std::vector<std::string>{});
+            REQUIRE(drop.ok());
+        }
+        CHECK_FALSE(store.delete_inactive_by_scim_id(s->scim_id).has_value());
+    }
+
     // Gate-8 round-2 MEDIUM (CC6.8), ported from the pre-migration SQLite
     // test (dropped in the PG migration): a genuine query-time failure must
     // surface as `nullopt`, NEVER collapse to `false` ("already gone") — the
