@@ -21150,6 +21150,26 @@ private:
                                       ::yuzu::log_token(job_id), ::yuzu::log_token(what));
                     },
                 .mono_ms = {},
+                // One line per end the runner decided: an applied end is the job's history, an end
+                // that did not apply is retried by the next tick.
+                .on_job_end =
+                    [](const FileSearchJobRunner::JobEnd& end) {
+                        if (end.applied) {
+                            spdlog::info("file_search_job_runner: job {} ended {} (reason {}), "
+                                         "created by {}",
+                                         ::yuzu::log_token(end.job_id),
+                                         ::yuzu::log_token(end.status),
+                                         end.reason.empty() ? "none" : ::yuzu::log_token(end.reason),
+                                         ::yuzu::log_token(end.created_by));
+                        } else {
+                            spdlog::warn("file_search_job_runner: job {} was not ended as {} "
+                                         "(reason {}): another writer ended it, or the store did "
+                                         "not answer; the next tick asks again",
+                                         ::yuzu::log_token(end.job_id),
+                                         ::yuzu::log_token(end.status),
+                                         end.reason.empty() ? "none" : ::yuzu::log_token(end.reason));
+                        }
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");

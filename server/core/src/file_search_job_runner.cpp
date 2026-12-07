@@ -109,6 +109,8 @@ FileSearchJobRunner::FileSearchJobRunner(Deps deps) : d_(std::move(deps)) {
         d_.fence = [] { return FileSearchJobStore::Fence{}; };
     if (!d_.on_job_error)
         d_.on_job_error = [](const std::string&, const std::string&) {};
+    if (!d_.on_job_end)
+        d_.on_job_end = [](const JobEnd&) {};
     if (!d_.mono_ms) {
         d_.mono_ms = [] {
             return static_cast<std::int64_t>(
@@ -181,6 +183,18 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
         break;
     }
     return refuse("unavailable");
+}
+
+bool FileSearchJobRunner::finish(const FileSearchJobStore::JobRow& job, std::string_view to,
+                                 std::string_view reason, std::int64_t now) {
+    const bool applied =
+        d_.store->finish_job(job.job_id, job.status, std::string(to), std::string(reason), now);
+    d_.on_job_end({.job_id = job.job_id,
+                   .created_by = job.created_by,
+                   .status = std::string(to),
+                   .reason = std::string(reason),
+                   .applied = applied});
+    return applied;
 }
 
 bool FileSearchJobRunner::spent(const Pass& pass) const {
@@ -274,14 +288,12 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
         }
         const Authority& authority = known->second;
         if (!authority.granted) {
-            d_.store->finish_job(job.job_id, job.status, "failed", "forensics_read_denied",
-                                 pass.now);
+            finish(job, "failed", "forensics_read_denied", pass.now);
             ended = true;
             return;
         }
         if (!authority.administrator) {
-            d_.store->finish_job(job.job_id, job.status, "failed", "creator_not_administrator",
-                                 pass.now);
+            finish(job, "failed", "creator_not_administrator", pass.now);
             ended = true;
             return;
         }
@@ -318,9 +330,7 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     // cut by the failure bound or the budget: it applies outside the guarded work above, and
     // before a cut turn returns. What this tick collected is stored.
     if (pass.now >= job.deadline_at_ms) {
-        guarded(job.job_id, [&] {
-            d_.store->finish_job(job.job_id, job.status, "failed", "job_window", pass.now);
-        });
+        guarded(job.job_id, [&] { finish(job, "failed", "job_window", pass.now); });
         return true;
     }
     if (cut)
@@ -405,7 +415,7 @@ FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
         const fsj::CanaryVerdict verdict = fsj::canary_verdict(
             trial, job.canary_deadline_ms && now >= *job.canary_deadline_ms);
         if (verdict.action == fsj::CanaryAction::fail) {
-            d_.store->finish_job(job.job_id, job.status, "failed", verdict.reason, now);
+            finish(job, "failed", verdict.reason, now);
             return true;
         }
         if (verdict.action == fsj::CanaryAction::running && d_.store->advance_job(job.job_id, now))
@@ -420,7 +430,7 @@ FileSearchJobRunner::settle(FileSearchJobStore::JobRow& job,
     }
     if (!*terminal)
         return false;
-    d_.store->finish_job(job.job_id, job.status, "complete", "", now);
+    finish(job, "complete", "", now);
     return true;
 }
 

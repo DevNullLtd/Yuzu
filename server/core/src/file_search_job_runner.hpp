@@ -72,6 +72,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -122,6 +123,17 @@ public:
         std::string kinds;
     };
 
+    /// One job's end, as one path of the runner decided it.
+    struct JobEnd {
+        std::string job_id;
+        std::string created_by;
+        std::string status; ///< complete | failed | cancelled
+        std::string reason; ///< empty for `complete`
+        /// The guarded transition took effect. False: another writer ended the job first, or the
+        /// store did not answer; the next tick asks again.
+        bool applied{false};
+    };
+
     struct Deps {
         FileSearchJobStore* store{nullptr};
         /// The creator's CURRENT dispatch identity, passed to `dispatch` unchanged.
@@ -158,6 +170,9 @@ public:
         /// Active jobs read per page; 0 = `FileSearchJobStore::kActivePageRows`. A page size for
         /// tests, as `read_slice_chunks` takes its bounds.
         int active_page_rows{0};
+        /// Called once for every end the runner decides, after the store answered, with whether it
+        /// was applied. Unset = ignored.
+        std::function<void(const JobEnd&)> on_job_end;
     };
 
     explicit FileSearchJobRunner(Deps deps);
@@ -204,6 +219,10 @@ private:
     [[nodiscard]] std::optional<bool>
     settle(FileSearchJobStore::JobRow& job,
            const std::vector<FileSearchJobStore::DeviceRow>& trial, Pass& pass);
+    /// The one way the runner ends a job: the guarded transition from the status the job was read
+    /// at, then `Deps::on_job_end` with whether it applied. True when it applied.
+    bool finish(const FileSearchJobStore::JobRow& job, std::string_view to, std::string_view reason,
+                std::int64_t now);
     /// Claims and dispatches the job's next slices within the in-flight budget: a job still on
     /// trial takes its ready rows from the trial rows it was handed, a running job reads at most
     /// the free slots of its pending rows. False when it was cut.

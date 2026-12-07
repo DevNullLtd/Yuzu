@@ -219,6 +219,7 @@ public:
     int clock_reads{0};
     int fence_reads{0};
     std::vector<std::pair<std::string, std::string>> errors; ///< on_job_error: job id, text
+    std::vector<FileSearchJobRunner::JobEnd> ends;           ///< on_job_end, in order
     std::function<void(const std::string&)> on_read; ///< called by the fake read; may throw
     std::int64_t mono{0};      ///< the monotonic clock: each reading advances it by `mono_step`
     std::int64_t mono_step{0}; ///< zero: the tick budget is never spent
@@ -292,6 +293,7 @@ public:
                     return reading;
                 },
             .active_page_rows = page_rows,
+            .on_job_end = [this](const FileSearchJobRunner::JobEnd& end) { ends.push_back(end); },
         }};
     }
 
@@ -1970,4 +1972,93 @@ TEST_CASE("FileSearchJobRunner: stored trial answers read back from the store st
     for (std::size_t i = 1; i < trial.size(); ++i)
         CHECK(fx.device(job, trial[i].agent_ids.front()).state == "done");
     CHECK_FALSE(only_trial(fx.sent, ids, trial.size()));
+}
+
+// ── job ends ────────────────────────────────────────────────────────────────
+
+TEST_CASE("FileSearchJobRunner: every end the tick decides is reported once, applied",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto expect_end = [&](const std::string& job, const std::string& creator,
+                                const std::string& status, const std::string& reason) {
+        REQUIRE(fx.ends.size() == 1);
+        CHECK(fx.ends.front().job_id == job);
+        CHECK(fx.ends.front().created_by == creator);
+        CHECK(fx.ends.front().status == status);
+        CHECK(fx.ends.front().reason == reason);
+        CHECK(fx.ends.front().applied);
+        fx.ends.clear();
+    };
+
+    SECTION("complete") {
+        const auto job = fx.create(runner, agents(2));
+        runner.tick();
+        for (const Sent& slice : fx.sent)
+            fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+        fx.now += 1000;
+        runner.tick();
+        expect_end(job, "alice", "complete", "");
+    }
+    SECTION("a creator without Forensics:Read") {
+        const auto job = fx.create(runner, agents(2));
+        fx.visibility.insert_or_assign("alice", denied());
+        runner.tick();
+        expect_end(job, "alice", "failed", "forensics_read_denied");
+    }
+    SECTION("a creator who stopped being an administrator") {
+        const auto job = fx.create(runner, agents(2));
+        fx.admin.insert_or_assign("alice", not_admin());
+        runner.tick();
+        expect_end(job, "alice", "failed", "creator_not_administrator");
+    }
+    SECTION("the job window") {
+        const auto job = fx.create(runner, agents(2));
+        fx.now = fx.job(job).deadline_at_ms;
+        runner.tick();
+        expect_end(job, "alice", "failed", "job_window");
+    }
+    SECTION("a trial that fails") {
+        const auto ids = agents(8);
+        const auto job = fx.create(runner, ids);
+        runner.tick();
+        fx.answer(fsj::slice_execution_id(job, ids[0], 1), trailer("invalid", "root_is_link"));
+        fx.now += 1000;
+        runner.tick();
+        expect_end(job, "alice", "failed", "root_is_link");
+    }
+    SECTION("a tick with nothing to end reports nothing") {
+        fx.create(runner, agents(2));
+        runner.tick();
+        fx.now += 1000;
+        runner.tick();
+        CHECK(fx.ends.empty());
+    }
+}
+
+TEST_CASE("FileSearchJobRunner: an end that lost to another writer is reported as not applied",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2));
+    runner.tick();
+    REQUIRE(fx.sent.size() == 2);
+    for (const Sent& slice : fx.sent)
+        fx.answer(slice.execution_id, ok_answer(match_rows(0, 1)));
+
+    // Another writer cancels the job while the tick reads the answers: the tick still judges the
+    // job complete from the status it read, and its guarded transition misses.
+    fx.on_read = [&](const std::string&) {
+        fx.exec("UPDATE file_search_job_store.jobs SET status = 'cancelled' WHERE job_id = '" + job +
+                "'");
+        fx.exec("UPDATE file_search_job_store.job_device SET state = 'unknown' WHERE job_id = '" +
+                job + "' AND state = 'in_flight'");
+    };
+    fx.now += 1000;
+    runner.tick();
+    REQUIRE(fx.ends.size() == 1);
+    CHECK(fx.ends.front().job_id == job);
+    CHECK(fx.ends.front().status == "complete");
+    CHECK_FALSE(fx.ends.front().applied);
+    CHECK(fx.job(job).status == "cancelled");
 }
