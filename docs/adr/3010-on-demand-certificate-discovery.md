@@ -426,9 +426,9 @@ every listing and read at a half duty cycle and ends the slice when the device s
 **Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
-at least four times the worst healthy enumeration measured so far: a seeded directory of 1,000,000 entries listed with a warm cache took
-0.85 s at most (a local Mac host; 0.32 s on a local Linux lane, 0.41 s on a local Windows host; the README's Privileges table has each
-figure and its scope). The largest real directory found by a read-only scan of each host, listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
+more than six times the slowest healthy enumeration measured: the largest real directory on a local Windows host (below), 2.97 s at most. A
+seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at most (a local Mac host; 0.32 s on a local Linux lane, 0.41 s on
+a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of each host, listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
 the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
@@ -437,12 +437,24 @@ reads `inaccessible` with `read_failed` and no disk is walked, the bound the fil
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
 per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
-reported by each; a slice is not a snapshot (D8). Antivirus cost was measured once, on one local Windows host with real-time protection on (0.07 of one core over a walk of 452 seconds; the
-host excludes the Yuzu and build paths from Defender, so the figure understates a host with no exclusions). The measured full walks of the README's
+reported by each; a slice is not a snapshot (D8). Antivirus cost, with Defender real-time protection on, was measured on two Windows hosts: a local Windows host, 0.07 of one core over a walk
+of 452 seconds (the host excludes the Yuzu and build paths from Defender, so the figure covers only paths outside them); and a Windows 11 ARM64
+virtual machine with the x64 agent under emulation and no exclusions, 0.159 of one core over the first walk after boot (the whole small `C:`
+drive with a 2,000 file seeded tree, 118 seconds) and 0.012 over the repeat. Neither reaches half of one core; a larger disk with no
+exclusions is not measured. The measured full walks of the README's
 Privileges table each used a device-side `subject=` filter, an in-process slice driver (no server, no approval, no round trip) and a raised capture cap
 (10 MiB on Linux and Windows, 16 MiB on macOS; the stock 2 MiB cap truncates a slice); their peak memory is the driver process's peak, and their
-"rows" are slice rows, not a server's stored rows. Disk load, the Windows 11 lab VMs, macOS as the root daemon, the RHEL family and a two-slice walk by an approved non-administrator over raw MCP under one approval, reassembled from the server's stored rows, and a real agent restart answering `bad_cursor` are not
-yet measured.
+"rows" are slice rows, not a server's stored rows. One walk ran through a server: a throwaway single-host stack (server, gateway and one real
+agent) in a privileged Linux arm64 container on a local Mac host, a debug build with RBAC enforcement switched on. A user who is not an
+administrator, holding built-in roles and a supervised MCP token, called `walk` over raw MCP and was answered `approval_required`; after one
+administrator approval six slices ran under it, the 3,150,383 byte object reassembled from the server's stored response rows matched its
+seed's SHA-256, the 5,000 seeded certificates each appeared once, and after the real agent was killed and started again the next slice of a
+second walk answered `bad_cursor` and spent no approval. The RHEL family ran in a Rocky Linux 9.9 container on a local Linux lane (its WSL2
+kernel, SELinux not enforced, a debug build, seeds on an ext4 bind mount): six slices found each seeded certificate once, the EL trust paths
+read `complete`, and a finished walk's cursor given to a new slice-driver process answered `bad_cursor`. Not measured: disk load, a cold
+cache, macOS as the root daemon and the folders macOS protects, an x64 Windows 11 host, a host with more than one fixed drive, a real cloud
+sync provider, `walk` as an unprivileged Linux account, an RHEL host kernel with SELinux enforcing, and the server-stack walk with a Windows
+or macOS agent.
 
 ## Consequences
 
