@@ -22,6 +22,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -33636,8 +33637,21 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         REQUIRE(await_shelter(h, 0, rig.b));
         REQUIRE(quiesced(h));
         CHECK(h.counters().chain_nodes_live == 3); // Software, <salted>, A under the shelter B
-        CHECK(st->count(RegistryChainStage::open) == 3);
-        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::complete) == 1);
+        {
+            // A signal on a SHARED chain node (another job's write under HKCU\Software) arms the
+            // chain again: a second open set and a second complete install (#9746). Hook count
+            // first, then the signal count: a late signal can only skip, never fail.
+            const std::size_t opens0 = st->count(RegistryChainStage::open);
+            const auto c_est = h.counters();
+            if (c_est.chain_signals != 0) {
+                chain_exact_counts_skipped("W35 leg 2 establishment: a shared-node signal arrived");
+                CHECK(opens0 >= 3);
+                CHECK(chain_partial_of(c_est, registry_chain::ChainCause::complete) >= 1);
+            } else {
+                CHECK(opens0 == 3);
+                CHECK(chain_partial_of(c_est, registry_chain::ChainCause::complete) == 1);
+            }
+        }
         h.apply(chain_controls(20ms, st, true, true));
         REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
         h.apply(chain_controls(60s, st, true, true));
@@ -33648,9 +33662,23 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             INFO("verify_launched " << c.verify_launched << ", chain opens "
                                     << st->count(RegistryChainStage::open));
             // Every verification of an Ancestor watch is built with want_chain: three opens each.
-            CHECK(st->count(RegistryChainStage::open) == 3 * jobs);
+            // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
+            // verification the `jobs` count does not include (`verify_launched` counts the
+            // periodic ones only), so the exact counts hold only when no signal arrived (#9746).
+            // The hook counts are read BEFORE the signal count: a signal landing in between can
+            // only make the case skip, never fail it.
+            const std::size_t opens = st->count(RegistryChainStage::open);
+            std::array<std::size_t, 3> per_level{};
             for (std::size_t level = 1; level <= 3; ++level)
-                CHECK(st->count(RegistryChainStage::open, level) == jobs);
+                per_level[level - 1] = st->count(RegistryChainStage::open, level);
+            if (h.counters().chain_signals != 0) {
+                chain_exact_counts_skipped("W35 leg 2: a shared-node signal arrived");
+                CHECK(opens >= 3 * jobs);
+            } else {
+                CHECK(opens == 3 * jobs);
+                for (std::size_t level = 1; level <= 3; ++level)
+                    CHECK(per_level[level - 1] == jobs);
+            }
             CHECK(c.chain_nodes_live == 3);
             CHECK(c.chain_kept_stale == 0);
         }
@@ -34194,7 +34222,17 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
     REQUIRE(quiesced(h));
     REQUIRE(rig.make("A\\B\\Anchor")); // the first signal: due at once, anchors the floor
     REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
-    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    if (!eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)) {
+        // The anchor made ONE signal of this case's own. A second one is another job's write on a
+        // shared chain node landing after the anchoring verification launched: the 30 s floor then
+        // keeps that debt owed for the whole wait, so the premise of the case was never reached
+        // (#9746). With fewer than two signals the debt really did not settle: a failure.
+        const bool shared_signal = h.counters().chain_signals >= 2;
+        h.engine.stop();
+        if (shared_signal)
+            chain_inconclusive_skip("row 10: a shared-node signal re-owed the debt after the anchor");
+        FAIL("row 10: the anchoring event verification never settled the chain debt");
+    }
     REQUIRE(quiesced(h));
     // A real signal: a child created under node 4 (`B`) fires that node's registration. The wait is
     // on the owed debt, not on a signal count: a shared-node signal of another job may have been
@@ -35323,6 +35361,11 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         }
         gate.release();
         if (change) {
+            // The released worker reads the path AFTER the release: undoing the change before it
+            // has read would let it find the original name (Same, no stale mark) on a slower box.
+            // `verify_workers_active` counts a worker parked or running, so 0 means it has read
+            // and finished (#9746).
+            REQUIRE(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
             if (forced_rename)
                 REQUIRE(rig.rename_t_back() == ERROR_SUCCESS);
             else
@@ -36806,11 +36849,19 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     park_next.store(true, std::memory_order_release);
     REQUIRE(rig.add_sibling("s1")); // a signal under node A: an event verification is staged
     REQUIRE(gate.wait_entered(kDeafBound)); // its chain arm is parked before the open of level 3
+    // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
+    // verification of its own, which can decide Same legitimately BEFORE the rename: the path
+    // still resolved then. Only a Same decided after this point reads the renamed path (#9746).
+    const auto same_before_rename = h.counters().chain_verify_same;
     REQUIRE(rig.rename_a_away() == ERROR_SUCCESS); // persistent: the path no longer resolves
     gate.release();
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, 6s));
     const auto c = h.counters();
-    CHECK(c.chain_verify_same == 0); // neither variant may read the renamed path as Same
+    if (same_before_rename != 0)
+        chain_exact_counts_skipped("unnamed-watch strike: a shared-node verification decided Same "
+                                   "before the rename");
+    // neither variant may read the renamed path as Same
+    CHECK(c.chain_verify_same == same_before_rename);
     if (unnamed) {
         CHECK(c.chain_unnamed_strikes >= 1);
         CHECK(c.chain_verify_unverifiable >= 1);
@@ -37051,8 +37102,19 @@ TEST_CASE("Registry chain (real mechanism): a one-component key arms no event an
         auto st = std::make_shared<ChainHookState>();
         RegVerifyHarness h({deep.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
-        CHECK(st->count(RegistryChainStage::event) == 1);
-        CHECK(st->count(RegistryChainStage::wait) == 1);
+        // A signal on the shared HKCU\Software node earns an event verification that arms the
+        // chain again (a second event and wait): the exact counts hold only with no signal
+        // (#9746). Counts first, then the signal count: a late signal can only skip, never fail.
+        const std::size_t events = st->count(RegistryChainStage::event);
+        const std::size_t waits = st->count(RegistryChainStage::wait);
+        if (h.counters().chain_signals != 0) {
+            chain_exact_counts_skipped("depth-1 control: a shared-node signal arrived");
+            CHECK(events >= 1);
+            CHECK(waits >= 1);
+        } else {
+            CHECK(events == 1);
+            CHECK(waits == 1);
+        }
         h.engine.stop();
     }
 }
